@@ -1,0 +1,421 @@
+package com.jadecode.harness.storage;
+
+import com.jadecode.harness.model.StoredModelReply;
+import com.jadecode.harness.session.Run;
+import com.jadecode.harness.session.SessionMessage;
+import com.jadecode.harness.storage.CommitLogJson.TurnView;
+import com.jadecode.harness.storage.SqliteDatabase.ReplyRow;
+import com.jadecode.harness.tool.ToolResult;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.NoSuchElementException;
+import java.util.Objects;
+import java.util.Optional;
+
+/**
+ * 基于 Xerial JDBC 的历史读取器，从已提交的 SQLite 记录组装 Session History、
+ * 原始证据区间和快照游标，并按提交日志补读游标之后的已提交更新。
+ * 每次读取使用互斥锁串行化的已提交视图。各方法的完整行为契约见 {@link HistoryReader}。
+ */
+public final class SqliteHistoryReader implements HistoryReader {
+
+    /** 读取使用的目标数据库。 */
+    private final SqliteDatabase database;
+
+    /**
+     * 创建包裹指定数据库的历史读取器。
+     *
+     * @param database 已完成初始化的数据库句柄
+     */
+    public SqliteHistoryReader(SqliteDatabase database) {
+        this.database = Objects.requireNonNull(database, "database");
+    }
+
+    /**
+     * 按 run、会话消息序号、模型请求位置和工具调用位置组织已提交的历史记录。
+     *
+     * @param sessionId 需要读取的会话 ID
+     * @return 会话历史，会话不存在时为空
+     */
+    @Override
+    public Optional<SessionHistory> readHistory(String sessionId) {
+        Objects.requireNonNull(sessionId, "sessionId");
+        return database.read(db -> {
+            Connection jdbc = db.jdbc();
+            if (db.findSession(jdbc, sessionId).isEmpty()) {
+                return Optional.<SessionHistory>empty();
+            }
+            return Optional.of(buildHistory(db, jdbc, sessionId, 0, Long.MAX_VALUE, false));
+        });
+    }
+
+    /**
+     * 读取同一会话中证据序号大于下界且小于等于上界的原始证据。
+     *
+     * @param sessionId 证据所属的会话 ID
+     * @param afterEvidenceSequence 排除的证据序号下界，零表示从首条证据开始
+     * @param throughEvidenceSequence 包含的证据序号上界
+     * @return 区间内的历史，会话不存在时为空，区间内无证据时返回空历史
+     * @throws IllegalArgumentException 下界小于零，或上界小于下界
+     */
+    @Override
+    public Optional<SessionHistory> readHistoryRange(String sessionId, long afterEvidenceSequence,
+            long throughEvidenceSequence) {
+        Objects.requireNonNull(sessionId, "sessionId");
+        if (afterEvidenceSequence < 0 || throughEvidenceSequence < afterEvidenceSequence) {
+            throw new IllegalArgumentException("证据区间无效: " + afterEvidenceSequence + " " + throughEvidenceSequence);
+        }
+        return database.read(db -> {
+            Connection jdbc = db.jdbc();
+            if (db.findSession(jdbc, sessionId).isEmpty()) {
+                return Optional.<SessionHistory>empty();
+            }
+            return Optional.of(buildHistory(db, jdbc, sessionId, afterEvidenceSequence, throughEvidenceSequence,
+                    true));
+        });
+    }
+
+    /**
+     * 根据原 Tool Call 的持久 ID 读取已经保存的完整结果。
+     *
+     * @param toolCallId Harness 分配的持久 Tool Call ID
+     * @return 完整结果，调用尚无已提交结果或调用不存在时为空
+     */
+    @Override
+    public Optional<ToolResult> readToolResult(String toolCallId) {
+        Objects.requireNonNull(toolCallId, "toolCallId");
+        return database.read(db -> db.findToolResult(db.jdbc(), toolCallId));
+    }
+
+    /**
+     * 在同一个已提交的读取位置上取得 History、最近受理 run 的状态和回放游标。
+     *
+     * @param sessionId 需要创建快照的会话 ID
+     * @return 一致快照，会话不存在时为空
+     */
+    @Override
+    public Optional<HistorySnapshot> readSnapshot(String sessionId) {
+        Objects.requireNonNull(sessionId, "sessionId");
+        return database.read(db -> {
+            Connection jdbc = db.jdbc();
+            if (db.findSession(jdbc, sessionId).isEmpty()) {
+                return Optional.<HistorySnapshot>empty();
+            }
+            SessionHistory history = buildHistory(db, jdbc, sessionId, 0, Long.MAX_VALUE, false);
+            Optional<Run> latestRun = Optional.empty();
+            try (PreparedStatement find = jdbc.prepareStatement(
+                    "SELECT * FROM runs WHERE session_id = ? ORDER BY run_no DESC LIMIT 1")) {
+                find.setString(1, sessionId);
+                try (ResultSet rows = find.executeQuery()) {
+                    if (rows.next()) {
+                        latestRun = Optional.of(SqliteDatabase.mapRun(rows));
+                    }
+                }
+            }
+            ReplayCursor cursor = new ReplayCursor(sessionId, db.currentCommitPosition(jdbc, sessionId));
+            return Optional.of(new HistorySnapshot(history, latestRun, cursor));
+        });
+    }
+
+    /**
+     * 补读指定游标之后已经提交的会话更新，直到本次读取的提交位置。
+     *
+     * @param after 该会话的快照或前一次更新提供的排他游标
+     * @return 游标之后的已提交更新，尚无新更新时返回空列表
+     * @throws NoSuchElementException 游标对应的会话不存在
+     * @throws IllegalArgumentException 游标位置超出该会话当前可读的范围
+     */
+    @Override
+    public List<CommittedUpdate> readUpdatesAfter(ReplayCursor after) {
+        Objects.requireNonNull(after, "after");
+        return database.read(db -> {
+            Connection jdbc = db.jdbc();
+            String sessionId = after.sessionId();
+            if (db.findSession(jdbc, sessionId).isEmpty()) {
+                throw new NoSuchElementException("Session " + sessionId);
+            }
+            long current = db.currentCommitPosition(jdbc, sessionId);
+            if (after.commitPosition() < 0 || after.commitPosition() > current) {
+                throw new IllegalArgumentException("游标位置超出该会话当前可读的范围: " + after.commitPosition());
+            }
+            Map<Long, UpdateGroup> groups = new LinkedHashMap<>();
+            try (PreparedStatement list = jdbc.prepareStatement(
+                    "SELECT commit_position, record_kind, record_id, record_json FROM session_commit_log "
+                            + "WHERE session_id = ? AND commit_position > ? "
+                            + "ORDER BY commit_position, record_kind, record_id")) {
+                list.setString(1, sessionId);
+                list.setLong(2, after.commitPosition());
+                try (ResultSet rows = list.executeQuery()) {
+                    while (rows.next()) {
+                        long position = rows.getLong("commit_position");
+                        UpdateGroup group = groups.computeIfAbsent(position, key -> new UpdateGroup());
+                        String kind = rows.getString("record_kind");
+                        String json = rows.getString("record_json");
+                        if (CommitLogJson.RUN_KIND.equals(kind)) {
+                            group.runs.add(CommitLogJson.readRunView(json));
+                        } else if (CommitLogJson.MESSAGE_KIND.equals(kind)) {
+                            group.messages.add(CommitLogJson.readMessageView(json));
+                        } else if (CommitLogJson.MODEL_TURN_KIND.equals(kind)) {
+                            group.turns.add(CommitLogJson.readTurnView(json));
+                        } else {
+                            throw new IllegalStateException("提交日志含未知记录种类: " + kind);
+                        }
+                    }
+                }
+            }
+            List<CommittedUpdate> updates = new ArrayList<>();
+            for (Map.Entry<Long, UpdateGroup> entry : groups.entrySet()) {
+                UpdateGroup group = entry.getValue();
+                group.runs.sort(Comparator.comparingLong(Run::number));
+                group.messages.sort(Comparator.comparingLong(message -> message.value().number()));
+                group.turns.sort(Comparator.comparingLong(TurnView::runNumber)
+                        .thenComparingLong(view -> view.turn().turnNumber()));
+                SessionHistory changes = new SessionHistory(group.runs, group.messages,
+                        group.turns.stream().map(TurnView::turn).toList());
+                updates.add(new CommittedUpdate(new ReplayCursor(sessionId, entry.getKey()), changes));
+            }
+            return updates;
+        });
+    }
+
+    /**
+     * 按证据范围组装会话历史。
+     *
+     * @param db 提供共享查询设施的数据句柄
+     * @param jdbc 读取使用的连接
+     * @param sessionId 读取的会话 ID
+     * @param afterEvidenceSequence 排除的证据序号下界
+     * @param throughEvidenceSequence 包含的证据序号上界
+     * @param evidenceScoped 为 true 时只返回区间内证据所属的 run 和 turn，否则返回会话全部 run 和 turn
+     * @return 组装完成的会话历史
+     * @throws SQLException 查询失败
+     */
+    private SessionHistory buildHistory(SqliteDatabase db, Connection jdbc, String sessionId,
+            long afterEvidenceSequence, long throughEvidenceSequence, boolean evidenceScoped) throws SQLException {
+        List<Run> runs = evidenceScoped
+                ? runsOwningEvidence(jdbc, sessionId, afterEvidenceSequence, throughEvidenceSequence)
+                : runsOfSession(jdbc, sessionId);
+        List<Evidence<SessionMessage>> messages = messagesInRange(jdbc, sessionId, afterEvidenceSequence,
+                throughEvidenceSequence);
+        List<ModelTurn> turns = executorTurns(db, jdbc, sessionId, afterEvidenceSequence, throughEvidenceSequence,
+                evidenceScoped);
+        return new SessionHistory(runs, messages, turns);
+    }
+
+    /**
+     * 读取会话的全部已提交 run，按 run 序号排列。
+     *
+     * @param jdbc 读取使用的连接
+     * @param sessionId 会话 ID
+     * @return 该会话全部 run 的状态
+     * @throws SQLException 查询失败
+     */
+    private List<Run> runsOfSession(Connection jdbc, String sessionId) throws SQLException {
+        try (PreparedStatement list = jdbc
+                .prepareStatement("SELECT * FROM runs WHERE session_id = ? ORDER BY run_no")) {
+            list.setString(1, sessionId);
+            try (ResultSet rows = list.executeQuery()) {
+                List<Run> runs = new ArrayList<>();
+                while (rows.next()) {
+                    runs.add(SqliteDatabase.mapRun(rows));
+                }
+                return runs;
+            }
+        }
+    }
+
+    /**
+     * 读取在证据区间内拥有记录的 run，按 run 序号排列。
+     *
+     * @param jdbc 读取使用的连接
+     * @param sessionId 会话 ID
+     * @param afterEvidenceSequence 排除的证据序号下界
+     * @param throughEvidenceSequence 包含的证据序号上界
+     * @return 区间内证据所属 run 的状态
+     * @throws SQLException 查询失败
+     */
+    private List<Run> runsOwningEvidence(Connection jdbc, String sessionId, long afterEvidenceSequence,
+            long throughEvidenceSequence) throws SQLException {
+        String query = "SELECT DISTINCT r.* FROM runs r WHERE r.session_id = ? AND r.id IN ("
+                + "SELECT m.original_run_id FROM session_messages m "
+                + "WHERE m.session_id = ? AND m.evidence_sequence > ? AND m.evidence_sequence <= ? "
+                + "UNION SELECT q.run_id FROM model_responses v "
+                + "JOIN model_requests q ON v.model_request_id = q.id JOIN runs rq ON q.run_id = rq.id "
+                + "WHERE rq.session_id = ? AND v.evidence_sequence > ? AND v.evidence_sequence <= ? "
+                + "UNION SELECT q.run_id FROM tool_results t "
+                + "JOIN tool_calls c ON t.tool_call_id = c.id "
+                + "JOIN model_responses v ON c.model_response_id = v.id "
+                + "JOIN model_requests q ON v.model_request_id = q.id JOIN runs rr ON q.run_id = rr.id "
+                + "WHERE rr.session_id = ? AND t.evidence_sequence > ? AND t.evidence_sequence <= ?) "
+                + "ORDER BY r.run_no";
+        try (PreparedStatement list = jdbc.prepareStatement(query)) {
+            list.setString(1, sessionId);
+            list.setString(2, sessionId);
+            list.setLong(3, afterEvidenceSequence);
+            list.setLong(4, throughEvidenceSequence);
+            list.setString(5, sessionId);
+            list.setLong(6, afterEvidenceSequence);
+            list.setLong(7, throughEvidenceSequence);
+            list.setString(8, sessionId);
+            list.setLong(9, afterEvidenceSequence);
+            list.setLong(10, throughEvidenceSequence);
+            try (ResultSet rows = list.executeQuery()) {
+                List<Run> runs = new ArrayList<>();
+                while (rows.next()) {
+                    runs.add(SqliteDatabase.mapRun(rows));
+                }
+                return runs;
+            }
+        }
+    }
+
+    /**
+     * 读取证据区间内的会话消息，按会话消息序号排列。
+     *
+     * @param jdbc 读取使用的连接
+     * @param sessionId 会话 ID
+     * @param afterEvidenceSequence 排除的证据序号下界
+     * @param throughEvidenceSequence 包含的证据序号上界
+     * @return 区间内的消息及其证据序号
+     * @throws SQLException 查询失败
+     */
+    private List<Evidence<SessionMessage>> messagesInRange(Connection jdbc, String sessionId,
+            long afterEvidenceSequence, long throughEvidenceSequence) throws SQLException {
+        try (PreparedStatement list = jdbc.prepareStatement(
+                "SELECT * FROM session_messages WHERE session_id = ? AND evidence_sequence > ? "
+                        + "AND evidence_sequence <= ? ORDER BY message_no")) {
+            list.setString(1, sessionId);
+            list.setLong(2, afterEvidenceSequence);
+            list.setLong(3, throughEvidenceSequence);
+            try (ResultSet rows = list.executeQuery()) {
+                List<Evidence<SessionMessage>> messages = new ArrayList<>();
+                while (rows.next()) {
+                    SqliteDatabase.MessageRow row = SqliteDatabase.mapMessageRow(rows);
+                    messages.add(new Evidence<>(row.evidenceSequence(), row.message()));
+                }
+                return messages;
+            }
+        }
+    }
+
+    /**
+     * 组装会话的 Executor 模型 turn，按 run 序号和请求位置排列。
+     *
+     * @param db 提供共享查询设施的数据句柄
+     * @param jdbc 读取使用的连接
+     * @param sessionId 会话 ID
+     * @param afterEvidenceSequence 排除的证据序号下界
+     * @param throughEvidenceSequence 包含的证据序号上界
+     * @param evidenceScoped 为 true 时只返回区间内拥有证据的 turn，否则返回全部 turn
+     * @return 组装完成的模型 turn 列表
+     * @throws SQLException 查询失败
+     */
+    private List<ModelTurn> executorTurns(SqliteDatabase db, Connection jdbc, String sessionId,
+            long afterEvidenceSequence, long throughEvidenceSequence, boolean evidenceScoped) throws SQLException {
+        List<RequestFrame> frames = new ArrayList<>();
+        try (PreparedStatement list = jdbc.prepareStatement(
+                "SELECT q.id AS request_id, q.run_id AS frame_run_id, q.turn_no AS frame_turn "
+                        + "FROM model_requests q JOIN runs r ON q.run_id = r.id "
+                        + "WHERE r.session_id = ? AND q.verification_id IS NULL ORDER BY r.run_no, q.turn_no")) {
+            list.setString(1, sessionId);
+            try (ResultSet rows = list.executeQuery()) {
+                while (rows.next()) {
+                    frames.add(new RequestFrame(rows.getString("request_id"), rows.getString("frame_run_id"),
+                            rows.getLong("frame_turn")));
+                }
+            }
+        }
+        List<ModelTurn> turns = new ArrayList<>();
+        for (RequestFrame frame : frames) {
+            Optional<Evidence<StoredModelReply>> reply = Optional.empty();
+            Optional<ReplyRow> replyRow = db.findReply(jdbc, frame.requestId());
+            if (replyRow.isPresent()
+                    && inRange(replyRow.get().evidenceSequence(), afterEvidenceSequence, throughEvidenceSequence)) {
+                ReplyRow row = replyRow.get();
+                reply = Optional.of(new Evidence<>(row.evidenceSequence(), row.reply()));
+            }
+            List<Evidence<ToolResult>> results = resultsInRange(jdbc, frame.requestId(), afterEvidenceSequence,
+                    throughEvidenceSequence);
+            if (evidenceScoped && reply.isEmpty() && results.isEmpty()) {
+                continue;
+            }
+            turns.add(new ModelTurn(frame.runId(), frame.requestId(), frame.turnNumber(), reply, results));
+        }
+        return turns;
+    }
+
+    /**
+     * 读取一个模型请求在证据区间内的工具结果，按原批次中的调用位置排列。
+     *
+     * @param jdbc 读取使用的连接
+     * @param requestId 模型请求 ID
+     * @param afterEvidenceSequence 排除的证据序号下界
+     * @param throughEvidenceSequence 包含的证据序号上界
+     * @return 区间内的工具结果及其证据序号
+     * @throws SQLException 查询失败
+     */
+    private List<Evidence<ToolResult>> resultsInRange(Connection jdbc, String requestId,
+            long afterEvidenceSequence, long throughEvidenceSequence) throws SQLException {
+        try (PreparedStatement list = jdbc.prepareStatement(
+                "SELECT t.* FROM tool_results t JOIN tool_calls c ON t.tool_call_id = c.id "
+                        + "JOIN model_responses v ON c.model_response_id = v.id "
+                        + "WHERE v.model_request_id = ? AND t.evidence_sequence > ? AND t.evidence_sequence <= ? "
+                        + "ORDER BY c.block_index")) {
+            list.setString(1, requestId);
+            list.setLong(2, afterEvidenceSequence);
+            list.setLong(3, throughEvidenceSequence);
+            try (ResultSet rows = list.executeQuery()) {
+                List<Evidence<ToolResult>> results = new ArrayList<>();
+                while (rows.next()) {
+                    results.add(new Evidence<>(rows.getLong("evidence_sequence"),
+                            SqliteDatabase.mapToolResult(rows)));
+                }
+                return results;
+            }
+        }
+    }
+
+    /**
+     * 判断证据序号是否落在读取区间内。
+     *
+     * @param sequence 待检查的证据序号
+     * @param afterEvidenceSequence 排除的证据序号下界
+     * @param throughEvidenceSequence 包含的证据序号上界
+     * @return 序号大于下界且不超过上界时为 true
+     */
+    private boolean inRange(long sequence, long afterEvidenceSequence, long throughEvidenceSequence) {
+        return sequence > afterEvidenceSequence && sequence <= throughEvidenceSequence;
+    }
+
+    /**
+     * 保存一个 Executor 模型请求的读取位置。
+     *
+     * @param requestId 模型请求 ID
+     * @param runId 请求归属的 run ID
+     * @param turnNumber 模型请求在该 run 内的位置
+     */
+    private record RequestFrame(String requestId, String runId, long turnNumber) {
+    }
+
+    /**
+     * 按提交位置暂存一次提交的各记录视图。
+     */
+    private static final class UpdateGroup {
+
+        /** 该次提交新增或更新的 run 视图。 */
+        private final List<Run> runs = new ArrayList<>();
+
+        /** 该次提交新增或更新的会话消息视图。 */
+        private final List<Evidence<SessionMessage>> messages = new ArrayList<>();
+
+        /** 该次提交新增或更新的模型 turn 视图。 */
+        private final List<TurnView> turns = new ArrayList<>();
+    }
+}

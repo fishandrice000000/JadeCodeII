@@ -202,6 +202,15 @@ public final class SqliteDatabase implements AutoCloseable {
     }
 
     /**
+     * 创建包裹本数据库的历史读取器。
+     *
+     * @return 供交互端读取历史与回放更新的读取器
+     */
+    public SqliteHistoryReader historyReader() {
+        return new SqliteHistoryReader(this);
+    }
+
+    /**
      * 关闭数据库连接，句柄关闭后不再可用。
      *
      * @throws IllegalStateException 无法关闭连接
