@@ -10,7 +10,7 @@ import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.model.StoredModelReply;
 import com.jadecode.harness.session.SessionMessage;
-import com.jadecode.harness.session.Turn;
+import com.jadecode.harness.session.Run;
 import com.jadecode.harness.storage.ExecutionStore.MessageReceipt;
 import com.jadecode.harness.storage.ExecutionStore.ModelProgress;
 import com.jadecode.harness.storage.ExecutionStore.ToolProgress;
@@ -39,8 +39,8 @@ class SharedExecutionContractTest {
         List<ModelInput.ToolDefinition> tools = new ArrayList<>(originalInput.tools());
         ModelInput snapshot = new ModelInput(originalInput.model(), originalInput.systemInstructions(), messages,
                 tools);
-        ModelRequest requestBeforeReply = new ModelRequest(originalRequest.id(), originalRequest.turnId(),
-                originalRequest.verificationId(), originalRequest.step(), snapshot);
+        ModelRequest requestBeforeReply = new ModelRequest(originalRequest.id(), originalRequest.runId(),
+                originalRequest.verificationId(), originalRequest.turnNumber(), snapshot);
 
         SessionMessage appended = scenario.appendedMessage();
         messages.add(new ModelInput.InputMessage(appended.source(), appended.body()));
@@ -83,7 +83,7 @@ class SharedExecutionContractTest {
         assertEquals(write.call().id(), write.attempts().getFirst().toolCallId());
         assertEquals(1, write.attempts().getFirst().number());
         assertEquals(scenario.sandbox().registration().id(), write.attempts().getFirst().sandboxId());
-        assertEquals(scenario.active().turn().id(), scenario.sandbox().registration().turnId());
+        assertEquals(scenario.active().run().id(), scenario.sandbox().registration().runId());
         assertTrue(write.result().isEmpty());
         assertTrue(read.attempts().isEmpty());
         assertTrue(read.result().isEmpty());
@@ -116,38 +116,38 @@ class SharedExecutionContractTest {
                 ToolResult.Status.OUTCOME_UNKNOWN, "执行失败", ToolResult.Source.WORKER, Optional.empty()));
     }
 
-    /** 核对补充消息随新的大轮次纳入时仍可查询到原受理归属。 */
+    /** 核对补充消息随新的 run 纳入时仍可查询到原受理归属。 */
     @Test
     void carriesAnAppendWithoutChangingItsOriginalReceipt() {
         SessionMessage appended = scenario.appendedMessage();
-        MessageReceipt receipt = new MessageReceipt(appended.id(), appended.originalTurnId());
+        MessageReceipt receipt = new MessageReceipt(appended.id(), appended.originalRunId());
         ModelInput nextInput = new ModelInput("scripted-model", "处理用户的补充要求。",
                 List.of(new ModelInput.InputMessage(appended.source(), appended.body())), List.of());
-        ModelRequest next = new ModelRequest("model-request-a-next", "turn-a-next", Optional.empty(), 1, nextInput);
-        SessionMessage carried = new SessionMessage(appended.id(), appended.sessionId(), appended.originalTurnId(),
+        ModelRequest next = new ModelRequest("model-request-a-next", "run-a-next", Optional.empty(), 1, nextInput);
+        SessionMessage carried = new SessionMessage(appended.id(), appended.sessionId(), appended.originalRunId(),
                 appended.number(), appended.source(), appended.body(), appended.clientRequestId(),
                 Optional.of(next.id()));
 
         assertEquals(receipt.messageId(), carried.id());
-        assertEquals(receipt.turnId(), carried.originalTurnId());
+        assertEquals(receipt.runId(), carried.originalRunId());
         assertEquals(next.id(), carried.includedModelRequestId().orElseThrow());
-        assertNotEquals(next.turnId(), carried.originalTurnId());
+        assertNotEquals(next.runId(), carried.originalRunId());
     }
 
     /** 核对两个会话争用同一个 Workspace 时的受理顺序与阶段。 */
     @Test
-    void distinguishesQueuedAndRunningTurnsForTheSameWorkspace() {
-        Turn running = scenario.active().turn();
-        Turn queued = scenario.queued().turn();
+    void distinguishesQueuedAndRunningRunsForTheSameWorkspace() {
+        Run running = scenario.active().run();
+        Run queued = scenario.queued().run();
 
         assertEquals(scenario.active().session().workspace(), scenario.queued().session().workspace());
         assertNotEquals(running.sessionId(), queued.sessionId());
-        assertEquals(Turn.Status.RUNNING, running.status());
-        assertEquals(Turn.Phase.WORK, running.phase().orElseThrow());
-        assertEquals(Turn.Status.QUEUED, queued.status());
+        assertEquals(Run.Status.RUNNING, running.status());
+        assertEquals(Run.Phase.WORK, running.phase().orElseThrow());
+        assertEquals(Run.Status.QUEUED, queued.status());
         assertTrue(queued.phase().isEmpty());
         assertTrue(running.acceptedOrder() < queued.acceptedOrder());
-        assertThrows(IllegalArgumentException.class, () -> new Turn(queued.id(), queued.sessionId(), queued.number(),
+        assertThrows(IllegalArgumentException.class, () -> new Run(queued.id(), queued.sessionId(), queued.number(),
                 queued.acceptedOrder(), queued.status(), running.phase(), queued.reason()));
     }
 
@@ -157,7 +157,7 @@ class SharedExecutionContractTest {
         Sandbox.Environment offline = scenario.sandbox();
         Sandbox.Registration base = offline.registration();
         String callId = scenario.toolProgress().getFirst().call().id();
-        Sandbox.Registration linked = new Sandbox.Registration("sandbox-network", base.turnId(), base.executionId(),
+        Sandbox.Registration linked = new Sandbox.Registration("sandbox-network", base.runId(), base.executionId(),
                 "jadecodeii-sandbox-network", base.imageIdentity(), Optional.of(callId));
         List<String> targets = new ArrayList<>(List.of("repository.example"));
         Sandbox.Environment temporary = new Sandbox.Environment(linked, offline.workingDirectory(), List.of(), targets);

@@ -5,7 +5,7 @@ import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.model.StoredModelReply;
 import com.jadecode.harness.session.Session;
 import com.jadecode.harness.session.SessionMessage;
-import com.jadecode.harness.session.Turn;
+import com.jadecode.harness.session.Run;
 import com.jadecode.harness.storage.ExecutionStore.ModelProgress;
 import com.jadecode.harness.storage.ExecutionStore.ToolProgress;
 import com.jadecode.harness.tool.Sandbox;
@@ -21,8 +21,8 @@ import java.util.Optional;
  * 供各模块复用的执行故事。第一个会话正在写入和读取文件，第二个会话等待同一 Workspace。
  * 写入启动记录已经提交，最终结果缺失，此时用户追加了消息。
  *
- * @param active 已启动的会话、大轮次和首条消息
- * @param queued 等待 Workspace 的会话、大轮次和首条消息
+ * @param active 已启动的会话、run 和首条消息
+ * @param queued 等待 Workspace 的会话、run 和首条消息
  * @param appendedMessage 在模型请求发出后收到的补充
  * @param modelProgress 工具开始前已经提交的模型请求和回复
  * @param sandbox 执行写入时已登记的离线环境
@@ -30,15 +30,15 @@ import java.util.Optional;
  * @param reconciledWrite 核对出预期文件内容时应保存的结果
  * @param unknownBatch 无法确认写入结果时应整体保存的批次结果
  */
-public record SharedExecutionScenario(SessionTurn active, SessionTurn queued, SessionMessage appendedMessage,
+public record SharedExecutionScenario(SessionRun active, SessionRun queued, SessionMessage appendedMessage,
         ModelProgress modelProgress, Sandbox.Environment sandbox, List<ToolProgress> toolProgress,
         ToolResult reconciledWrite, List<ToolResult> unknownBatch) {
 
     /**
      * 固定这个案例的调用断点和预期终态。
      *
-     * @param active 已启动的会话、大轮次和首条消息
-     * @param queued 等待 Workspace 的会话、大轮次和首条消息
+     * @param active 已启动的会话、run 和首条消息
+     * @param queued 等待 Workspace 的会话、run 和首条消息
      * @param appendedMessage 在模型请求发出后收到的补充
      * @param modelProgress 工具开始前已经提交的模型请求和回复
      * @param sandbox 执行写入时已登记的离线环境
@@ -61,18 +61,18 @@ public record SharedExecutionScenario(SessionTurn active, SessionTurn queued, Se
     public static SharedExecutionScenario create(Path workspace, String imageIdentity) {
         Session activeSession = new Session("session-a", workspace, Optional.empty());
         Session queuedSession = new Session("session-b", workspace, Optional.empty());
-        Turn activeTurn = new Turn("turn-a", activeSession.id(), 1, 1, Turn.Status.RUNNING,
-                Optional.of(Turn.Phase.WORK), Optional.empty());
-        Turn queuedTurn = new Turn("turn-b", queuedSession.id(), 1, 2, Turn.Status.QUEUED, Optional.empty(),
+        Run activeRun = new Run("run-a", activeSession.id(), 1, 1, Run.Status.RUNNING,
+                Optional.of(Run.Phase.WORK), Optional.empty());
+        Run queuedRun = new Run("run-b", queuedSession.id(), 1, 2, Run.Status.QUEUED, Optional.empty(),
                 Optional.of("等待 Workspace"));
 
         String modelRequestId = "model-request-a1";
-        SessionMessage firstMessage = new SessionMessage("message-a1", activeSession.id(), activeTurn.id(),
+        SessionMessage firstMessage = new SessionMessage("message-a1", activeSession.id(), activeRun.id(),
                 1, SessionMessage.Source.USER, "创建 notes.txt，写入 hello，然后读取内容。",
                 Optional.of("request-a1"), Optional.of(modelRequestId));
-        SessionMessage appendedMessage = new SessionMessage("message-a2", activeSession.id(), activeTurn.id(),
+        SessionMessage appendedMessage = new SessionMessage("message-a2", activeSession.id(), activeRun.id(),
                 2, SessionMessage.Source.USER, "读取后告诉我文件内容。", Optional.of("request-a2"), Optional.empty());
-        SessionMessage queuedMessage = new SessionMessage("message-b1", queuedSession.id(), queuedTurn.id(),
+        SessionMessage queuedMessage = new SessionMessage("message-b1", queuedSession.id(), queuedRun.id(),
                 1, SessionMessage.Source.USER, "接着查看 notes.txt。", Optional.of("request-b1"), Optional.empty());
 
         ModelInput input = new ModelInput("scripted-model", "在当前 Workspace 内处理用户请求。",
@@ -85,7 +85,7 @@ public record SharedExecutionScenario(SessionTurn active, SessionTurn queued, Se
                         new ModelInput.ToolDefinition("read_file", "读取一个文件", """
                                 {"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}
                                 """)));
-        ModelRequest request = new ModelRequest(modelRequestId, activeTurn.id(), Optional.empty(), 1, input);
+        ModelRequest request = new ModelRequest(modelRequestId, activeRun.id(), Optional.empty(), 1, input);
         ToolCall write = new ToolCall("tool-call-a1", new ToolCall.Invocation("provider-write", "write_file",
                 "{\"path\":\"notes.txt\",\"content\":\"hello\\n\"}"));
         ToolCall read = new ToolCall("tool-call-a2", new ToolCall.Invocation("provider-read", "read_file",
@@ -94,7 +94,7 @@ public record SharedExecutionScenario(SessionTurn active, SessionTurn queued, Se
                 List.of(write, read));
         ModelProgress modelProgress = new ModelProgress(request, 1, Optional.of(reply));
 
-        Sandbox.Registration registration = new Sandbox.Registration("sandbox-a1", activeTurn.id(), "execution-a1",
+        Sandbox.Registration registration = new Sandbox.Registration("sandbox-a1", activeRun.id(), "execution-a1",
                 "jadecodeii-sandbox-a1", imageIdentity, Optional.empty());
         Sandbox.Environment sandbox = new Sandbox.Environment(registration, workspace, List.of(), List.of());
         ToolAttempt writeStart = new ToolAttempt(write.id(), registration.id(), 1,
@@ -110,8 +110,8 @@ public record SharedExecutionScenario(SessionTurn active, SessionTurn queued, Se
         ToolResult skippedRead = new ToolResult(read.id(), ToolResult.Status.NOT_EXECUTED,
                 "批次因前一条调用的结果未知而结束。", ToolResult.Source.HARNESS, Optional.empty());
 
-        return new SharedExecutionScenario(new SessionTurn(activeSession, activeTurn, firstMessage),
-                new SessionTurn(queuedSession, queuedTurn, queuedMessage), appendedMessage, modelProgress, sandbox,
+        return new SharedExecutionScenario(new SessionRun(activeSession, activeRun, firstMessage),
+                new SessionRun(queuedSession, queuedRun, queuedMessage), appendedMessage, modelProgress, sandbox,
                 toolProgress, reconciledWrite, List.of(unknownWrite, skippedRead));
     }
 
@@ -119,9 +119,9 @@ public record SharedExecutionScenario(SessionTurn active, SessionTurn queued, Se
      * 组合一个会话的受理记录，便于复用竞争双方的身份及顺序。
      *
      * @param session 消息所属会话
-     * @param turn 受理首条消息时创建的大轮次
-     * @param firstMessage 创建大轮次的首条消息
+     * @param run 受理首条消息时创建的 run
+     * @param firstMessage 创建 run 的首条消息
      */
-    public record SessionTurn(Session session, Turn turn, SessionMessage firstMessage) {
+    public record SessionRun(Session session, Run run, SessionMessage firstMessage) {
     }
 }

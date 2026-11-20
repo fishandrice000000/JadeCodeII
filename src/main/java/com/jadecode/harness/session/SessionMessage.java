@@ -9,14 +9,14 @@ import java.util.Optional;
  *
  * @param id 消息的持久 ID
  * @param sessionId 消息所属会话
- * @param originalTurnId 受理消息时关联的大轮次 ID
+ * @param originalRunId 受理消息时关联的 run ID
  * @param number 消息在会话内的受理序号
  * @param source 消息来自用户或 Harness
  * @param body 受理的正文
  * @param clientRequestId 用户提交时携带的请求 ID，Harness 消息使用空值
  * @param includedModelRequestId 实际纳入的模型请求 ID，等待纳入时为空
  */
-public record SessionMessage(String id, String sessionId, String originalTurnId, long number,
+public record SessionMessage(String id, String sessionId, String originalRunId, long number,
         Source source, String body, Optional<String> clientRequestId, Optional<String> includedModelRequestId) {
 
     /**
@@ -24,7 +24,7 @@ public record SessionMessage(String id, String sessionId, String originalTurnId,
      *
      * @param id 消息的持久 ID
      * @param sessionId 消息所属会话
-     * @param originalTurnId 受理消息时关联的大轮次 ID
+     * @param originalRunId 受理消息时关联的 run ID
      * @param number 消息在会话内的受理序号
      * @param source 消息来自用户或 Harness
      * @param body 受理的正文
@@ -35,7 +35,7 @@ public record SessionMessage(String id, String sessionId, String originalTurnId,
     public SessionMessage {
         Objects.requireNonNull(id, "id");
         Objects.requireNonNull(sessionId, "sessionId");
-        Objects.requireNonNull(originalTurnId, "originalTurnId");
+        Objects.requireNonNull(originalRunId, "originalRunId");
         Objects.requireNonNull(source, "source");
         Objects.requireNonNull(body, "body");
         Objects.requireNonNull(clientRequestId, "clientRequestId");

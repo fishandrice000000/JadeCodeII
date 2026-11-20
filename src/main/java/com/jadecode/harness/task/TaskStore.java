@@ -28,15 +28,15 @@ public interface TaskStore {
 
     /**
      * 首次绑定已有 Session。在同一事务中确认空闲且尚未绑定，保存固定归属并登记用户选中的既有 History 区间。
-     * 排队和进行中的大轮次均占用 Session。绑定事务与消息受理事务按提交顺序生效。
+     * 排队和进行中的 run 均占用 Session。绑定事务与消息受理事务按提交顺序生效。
      *
      * @param sessionId 待绑定的原 Session ID
      * @param target 用户选择的已有 Task 或新 Task 定义
      * @param initialHistory 用户选中的该 Session 绑定前区间，未选中时为空
-     * @return 已提交的 Session，后续大轮次按此归属获取 Task 执行资格
+     * @return 已提交的 Session，后续 run 按此归属获取 Task 执行资格
      * @throws java.util.NoSuchElementException Session 或所选已有 Task 不存在
      * @throws IllegalArgumentException 区间超出该 Session 的已提交 History
-     * @throws IllegalStateException Session 已绑定或存在未结束的大轮次
+     * @throws IllegalStateException Session 已绑定或存在未结束的 run
      */
     Session bindSession(String sessionId, BindingTarget target, Optional<HistoryRange> initialHistory);
 
@@ -82,7 +82,7 @@ public interface TaskStore {
 
     /**
      * 为已绑定 Task 的 Session 登记可提炼的新增 History 区间。
-     * 大轮次终结时登记，可在压缩或会话切换时提前登记。相同 Task 和区间重复登记时返回原请求。
+     * run 终结时登记，可在压缩或会话切换时提前登记。相同 Task 和区间重复登记时返回原请求。
      *
      * @param range 作为 rollout 来源的已提交会话区间
      * @return 已保存的 rollout 请求

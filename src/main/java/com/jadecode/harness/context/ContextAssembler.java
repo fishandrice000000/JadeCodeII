@@ -65,7 +65,7 @@ public interface ContextAssembler {
         WITHIN_THRESHOLD,
         /** 输入已达到压缩阈值，仍可放入模型窗口。 */
         COMPACTION_RECOMMENDED,
-        /** 输入超过窗口限制。压缩或回退后仍超限时，Runtime 中止大轮次并保存原因。 */
+        /** 输入超过窗口限制。压缩或回退后仍超限时，Runtime 中止 run 并保存原因。 */
         OVER_LIMIT
     }
 }

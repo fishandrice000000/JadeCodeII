@@ -86,20 +86,20 @@ public interface Sandbox {
      * 保存创建或恢复 Sandbox 所需的持久身份。
      *
      * @param id Sandbox 实例的持久 ID
-     * @param turnId 所属大轮次 ID
+     * @param runId 所属 run ID
      * @param executionId 当前 Agent 执行实例的 ID
      * @param containerName 容器创建前登记的唯一名称
      * @param imageIdentity 本环境使用的确定镜像标识
      * @param networkToolCallId 临时联网环境所绑定的调用 ID，常规环境使用空值
      */
-    record Registration(String id, String turnId, String executionId, String containerName, String imageIdentity,
+    record Registration(String id, String runId, String executionId, String containerName, String imageIdentity,
             Optional<String> networkToolCallId) {
 
         /**
          * 创建能够定位 Sandbox 并核对归属的登记。
          *
          * @param id Sandbox 实例的持久 ID
-         * @param turnId 所属大轮次 ID
+         * @param runId 所属 run ID
          * @param executionId 当前 Agent 执行实例的 ID
          * @param containerName 容器创建前登记的唯一名称
          * @param imageIdentity 本环境使用的确定镜像标识
@@ -107,7 +107,7 @@ public interface Sandbox {
          */
         public Registration {
             Objects.requireNonNull(id, "id");
-            Objects.requireNonNull(turnId, "turnId");
+            Objects.requireNonNull(runId, "runId");
             Objects.requireNonNull(executionId, "executionId");
             Objects.requireNonNull(containerName, "containerName");
             Objects.requireNonNull(imageIdentity, "imageIdentity");

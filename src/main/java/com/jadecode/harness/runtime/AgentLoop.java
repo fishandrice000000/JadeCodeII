@@ -18,7 +18,7 @@ public interface AgentLoop {
      * <p>恢复时优先处理中止意图。已有最终结果直接复用，等待授权的调用读取原决定。
      * 有启动记录且缺少最终结果时，确认旧环境已停止后按策略重试或核对。
      * 证据不足且无法安全重试时，原子提交结果未知和同批尾部的未执行结果。
-     * 原镜像缺失时记录所需镜像并中止大轮次。</p>
+     * 原镜像缺失时记录所需镜像并中止 run。</p>
      *
      * @param execution 本次推进使用的会话、角色历史、工作目录和回复额度
      * @return 本次推进停止的原因，供 Runtime 安排后续动作
@@ -30,12 +30,12 @@ public interface AgentLoop {
      * 指明一段循环使用的持久历史和工作环境。Executor 使用原 Session History，Verifier 使用对应验收的独立 History。
      *
      * @param sessionId 原 Session ID
-     * @param turnId 原大轮次 ID
+     * @param runId 原 run ID
      * @param verificationId 正式验收 ID，Executor 时为空
      * @param workingDirectory Executor 使用 Workspace，Verifier 使用已登记的验收副本
      * @param replyLimit 当前角色的完整回复额度，恢复时沿用已保存的值
      */
-    record Execution(String sessionId, String turnId, Optional<String> verificationId, Path workingDirectory,
+    record Execution(String sessionId, String runId, Optional<String> verificationId, Path workingDirectory,
             int replyLimit) {
     }
 
@@ -47,7 +47,7 @@ public interface AgentLoop {
         WAITING_FOR_APPROVAL,
         /** 新阶段已经持久提交，Runtime 切换到对应角色。 */
         PHASE_CHANGED,
-        /** 尚待确认旧环境停止，当前轮次继续持有资格。 */
+        /** 尚待确认旧环境停止，当前 run 继续持有资格。 */
         WAITING_FOR_SANDBOX_STOP,
         /** 中止终态已提交。 */
         ABORTED

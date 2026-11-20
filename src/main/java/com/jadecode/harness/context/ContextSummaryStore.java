@@ -16,7 +16,7 @@ public interface ContextSummaryStore {
 
     /**
      * 在同一事务核对摘要基线并提交新摘要及其累计覆盖范围。
-     * 新边界须落在该历史的完整模型步骤末尾，且位于原边界之后。生成摘要的模型调用在事务之前完成。
+     * 新边界须落在该历史的完整模型 turn 末尾，且位于原边界之后。生成摘要的模型调用在事务之前完成。
      *
      * @param summary 待发布的摘要和新边界
      * @param expectedPreviousRequestId 增量压缩所用摘要的边界，首次发布时为空
@@ -26,7 +26,7 @@ public interface ContextSummaryStore {
     boolean publish(ContextSummary summary, Optional<String> expectedPreviousRequestId);
 
     /**
-     * 表示一个执行历史的累计摘要。覆盖范围从该历史起点至指定模型步骤末尾，
+     * 表示一个执行历史的累计摘要。覆盖范围从该历史起点至指定模型 turn 末尾，
      * 按消息实际进入模型请求的位置和工具批次边界确定。
      *
      * @param sessionId 原 Session ID

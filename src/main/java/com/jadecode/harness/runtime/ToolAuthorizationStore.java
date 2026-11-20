@@ -19,8 +19,8 @@ public interface ToolAuthorizationStore {
     Optional<Mode> readSessionMode(String sessionId);
 
     /**
-     * 在同一事务内检查 Session 空闲并保存用户选择的模式。排队或进行中的大轮次均占用 Session。
-     * 模式修改与新大轮次受理协调，先提交的模式供新大轮次采用。
+     * 在同一事务内检查 Session 空闲并保存用户选择的模式。排队或进行中的 run 均占用 Session。
+     * 模式修改与新 run 受理协调，先提交的模式供新 run 采用。
      *
      * @param sessionId Session ID
      * @param mode 用户明确选择的模式
@@ -30,22 +30,22 @@ public interface ToolAuthorizationStore {
     boolean setSessionMode(String sessionId, Mode mode);
 
     /**
-     * 读取受理首条消息时随大轮次持久化的授权模式，供排队启动和恢复使用。
+     * 读取受理首条消息时随 run 持久化的授权模式，供排队启动和恢复使用。
      *
-     * @param turnId 大轮次 ID
-     * @return 原受理模式，大轮次不存在时为空
+     * @param runId run ID
+     * @return 原受理模式，run 不存在时为空
      */
-    Optional<Mode> readTurnMode(String turnId);
+    Optional<Mode> readRunMode(String runId);
 
     /**
-     * 在工具执行前登记针对原 Tool Call 的授权请求，并保存该大轮次等待授权的原因。
+     * 在工具执行前登记针对原 Tool Call 的授权请求，并保存该 run 等待授权的原因。
      * 同一调用和授权范围重复登记时返回原记录，包括已提交的决定。
      *
      * @param toolCallId 需要授权的已持久化 Tool Call ID
      * @param networkTargets 申请访问的目标，离线调用使用空列表
      * @return 已提交的逐次授权请求
      * @throws java.util.NoSuchElementException 指定的工具调用不存在
-     * @throws IllegalStateException 授权范围与原记录冲突，或大轮次已中止、正在中止或调用已启动或结束
+     * @throws IllegalStateException 授权范围与原记录冲突，或 run 已中止、正在中止或调用已启动或结束
      */
     Approval requestApproval(String toolCallId, List<String> networkTargets);
 
@@ -65,11 +65,11 @@ public interface ToolAuthorizationStore {
      * @param decision 用户的批准或拒绝
      * @return 已提交的授权记录及决定
      * @throws java.util.NoSuchElementException 指定调用没有授权请求
-     * @throws IllegalStateException 已有不同决定，或所属大轮次正在中止或已经终结
+     * @throws IllegalStateException 已有不同决定，或所属 run 正在中止或已经终结
      */
     Approval saveDecision(String toolCallId, Decision decision);
 
-    /** Session 选择的大轮次 Shell 授权模式。 */
+    /** Session 选择的 run Shell 授权模式。 */
     enum Mode {
         /** 使用项目预授权范围与逐次授权。 */
         NORMAL,
