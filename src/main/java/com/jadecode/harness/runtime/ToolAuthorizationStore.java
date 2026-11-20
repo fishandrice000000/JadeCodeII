@@ -58,6 +58,16 @@ public interface ToolAuthorizationStore {
     Optional<Approval> findApproval(String toolCallId);
 
     /**
+     * 查询原 run 当前可由用户决定的授权请求。使用同一已提交视图核对 run 状态、中止意图和授权决定。
+     * 原 run 中 Executor 或当前 Verifier 等待的原调用都可通过此入口查到。
+     *
+     * @param runId 原 run ID
+     * @return 当前等待决定的已提交记录，没有可处理的请求时为空
+     * @throws java.util.NoSuchElementException run 不存在
+     */
+    Optional<Approval> findPendingApproval(String runId);
+
+    /**
      * 保存用户对原申请范围的决定，并清除相应的等待原因。重复提交相同决定返回原记录。
      * 决定提交后，Runtime 才能按批准的范围发起原调用，或为拒绝执行保存结果。
      *

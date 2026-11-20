@@ -39,6 +39,14 @@ public interface ExecutionStore {
     Optional<Session> findSession(String sessionId);
 
     /**
+     * 在同一已提交视图中列出已有会话及其当前 Task 归属，供用户重新打开会话。
+     * 结果按会话 ID 升序排列。
+     *
+     * @return 已提交的会话列表，没有会话时返回空列表
+     */
+    List<Session> listSessions();
+
+    /**
      * 读取同一提交位置的 run 状态、Executor 回复额度和待处理的中止意图。
      *
      * @param runId run ID

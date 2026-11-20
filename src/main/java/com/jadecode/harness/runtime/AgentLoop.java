@@ -1,7 +1,9 @@
 package com.jadecode.harness.runtime;
 
+import com.jadecode.harness.model.ModelAdapter.StreamUpdate;
 import java.nio.file.Path;
 import java.util.Optional;
+import java.util.function.Consumer;
 
 /** 在同一份持久执行规则下推进 Executor 或某次独立验收的 Verifier。 */
 public interface AgentLoop {
@@ -20,11 +22,15 @@ public interface AgentLoop {
      * 证据不足且无法安全重试时，原子提交结果未知和同批尾部的未执行结果。
      * 原镜像缺失时记录所需镜像并中止 run。</p>
      *
+     * <p>模型适配器传出的展示片段携带原请求 ID 和已登记的尝试序号，交给 Runtime 转发。
+     * Runtime 的展示接收端在调用期间接收片段，执行进度仍以持久化提交为依据。</p>
+     *
      * @param execution 本次推进使用的会话、角色历史、工作目录和回复额度
+     * @param onUpdate 接收当前执行角色的实时模型片段，由 Runtime 提供
      * @return 本次推进停止的原因，供 Runtime 安排后续动作
      * @throws InterruptedException 当前线程在模型、工具或环境操作中被中断，恢复依据最新已提交断点
      */
-    StopReason run(Execution execution) throws InterruptedException;
+    StopReason run(Execution execution, Consumer<ModelUpdate> onUpdate) throws InterruptedException;
 
     /**
      * 指明一段循环使用的持久历史和工作环境。Executor 使用原 Session History，Verifier 使用对应验收的独立 History。
@@ -37,6 +43,19 @@ public interface AgentLoop {
      */
     record Execution(String sessionId, String runId, Optional<String> verificationId, Path workingDirectory,
             int replyLimit) {
+    }
+
+    /**
+     * 将一次模型尝试的实时展示片段关联到原 run 和请求。
+     *
+     * @param runId 本次模型请求所属的原 run ID
+     * @param verificationId Verifier 的正式验收 ID，Executor 使用空值
+     * @param modelRequestId 已持久化的逻辑模型请求 ID
+     * @param attemptNumber 当前请求已登记的尝试序号，从一开始
+     * @param update 适配器交付的展示片段
+     */
+    record ModelUpdate(String runId, Optional<String> verificationId, String modelRequestId, int attemptNumber,
+            StreamUpdate update) {
     }
 
     /** 表示角色循环将控制权交回 Runtime 的原因。 */
