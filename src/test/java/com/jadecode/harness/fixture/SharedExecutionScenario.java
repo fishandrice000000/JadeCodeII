@@ -1,11 +1,18 @@
 package com.jadecode.harness.fixture;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.json.JsonMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.jadecode.harness.model.ContentBlock.TextBlock;
+import com.jadecode.harness.model.ContentBlock.ThinkingBlock;
+import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
+import com.jadecode.harness.model.Message;
 import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.model.StoredModelReply;
+import com.jadecode.harness.session.Run;
 import com.jadecode.harness.session.Session;
 import com.jadecode.harness.session.SessionMessage;
-import com.jadecode.harness.session.Run;
 import com.jadecode.harness.storage.ExecutionStore.ModelProgress;
 import com.jadecode.harness.storage.ExecutionStore.ToolProgress;
 import com.jadecode.harness.tool.Sandbox;
@@ -33,6 +40,9 @@ import java.util.Optional;
 public record SharedExecutionScenario(SessionRun active, SessionRun queued, SessionMessage appendedMessage,
         ModelProgress modelProgress, Sandbox.Environment sandbox, List<ToolProgress> toolProgress,
         ToolResult reconciledWrite, List<ToolResult> unknownBatch) {
+
+    /** 读取案例中的 JSON 对象。 */
+    private static final JsonMapper JSON = new JsonMapper();
 
     /**
      * 固定这个案例的调用断点和预期终态。
@@ -75,23 +85,30 @@ public record SharedExecutionScenario(SessionRun active, SessionRun queued, Sess
         SessionMessage queuedMessage = new SessionMessage("message-b1", queuedSession.id(), queuedRun.id(),
                 1, SessionMessage.Source.USER, "接着查看 notes.txt。", Optional.of("request-b1"), Optional.empty());
 
-        ModelInput input = new ModelInput("scripted-model", "在当前 Workspace 内处理用户请求。",
-                List.of(new ModelInput.InputMessage(firstMessage.source(), firstMessage.body())),
+        ModelInput.Options options = new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64);
+        ModelInput input = new ModelInput(options, "在当前 Workspace 内处理用户请求。",
+                List.of(new Message(Message.Role.USER, List.of(new TextBlock(firstMessage.body())),
+                        Optional.of(firstMessage.source()))),
                 List.of(
-                        new ModelInput.ToolDefinition("write_file", "创建一个文件", """
+                        new ModelInput.ToolDefinition("write_file", "创建一个文件", object("""
                                 {"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},
                                 "required":["path","content"]}
-                                """),
-                        new ModelInput.ToolDefinition("read_file", "读取一个文件", """
+                                """)),
+                        new ModelInput.ToolDefinition("read_file", "读取一个文件", object("""
                                 {"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}
-                                """)));
+                                """))));
         ModelRequest request = new ModelRequest(modelRequestId, activeRun.id(), Optional.empty(), 1, input);
-        ToolCall write = new ToolCall("tool-call-a1", new ToolCall.Invocation("provider-write", "write_file",
-                "{\"path\":\"notes.txt\",\"content\":\"hello\\n\"}"));
-        ToolCall read = new ToolCall("tool-call-a2", new ToolCall.Invocation("provider-read", "read_file",
-                "{\"path\":\"notes.txt\"}"));
-        StoredModelReply reply = new StoredModelReply("model-reply-a1", request.id(), "我会写入文件再读取确认。",
-                List.of(write, read));
+        String modelReplyId = "model-reply-a1";
+        Message assistantReply = new Message(Message.Role.ASSISTANT,
+                List.of(new ThinkingBlock(object("{\"type\":\"thinking\",\"thinking\":\"顺序执行写入与读取。\"}")),
+                        new ToolCallBlock("provider-write", "write_file",
+                                object("{\"path\":\"notes.txt\",\"content\":\"hello\\n\"}")),
+                        new TextBlock("写入后读取确认。"),
+                        new ToolCallBlock("provider-read", "read_file", object("{\"path\":\"notes.txt\"}"))),
+                Optional.empty());
+        ToolCall write = new ToolCall("tool-call-a1", modelReplyId, 1);
+        ToolCall read = new ToolCall("tool-call-a2", modelReplyId, 3);
+        StoredModelReply reply = new StoredModelReply(modelReplyId, request.id(), assistantReply, List.of(write, read));
         ModelProgress modelProgress = new ModelProgress(request, 1, Optional.of(reply));
 
         Sandbox.Registration registration = new Sandbox.Registration("sandbox-a1", activeRun.id(), "execution-a1",
@@ -113,6 +130,21 @@ public record SharedExecutionScenario(SessionRun active, SessionRun queued, Sess
         return new SharedExecutionScenario(new SessionRun(activeSession, activeRun, firstMessage),
                 new SessionRun(queuedSession, queuedRun, queuedMessage), appendedMessage, modelProgress, sandbox,
                 toolProgress, reconciledWrite, List.of(unknownWrite, skippedRead));
+    }
+
+    /**
+     * 解析案例中写出的常量 JSON 对象。
+     *
+     * @param json 案例中的完整 JSON 对象文本
+     * @return 可用于构造模型内容或工具定义的对象节点
+     * @throws IllegalArgumentException 文本缺少有效的 JSON 对象
+     */
+    private static ObjectNode object(String json) {
+        try {
+            return JSON.readValue(json, ObjectNode.class);
+        } catch (JsonProcessingException invalid) {
+            throw new IllegalArgumentException("Invalid fixture JSON object", invalid);
+        }
     }
 
     /**

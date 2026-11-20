@@ -1,7 +1,7 @@
 package com.jadecode.coding.tool;
 
+import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
 import com.jadecode.harness.model.ModelInput;
-import com.jadecode.harness.tool.ToolCall;
 import com.jadecode.harness.tool.ToolRecovery;
 import java.io.IOException;
 import java.nio.file.Path;
@@ -17,20 +17,20 @@ public interface CodingTools extends ToolRecovery {
 
     /**
      * 返回模型可调用的文件读取、搜索、单文件写入和 Shell 工具定义。
-     * 定义中的名称和参数结构与 Worker 及 {@link #parseArguments(ToolCall.Invocation)} 的输入契约一致。
+     * 定义中的名称和参数结构与 Worker 及 {@link #parseArguments(ToolCallBlock)} 的输入契约一致。
      *
      * @return 工具名、用途和参数 JSON Schema
      */
     List<ModelInput.ToolDefinition> definitions();
 
     /**
-     * 根据工具名和参数 JSON 解析结构化请求，供授权及恢复判断使用。
+     * 根据工具名读取参数对象中的字段，转换为授权及恢复所用的结构化请求。
      *
-     * @param invocation 模型给出的完整工具调用参数
+     * @param block 根据持久调用引用从完整模型回复中读取的原始调用块
      * @return 工具对应的参数记录
      * @throws IllegalArgumentException 工具名未知，参数形状错误，或文件写入提供了相互冲突的前置条件
      */
-    Arguments parseArguments(ToolCall.Invocation invocation);
+    Arguments parseArguments(ToolCallBlock block);
 
     /**
      * 读取目标普通文件实际字节的 SHA-256 摘要。用于恢复核对时，由调用方先确认旧执行停止。

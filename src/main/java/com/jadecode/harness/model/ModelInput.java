@@ -1,96 +1,63 @@
 package com.jadecode.harness.model;
 
-import com.jadecode.harness.session.SessionMessage;
-import com.jadecode.harness.tool.ToolResult;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
- * 保存发给模型的输入快照。重试使用相同的模型、指令、工具定义和消息顺序。
+ * 保存本次请求展开后的完整模型输入。重试使用相同的请求配置、指令、工具定义和有序消息，
+ * 包括本次选用的上下文摘要和工具结果片段。
  *
- * @param model 本次请求选定的模型
+ * @param options 本次请求选定的供应商、模型与请求配置
  * @param systemInstructions 当前角色的系统指令
  * @param messages 按发送顺序排列的上下文消息
  * @param tools 按发送顺序排列的可用工具定义
  */
-public record ModelInput(String model, String systemInstructions, List<Message> messages, List<ToolDefinition> tools) {
+public record ModelInput(Options options, String systemInstructions, List<Message> messages,
+        List<ToolDefinition> tools) {
 
     /**
      * 将当前上下文和工具定义固定为可重复使用的输入。
      *
-     * @param model 本次请求选定的模型
+     * @param options 本次请求选定的供应商、模型与请求配置
      * @param systemInstructions 当前角色的系统指令
      * @param messages 按发送顺序排列的上下文消息
      * @param tools 按发送顺序排列的可用工具定义
      */
     public ModelInput {
-        Objects.requireNonNull(model, "model");
+        Objects.requireNonNull(options, "options");
         Objects.requireNonNull(systemInstructions, "systemInstructions");
         messages = List.copyOf(messages);
         tools = List.copyOf(tools);
     }
 
-    /** 表示适配器组装模型协议时使用的一条上下文消息。 */
-    public sealed interface Message permits InputMessage, AssistantMessage, ToolMessage {
-    }
-
     /**
-     * 将已纳入的会话输入带入模型上下文。
+     * 固定本次模型请求选用的路由和输出限制。认证凭据由对应供应商的运行配置提供。
      *
-     * @param source 用户或 Harness 来源
-     * @param text 发给模型的正文
+     * @param provider 选定的模型供应商标识
+     * @param model 该供应商请求使用的模型 ID
+     * @param providerSessionId 续接时使用的供应商会话标识，按供应商要求填写
+     * @param maxOutputTokens 该次请求使用的输出 token 上限
      */
-    public record InputMessage(SessionMessage.Source source, String text) implements Message {
+    public record Options(String provider, String model, Optional<String> providerSessionId, int maxOutputTokens) {
 
         /**
-         * 保存输入的来源及正文。
+         * 保存请求路由、会话身份和输出上限。
          *
-         * @param source 用户或 Harness 来源
-         * @param text 发给模型的正文
+         * @param provider 选定的模型供应商标识
+         * @param model 该供应商请求使用的模型 ID
+         * @param providerSessionId 续接时使用的供应商会话标识，按供应商要求填写
+         * @param maxOutputTokens 该次请求使用的输出 token 上限
+         * @throws IllegalArgumentException 输出 token 上限小于一
          */
-        public InputMessage {
-            Objects.requireNonNull(source, "source");
-            Objects.requireNonNull(text, "text");
-        }
-    }
-
-    /**
-     * 将先前完整回复及其中的工具请求带入模型上下文。
-     *
-     * @param reply 先前的完整回复
-     */
-    public record AssistantMessage(ModelReply reply) implements Message {
-
-        /**
-         * 保存先前完整回复的模型协议数据。
-         *
-         * @param reply 先前的完整回复
-         */
-        public AssistantMessage {
-            Objects.requireNonNull(reply, "reply");
-        }
-    }
-
-    /**
-     * 在上下文中表示工具结果，并携带模型协议配对所需的标识。
-     *
-     * @param providerCallId 原回复中模型协议使用的调用标识
-     * @param status 最终工具结果的状态
-     * @param text 本次发给模型的结果内容，可由上下文组装提供输出片段和引用
-     */
-    public record ToolMessage(String providerCallId, ToolResult.Status status, String text) implements Message {
-
-        /**
-         * 保存工具结果的配对标识、状态及发送内容。
-         *
-         * @param providerCallId 原回复中模型协议使用的调用标识
-         * @param status 最终工具结果的状态
-         * @param text 本次发给模型的结果内容
-         */
-        public ToolMessage {
-            Objects.requireNonNull(providerCallId, "providerCallId");
-            Objects.requireNonNull(status, "status");
-            Objects.requireNonNull(text, "text");
+        public Options {
+            Objects.requireNonNull(provider, "provider");
+            Objects.requireNonNull(model, "model");
+            Objects.requireNonNull(providerSessionId, "providerSessionId");
+            if (maxOutputTokens < 1) {
+                throw new IllegalArgumentException("Output limit must be positive");
+            }
         }
     }
 
@@ -99,21 +66,31 @@ public record ModelInput(String model, String systemInstructions, List<Message> 
      *
      * @param name 工具名
      * @param description 提供给模型的用途说明
-     * @param inputSchemaJson 描述参数的 JSON Schema
+     * @param inputSchema 描述参数的 JSON Schema 对象
      */
-    public record ToolDefinition(String name, String description, String inputSchemaJson) {
+    public record ToolDefinition(String name, String description, ObjectNode inputSchema) {
 
         /**
-         * 保存工具名、说明和参数约束。
+         * 保存工具名、说明和参数约束的独立副本。
          *
          * @param name 工具名
          * @param description 提供给模型的用途说明
-         * @param inputSchemaJson 描述参数的 JSON Schema
+         * @param inputSchema 描述参数的 JSON Schema 对象
          */
         public ToolDefinition {
             Objects.requireNonNull(name, "name");
             Objects.requireNonNull(description, "description");
-            Objects.requireNonNull(inputSchemaJson, "inputSchemaJson");
+            inputSchema = Objects.requireNonNull(inputSchema, "inputSchema").deepCopy();
+        }
+
+        /**
+         * 返回参数约束的独立副本，供适配器组装协议工具定义。
+         *
+         * @return 完整的参数 JSON Schema 对象
+         */
+        @Override
+        public ObjectNode inputSchema() {
+            return inputSchema.deepCopy();
         }
     }
 }

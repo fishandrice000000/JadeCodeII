@@ -157,7 +157,8 @@ public interface ExecutionStore {
     List<RunProgress> listRecoverableRuns();
 
     /**
-     * 在首次发送前一并保存固定输入和按会话顺序纳入的消息关联。
+     * 在首次发送前一并保存展开后的完整输入和按会话顺序纳入的消息关联。
+     * 每个逻辑请求保存一份输入，包含本次请求选定的配置和上下文内容。
      * 提交时复核请求在所属历史中的位置以及每条消息的待纳入状态。消息保留受理时的 run 归属，
      * 包括按 {@link #readPendingMessages(String)} 从中止 run 带入的追加消息。
      * 验收期间待处理的用户追加消息由 Executor 后续纳入。重试复用已保存的输入和关联。
@@ -209,11 +210,11 @@ public interface ExecutionStore {
     int countCommittedExecutorReplies(String runId);
 
     /**
-     * 原子保存完整回复及有序 Tool Call 批次。
+     * 原子保存完整回复及有序工具调用引用。名称和参数以回复的原始内容块为准。
      * 每个模型请求最多保存一条完整回复，回复提交后计入所属执行角色的额度。
      * Runtime 在提交成功后才启动首条调用。
      *
-     * @param reply 完整回复及已经分配持久 ID 的整批调用
+     * @param reply 含有完整有序消息、持久调用 ID 与调用块下标的回复
      * @throws NoSuchElementException 对应的模型请求不存在
      * @throws IllegalStateException 已有已提交的回复，或回复及调用的持久身份与已保存记录冲突
      */
@@ -274,10 +275,10 @@ public interface ExecutionStore {
     void saveUnknownToolBatch(ToolResult unknown, List<ToolResult> unstartedTail);
 
     /**
-     * 按原回复中的调用顺序读取整批 Tool Call 的持久执行进度。
+     * 按调用块在原回复中的下标读取整批 Tool Call 的持久执行进度。
      *
      * @param replyId 已提交的完整模型回复 ID
-     * @return 按批次顺序排列的调用、启动记录及最终结果
+     * @return 按块下标排列的调用引用、启动记录及最终结果
      * @throws NoSuchElementException 模型回复不存在
      */
     List<ToolProgress> readToolProgress(String replyId);

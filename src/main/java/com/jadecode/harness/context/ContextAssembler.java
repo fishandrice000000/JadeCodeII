@@ -11,10 +11,11 @@ public interface ContextAssembler {
 
     /**
      * 按执行角色组装系统指令、可选的 Task 记忆、最近已提交的摘要、摘要之后的 History 和本次纳入的消息。
-     * 根据消息关联的模型请求定位其使用位置，保留原始消息来源和工具调用配对关系。
+     * 根据消息关联的模型请求定位其使用位置，保留用户和 Harness 文本各自的来源及助手回复的原始块顺序。
      *
-     * <p>过大的工具结果以有限片段和持久 Tool Call ID 进入上下文。按该 ID 可从 History 读取完整结果。
-     * Runtime 根据窗口占用触发压缩，随后重新组装并检查。本次请求提交时一起保存实际纳入的消息关联。
+     * <p>按原调用顺序组装模型可见的工具结果块，使用原调用块的供应商 ID 配对。结果正文说明执行失败、结果未知或未执行。
+     * 过大的结果携带有限片段和持久 Tool Call ID，Agent 可以按该 ID 从 History 读取完整结果。
+     * Runtime 根据窗口占用触发压缩，随后重新组装并检查。请求提交时一起保存展开的输入和实际纳入的消息关联。
      * 重启后的新请求沿用同样的组装过程，重试中的请求直接使用原持久化快照。</p>
      *
      * @param request 当前角色、模型配置和准备纳入的新消息
@@ -26,15 +27,16 @@ public interface ContextAssembler {
      * 指定需要组装的新模型请求。
      *
      * @param execution 本次使用的原 Session 或独立验收历史
-     * @param model 本次选定的模型
+     * @param options 本次选定的模型供应商、模型与请求配置
      * @param systemInstructions 当前角色使用的指令
      * @param tools 本次请求可使用的工具定义
      * @param pendingMessages 按会话顺序选择的待处理消息，验收使用独立输入
      * @param taskMemory 当前适用的已发布 Task 记忆，独立会话可以为空
      * @param limits 窗口与工具结果片段的配置
      */
-    record Request(Execution execution, String model, String systemInstructions, List<ModelInput.ToolDefinition> tools,
-            List<SessionMessage> pendingMessages, Optional<String> taskMemory, Limits limits) {
+    record Request(Execution execution, ModelInput.Options options, String systemInstructions,
+            List<ModelInput.ToolDefinition> tools, List<SessionMessage> pendingMessages, Optional<String> taskMemory,
+            Limits limits) {
     }
 
     /**

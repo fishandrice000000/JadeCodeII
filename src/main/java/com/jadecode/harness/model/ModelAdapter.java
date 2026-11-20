@@ -10,12 +10,12 @@ import java.util.function.Consumer;
 public interface ModelAdapter {
 
     /**
-     * 按固定快照组装角色、消息、工具定义和工具结果，执行一次模型调用。
-     * 组装协议消息时保留输入来源和消息先后，用原供应商调用 ID 将历史工具结果与调用配对。
+     * 按固定快照中的供应商、模型和设置发送请求。按协议合并相邻用户角色消息时，
+     * 保持块顺序，把同批工具结果放在追加的文本之前，并用原供应商调用 ID 配对。
      * 固定脚本按逻辑请求位置和持久尝试序号选择配置的回复或错误。
      *
-     * <p>回调按收到的顺序交付展示片段。适配器确认响应结束后，按原工具顺序交付完整回复，
-     * 每条调用携带供应商调用 ID 和已经组装、校验的 JSON 对象参数。断流、缺少结束标记或参数组装失败时，
+     * <p>回调按收到的顺序交付展示片段。适配器确认响应结束后，交付含有原顺序正文、思考和工具调用块的完整回复。
+     * 参数分片在完整工具块结束后组装为单个 JSON 对象。断流、缺少结束标记或参数组装失败时，
      * 返回相应的 {@link Failure}。Runtime 在完整回复提交后才推进工具批次。</p>
      *
      * @param request 由 Harness 固定的请求位置和输入
@@ -57,17 +57,21 @@ public interface ModelAdapter {
     /**
      * 表示适配器已成功组装完整回复。
      *
-     * @param reply 完整正文及整批工具请求
+     * @param reply 包含原始有序内容块的助手回复
      */
-    record Success(ModelReply reply) implements AttemptResult {
+    record Success(Message reply) implements AttemptResult {
 
         /**
          * 保存可以整体提交的完整回复。
          *
-         * @param reply 完整正文及整批工具请求
+         * @param reply 包含原始有序内容块的助手回复
+         * @throws IllegalArgumentException 消息角色不是助手
          */
         public Success {
             Objects.requireNonNull(reply, "reply");
+            if (reply.role() != Message.Role.ASSISTANT) {
+                throw new IllegalArgumentException("Model replies require the assistant role");
+            }
         }
     }
 

@@ -3,45 +3,28 @@ package com.jadecode.harness.tool;
 import java.util.Objects;
 
 /**
- * 将 Harness 分配的持久 ID 与模型提出的工具请求关联。
- * 在回复批次中的位置由保存调用的顺序确定。
+ * 记录工具调用的持久身份和它在完整模型回复中的位置。
+ * 工具名、参数和供应商调用 ID 取自该位置的内容块。
  *
  * @param id Harness 分配的 Tool Call ID，同一调用的重试沿用此值
- * @param invocation 模型返回的工具请求内容
+ * @param modelResponseId 包含调用块的完整模型回复 ID
+ * @param blockIndex 从零开始的内容块下标，计入正文和思考块
  */
-public record ToolCall(String id, Invocation invocation) {
+public record ToolCall(String id, String modelResponseId, int blockIndex) {
 
     /**
-     * 为模型提出的工具请求绑定持久身份。
+     * 保存工具调用的持久身份和回复块位置。
      *
      * @param id Harness 分配的 Tool Call ID
-     * @param invocation 模型返回的工具请求内容
+     * @param modelResponseId 包含调用块的完整模型回复 ID
+     * @param blockIndex 从零开始的内容块下标
+     * @throws IllegalArgumentException 内容块下标小于零
      */
     public ToolCall {
         Objects.requireNonNull(id, "id");
-        Objects.requireNonNull(invocation, "invocation");
-    }
-
-    /**
-     * 表示适配器从完整模型回复中解析出的工具请求。
-     *
-     * @param providerCallId 模型协议用于将调用与结果配对的标识
-     * @param name 模型选定的工具名
-     * @param argumentsJson 已组装的工具参数 JSON 对象
-     */
-    public record Invocation(String providerCallId, String name, String argumentsJson) {
-
-        /**
-         * 保存协议配对标识、工具名和参数。
-         *
-         * @param providerCallId 模型协议用于将调用与结果配对的标识
-         * @param name 模型选定的工具名
-         * @param argumentsJson 已组装的工具参数 JSON 对象
-         */
-        public Invocation {
-            Objects.requireNonNull(providerCallId, "providerCallId");
-            Objects.requireNonNull(name, "name");
-            Objects.requireNonNull(argumentsJson, "argumentsJson");
+        Objects.requireNonNull(modelResponseId, "modelResponseId");
+        if (blockIndex < 0) {
+            throw new IllegalArgumentException("Content block index must be nonnegative");
         }
     }
 }

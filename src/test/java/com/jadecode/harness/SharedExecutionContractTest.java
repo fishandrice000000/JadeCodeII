@@ -5,12 +5,19 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.jadecode.harness.fixture.SharedExecutionScenario;
+import com.jadecode.harness.model.ContentBlock;
+import com.jadecode.harness.model.ContentBlock.TextBlock;
+import com.jadecode.harness.model.ContentBlock.ThinkingBlock;
+import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
+import com.jadecode.harness.model.Message;
 import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.model.StoredModelReply;
-import com.jadecode.harness.session.SessionMessage;
 import com.jadecode.harness.session.Run;
+import com.jadecode.harness.session.SessionMessage;
 import com.jadecode.harness.storage.ExecutionStore.MessageReceipt;
 import com.jadecode.harness.storage.ExecutionStore.ModelProgress;
 import com.jadecode.harness.storage.ExecutionStore.ToolProgress;
@@ -35,15 +42,16 @@ class SharedExecutionContractTest {
     void retryKeepsTheOriginalSnapshot() {
         ModelRequest originalRequest = scenario.modelProgress().request();
         ModelInput originalInput = originalRequest.input();
-        List<ModelInput.Message> messages = new ArrayList<>(originalInput.messages());
+        List<Message> messages = new ArrayList<>(originalInput.messages());
         List<ModelInput.ToolDefinition> tools = new ArrayList<>(originalInput.tools());
-        ModelInput snapshot = new ModelInput(originalInput.model(), originalInput.systemInstructions(), messages,
+        ModelInput snapshot = new ModelInput(originalInput.options(), originalInput.systemInstructions(), messages,
                 tools);
         ModelRequest requestBeforeReply = new ModelRequest(originalRequest.id(), originalRequest.runId(),
                 originalRequest.verificationId(), originalRequest.turnNumber(), snapshot);
 
         SessionMessage appended = scenario.appendedMessage();
-        messages.add(new ModelInput.InputMessage(appended.source(), appended.body()));
+        messages.add(new Message(Message.Role.USER, List.of(new TextBlock(appended.body())),
+                Optional.of(appended.source())));
         tools.clear();
         ModelProgress retry = new ModelProgress(requestBeforeReply, 2, Optional.empty());
 
@@ -55,20 +63,65 @@ class SharedExecutionContractTest {
         assertThrows(UnsupportedOperationException.class, snapshot.tools()::clear);
     }
 
-    /** 核对已提交回复的调用顺序和模型协议标识能够用于后续请求。 */
+    /** 核对正文与思考块占用原位置，工具引用能找到原参数及协议标识。 */
     @Test
     void preservesToolOrderAndProtocolIdsInHistory() {
         StoredModelReply reply = scenario.modelProgress().reply().orElseThrow();
         List<ToolCall> callBuffer = new ArrayList<>(reply.toolCalls());
-        StoredModelReply saved = new StoredModelReply(reply.id(), reply.requestId(), reply.text(), callBuffer);
+        List<ContentBlock> blockBuffer = new ArrayList<>(reply.message().content());
+        Message message = new Message(Message.Role.ASSISTANT, blockBuffer, Optional.empty());
+        StoredModelReply saved = new StoredModelReply(reply.id(), reply.requestId(), message, callBuffer);
         callBuffer.clear();
+        blockBuffer.clear();
 
         assertEquals(scenario.modelProgress().request().id(), saved.requestId());
+        assertEquals(reply.message(), saved.message());
+        assertTrue(saved.message().content().getFirst() instanceof ThinkingBlock);
+        assertTrue(saved.message().content().get(2) instanceof TextBlock);
         assertEquals(List.of("tool-call-a1", "tool-call-a2"), saved.toolCalls().stream().map(ToolCall::id).toList());
-        assertEquals(List.of("provider-write", "provider-read"),
-                saved.toModelReply().toolCalls().stream().map(ToolCall.Invocation::providerCallId).toList());
-        assertEquals(List.of("write_file", "read_file"),
-                saved.toModelReply().toolCalls().stream().map(ToolCall.Invocation::name).toList());
+        assertEquals(List.of(1, 3), saved.toolCalls().stream().map(ToolCall::blockIndex).toList());
+        ObjectNode writeArguments = JsonNodeFactory.instance.objectNode().put("path", "notes.txt")
+                .put("content", "hello\n");
+        ObjectNode readArguments = JsonNodeFactory.instance.objectNode().put("path", "notes.txt");
+        assertEquals(new ToolCallBlock("provider-write", "write_file", writeArguments),
+                saved.resolveToolCall(saved.toolCalls().getFirst()));
+        assertEquals(new ToolCallBlock("provider-read", "read_file", readArguments),
+                saved.resolveToolCall(saved.toolCalls().getLast()));
+    }
+
+    /** 核对调用引用只能匹配所属回复中的实际调用块，且每块有一个引用。 */
+    @Test
+    void rejectsReferencesThatDoNotMatchTheReply() {
+        StoredModelReply reply = scenario.modelProgress().reply().orElseThrow();
+        ToolCall write = reply.toolCalls().getFirst();
+        ToolCall read = reply.toolCalls().getLast();
+
+        assertThrows(IllegalArgumentException.class, () -> new StoredModelReply(reply.id(), reply.requestId(),
+                reply.message(), List.of(new ToolCall(write.id(), reply.id(), 0), read)));
+        assertThrows(IllegalArgumentException.class, () -> new StoredModelReply(reply.id(), reply.requestId(),
+                reply.message(), List.of(read, write)));
+        assertThrows(IllegalArgumentException.class,
+                () -> new StoredModelReply(reply.id(), reply.requestId(), reply.message(), List.of(write)));
+        assertThrows(IllegalArgumentException.class,
+                () -> reply.resolveToolCall(new ToolCall(write.id(), "another-reply", write.blockIndex())));
+    }
+
+    /** 核对修改传入节点或读出的节点时，已固定的模型载荷保持原值。 */
+    @Test
+    void protectsModelJsonFromChangesToNestedNodes() {
+        ObjectNode json = JsonNodeFactory.instance.objectNode();
+        ObjectNode nested = json.putObject("details").put("value", "original");
+        ToolCallBlock call = new ToolCallBlock("call", "write_file", json);
+        ThinkingBlock thinking = new ThinkingBlock(json);
+        ModelInput.ToolDefinition tool = new ModelInput.ToolDefinition("write_file", "创建文件", json);
+        nested.put("value", "changed-input");
+
+        for (ObjectNode copy : List.of(call.arguments(), thinking.payload(), tool.inputSchema())) {
+            ((ObjectNode) copy.get("details")).put("value", "changed-output");
+        }
+        for (ObjectNode copy : List.of(call.arguments(), thinking.payload(), tool.inputSchema())) {
+            assertEquals("original", copy.at("/details/value").asText());
+        }
     }
 
     /** 核对写入回执缺失时保留原调用、启动记录和 Sandbox 归属。 */
@@ -121,8 +174,11 @@ class SharedExecutionContractTest {
     void carriesAnAppendWithoutChangingItsOriginalReceipt() {
         SessionMessage appended = scenario.appendedMessage();
         MessageReceipt receipt = new MessageReceipt(appended.id(), appended.originalRunId());
-        ModelInput nextInput = new ModelInput("scripted-model", "处理用户的补充要求。",
-                List.of(new ModelInput.InputMessage(appended.source(), appended.body())), List.of());
+        ModelInput.Options options = scenario.modelProgress().request().input().options();
+        ModelInput nextInput = new ModelInput(options, "处理用户的补充要求。",
+                List.of(new Message(Message.Role.USER, List.of(new TextBlock(appended.body())),
+                        Optional.of(appended.source()))),
+                List.of());
         ModelRequest next = new ModelRequest("model-request-a-next", "run-a-next", Optional.empty(), 1, nextInput);
         SessionMessage carried = new SessionMessage(appended.id(), appended.sessionId(), appended.originalRunId(),
                 appended.number(), appended.source(), appended.body(), appended.clientRequestId(),

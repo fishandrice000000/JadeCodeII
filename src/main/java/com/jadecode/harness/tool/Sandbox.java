@@ -1,5 +1,6 @@
 package com.jadecode.harness.tool;
 
+import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -43,7 +44,8 @@ public interface Sandbox {
      * 超时后，Runtime 确认整个旧 Sandbox 停止，再核对已产生的效果。
      *
      * @param registration 执行使用的 Sandbox 登记
-     * @param call 已授权且已有启动记录的调用
+     * @param toolCallId 已授权且已有启动记录的持久调用 ID
+     * @param block 根据该调用的持久引用从完整模型回复中读取的原始调用块
      * @param timeout 等待 Worker 回执的时限
      * @return Worker 返回的执行结果
      * @throws IllegalArgumentException 临时环境登记的调用 ID 与请求不一致，或等待时限小于等于零
@@ -51,7 +53,7 @@ public interface Sandbox {
      * @throws TimeoutException 时限内未收到 Worker 回执，调用实际结果仍待确认
      * @throws InterruptedException 等待执行期间线程被中断
      */
-    WorkerResult execute(Registration registration, ToolCall call, Duration timeout)
+    WorkerResult execute(Registration registration, String toolCallId, ToolCallBlock block, Duration timeout)
             throws IOException, TimeoutException, InterruptedException;
 
     /**
