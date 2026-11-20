@@ -60,11 +60,9 @@ public record Turn(String id, String sessionId, long number, long acceptedOrder,
 
     /** 描述已启动的大轮次当前推进的工作。 */
     public enum Phase {
-        /** Executor 处理用户请求。 */
+        /** Executor 处理用户请求，或根据验收报告修复交付。 */
         WORK,
         /** Verifier 独立检查当前交付。 */
-        VERIFICATION,
-        /** Executor 根据未通过的报告修复交付。 */
-        REPAIR
+        VERIFICATION
     }
 }
