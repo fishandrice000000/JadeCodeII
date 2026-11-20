@@ -219,23 +219,24 @@ public interface ExecutionStore {
     void saveModelReply(StoredModelReply reply);
 
     /**
-     * 保存实例归属、唯一容器名及镜像，提交成功后可创建 Sandbox。
+     * 在同一事务保存 Sandbox 登记及本次使用的环境定义，提交成功后可创建 Sandbox。
+     * 恢复时用原登记定位遗留实例，并用已保存的镜像、工作目录、缓存挂载和网络范围确定重建所需的定义。
      *
-     * @param registration Sandbox 的持久登记
+     * @param environment Sandbox 的身份登记与已确定的环境定义
      * @throws NoSuchElementException 所属大轮次或关联的联网调用不存在
      * @throws IllegalStateException Sandbox ID 或容器名已经登记
      */
-    void registerSandbox(Sandbox.Registration registration);
+    void registerSandbox(Sandbox.Environment environment);
 
     /**
-     * 按大轮次读取已经持久化的 Sandbox 登记，供恢复时核对归属、镜像和遗留容器。
+     * 按大轮次读取已持久化的 Sandbox 环境及其登记，供恢复时定位、清理并重建环境。
      * 返回常规和绑定单次调用的联网环境，容器的实际状态由 Runtime 通过 Sandbox 查询。
      *
      * @param turnId 需要恢复的原大轮次 ID
-     * @return 属于该大轮次的登记记录，包括已经登记名称且尚未创建的实例
+     * @return 属于该大轮次的环境记录，包括已经登记名称且尚未创建的实例
      * @throws NoSuchElementException 大轮次不存在
      */
-    List<Sandbox.Registration> listSandboxRegistrations(String turnId);
+    List<Sandbox.Environment> listSandboxEnvironments(String turnId);
 
     /**
      * 在发起工具执行前保存该次启动记录。

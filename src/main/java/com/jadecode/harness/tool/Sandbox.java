@@ -8,17 +8,23 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.TimeoutException;
 
-/** 提供按持久登记创建、检查和停止工具执行环境的能力。 */
+/**
+ * 提供按持久登记创建、检查和停止工具执行环境的能力。
+ * Runtime 负责持久化登记、核对授权、记录启动和确定恢复动作。
+ */
 public interface Sandbox {
 
     /**
-     * 按已持久化的登记和工作目录创建执行环境。
+     * 按已持久化的登记、固定镜像和挂载定义创建可运行的环境。
+     * 常规环境断网。临时联网环境仅在对应调用的生命周期内开放登记的授权目标。
+     * 恢复时，Runtime 确认旧环境停止后，以新登记和原环境定义创建环境。
      *
      * @param environment 容器登记、工作目录、缓存与网络设置
-     * @throws IOException 无法创建指定环境或准备所需资源
+     * @return 创建结果，缺少登记指定的本地镜像时返回 {@link CreationResult#IMAGE_MISSING}
+     * @throws IOException 无法创建环境、核对实例归属或落实挂载及网络范围
      * @throws InterruptedException 创建期间执行线程被中断
      */
-    void create(Environment environment) throws IOException, InterruptedException;
+    CreationResult create(Environment environment) throws IOException, InterruptedException;
 
     /**
      * 按登记的容器名观察环境，返回能够与登记核对的实际归属和运行状态。
@@ -32,22 +38,25 @@ public interface Sandbox {
 
     /**
      * 在已登记的环境中执行一条获准的调用，并返回 Worker 回执。
-     * 对绑定了联网调用的临时环境，调用身份须与登记一致。
+     * 每次执行为该 Tool Call 启动一次 Worker，将持久调用 ID、工具名和完整参数交给 Worker。
+     * 临时联网环境只接受登记所绑定的 Tool Call。调用返回或抛出异常后，Runtime 停止并清理临时环境。
+     * 超时后，Runtime 确认整个旧 Sandbox 停止，再核对已产生的效果。
      *
      * @param registration 执行使用的 Sandbox 登记
      * @param call 已授权且已有启动记录的调用
      * @param timeout 等待 Worker 回执的时限
      * @return Worker 返回的执行结果
-     * @throws IOException 环境或 Worker 通信出错，无法取得执行回执
-     * @throws TimeoutException 时限内未收到 Worker 回执
+     * @throws IllegalArgumentException 临时环境登记的调用 ID 与请求不一致，或等待时限小于等于零
+     * @throws IOException 实例归属或执行环境异常，或无法取得有效 Worker 回执
+     * @throws TimeoutException 时限内未收到 Worker 回执，调用实际结果仍待确认
      * @throws InterruptedException 等待执行期间线程被中断
      */
     WorkerResult execute(Registration registration, ToolCall call, Duration timeout)
             throws IOException, TimeoutException, InterruptedException;
 
     /**
-     * 核对登记归属，停止该环境和在途执行。
-     * 返回时已确认对应环境停止或不存在。
+     * 核对登记归属，停止整个环境及其在途执行和子进程。
+     * 成功返回时已确认对应环境停止或不存在，可以进入效果核对。
      *
      * @param registration 需要停止的 Sandbox 登记
      * @throws IOException 无法核对实例归属或确认其执行已经停止
@@ -56,13 +65,22 @@ public interface Sandbox {
     void stop(Registration registration) throws IOException, InterruptedException;
 
     /**
-     * 核对登记归属后移除已经停止的环境。
+     * 核对登记归属后移除已经停止的环境和该实例的临时网络配置。
+     * 已确认环境不存在时同样完成清理。
      *
      * @param registration 需要清理的 Sandbox 登记
      * @throws IOException 无法核对归属、确认停止或清理环境
      * @throws InterruptedException 清理期间执行线程被中断
      */
     void remove(Registration registration) throws IOException, InterruptedException;
+
+    /** 表示按登记创建 Sandbox 的结果。 */
+    enum CreationResult {
+        /** 已按固定镜像、挂载及网络范围创建可用的环境。 */
+        CREATED,
+        /** 本地缺少登记中的镜像标识所对应的版本，由 Runtime 向用户报告该版本。 */
+        IMAGE_MISSING
+    }
 
     /**
      * 保存创建或恢复 Sandbox 所需的持久身份。
@@ -172,21 +190,34 @@ public interface Sandbox {
     }
 
     /**
-     * 表示 Worker 已返回的结构化执行回执。
+     * 表示 Worker 已返回的结构化执行回执，供 Runtime 持久化实际结果。
      *
-     * @param successful 工具是否执行成功
+     * @param status 工具执行结果的类别
      * @param payload 完整的结果载荷，执行失败时包含错误详情
      */
-    record WorkerResult(boolean successful, String payload) {
+    record WorkerResult(WorkerStatus status, String payload) {
 
         /**
          * 保存 Worker 报告的结果和完整载荷。
          *
-         * @param successful 工具是否执行成功
+         * @param status 工具执行结果的类别
          * @param payload 完整的结果载荷，执行失败时包含错误详情
          */
         public WorkerResult {
+            Objects.requireNonNull(status, "status");
             Objects.requireNonNull(payload, "payload");
         }
+    }
+
+    /** 标识 Worker 已完成执行并报告的结果类别。 */
+    enum WorkerStatus {
+        /** 工具成功完成，载荷包含工具约定的输出。 */
+        SUCCESS,
+        /** 单文件写入的前置条件不成立，目标保持原样。 */
+        CONFLICT,
+        /** 参数或目标路径不满足工具约定，载荷包含拒绝原因。 */
+        INVALID_ARGUMENTS,
+        /** 工具执行失败，载荷包含可用于诊断的详情。 */
+        FAILURE
     }
 }
