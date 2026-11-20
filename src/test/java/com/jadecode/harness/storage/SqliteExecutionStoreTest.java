@@ -1,0 +1,490 @@
+package com.jadecode.harness.storage;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.jadecode.harness.fixture.SharedExecutionScenario;
+import com.jadecode.harness.model.ContentBlock.TextBlock;
+import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
+import com.jadecode.harness.model.Message;
+import com.jadecode.harness.model.ModelInput;
+import com.jadecode.harness.model.ModelRequest;
+import com.jadecode.harness.model.StoredModelReply;
+import com.jadecode.harness.session.Run;
+import com.jadecode.harness.session.Session;
+import com.jadecode.harness.session.SessionMessage;
+import com.jadecode.harness.storage.ExecutionStore.CompletionResult;
+import com.jadecode.harness.storage.ExecutionStore.MessageAcceptance;
+import com.jadecode.harness.storage.ExecutionStore.MessageReceipt;
+import com.jadecode.harness.storage.ExecutionStore.RequestConflict;
+import com.jadecode.harness.storage.ExecutionStore.RunProgress;
+import com.jadecode.harness.storage.ExecutionStore.StartResult;
+import com.jadecode.harness.storage.ExecutionStore.ToolProgress;
+import com.jadecode.harness.tool.Sandbox.Environment;
+import com.jadecode.harness.tool.ToolAttempt;
+import com.jadecode.harness.tool.ToolCall;
+import com.jadecode.harness.tool.ToolResult;
+import java.nio.file.Path;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.NoSuchElementException;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+/**
+ * 用真实临时 SQLite 核对执行存储的受理、排队、资格、中止和断点契约。
+ * 场景与断言对应 SPEC 01 独立验收表的各行。
+ */
+class SqliteExecutionStoreTest {
+
+    /** 每个测试独立的临时目录，存放 SQLite 文件与 Workspace。 */
+    @TempDir
+    Path folder;
+
+    /** 提供固定模型输入、回复和未知结果批次的共享执行案例。 */
+    private final SharedExecutionScenario scenario = SharedExecutionScenario
+            .create(Path.of("workspace").toAbsolutePath(), "test-image");
+
+    /**
+     * 核对同 ID 重放返回原回执、同 ID 异正文返回冲突，空闲会话只有一个未结束 run。
+     */
+    @Test
+    void acceptUserMessageDeduplicatesConflictsAndFollowsUnfinishedRuns() {
+        Path workspace = folder.resolve("workspace");
+        try (SqliteDatabase database = SqliteDatabase.open(folder.resolve("store.db"))) {
+            SqliteExecutionStore store = database.executionStore();
+            Session session = store.createSession(workspace);
+            MessageReceipt first = receipt(store.acceptUserMessage(session.id(), "request-1", "第一份正文", 8));
+            assertEquals(Run.Status.QUEUED, store.findRun(first.runId()).orElseThrow().run().status());
+            assertEquals(8, store.findRun(first.runId()).orElseThrow().executorReplyLimit());
+            assertEquals(first, receipt(store.acceptUserMessage(session.id(), "request-1", "第一份正文", 8)));
+            assertInstanceOf(RequestConflict.class,
+                    store.acceptUserMessage(session.id(), "request-1", "另一份正文", 8));
+            MessageReceipt appended = receipt(store.acceptUserMessage(session.id(), "request-2", "追加要求", 8));
+            assertEquals(first.runId(), appended.runId());
+            // 新建 run 需要正数回复额度，追加到未结束 run 时不校验
+            Session idle = store.createSession(folder.resolve("workspace-2"));
+            assertThrows(IllegalArgumentException.class,
+                    () -> store.acceptUserMessage(idle.id(), "request-idle", "正文", 0));
+            // 未知会话与未知 run 的行为
+            assertThrows(NoSuchElementException.class,
+                    () -> store.acceptUserMessage("session-missing", "request-9", "正文", 8));
+            assertTrue(store.findSession("session-missing").isEmpty());
+            assertTrue(store.findRun("run-missing").isEmpty());
+            assertTrue(store.readExecutionOccupancy("run-missing").isEmpty());
+            assertThrows(NoSuchElementException.class, () -> store.tryStartRun("run-missing"));
+            // 会话列表按 ID 升序排列
+            assertEquals(List.of(session.id(), idle.id()), store.listSessions().stream().map(Session::id).toList());
+        }
+    }
+
+    /**
+     * 核对空闲会话上的并发受理只产生一个 run，消息序号连续且同 ID 并发重放返回同一回执。
+     */
+    @Test
+    void concurrentAcceptanceSharesOneUnfinishedRun() throws Exception {
+        try (SqliteDatabase database = SqliteDatabase.open(folder.resolve("store.db"))) {
+            SqliteExecutionStore store = database.executionStore();
+            Session session = store.createSession(folder.resolve("workspace"));
+            ExecutorService pool = Executors.newFixedThreadPool(4);
+            try {
+                List<Future<MessageAcceptance>> submissions = new ArrayList<>();
+                for (int index = 0; index < 8; index++) {
+                    final int number = index;
+                    submissions.add(pool.submit(
+                            () -> store.acceptUserMessage(session.id(), "request-" + number, "正文 " + number, 8)));
+                }
+                submissions.add(pool.submit(() -> store.acceptUserMessage(session.id(), "request-3", "正文 3", 8)));
+                Set<String> runIds = new HashSet<>();
+                for (Future<MessageAcceptance> submission : submissions) {
+                    MessageReceipt receipt = assertInstanceOf(MessageReceipt.class,
+                            submission.get(10, TimeUnit.SECONDS));
+                    runIds.add(receipt.runId());
+                }
+                assertEquals(1, runIds.size());
+            } finally {
+                pool.shutdownNow();
+            }
+        }
+    }
+
+    /**
+     * 在提交完整回复与 Tool Calls 的边界注入事务失败，核对重开数据库后整批记录同在或同不在。
+     */
+    @Test
+    void modelReplyAndToolCallsCommitOrVanishTogether() {
+        Path workspace = folder.resolve("workspace");
+        Path file = folder.resolve("store.db");
+        String requestId = "model-request-a1";
+        String replyId = "model-reply-a1";
+        String runId;
+        try (SqliteDatabase database = SqliteDatabase.open(file)) {
+            SqliteExecutionStore store = database.executionStore();
+            runId = runningRunWithCommittedRequest(store, workspace, requestId);
+            StoredModelReply reply = StorageStory.reply(replyId, requestId, scenario);
+            database.armCommitInterceptor(() -> {
+                throw new IllegalStateException("提交边界注入失败");
+            });
+            assertThrows(IllegalStateException.class, () -> store.saveModelReply(reply));
+            // 回滚后回复与调用在当前连接上均不可见
+            assertTrue(store.readModelProgress(requestId).orElseThrow().reply().isEmpty());
+            assertEquals(0, store.countCommittedExecutorReplies(runId));
+            // 同一批次重试提交成功后整体可读，每个模型请求最多一条完整回复
+            store.saveModelReply(reply);
+            assertEquals(2, store.readToolProgress(replyId).size());
+            assertEquals(1, store.countCommittedExecutorReplies(runId));
+            StoredModelReply duplicate = StorageStory.reply("model-reply-duplicate", requestId, scenario);
+            assertThrows(IllegalStateException.class, () -> store.saveModelReply(duplicate));
+        }
+        try (SqliteDatabase reopened = SqliteDatabase.open(file)) {
+            SqliteExecutionStore store = reopened.executionStore();
+            // 重新打开数据库后，提交成功的批次仍整体存在
+            assertEquals(1, store.countCommittedExecutorReplies(runId));
+            assertEquals(2, store.readToolProgress(replyId).size());
+            assertTrue(store.readModelProgress(requestId).orElseThrow().reply().isPresent());
+        }
+    }
+
+    /**
+     * 在保存未知结果与批次未执行项的边界注入事务失败，核对整组生效且前序已存结果仍可读。
+     */
+    @Test
+    void unknownBatchCommitsAsOneGroupAndKeepsEarlierResultsReadable() {
+        Path workspace = folder.resolve("workspace");
+        Path file = folder.resolve("store.db");
+        try (SqliteDatabase database = SqliteDatabase.open(file)) {
+            SqliteExecutionStore store = database.executionStore();
+            Session session = store.createSession(workspace);
+            MessageReceipt firstMessage = receipt(store.acceptUserMessage(session.id(), "request-1",
+                    scenario.active().firstMessage().body(), 16));
+            String runId = firstMessage.runId();
+            assertEquals(StartResult.STARTED, store.tryStartRun(runId));
+            // 第一轮：单调用批次完成执行并保存成功结果
+            ObjectNode arguments = JsonNodeFactory.instance.objectNode().put("path", "notes.txt")
+                    .put("content", "hello\n");
+            Message singleCall = new Message(Message.Role.ASSISTANT,
+                    List.of(new ToolCallBlock("provider-first", "write_file", arguments)), Optional.empty());
+            String firstReplyId = "model-reply-1";
+            ToolCall firstCall = new ToolCall("tool-call-1", firstReplyId, 0);
+            store.saveModelRequest(new ModelRequest("model-request-1", runId, Optional.empty(), 1,
+                    scenario.modelProgress().request().input()), List.of(firstMessage.messageId()));
+            store.saveModelReply(new StoredModelReply(firstReplyId, "model-request-1", singleCall,
+                    List.of(firstCall)));
+            store.registerSandbox(StorageStory.environment("sandbox-1", runId, workspace));
+            store.recordToolStart(new ToolAttempt(firstCall.id(), "sandbox-1", 1,
+                    Instant.parse("2026-01-01T00:00:00Z")));
+            store.saveToolResult(new ToolResult(firstCall.id(), ToolResult.Status.SUCCESS, "已写入。",
+                    ToolResult.Source.WORKER, Optional.empty()));
+            // 第二轮：写入调用已有启动记录且结果缺失，构成未知结果断点
+            String secondReplyId = "model-reply-2";
+            store.saveModelRequest(new ModelRequest("model-request-2", runId, Optional.empty(), 2,
+                    scenario.modelProgress().request().input()), List.of());
+            StoredModelReply secondReply = StorageStory.reply(secondReplyId, "model-request-2", scenario);
+            store.saveModelReply(secondReply);
+            store.registerSandbox(StorageStory.environment("sandbox-2", runId, workspace));
+            store.recordToolStart(new ToolAttempt(secondReply.toolCalls().getFirst().id(), "sandbox-2", 1,
+                    Instant.parse("2026-01-01T00:00:01Z")));
+            ToolResult unknownWrite = scenario.unknownBatch().getFirst();
+            ToolResult skippedRead = scenario.unknownBatch().get(1);
+            assertEquals(secondReply.toolCalls().getFirst().id(), unknownWrite.toolCallId());
+            database.armCommitInterceptor(() -> {
+                throw new IllegalStateException("提交边界注入失败");
+            });
+            assertThrows(IllegalStateException.class,
+                    () -> store.saveUnknownToolBatch(unknownWrite, List.of(skippedRead)));
+            // 回滚后未知与未执行结果均未保存，第一轮成功结果仍可读
+            List<ToolProgress> breakpoint = store.readToolProgress(secondReplyId);
+            assertTrue(breakpoint.getFirst().result().isEmpty());
+            assertTrue(breakpoint.getLast().result().isEmpty());
+            assertEquals(ToolResult.Status.SUCCESS,
+                    store.readToolProgress(firstReplyId).getFirst().result().orElseThrow().status());
+            // 单独保存 OUTCOME_UNKNOWN 或缺少启动记录、尾部集合不符时拒绝
+            assertThrows(IllegalArgumentException.class, () -> store.saveToolResult(unknownWrite));
+            assertThrows(IllegalStateException.class, () -> store.saveUnknownToolBatch(
+                    new ToolResult(secondReply.toolCalls().getLast().id(), ToolResult.Status.OUTCOME_UNKNOWN,
+                            "没有启动记录。", ToolResult.Source.HARNESS, Optional.empty()),
+                    List.of()));
+            assertThrows(IllegalArgumentException.class,
+                    () -> store.saveUnknownToolBatch(unknownWrite, List.of()));
+            // 整组提交后，未知结果与同批未执行结果同时生效，批次随之结束
+            store.saveUnknownToolBatch(unknownWrite, List.of(skippedRead));
+            List<ToolProgress> settled = store.readToolProgress(secondReplyId);
+            assertEquals(ToolResult.Status.OUTCOME_UNKNOWN, settled.getFirst().result().orElseThrow().status());
+            assertEquals(ToolResult.Status.NOT_EXECUTED, settled.getLast().result().orElseThrow().status());
+            assertThrows(IllegalStateException.class, () -> store.recordToolStart(
+                    new ToolAttempt(secondReply.toolCalls().getLast().id(), "sandbox-2", 1,
+                            Instant.parse("2026-01-01T00:00:02Z"))));
+        }
+        try (SqliteDatabase reopened = SqliteDatabase.open(file)) {
+            SqliteExecutionStore store = reopened.executionStore();
+            // 重新打开数据库后整组结果与前序成功结果同时可读
+            assertEquals(ToolResult.Status.SUCCESS,
+                    store.readToolProgress("model-reply-1").getFirst().result().orElseThrow().status());
+            assertEquals(ToolResult.Status.OUTCOME_UNKNOWN,
+                    store.readToolProgress("model-reply-2").getFirst().result().orElseThrow().status());
+        }
+    }
+
+    /**
+     * 保存输入快照、工具尝试和容器归属后重新打开数据库，核对原身份、原输入、尝试次数与镜像可用于恢复。
+     */
+    @Test
+    void reopenedDatabaseRecoversBreakpointsAndEnvironment() {
+        Path workspace = folder.resolve("workspace");
+        Path file = folder.resolve("store.db");
+        String requestId = "model-request-a1";
+        String replyId = "model-reply-a1";
+        String runId;
+        try (SqliteDatabase database = SqliteDatabase.open(file)) {
+            SqliteExecutionStore store = database.executionStore();
+            runId = runningRunWithCommittedRequest(store, workspace, requestId);
+            store.recordModelAttempt(requestId);
+            store.saveModelReply(StorageStory.reply(replyId, requestId, scenario));
+            store.registerSandbox(StorageStory.environment("sandbox-a1", runId, workspace));
+            store.recordToolStart(new ToolAttempt(scenario.toolProgress().getFirst().call().id(), "sandbox-a1", 1,
+                    Instant.parse("2026-01-01T00:00:00Z")));
+        }
+        try (SqliteDatabase reopened = SqliteDatabase.open(file)) {
+            SqliteExecutionStore store = reopened.executionStore();
+            // 进行中的 run 连同受理时的额度一起可恢复
+            List<RunProgress> recoverable = store.listRecoverableRuns();
+            assertEquals(1, recoverable.size());
+            assertEquals(runId, recoverable.getFirst().run().id());
+            assertEquals(Run.Status.RUNNING, recoverable.getFirst().run().status());
+            assertEquals(64, recoverable.getFirst().executorReplyLimit());
+            assertTrue(recoverable.getFirst().abortIntentReason().isEmpty());
+            // 固定输入、尝试次数与完整回复保持原值
+            assertEquals(StorageStory.request(requestId, runId, scenario),
+                    store.readModelProgress(requestId).orElseThrow().request());
+            assertEquals(1, store.readModelProgress(requestId).orElseThrow().attemptCount());
+            assertEquals(StorageStory.reply(replyId, requestId, scenario),
+                    store.readModelProgress(requestId).orElseThrow().reply().orElseThrow());
+            assertEquals(StorageStory.reply(replyId, requestId, scenario),
+                    store.readLatestExecutorModelProgress(runId).orElseThrow().reply().orElseThrow());
+            // 工具断点保留启动记录与 Sandbox 归属
+            ToolCall write = scenario.toolProgress().getFirst().call();
+            ToolCall read = scenario.toolProgress().getLast().call();
+            List<ToolProgress> progress = store.readToolProgress(replyId);
+            assertEquals(List.of(write.id(), read.id()), progress.stream().map(call -> call.call().id()).toList());
+            assertEquals(1, progress.getFirst().attempts().size());
+            assertEquals("sandbox-a1", progress.getFirst().attempts().getFirst().sandboxId());
+            assertEquals(Instant.parse("2026-01-01T00:00:00Z"),
+                    progress.getFirst().attempts().getFirst().startedAt());
+            assertTrue(progress.getFirst().result().isEmpty());
+            assertTrue(progress.getLast().attempts().isEmpty());
+            Environment environment = store.listSandboxEnvironments(runId).getFirst();
+            assertEquals("jadecodeii-sandbox-a1", environment.registration().containerName());
+            assertEquals("test-image", environment.registration().imageIdentity());
+            assertEquals(workspace.toAbsolutePath().normalize(), environment.workingDirectory());
+            // 同一 Workspace 的第二个会话排队等待，资格释放后按受理顺序启动
+            Session queuedSession = store.createSession(workspace);
+            MessageReceipt queuedReceipt = receipt(store.acceptUserMessage(queuedSession.id(), "request-b1",
+                    scenario.queued().firstMessage().body(), 8));
+            assertEquals(StartResult.RESOURCES_OCCUPIED, store.tryStartRun(queuedReceipt.runId()));
+            store.recordAbortIntent(runId, "用户取消");
+            store.commitAbortedRun(runId);
+            assertEquals(StartResult.STARTED, store.tryStartRun(queuedReceipt.runId()));
+        }
+    }
+
+    /**
+     * 核对中止 run 遗留的用户追加消息带入新 run 首个模型请求，受理归属与实际纳入位置分别可查。
+     */
+    @Test
+    void abortedAppendIsCarriedIntoTheNextRunWithOriginalReceipt() {
+        Path workspace = folder.resolve("workspace");
+        Path file = folder.resolve("store.db");
+        String carriedRequestId = "request-append";
+        String sessionId;
+        String firstRunId;
+        String carriedMessageId;
+        ModelRequest secondRequest;
+        try (SqliteDatabase database = SqliteDatabase.open(file)) {
+            SqliteExecutionStore store = database.executionStore();
+            Session session = store.createSession(workspace);
+            sessionId = session.id();
+            MessageReceipt first = receipt(store.acceptUserMessage(sessionId, "request-1",
+                    scenario.active().firstMessage().body(), 32));
+            firstRunId = first.runId();
+            assertEquals(StartResult.STARTED, store.tryStartRun(firstRunId));
+            store.saveModelRequest(StorageStory.request("model-request-1", firstRunId, scenario),
+                    List.of(first.messageId()));
+            // 模型请求发出后收到的追加消息留在原 run，run 中止后仍未纳入
+            MessageReceipt carried = receipt(store.acceptUserMessage(sessionId, carriedRequestId,
+                    scenario.appendedMessage().body(), 32));
+            carriedMessageId = carried.messageId();
+            assertEquals(firstRunId, carried.runId());
+            store.recordAbortIntent(firstRunId, "用户取消");
+            store.commitAbortedRun(firstRunId);
+            // 同一会话的下一条消息开启新 run，首个请求一并带入遗留的追加消息
+            MessageReceipt fresh = receipt(store.acceptUserMessage(sessionId, "request-2",
+                    scenario.queued().firstMessage().body(), 32));
+            String secondRunId = fresh.runId();
+            assertNotEquals(firstRunId, secondRunId);
+            List<SessionMessage> pending = store.readPendingMessages(secondRunId);
+            assertEquals(List.of(carriedMessageId, fresh.messageId()),
+                    pending.stream().map(SessionMessage::id).toList());
+            assertEquals(firstRunId, pending.getFirst().originalRunId());
+            assertEquals(SessionMessage.Source.USER, pending.getFirst().source());
+            // 输入快照按纳入消息组装，受理与纳入关系随请求一起提交
+            List<Message> inputMessages = pending.stream()
+                    .map(message -> new Message(Message.Role.USER, List.of(new TextBlock(message.body())),
+                            Optional.of(message.source())))
+                    .toList();
+            secondRequest = new ModelRequest("model-request-2", secondRunId, Optional.empty(), 1,
+                    new ModelInput(scenario.modelProgress().request().input().options(), "处理用户的请求。",
+                            inputMessages, List.of()));
+            assertEquals(StartResult.STARTED, store.tryStartRun(secondRunId));
+            assertThrows(IllegalArgumentException.class, () -> store.saveModelRequest(secondRequest,
+                    List.of(fresh.messageId(), carriedMessageId)));
+            assertThrows(IllegalArgumentException.class, () -> store.saveModelRequest(secondRequest,
+                    List.of(carriedMessageId, carriedMessageId)));
+            Session other = store.createSession(folder.resolve("workspace-other"));
+            MessageReceipt foreign = receipt(store.acceptUserMessage(other.id(), "request-foreign", "别处消息。", 8));
+            assertThrows(IllegalArgumentException.class, () -> store.saveModelRequest(secondRequest,
+                    List.of(carriedMessageId, foreign.messageId())));
+            assertTrue(store.readModelProgress("model-request-2").isEmpty());
+            store.saveModelRequest(secondRequest, pending.stream().map(SessionMessage::id).toList());
+            assertTrue(store.readPendingMessages(secondRunId).isEmpty());
+            assertEquals(secondRequest, store.readModelProgress("model-request-2").orElseThrow().request());
+        }
+        try (SqliteDatabase reopened = SqliteDatabase.open(file)) {
+            SqliteExecutionStore store = reopened.executionStore();
+            // 重新打开数据库后，重复提交仍按原回执定位原消息与原 run 归属
+            MessageReceipt replayed = receipt(store.acceptUserMessage(sessionId, carriedRequestId,
+                    scenario.appendedMessage().body(), 32));
+            assertEquals(carriedMessageId, replayed.messageId());
+            assertEquals(firstRunId, replayed.runId());
+            assertEquals(secondRequest, store.readModelProgress("model-request-2").orElseThrow().request());
+        }
+    }
+
+    /**
+     * 核对用户补充阻止完成、完成提交后新消息开启新 run，以及排队 run 的直接中止与幂等终态。
+     */
+    @Test
+    void completionAndAbortCoordinateWithAcceptanceBoundaries() {
+        Path workspace = folder.resolve("workspace");
+        try (SqliteDatabase database = SqliteDatabase.open(folder.resolve("store.db"))) {
+            SqliteExecutionStore store = database.executionStore();
+            Session session = store.createSession(workspace);
+            MessageReceipt first = receipt(store.acceptUserMessage(session.id(), "request-1", "整理工作目录。", 8));
+            assertEquals(StartResult.STARTED, store.tryStartRun(first.runId()));
+            // 先提交的用户补充留在原 run 处理
+            MessageReceipt supplement = receipt(store.acceptUserMessage(session.id(), "request-2",
+                    "顺带清理临时文件。", 8));
+            assertEquals(first.runId(), supplement.runId());
+            assertEquals(CompletionResult.USER_MESSAGES_PENDING, store.tryCompleteRun(first.runId()));
+            store.saveModelRequest(StorageStory.request("model-request-1", first.runId(), scenario),
+                    List.of(first.messageId(), supplement.messageId()));
+            assertEquals(CompletionResult.COMPLETED, store.tryCompleteRun(first.runId()));
+            assertEquals(CompletionResult.COMPLETED, store.tryCompleteRun(first.runId()));
+            // 完成提交后到达的用户消息开启新 run
+            MessageReceipt fresh = receipt(store.acceptUserMessage(session.id(), "request-3", "开始新任务。", 8));
+            assertNotEquals(first.runId(), fresh.runId());
+            assertEquals(CompletionResult.NOT_RUNNING, store.tryCompleteRun(fresh.runId()));
+            // 排队 run 可直接提交中止，重复提交返回原终态并保留首次原因
+            assertTrue(store.recordAbortIntent(fresh.runId(), "用户取消"));
+            assertTrue(store.recordAbortIntent(fresh.runId(), "再次取消"));
+            Run aborted = store.commitAbortedRun(fresh.runId());
+            assertEquals(Run.Status.ABORTED, aborted.status());
+            assertEquals(Optional.of("用户取消"), aborted.reason());
+            assertEquals(aborted, store.commitAbortedRun(fresh.runId()));
+            assertFalse(store.recordAbortIntent(fresh.runId(), "终态后再中止"));
+            assertThrows(IllegalStateException.class, () -> store.commitAbortedRun(first.runId()));
+            // 已登记中止意图的排队 run 不再是启动候选，由恢复流程处理
+            Session waiting = store.createSession(workspace);
+            MessageReceipt waitingReceipt = receipt(
+                    store.acceptUserMessage(waiting.id(), "request-4", "等待资格。", 8));
+            assertTrue(store.recordAbortIntent(waitingReceipt.runId(), "等待中超时"));
+            assertTrue(store.listQueuedRuns().isEmpty());
+            List<RunProgress> recoverable = store.listRecoverableRuns();
+            assertEquals(1, recoverable.size());
+            assertEquals(waitingReceipt.runId(), recoverable.getFirst().run().id());
+            assertEquals(Optional.of("等待中超时"), recoverable.getFirst().abortIntentReason());
+        }
+    }
+
+    /**
+     * 核对排队候选按受理顺序启动，较早受理但资格未满足的候选不阻塞其他 Workspace。
+     */
+    @Test
+    void queuedCandidatesStartByAcceptanceOrderAndEligibility() {
+        try (SqliteDatabase database = SqliteDatabase.open(folder.resolve("store.db"))) {
+            SqliteExecutionStore store = database.executionStore();
+            // 受理更早且满足全部资格的候选先行
+            Session first = store.createSession(folder.resolve("workspace-first"));
+            MessageReceipt firstReceipt = receipt(
+                    store.acceptUserMessage(first.id(), "request-first", "先到的任务。", 8));
+            Session second = store.createSession(folder.resolve("workspace-second"));
+            MessageReceipt secondReceipt = receipt(
+                    store.acceptUserMessage(second.id(), "request-second", "后到的任务。", 8));
+            assertEquals(StartResult.EARLIER_ELIGIBLE_TURN, store.tryStartRun(secondReceipt.runId()));
+            assertEquals(StartResult.STARTED, store.tryStartRun(firstReceipt.runId()));
+            assertEquals(StartResult.STARTED, store.tryStartRun(secondReceipt.runId()));
+            // 同一 Workspace 的写入资格串行占用，释放后按受理顺序启动
+            Session early = store.createSession(folder.resolve("workspace-shared"));
+            MessageReceipt earlyReceipt = receipt(
+                    store.acceptUserMessage(early.id(), "request-early", "先占用的任务。", 8));
+            assertEquals(StartResult.STARTED, store.tryStartRun(earlyReceipt.runId()));
+            Session late = store.createSession(folder.resolve("workspace-shared"));
+            MessageReceipt lateReceipt = receipt(
+                    store.acceptUserMessage(late.id(), "request-late", "等待的任务。", 8));
+            assertEquals(StartResult.RESOURCES_OCCUPIED, store.tryStartRun(lateReceipt.runId()));
+            // 较早受理但资格未满足的候选继续排队，不阻塞其他 Workspace
+            Session other = store.createSession(folder.resolve("workspace-other"));
+            MessageReceipt otherReceipt = receipt(
+                    store.acceptUserMessage(other.id(), "request-other", "另一目录的任务。", 8));
+            assertEquals(List.of(lateReceipt.runId(), otherReceipt.runId()),
+                    store.listQueuedRuns().stream().map(Run::id).toList());
+            assertEquals(StartResult.STARTED, store.tryStartRun(otherReceipt.runId()));
+            // 资格释放后排队候选自动满足启动条件
+            store.recordAbortIntent(earlyReceipt.runId(), "用户取消");
+            store.commitAbortedRun(earlyReceipt.runId());
+            assertEquals(StartResult.STARTED, store.tryStartRun(lateReceipt.runId()));
+            assertTrue(store.listQueuedRuns().isEmpty());
+        }
+    }
+
+    /**
+     * 搭建一个已启动并保存首个模型请求的 run，返回该 run 的持久 ID。
+     *
+     * @param store 执行存储
+     * @param workspace run 使用的 Workspace 目录
+     * @param requestId 首个模型请求 ID
+     * @return 已处于进行中状态的 run ID
+     */
+    private String runningRunWithCommittedRequest(SqliteExecutionStore store, Path workspace, String requestId) {
+        Session session = store.createSession(workspace);
+        MessageReceipt first = receipt(store.acceptUserMessage(session.id(), "request-a1",
+                scenario.active().firstMessage().body(), 64));
+        String runId = first.runId();
+        assertEquals(StartResult.STARTED, store.tryStartRun(runId));
+        store.saveModelRequest(StorageStory.request(requestId, runId, scenario), List.of(first.messageId()));
+        return runId;
+    }
+
+    /**
+     * 断言受理结果是稳定回执并返回它。
+     *
+     * @param acceptance 受理用户消息返回的结果
+     * @return 已受理的回执
+     */
+    private static MessageReceipt receipt(MessageAcceptance acceptance) {
+        return assertInstanceOf(MessageReceipt.class, acceptance);
+    }
+}

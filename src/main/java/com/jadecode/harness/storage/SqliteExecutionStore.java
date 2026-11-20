@@ -1,0 +1,1477 @@
+package com.jadecode.harness.storage;
+
+import com.jadecode.harness.model.ModelRequest;
+import com.jadecode.harness.model.StoredModelReply;
+import com.jadecode.harness.session.Run;
+import com.jadecode.harness.session.Session;
+import com.jadecode.harness.session.SessionMessage;
+import com.jadecode.harness.storage.HistoryReader.Evidence;
+import com.jadecode.harness.storage.SqliteDatabase.MessageRow;
+import com.jadecode.harness.storage.SqliteDatabase.RunRow;
+import com.jadecode.harness.tool.Sandbox.Environment;
+import com.jadecode.harness.tool.Sandbox.Registration;
+import com.jadecode.harness.tool.ToolAttempt;
+import com.jadecode.harness.tool.ToolCall;
+import com.jadecode.harness.tool.ToolResult;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.List;
+import java.util.NoSuchElementException;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+
+/**
+ * 基于 Xerial JDBC 的执行存储实现，把受理、资格、模型断点和工具断点写入本地 SQLite。
+ * 会话、run 和会话消息的持久身份由存储按递增计数器分配，模型请求、回复、调用和 Sandbox 的身份由调用方提供并复核唯一。
+ * 每个写操作是一个短事务；改动回放记录的提交同时追加该会话的提交位置与记录视图，
+ * 供 {@link SqliteHistoryReader} 按游标补读。各方法的完整行为契约见 {@link ExecutionStore}。
+ */
+public final class SqliteExecutionStore implements ExecutionStore {
+
+    /** 存储写入的目标数据库。 */
+    private final SqliteDatabase database;
+
+    /**
+     * 创建包裹指定数据库的执行存储。
+     *
+     * @param database 已完成初始化的数据库句柄
+     */
+    public SqliteExecutionStore(SqliteDatabase database) {
+        this.database = Objects.requireNonNull(database, "database");
+    }
+
+    /**
+     * 持久化一个未绑定 Task 的新 Session，由存储分配会话 ID。
+     *
+     * @param workspace 调用方确定的 Workspace 目录，按绝对路径归一后保存
+     * @return 已提交的 Session
+     */
+    @Override
+    public Session createSession(Path workspace) {
+        Objects.requireNonNull(workspace, "workspace");
+        Path identity = workspace.toAbsolutePath().normalize();
+        return database.write(db -> {
+            Connection jdbc = db.jdbc();
+            String sessionId = "session-" + db.nextCounter(jdbc, "session");
+            try (PreparedStatement insert = jdbc
+                    .prepareStatement("INSERT INTO sessions(id, workspace_path) VALUES(?, ?)")) {
+                insert.setString(1, sessionId);
+                insert.setString(2, identity.toString());
+                insert.executeUpdate();
+            }
+            return new Session(sessionId, identity, Optional.empty());
+        });
+    }
+
+    /**
+     * 按持久 ID 查询 Session。
+     *
+     * @param sessionId 会话 ID
+     * @return 已提交的 Session，找不到该 ID 时为空
+     */
+    @Override
+    public Optional<Session> findSession(String sessionId) {
+        Objects.requireNonNull(sessionId, "sessionId");
+        return database.read(db -> db.findSession(db.jdbc(), sessionId));
+    }
+
+    /**
+     * 列出已有会话及其当前 Task 归属，按会话 ID 升序排列。
+     *
+     * @return 已提交的会话列表，没有会话时返回空列表
+     */
+    @Override
+    public List<Session> listSessions() {
+        return database.read(db -> {
+            List<Session> sessions = new ArrayList<>();
+            try (PreparedStatement list = db.jdbc().prepareStatement("SELECT * FROM sessions ORDER BY id");
+                    ResultSet rows = list.executeQuery()) {
+                while (rows.next()) {
+                    sessions.add(SqliteDatabase.mapSession(rows));
+                }
+            }
+            return sessions;
+        });
+    }
+
+    /**
+     * 读取同一提交位置的 run 状态、Executor 回复额度和待处理的中止意图。
+     *
+     * @param runId run ID
+     * @return 当前进度，找不到该 ID 时为空
+     */
+    @Override
+    public Optional<RunProgress> findRun(String runId) {
+        Objects.requireNonNull(runId, "runId");
+        return database.read(db -> db.findRunRow(db.jdbc(), runId)
+                .map(row -> new RunProgress(row.run(), row.replyLimit(), row.abortIntent())));
+    }
+
+    /**
+     * 在同一事务中按会话和客户端请求 ID 去重，确定 run 归属并保存消息及回执。
+     *
+     * @param sessionId 接收消息的会话 ID
+     * @param requestId 客户端分配的消息请求 ID
+     * @param body 用户提交的正文
+     * @param executorReplyLimit 新建 run 时使用的正数回复额度
+     * @return 已受理的回执或请求 ID 冲突
+     * @throws NoSuchElementException 会话不存在
+     * @throws IllegalArgumentException 需要新建 run 且回复额度小于一
+     */
+    @Override
+    public MessageAcceptance acceptUserMessage(String sessionId, String requestId, String body,
+            int executorReplyLimit) {
+        Objects.requireNonNull(sessionId, "sessionId");
+        Objects.requireNonNull(requestId, "requestId");
+        Objects.requireNonNull(body, "body");
+        return database.write(db -> {
+            Connection jdbc = db.jdbc();
+            db.requireSession(jdbc, sessionId);
+            Optional<SessionMessage> known = db.findUserMessageByRequest(jdbc, sessionId, requestId);
+            if (known.isPresent()) {
+                SessionMessage original = known.get();
+                if (original.body().equals(body)) {
+                    return new MessageReceipt(original.id(), original.originalRunId());
+                }
+                return new RequestConflict();
+            }
+            Optional<Run> unfinished = db.findUnfinishedRun(jdbc, sessionId);
+            String runId;
+            Run createdRun = null;
+            if (unfinished.isPresent()) {
+                runId = unfinished.get().id();
+            } else {
+                if (executorReplyLimit < 1) {
+                    throw new IllegalArgumentException("Executor reply limit must be positive");
+                }
+                runId = "run-" + db.nextCounter(jdbc, "run");
+                createdRun = insertQueuedRun(db, jdbc, sessionId, runId, executorReplyLimit);
+            }
+            String messageId = "message-" + db.nextCounter(jdbc, "message");
+            long evidenceSequence = db.nextCounter(jdbc, "evidence-sequence");
+            SessionMessage message = insertMessage(jdbc, messageId, sessionId, runId,
+                    nextMessageNumber(jdbc, sessionId), SessionMessage.Source.USER, body, Optional.of(requestId),
+                    Optional.empty(), evidenceSequence);
+            long position = db.nextCommitPosition(jdbc, sessionId);
+            if (createdRun != null) {
+                db.logCommitEntry(jdbc, sessionId, position, CommitLogJson.RUN_KIND, runId,
+                        CommitLogJson.writeRunView(createdRun));
+            }
+            db.logCommitEntry(jdbc, sessionId, position, CommitLogJson.MESSAGE_KIND, message.id(),
+                    CommitLogJson.writeMessageView(evidenceSequence, message));
+            return new MessageReceipt(messageId, runId);
+        });
+    }
+
+    /**
+     * 将 Harness 生成的输入保存到指定的未结束 run。
+     *
+     * @param runId 输入指向的 run ID
+     * @param body Harness 提供的正文
+     * @return 已提交的消息，run 已终结时为空
+     * @throws NoSuchElementException run 不存在
+     */
+    @Override
+    public Optional<SessionMessage> appendHarnessMessage(String runId, String body) {
+        Objects.requireNonNull(runId, "runId");
+        Objects.requireNonNull(body, "body");
+        return database.write(db -> {
+            Connection jdbc = db.jdbc();
+            RunRow row = db.requireRunRow(jdbc, runId);
+            Run.Status status = row.run().status();
+            if (status != Run.Status.QUEUED && status != Run.Status.RUNNING) {
+                return Optional.<SessionMessage>empty();
+            }
+            String sessionId = row.run().sessionId();
+            String messageId = "message-" + db.nextCounter(jdbc, "message");
+            long evidenceSequence = db.nextCounter(jdbc, "evidence-sequence");
+            SessionMessage message = insertMessage(jdbc, messageId, sessionId, runId,
+                    nextMessageNumber(jdbc, sessionId), SessionMessage.Source.HARNESS, body, Optional.empty(),
+                    Optional.empty(), evidenceSequence);
+            long position = db.nextCommitPosition(jdbc, sessionId);
+            db.logCommitEntry(jdbc, sessionId, position, CommitLogJson.MESSAGE_KIND, message.id(),
+                    CommitLogJson.writeMessageView(evidenceSequence, message));
+            return Optional.of(message);
+        });
+    }
+
+    /**
+     * 按会话消息序号读取下一次新模型请求可纳入的消息。
+     *
+     * @param runId 正在组装新模型请求的 run ID
+     * @return 仍待纳入的消息，保留各自的原始归属
+     * @throws NoSuchElementException run 不存在
+     */
+    @Override
+    public List<SessionMessage> readPendingMessages(String runId) {
+        Objects.requireNonNull(runId, "runId");
+        return database.read(db -> {
+            Connection jdbc = db.jdbc();
+            RunRow row = db.requireRunRow(jdbc, runId);
+            List<SessionMessage> pending = new ArrayList<>();
+            try (PreparedStatement current = jdbc.prepareStatement(
+                    "SELECT * FROM session_messages WHERE original_run_id = ? "
+                            + "AND included_model_request_id IS NULL ORDER BY message_no")) {
+                current.setString(1, runId);
+                try (ResultSet rows = current.executeQuery()) {
+                    while (rows.next()) {
+                        pending.add(SqliteDatabase.mapMessage(rows));
+                    }
+                }
+            }
+            if (countRequests(jdbc, runId) == 0) {
+                try (PreparedStatement carried = jdbc.prepareStatement(
+                        "SELECT m.* FROM session_messages m JOIN runs r ON m.original_run_id = r.id "
+                                + "WHERE m.session_id = ? AND m.source = 'USER' "
+                                + "AND m.included_model_request_id IS NULL AND r.status = 'ABORTED' "
+                                + "AND m.original_run_id <> ? ORDER BY m.message_no")) {
+                    carried.setString(1, row.run().sessionId());
+                    carried.setString(2, runId);
+                    try (ResultSet rows = carried.executeQuery()) {
+                        while (rows.next()) {
+                            pending.add(SqliteDatabase.mapMessage(rows));
+                        }
+                    }
+                }
+            }
+            pending.sort(Comparator.comparingLong(SessionMessage::number));
+            return pending;
+        });
+    }
+
+    /**
+     * 按跨 Session 的受理顺序读取待启动候选。
+     *
+     * @return 尚未启动且未提出中止的排队 run
+     */
+    @Override
+    public List<Run> listQueuedRuns() {
+        return database.read(db -> {
+            List<Run> queued = new ArrayList<>();
+            try (PreparedStatement list = db.jdbc().prepareStatement(
+                    "SELECT * FROM runs WHERE status = 'QUEUED' AND abort_intent IS NULL ORDER BY accepted_order");
+                    ResultSet rows = list.executeQuery()) {
+                while (rows.next()) {
+                    queued.add(SqliteDatabase.mapRun(rows));
+                }
+            }
+            return queued;
+        });
+    }
+
+    /**
+     * 读取目标 run 对应的 Workspace 和 Task 在同一提交位置的占用情况。
+     *
+     * @param runId 用于定位 Workspace 和已绑定 Task 的 run ID
+     * @return 两项资格的占用者，run 不存在时为空
+     */
+    @Override
+    public Optional<ExecutionOccupancy> readExecutionOccupancy(String runId) {
+        Objects.requireNonNull(runId, "runId");
+        return database.read(db -> {
+            Connection jdbc = db.jdbc();
+            Optional<RunRow> row = db.findRunRow(jdbc, runId);
+            if (row.isEmpty()) {
+                return Optional.<ExecutionOccupancy>empty();
+            }
+            Session session = db.requireSession(jdbc, row.get().run().sessionId());
+            Optional<String> workspaceHolder = runningHolder(jdbc, "s.workspace_path = ?",
+                    List.of(session.workspace().toString()));
+            Optional<String> taskHolder = session.taskId().isPresent()
+                    ? runningHolder(jdbc, "s.task_id = ?", List.of(session.taskId().get()))
+                    : Optional.empty();
+            return Optional.of(new ExecutionOccupancy(workspaceHolder, taskHolder));
+        });
+    }
+
+    /**
+     * 将 Runtime 选中的排队候选启动为进行中状态并复核全部资格。
+     *
+     * @param runId 待启动的 run ID
+     * @return 启动结果或需要重新检查队列的原因
+     * @throws NoSuchElementException run 不存在
+     */
+    @Override
+    public StartResult tryStartRun(String runId) {
+        Objects.requireNonNull(runId, "runId");
+        return database.write(db -> {
+            Connection jdbc = db.jdbc();
+            RunRow row = db.requireRunRow(jdbc, runId);
+            Run run = row.run();
+            if (run.status() != Run.Status.QUEUED) {
+                return StartResult.NOT_QUEUED;
+            }
+            if (row.abortIntent().isPresent()) {
+                return StartResult.ABORT_REQUESTED;
+            }
+            Session session = db.requireSession(jdbc, run.sessionId());
+            if (runningHolder(jdbc, "s.workspace_path = ?", List.of(session.workspace().toString())).isPresent()) {
+                return StartResult.RESOURCES_OCCUPIED;
+            }
+            if (session.taskId().isPresent()
+                    && runningHolder(jdbc, "s.task_id = ?", List.of(session.taskId().get())).isPresent()) {
+                return StartResult.RESOURCES_OCCUPIED;
+            }
+            if (earlierEligibleQueuedRun(jdbc, run.acceptedOrder()).isPresent()) {
+                return StartResult.EARLIER_ELIGIBLE_TURN;
+            }
+            try (PreparedStatement update = jdbc.prepareStatement(
+                    "UPDATE runs SET status = 'RUNNING', phase = 'WORK', status_reason = NULL WHERE id = ?")) {
+                update.setString(1, runId);
+                update.executeUpdate();
+            }
+            Run started = new Run(runId, run.sessionId(), run.number(), run.acceptedOrder(), Run.Status.RUNNING,
+                    Optional.of(Run.Phase.WORK), Optional.empty());
+            long position = db.nextCommitPosition(jdbc, run.sessionId());
+            db.logCommitEntry(jdbc, run.sessionId(), position, CommitLogJson.RUN_KIND, runId,
+                    CommitLogJson.writeRunView(started));
+            return StartResult.STARTED;
+        });
+    }
+
+    /**
+     * 记录 run 的持久中止意图，已有意图时保留首次记录的原因。
+     *
+     * @param runId 需要中止的 run ID
+     * @param reason 用户取消或无法继续推进的原因
+     * @return 已登记中止意图时为 true，run 已终结时为 false
+     * @throws NoSuchElementException run 不存在
+     */
+    @Override
+    public boolean recordAbortIntent(String runId, String reason) {
+        Objects.requireNonNull(runId, "runId");
+        Objects.requireNonNull(reason, "reason");
+        return database.write(db -> {
+            Connection jdbc = db.jdbc();
+            RunRow row = db.requireRunRow(jdbc, runId);
+            Run.Status status = row.run().status();
+            if (status == Run.Status.ABORTED || status == Run.Status.COMPLETED) {
+                return false;
+            }
+            try (PreparedStatement update = jdbc.prepareStatement(
+                    "UPDATE runs SET abort_intent = COALESCE(abort_intent, ?) WHERE id = ?")) {
+                update.setString(1, reason);
+                update.setString(2, runId);
+                update.executeUpdate();
+            }
+            return true;
+        });
+    }
+
+    /**
+     * 在 Runtime 确认在途执行已结束后提交中止终态并释放执行资格。
+     *
+     * @param runId 已登记中止意图的 run ID
+     * @return 已提交的中止状态
+     * @throws NoSuchElementException run 不存在
+     * @throws IllegalStateException run 已完成或尚未登记中止意图
+     */
+    @Override
+    public Run commitAbortedRun(String runId) {
+        Objects.requireNonNull(runId, "runId");
+        return database.write(db -> {
+            Connection jdbc = db.jdbc();
+            RunRow row = db.requireRunRow(jdbc, runId);
+            Run run = row.run();
+            if (run.status() == Run.Status.ABORTED) {
+                return run;
+            }
+            if (run.status() == Run.Status.COMPLETED) {
+                throw new IllegalStateException("Run " + runId + " 已完成，不能提交中止");
+            }
+            String reason = row.abortIntent()
+                    .orElseThrow(() -> new IllegalStateException("Run " + runId + " 尚未登记中止意图"));
+            try (PreparedStatement update = jdbc.prepareStatement(
+                    "UPDATE runs SET status = 'ABORTED', status_reason = ?, abort_intent = NULL WHERE id = ?")) {
+                update.setString(1, reason);
+                update.setString(2, runId);
+                update.executeUpdate();
+            }
+            Run aborted = new Run(runId, run.sessionId(), run.number(), run.acceptedOrder(), Run.Status.ABORTED,
+                    run.phase(), Optional.of(reason));
+            long position = db.nextCommitPosition(jdbc, run.sessionId());
+            db.logCommitEntry(jdbc, run.sessionId(), position, CommitLogJson.RUN_KIND, runId,
+                    CommitLogJson.writeRunView(aborted));
+            return aborted;
+        });
+    }
+
+    /**
+     * 在 Runtime 确认正常完成条件后复核用户补充和中止意图，再提交完成终态。
+     *
+     * @param runId 达到完成条件的 run ID
+     * @return 已完成或当前无法结束的原因
+     * @throws NoSuchElementException run 不存在
+     */
+    @Override
+    public CompletionResult tryCompleteRun(String runId) {
+        Objects.requireNonNull(runId, "runId");
+        return database.write(db -> {
+            Connection jdbc = db.jdbc();
+            RunRow row = db.requireRunRow(jdbc, runId);
+            Run run = row.run();
+            if (run.status() == Run.Status.COMPLETED) {
+                return CompletionResult.COMPLETED;
+            }
+            if (run.status() != Run.Status.RUNNING) {
+                return CompletionResult.NOT_RUNNING;
+            }
+            if (row.abortIntent().isPresent()) {
+                return CompletionResult.ABORT_REQUESTED;
+            }
+            try (PreparedStatement pending = jdbc.prepareStatement(
+                    "SELECT COUNT(*) FROM session_messages WHERE original_run_id = ? AND source = 'USER' "
+                            + "AND included_model_request_id IS NULL")) {
+                pending.setString(1, runId);
+                try (ResultSet rows = pending.executeQuery()) {
+                    rows.next();
+                    if (rows.getLong(1) > 0) {
+                        return CompletionResult.USER_MESSAGES_PENDING;
+                    }
+                }
+            }
+            try (PreparedStatement update = jdbc.prepareStatement(
+                    "UPDATE runs SET status = 'COMPLETED' WHERE id = ?")) {
+                update.setString(1, runId);
+                update.executeUpdate();
+            }
+            Run completed = new Run(runId, run.sessionId(), run.number(), run.acceptedOrder(),
+                    Run.Status.COMPLETED, run.phase(), Optional.empty());
+            long position = db.nextCommitPosition(jdbc, run.sessionId());
+            db.logCommitEntry(jdbc, run.sessionId(), position, CommitLogJson.RUN_KIND, runId,
+                    CommitLogJson.writeRunView(completed));
+            return CompletionResult.COMPLETED;
+        });
+    }
+
+    /**
+     * 读取进程重启后需要处理的进行中 run 及已登记中止意图的排队 run。
+     *
+     * @return 可恢复的 run、原 Executor 回复额度及中止意图
+     */
+    @Override
+    public List<RunProgress> listRecoverableRuns() {
+        return database.read(db -> {
+            Connection jdbc = db.jdbc();
+            List<RunProgress> recoverable = new ArrayList<>();
+            String[] queries = {
+                    "SELECT * FROM runs WHERE abort_intent IS NOT NULL "
+                            + "AND status IN ('QUEUED', 'RUNNING') ORDER BY accepted_order",
+                    "SELECT * FROM runs WHERE status = 'RUNNING' AND abort_intent IS NULL "
+                            + "ORDER BY accepted_order", };
+            for (String query : queries) {
+                try (PreparedStatement list = jdbc.prepareStatement(query); ResultSet rows = list.executeQuery()) {
+                    while (rows.next()) {
+                        RunRow row = SqliteDatabase.mapRunRow(rows);
+                        recoverable.add(new RunProgress(row.run(), row.replyLimit(), row.abortIntent()));
+                    }
+                }
+            }
+            return recoverable;
+        });
+    }
+
+    /**
+     * 在首次发送前一并保存展开后的完整输入和按会话顺序纳入的消息关联。
+     *
+     * @param request 带有输入快照及稳定位置的模型请求
+     * @param includedMessageIds 本次纳入的待处理会话消息 ID，按会话消息序号排列
+     * @throws NoSuchElementException 请求归属的 run 或指定消息不存在
+     * @throws IllegalArgumentException 消息不满足当前请求的纳入条件、重复出现或顺序不符
+     * @throws IllegalStateException run 未处于进行中、已登记中止意图、请求身份或位置已登记，或指定消息已纳入
+     */
+    @Override
+    public void saveModelRequest(ModelRequest request, List<String> includedMessageIds) {
+        Objects.requireNonNull(request, "request");
+        Objects.requireNonNull(includedMessageIds, "includedMessageIds");
+        database.write(db -> {
+            Connection jdbc = db.jdbc();
+            RunRow row = db.requireRunRow(jdbc, request.runId());
+            requireRunningWithoutAbort(row, "保存模型请求");
+            if (db.findModelRequest(jdbc, request.id()).isPresent()) {
+                throw new IllegalStateException("模型请求身份已登记: " + request.id());
+            }
+            if (requestPositionTaken(jdbc, request)) {
+                throw new IllegalStateException("模型请求位置已登记: " + request.id());
+            }
+            boolean firstRequest = countRequests(jdbc, request.runId()) == 0;
+            List<MessageRow> included = new ArrayList<>();
+            Set<String> seen = new HashSet<>();
+            long previousNumber = 0;
+            for (String messageId : includedMessageIds) {
+                if (!seen.add(messageId)) {
+                    throw new IllegalArgumentException("消息重复出现: " + messageId);
+                }
+                MessageRow messageRow = db.findMessageRow(jdbc, messageId)
+                        .orElseThrow(() -> new NoSuchElementException("Message " + messageId));
+                SessionMessage message = messageRow.message();
+                if (!message.sessionId().equals(row.run().sessionId())) {
+                    throw new IllegalArgumentException("消息不属于该会话: " + messageId);
+                }
+                if (message.includedModelRequestId().isPresent()) {
+                    throw new IllegalStateException("消息已纳入模型请求: " + messageId);
+                }
+                if (!message.originalRunId().equals(request.runId())) {
+                    boolean carried = firstRequest && message.source() == SessionMessage.Source.USER
+                            && abortedRun(jdbc, message.originalRunId());
+                    if (!carried) {
+                        throw new IllegalArgumentException("消息不满足当前请求的纳入条件: " + messageId);
+                    }
+                }
+                if (message.number() <= previousNumber) {
+                    throw new IllegalArgumentException("消息顺序与会话序号不符: " + messageId);
+                }
+                previousNumber = message.number();
+                included.add(messageRow);
+            }
+            try (PreparedStatement insert = jdbc.prepareStatement(
+                    "INSERT INTO model_requests(id, run_id, verification_id, turn_no, attempt_count, "
+                            + "input_snapshot) VALUES(?, ?, ?, ?, 0, ?)")) {
+                insert.setString(1, request.id());
+                insert.setString(2, request.runId());
+                insert.setString(3, request.verificationId().orElse(null));
+                insert.setLong(4, request.turnNumber());
+                insert.setString(5, ModelJson.writeInput(request.input()));
+                insert.executeUpdate();
+            }
+            for (MessageRow messageRow : included) {
+                SessionMessage message = messageRow.message();
+                try (PreparedStatement update = jdbc.prepareStatement(
+                        "UPDATE session_messages SET included_model_request_id = ? WHERE id = ?")) {
+                    update.setString(1, request.id());
+                    update.setString(2, message.id());
+                    update.executeUpdate();
+                }
+            }
+            String sessionId = row.run().sessionId();
+            long position = db.nextCommitPosition(jdbc, sessionId);
+            for (MessageRow messageRow : included) {
+                SessionMessage message = messageRow.message();
+                SessionMessage updated = new SessionMessage(message.id(), message.sessionId(),
+                        message.originalRunId(), message.number(), message.source(), message.body(),
+                        message.clientRequestId(), Optional.of(request.id()));
+                db.logCommitEntry(jdbc, sessionId, position, CommitLogJson.MESSAGE_KIND, message.id(),
+                        CommitLogJson.writeMessageView(messageRow.evidenceSequence(), updated));
+            }
+            db.logCommitEntry(jdbc, sessionId, position, CommitLogJson.MODEL_TURN_KIND, request.id(),
+                    CommitLogJson.writeRequestTurnView(request.runId(), row.run().number(), request.id(),
+                            request.turnNumber()));
+            return null;
+        });
+    }
+
+    /**
+     * 在向模型发起一次尝试前递增该逻辑请求的持久尝试次数。
+     *
+     * @param requestId 已保存的模型请求 ID
+     * @return 新的累计尝试次数
+     * @throws NoSuchElementException 模型请求不存在
+     * @throws IllegalStateException run 未处于进行中、已登记中止意图，或该请求已有已提交的完整回复
+     */
+    @Override
+    public int recordModelAttempt(String requestId) {
+        Objects.requireNonNull(requestId, "requestId");
+        return database.write(db -> {
+            Connection jdbc = db.jdbc();
+            ModelRequest request = db.requireModelRequest(jdbc, requestId);
+            RunRow row = db.requireRunRow(jdbc, request.runId());
+            requireRunningWithoutAbort(row, "登记模型尝试");
+            if (db.findReply(jdbc, requestId).isPresent()) {
+                throw new IllegalStateException("模型请求已有已提交的完整回复: " + requestId);
+            }
+            int attempts;
+            try (PreparedStatement find = jdbc
+                    .prepareStatement("SELECT attempt_count FROM model_requests WHERE id = ?")) {
+                find.setString(1, requestId);
+                try (ResultSet rows = find.executeQuery()) {
+                    rows.next();
+                    attempts = rows.getInt(1);
+                }
+            }
+            try (PreparedStatement update = jdbc
+                    .prepareStatement("UPDATE model_requests SET attempt_count = ? WHERE id = ?")) {
+                update.setInt(1, attempts + 1);
+                update.setString(2, requestId);
+                update.executeUpdate();
+            }
+            return attempts + 1;
+        });
+    }
+
+    /**
+     * 读取同一逻辑模型请求的固定输入、尝试次数以及已提交的完整回复。
+     *
+     * @param requestId 模型请求 ID
+     * @return 已提交的请求进度，请求不存在时返回空值
+     */
+    @Override
+    public Optional<ModelProgress> readModelProgress(String requestId) {
+        Objects.requireNonNull(requestId, "requestId");
+        return database.read(db -> {
+            Connection jdbc = db.jdbc();
+            ModelRequest request;
+            int attempts;
+            try (PreparedStatement find = jdbc
+                    .prepareStatement("SELECT * FROM model_requests WHERE id = ?")) {
+                find.setString(1, requestId);
+                try (ResultSet rows = find.executeQuery()) {
+                    if (!rows.next()) {
+                        return Optional.<ModelProgress>empty();
+                    }
+                    request = SqliteDatabase.mapModelRequest(rows);
+                    attempts = rows.getInt("attempt_count");
+                }
+            }
+            Optional<StoredModelReply> reply = db.findReply(jdbc, requestId)
+                    .map(SqliteDatabase.ReplyRow::reply);
+            return Optional.of(new ModelProgress(request, attempts, reply));
+        });
+    }
+
+    /**
+     * 按 run 查找 Executor 最近的模型请求及其已提交的进度。
+     *
+     * @param runId run ID
+     * @return 最近请求的固定输入、累计尝试数和可用的完整回复，尚无 Executor 请求时为空
+     * @throws NoSuchElementException run 不存在
+     */
+    @Override
+    public Optional<ModelProgress> readLatestExecutorModelProgress(String runId) {
+        Objects.requireNonNull(runId, "runId");
+        return database.read(db -> {
+            Connection jdbc = db.jdbc();
+            db.requireRunRow(jdbc, runId);
+            ModelRequest request;
+            int attempts;
+            try (PreparedStatement find = jdbc.prepareStatement(
+                    "SELECT * FROM model_requests WHERE run_id = ? AND verification_id IS NULL "
+                            + "ORDER BY turn_no DESC LIMIT 1")) {
+                find.setString(1, runId);
+                try (ResultSet rows = find.executeQuery()) {
+                    if (!rows.next()) {
+                        return Optional.<ModelProgress>empty();
+                    }
+                    request = SqliteDatabase.mapModelRequest(rows);
+                    attempts = rows.getInt("attempt_count");
+                }
+            }
+            Optional<StoredModelReply> reply = db.findReply(jdbc, request.id())
+                    .map(SqliteDatabase.ReplyRow::reply);
+            return Optional.of(new ModelProgress(request, attempts, reply));
+        });
+    }
+
+    /**
+     * 统计 run 中已经提交的 Executor 完整回复。
+     *
+     * @param runId run ID
+     * @return 已消耗的 Executor 回复额度
+     * @throws NoSuchElementException run 不存在
+     */
+    @Override
+    public int countCommittedExecutorReplies(String runId) {
+        Objects.requireNonNull(runId, "runId");
+        return database.read(db -> {
+            Connection jdbc = db.jdbc();
+            db.requireRunRow(jdbc, runId);
+            try (PreparedStatement count = jdbc.prepareStatement(
+                    "SELECT COUNT(*) FROM model_responses v JOIN model_requests q ON v.model_request_id = q.id "
+                            + "WHERE q.run_id = ? AND q.verification_id IS NULL")) {
+                count.setString(1, runId);
+                try (ResultSet rows = count.executeQuery()) {
+                    rows.next();
+                    return (int) rows.getLong(1);
+                }
+            }
+        });
+    }
+
+    /**
+     * 原子保存完整回复及有序工具调用引用。
+     *
+     * @param reply 含有完整有序消息、持久调用 ID 与调用块下标的回复
+     * @throws NoSuchElementException 对应的模型请求不存在
+     * @throws IllegalStateException 已有已提交的回复，或回复及调用的持久身份与已保存记录冲突
+     */
+    @Override
+    public void saveModelReply(StoredModelReply reply) {
+        Objects.requireNonNull(reply, "reply");
+        database.write(db -> {
+            Connection jdbc = db.jdbc();
+            ModelRequest request = db.requireModelRequest(jdbc, reply.requestId());
+            if (db.findReply(jdbc, reply.requestId()).isPresent()) {
+                throw new IllegalStateException("模型请求已有已提交的完整回复: " + reply.requestId());
+            }
+            try (PreparedStatement taken = jdbc
+                    .prepareStatement("SELECT COUNT(*) FROM model_responses WHERE id = ?")) {
+                taken.setString(1, reply.id());
+                try (ResultSet rows = taken.executeQuery()) {
+                    rows.next();
+                    if (rows.getLong(1) > 0) {
+                        throw new IllegalStateException("回复身份已登记: " + reply.id());
+                    }
+                }
+            }
+            for (ToolCall call : reply.toolCalls()) {
+                if (db.findToolCall(jdbc, call.id()).isPresent()) {
+                    throw new IllegalStateException("工具调用身份已登记: " + call.id());
+                }
+            }
+            long evidenceSequence = db.nextCounter(jdbc, "evidence-sequence");
+            try (PreparedStatement insert = jdbc.prepareStatement(
+                    "INSERT INTO model_responses(id, model_request_id, payload, evidence_sequence) "
+                            + "VALUES(?, ?, ?, ?)")) {
+                insert.setString(1, reply.id());
+                insert.setString(2, reply.requestId());
+                insert.setString(3, ModelJson.writeMessage(reply.message()));
+                insert.setLong(4, evidenceSequence);
+                insert.executeUpdate();
+            }
+            for (ToolCall call : reply.toolCalls()) {
+                try (PreparedStatement insert = jdbc.prepareStatement(
+                        "INSERT INTO tool_calls(id, model_response_id, block_index) VALUES(?, ?, ?)")) {
+                    insert.setString(1, call.id());
+                    insert.setString(2, reply.id());
+                    insert.setInt(3, call.blockIndex());
+                    insert.executeUpdate();
+                }
+            }
+            RunRow row = db.requireRunRow(jdbc, request.runId());
+            String sessionId = row.run().sessionId();
+            long position = db.nextCommitPosition(jdbc, sessionId);
+            db.logCommitEntry(jdbc, sessionId, position, CommitLogJson.MODEL_TURN_KIND, request.id(),
+                    CommitLogJson.writeReplyTurnView(request.runId(), row.run().number(), request.id(),
+                            request.turnNumber(), new Evidence<>(evidenceSequence, reply)));
+            return null;
+        });
+    }
+
+    /**
+     * 在同一事务保存 Sandbox 登记及本次使用的环境定义。
+     *
+     * @param environment Sandbox 的身份登记与已确定的环境定义
+     * @throws NoSuchElementException 所属 run 或关联的联网调用不存在
+     * @throws IllegalStateException Sandbox ID 或容器名已经登记
+     */
+    @Override
+    public void registerSandbox(Environment environment) {
+        Objects.requireNonNull(environment, "environment");
+        database.write(db -> {
+            Connection jdbc = db.jdbc();
+            Registration registration = environment.registration();
+            db.requireRunRow(jdbc, registration.runId());
+            if (registration.networkToolCallId().isPresent()) {
+                ToolCall linked = db.requireToolCall(jdbc, registration.networkToolCallId().get());
+                ToolCallSite site = requireToolCallSite(jdbc, linked.id());
+                if (!site.runId().equals(registration.runId())) {
+                    throw new IllegalArgumentException("联网调用的归属与 Sandbox 登记不符: " + linked.id());
+                }
+            }
+            try (PreparedStatement taken = jdbc.prepareStatement(
+                    "SELECT COUNT(*) FROM sandbox_instances WHERE id = ? OR container_name = ?")) {
+                taken.setString(1, registration.id());
+                taken.setString(2, registration.containerName());
+                try (ResultSet rows = taken.executeQuery()) {
+                    rows.next();
+                    if (rows.getLong(1) > 0) {
+                        throw new IllegalStateException(
+                                "Sandbox ID 或容器名已经登记: " + registration.id() + " " + registration.containerName());
+                    }
+                }
+            }
+            try (PreparedStatement insert = jdbc.prepareStatement(
+                    "INSERT INTO sandbox_instances(id, run_id, execution_id, container_name, image_identity, "
+                            + "network_tool_call_id, working_directory, cache_mounts, network_targets) "
+                            + "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
+                insert.setString(1, registration.id());
+                insert.setString(2, registration.runId());
+                insert.setString(3, registration.executionId());
+                insert.setString(4, registration.containerName());
+                insert.setString(5, registration.imageIdentity());
+                insert.setString(6, registration.networkToolCallId().orElse(null));
+                insert.setString(7, environment.workingDirectory().toString());
+                insert.setString(8, SqliteDatabase.writeCacheMounts(environment.cacheMounts()));
+                insert.setString(9, SqliteDatabase.writeNetworkTargets(environment.networkTargets()));
+                insert.executeUpdate();
+            }
+            return null;
+        });
+    }
+
+    /**
+     * 按 run 读取已持久化的 Sandbox 环境及其登记。
+     *
+     * @param runId 需要恢复的原 run ID
+     * @return 属于该 run 的环境记录，包括已经登记名称且尚未创建的实例
+     * @throws NoSuchElementException run 不存在
+     */
+    @Override
+    public List<Environment> listSandboxEnvironments(String runId) {
+        Objects.requireNonNull(runId, "runId");
+        return database.read(db -> {
+            Connection jdbc = db.jdbc();
+            db.requireRunRow(jdbc, runId);
+            List<Environment> environments = new ArrayList<>();
+            try (PreparedStatement list = jdbc
+                    .prepareStatement("SELECT * FROM sandbox_instances WHERE run_id = ? ORDER BY id")) {
+                list.setString(1, runId);
+                try (ResultSet rows = list.executeQuery()) {
+                    while (rows.next()) {
+                        environments.add(SqliteDatabase.mapSandbox(rows));
+                    }
+                }
+            }
+            return environments;
+        });
+    }
+
+    /**
+     * 在发起工具执行前保存该次启动记录。
+     *
+     * @param attempt 关联原调用和 Sandbox 的启动记录
+     * @throws NoSuchElementException Tool Call 或 Sandbox 登记不存在
+     * @throws IllegalArgumentException Sandbox 登记与调用所属 run 或关联的联网调用不一致
+     * @throws IllegalStateException run 未处于进行中、已登记中止意图、调用已结束、尝试序号冲突或前序调用尚无最终结果
+     */
+    @Override
+    public void recordToolStart(ToolAttempt attempt) {
+        Objects.requireNonNull(attempt, "attempt");
+        database.write(db -> {
+            Connection jdbc = db.jdbc();
+            ToolCall call = db.requireToolCall(jdbc, attempt.toolCallId());
+            Environment sandbox = db.findSandbox(jdbc, attempt.sandboxId())
+                    .orElseThrow(() -> new NoSuchElementException("Sandbox " + attempt.sandboxId()));
+            ToolCallSite site = requireToolCallSite(jdbc, call.id());
+            if (!sandbox.registration().runId().equals(site.runId())) {
+                throw new IllegalArgumentException("Sandbox 登记与调用所属的 run 不一致: " + attempt.sandboxId());
+            }
+            Optional<String> linkedCall = sandbox.registration().networkToolCallId();
+            if (linkedCall.isPresent() && !linkedCall.get().equals(attempt.toolCallId())) {
+                throw new IllegalArgumentException("Sandbox 登记的联网调用与本次调用不一致: " + attempt.toolCallId());
+            }
+            RunRow row = db.requireRunRow(jdbc, site.runId());
+            requireRunningWithoutAbort(row, "登记工具启动");
+            if (db.findToolResult(jdbc, call.id()).isPresent()) {
+                throw new IllegalStateException("调用已有最终结果: " + call.id());
+            }
+            int expected = nextAttemptNumber(jdbc, call.id());
+            if (attempt.number() != expected) {
+                throw new IllegalStateException("尝试序号冲突，期望 " + expected + " 但提交 " + attempt.number());
+            }
+            requirePrecedingResults(jdbc, call.modelResponseId(), call.blockIndex());
+            try (PreparedStatement insert = jdbc.prepareStatement(
+                    "INSERT INTO tool_attempts(tool_call_id, sandbox_id, attempt_no, started_at) "
+                            + "VALUES(?, ?, ?, ?)")) {
+                insert.setString(1, attempt.toolCallId());
+                insert.setString(2, attempt.sandboxId());
+                insert.setInt(3, attempt.number());
+                insert.setString(4, attempt.startedAt().toString());
+                insert.executeUpdate();
+            }
+            return null;
+        });
+    }
+
+    /**
+     * 保存单次调用的最终结果。
+     *
+     * @param result 对应原 Tool Call 的最终结果
+     * @throws NoSuchElementException Tool Call 不存在
+     * @throws IllegalArgumentException 结果为必须和批次尾部一起提交的 {@code OUTCOME_UNKNOWN}
+     * @throws IllegalStateException 该调用已有最终结果
+     */
+    @Override
+    public void saveToolResult(ToolResult result) {
+        Objects.requireNonNull(result, "result");
+        if (result.status() == ToolResult.Status.OUTCOME_UNKNOWN) {
+            throw new IllegalArgumentException("OUTCOME_UNKNOWN 结果必须与同批未执行结果一起提交");
+        }
+        database.write(db -> {
+            Connection jdbc = db.jdbc();
+            ToolCall call = db.requireToolCall(jdbc, result.toolCallId());
+            if (db.findToolResult(jdbc, call.id()).isPresent()) {
+                throw new IllegalStateException("调用已有最终结果: " + call.id());
+            }
+            long evidenceSequence = db.nextCounter(jdbc, "evidence-sequence");
+            insertToolResult(jdbc, result, evidenceSequence);
+            logResultTurnView(db, jdbc, call.id(), List.of(new Evidence<>(evidenceSequence, result)));
+            return null;
+        });
+    }
+
+    /**
+     * 确认旧执行停止后，在一个事务中保存结果未知的结论及同批尚未启动的所有未执行结果。
+     *
+     * @param unknown 对应原调用的 {@code OUTCOME_UNKNOWN} 结果
+     * @param unstartedTail 同批尚未启动的调用的 {@code NOT_EXECUTED} 结果，按批次顺序排列
+     * @throws NoSuchElementException 指定的 Tool Call 不存在
+     * @throws IllegalArgumentException 结果状态、批次归属或尾部调用的集合不符合约定
+     * @throws IllegalStateException 原调用缺少启动记录、相关调用已有结果，或尾部已有调用启动
+     */
+    @Override
+    public void saveUnknownToolBatch(ToolResult unknown, List<ToolResult> unstartedTail) {
+        Objects.requireNonNull(unknown, "unknown");
+        Objects.requireNonNull(unstartedTail, "unstartedTail");
+        database.write(db -> {
+            Connection jdbc = db.jdbc();
+            if (unknown.status() != ToolResult.Status.OUTCOME_UNKNOWN) {
+                throw new IllegalArgumentException("批次首项必须是 OUTCOME_UNKNOWN 结果");
+            }
+            List<ToolResult> tail = List.copyOf(unstartedTail);
+            for (ToolResult result : tail) {
+                if (result.status() != ToolResult.Status.NOT_EXECUTED) {
+                    throw new IllegalArgumentException("批次尾部必须是 NOT_EXECUTED 结果: " + result.toolCallId());
+                }
+            }
+            ToolCall unknownCall = db.requireToolCall(jdbc, unknown.toolCallId());
+            ToolCallSite unknownSite = requireToolCallSite(jdbc, unknownCall.id());
+            if (attemptCount(jdbc, unknownCall.id()) == 0) {
+                throw new IllegalStateException("原调用缺少启动记录: " + unknownCall.id());
+            }
+            if (db.findToolResult(jdbc, unknownCall.id()).isPresent()) {
+                throw new IllegalStateException("原调用已有最终结果: " + unknownCall.id());
+            }
+            List<String> tailIds = new ArrayList<>();
+            int previousBlockIndex = unknownCall.blockIndex();
+            for (ToolResult result : tail) {
+                ToolCall tailCall = db.requireToolCall(jdbc, result.toolCallId());
+                ToolCallSite site = requireToolCallSite(jdbc, tailCall.id());
+                if (!site.replyId().equals(unknownSite.replyId())) {
+                    throw new IllegalArgumentException("尾部调用与原调用不属于同一批次: " + tailCall.id());
+                }
+                if (tailCall.blockIndex() <= previousBlockIndex) {
+                    throw new IllegalArgumentException("尾部调用未按批次顺序排列: " + tailCall.id());
+                }
+                previousBlockIndex = tailCall.blockIndex();
+                if (attemptCount(jdbc, tailCall.id()) > 0) {
+                    throw new IllegalStateException("尾部调用已有启动记录: " + tailCall.id());
+                }
+                if (db.findToolResult(jdbc, tailCall.id()).isPresent()) {
+                    throw new IllegalStateException("尾部调用已有结果: " + tailCall.id());
+                }
+                tailIds.add(tailCall.id());
+            }
+            List<String> remainingCalls = callsAfter(jdbc, unknownSite.replyId(), unknownCall.blockIndex());
+            if (!remainingCalls.equals(tailIds)) {
+                throw new IllegalArgumentException("尾部调用集合与批次剩余调用不符");
+            }
+            List<Evidence<ToolResult>> saved = new ArrayList<>();
+            long unknownEvidence = db.nextCounter(jdbc, "evidence-sequence");
+            insertToolResult(jdbc, unknown, unknownEvidence);
+            saved.add(new Evidence<>(unknownEvidence, unknown));
+            for (ToolResult result : tail) {
+                long evidenceSequence = db.nextCounter(jdbc, "evidence-sequence");
+                insertToolResult(jdbc, result, evidenceSequence);
+                saved.add(new Evidence<>(evidenceSequence, result));
+            }
+            logResultTurnView(db, jdbc, unknownCall.id(), saved);
+            return null;
+        });
+    }
+
+    /**
+     * 按调用块在原回复中的下标读取整批 Tool Call 的持久执行进度。
+     *
+     * @param replyId 已提交的完整模型回复 ID
+     * @return 按块下标排列的调用引用、启动记录及最终结果
+     * @throws NoSuchElementException 模型回复不存在
+     */
+    @Override
+    public List<ToolProgress> readToolProgress(String replyId) {
+        Objects.requireNonNull(replyId, "replyId");
+        return database.read(db -> {
+            Connection jdbc = db.jdbc();
+            try (PreparedStatement exists = jdbc
+                    .prepareStatement("SELECT COUNT(*) FROM model_responses WHERE id = ?")) {
+                exists.setString(1, replyId);
+                try (ResultSet rows = exists.executeQuery()) {
+                    rows.next();
+                    if (rows.getLong(1) == 0) {
+                        throw new NoSuchElementException("Model reply " + replyId);
+                    }
+                }
+            }
+            List<ToolCall> calls = new ArrayList<>();
+            try (PreparedStatement list = jdbc
+                    .prepareStatement("SELECT * FROM tool_calls WHERE model_response_id = ? ORDER BY block_index")) {
+                list.setString(1, replyId);
+                try (ResultSet rows = list.executeQuery()) {
+                    while (rows.next()) {
+                        calls.add(SqliteDatabase.mapToolCall(rows));
+                    }
+                }
+            }
+            List<ToolProgress> progress = new ArrayList<>();
+            for (ToolCall call : calls) {
+                progress.add(new ToolProgress(call, attemptsOf(jdbc, call.id()), db.findToolResult(jdbc, call.id())));
+            }
+            return progress;
+        });
+    }
+
+    /**
+     * 插入一个排队 run 并返回其提交后状态。
+     *
+     * @param db 提供共享设施的数据句柄
+     * @param jdbc 事务使用的连接
+     * @param sessionId 所属会话 ID
+     * @param runId 存储分配的 run ID
+     * @param executorReplyLimit 受理时确定的 Executor 回复额度
+     * @return 已提交的排队 run 状态
+     * @throws SQLException run 写入失败
+     */
+    private Run insertQueuedRun(SqliteDatabase db, Connection jdbc, String sessionId, String runId,
+            int executorReplyLimit) throws SQLException {
+        long runNumber = nextRunNumber(jdbc, sessionId);
+        long acceptedOrder = db.nextCounter(jdbc, "accepted-order");
+        try (PreparedStatement insert = jdbc.prepareStatement(
+                "INSERT INTO runs(id, session_id, run_no, accepted_order, status, phase, status_reason, "
+                        + "reply_limit, authorization_mode, abort_intent) "
+                        + "VALUES(?, ?, ?, ?, 'QUEUED', NULL, NULL, ?, ?, NULL)")) {
+            insert.setString(1, runId);
+            insert.setString(2, sessionId);
+            insert.setLong(3, runNumber);
+            insert.setLong(4, acceptedOrder);
+            insert.setInt(5, executorReplyLimit);
+            insert.setString(6, readAuthorizationMode(jdbc, sessionId));
+            insert.executeUpdate();
+        }
+        return new Run(runId, sessionId, runNumber, acceptedOrder, Run.Status.QUEUED, Optional.empty(),
+                Optional.empty());
+    }
+
+    /**
+     * 插入一条会话消息并返回其提交后状态。
+     *
+     * @param jdbc 事务使用的连接
+     * @param messageId 存储分配的消息 ID
+     * @param sessionId 消息所属会话 ID
+     * @param runId 受理消息时关联的 run ID
+     * @param messageNumber 会话内的消息序号
+     * @param source 消息来源
+     * @param body 消息正文
+     * @param clientRequestId 用户消息的客户端请求 ID
+     * @param includedRequestId 实际纳入的模型请求 ID，等待纳入时为空
+     * @param evidenceSequence 消息写入时分配的证据序号
+     * @return 已提交的消息记录
+     * @throws SQLException 消息写入失败
+     */
+    private SessionMessage insertMessage(Connection jdbc, String messageId, String sessionId, String runId,
+            long messageNumber, SessionMessage.Source source, String body, Optional<String> clientRequestId,
+            Optional<String> includedRequestId, long evidenceSequence) throws SQLException {
+        try (PreparedStatement insert = jdbc.prepareStatement(
+                "INSERT INTO session_messages(id, session_id, original_run_id, message_no, source, body, "
+                        + "client_request_id, included_model_request_id, evidence_sequence) "
+                        + "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
+            insert.setString(1, messageId);
+            insert.setString(2, sessionId);
+            insert.setString(3, runId);
+            insert.setLong(4, messageNumber);
+            insert.setString(5, source.name());
+            insert.setString(6, body);
+            insert.setString(7, clientRequestId.orElse(null));
+            insert.setString(8, includedRequestId.orElse(null));
+            insert.setLong(9, evidenceSequence);
+            insert.executeUpdate();
+        }
+        return new SessionMessage(messageId, sessionId, runId, messageNumber, source, body, clientRequestId,
+                includedRequestId);
+    }
+
+    /**
+     * 插入一条工具最终结果。
+     *
+     * @param jdbc 事务使用的连接
+     * @param result 对应原调用的最终结果
+     * @param evidenceSequence 结果写入时分配的证据序号
+     * @throws SQLException 结果写入失败
+     */
+    private void insertToolResult(Connection jdbc, ToolResult result, long evidenceSequence) throws SQLException {
+        try (PreparedStatement insert = jdbc.prepareStatement(
+                "INSERT INTO tool_results(tool_call_id, status, payload, source, evidence, evidence_sequence) "
+                        + "VALUES(?, ?, ?, ?, ?, ?)")) {
+            insert.setString(1, result.toolCallId());
+            insert.setString(2, result.status().name());
+            insert.setString(3, result.output());
+            insert.setString(4, result.source().name());
+            insert.setString(5, result.evidence().orElse(null));
+            insert.setLong(6, evidenceSequence);
+            insert.executeUpdate();
+        }
+    }
+
+    /**
+     * 把一次提交保存的工具结果登记到所属模型 turn 的回放视图。
+     *
+     * @param db 提供共享设施的数据句柄
+     * @param jdbc 事务使用的连接
+     * @param toolCallId 结果所属的 Tool Call ID
+     * @param results 本次提交的结果及其证据序号
+     * @throws SQLException 视图登记失败
+     */
+    private void logResultTurnView(SqliteDatabase db, Connection jdbc, String toolCallId,
+            List<Evidence<ToolResult>> results) throws SQLException {
+        ToolCallSite site = requireToolCallSite(jdbc, toolCallId);
+        RunRow row = db.requireRunRow(jdbc, site.runId());
+        String sessionId = row.run().sessionId();
+        long position = db.nextCommitPosition(jdbc, sessionId);
+        db.logCommitEntry(jdbc, sessionId, position, CommitLogJson.MODEL_TURN_KIND, site.requestId(),
+                CommitLogJson.writeResultTurnView(site.runId(), row.run().number(), site.requestId(),
+                        site.turnNumber(), results));
+    }
+
+    /**
+     * 读取会话的下一个 run 序号。
+     *
+     * @param jdbc 事务使用的连接
+     * @param sessionId 会话 ID
+     * @return 该会话的下一个 run 序号，从一开始递增
+     * @throws SQLException 序号查询失败
+     */
+    private long nextRunNumber(Connection jdbc, String sessionId) throws SQLException {
+        try (PreparedStatement find = jdbc.prepareStatement(
+                "SELECT COALESCE(MAX(run_no), 0) + 1 FROM runs WHERE session_id = ?")) {
+            find.setString(1, sessionId);
+            try (ResultSet rows = find.executeQuery()) {
+                rows.next();
+                return rows.getLong(1);
+            }
+        }
+    }
+
+    /**
+     * 读取会话的下一个消息序号。
+     *
+     * @param jdbc 事务使用的连接
+     * @param sessionId 会话 ID
+     * @return 该会话的下一个消息序号，从一开始递增
+     * @throws SQLException 序号查询失败
+     */
+    private long nextMessageNumber(Connection jdbc, String sessionId) throws SQLException {
+        try (PreparedStatement find = jdbc.prepareStatement(
+                "SELECT COALESCE(MAX(message_no), 0) + 1 FROM session_messages WHERE session_id = ?")) {
+            find.setString(1, sessionId);
+            try (ResultSet rows = find.executeQuery()) {
+                rows.next();
+                return rows.getLong(1);
+            }
+        }
+    }
+
+    /**
+     * 读取会话受理新 run 时沿用的授权模式。
+     *
+     * @param jdbc 事务使用的连接
+     * @param sessionId 会话 ID
+     * @return 会话当前保存的授权模式
+     * @throws SQLException 模式查询失败
+     */
+    private String readAuthorizationMode(Connection jdbc, String sessionId) throws SQLException {
+        try (PreparedStatement find = jdbc
+                .prepareStatement("SELECT authorization_mode FROM sessions WHERE id = ?")) {
+            find.setString(1, sessionId);
+            try (ResultSet rows = find.executeQuery()) {
+                rows.next();
+                return rows.getString(1);
+            }
+        }
+    }
+
+    /**
+     * 按条件查找当前占用某项资格的进行中 run。
+     *
+     * @param jdbc 读取使用的连接
+     * @param condition 针对会话表的占用条件
+     * @param arguments 条件的绑定参数
+     * @return 占用该资格的 run ID，当前空闲时为空
+     * @throws SQLException 查询失败
+     */
+    private Optional<String> runningHolder(Connection jdbc, String condition, List<String> arguments)
+            throws SQLException {
+        try (PreparedStatement find = jdbc.prepareStatement(
+                "SELECT r.id FROM runs r JOIN sessions s ON r.session_id = s.id WHERE r.status = 'RUNNING' AND "
+                        + condition + " LIMIT 1")) {
+            for (int index = 0; index < arguments.size(); index++) {
+                find.setString(index + 1, arguments.get(index));
+            }
+            try (ResultSet rows = find.executeQuery()) {
+                return rows.next() ? Optional.of(rows.getString(1)) : Optional.empty();
+            }
+        }
+    }
+
+    /**
+     * 查找受理更早且当前满足全部资格的排队候选。
+     *
+     * @param jdbc 读取使用的连接
+     * @param acceptedOrder 被检查 run 的受理顺序
+     * @return 受理更早且可启动的候选，没有时为空
+     * @throws SQLException 查询失败
+     */
+    private Optional<Run> earlierEligibleQueuedRun(Connection jdbc, long acceptedOrder) throws SQLException {
+        List<Run> candidates = new ArrayList<>();
+        List<String> candidateWorkspaces = new ArrayList<>();
+        List<Optional<String>> candidateTasks = new ArrayList<>();
+        try (PreparedStatement list = jdbc.prepareStatement(
+                "SELECT r.*, s.workspace_path AS candidate_workspace, s.task_id AS candidate_task "
+                        + "FROM runs r JOIN sessions s ON r.session_id = s.id "
+                        + "WHERE r.status = 'QUEUED' AND r.abort_intent IS NULL AND r.accepted_order < ? "
+                        + "ORDER BY r.accepted_order")) {
+            list.setLong(1, acceptedOrder);
+            try (ResultSet rows = list.executeQuery()) {
+                while (rows.next()) {
+                    candidates.add(SqliteDatabase.mapRun(rows));
+                    candidateWorkspaces.add(rows.getString("candidate_workspace"));
+                    String task = rows.getString("candidate_task");
+                    candidateTasks.add(task == null ? Optional.empty() : Optional.of(task));
+                }
+            }
+        }
+        for (int index = 0; index < candidates.size(); index++) {
+            if (runningHolder(jdbc, "s.workspace_path = ?", List.of(candidateWorkspaces.get(index))).isPresent()) {
+                continue;
+            }
+            Optional<String> candidateTask = candidateTasks.get(index);
+            if (candidateTask.isPresent()
+                    && runningHolder(jdbc, "s.task_id = ?", List.of(candidateTask.get())).isPresent()) {
+                continue;
+            }
+            return Optional.of(candidates.get(index));
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * 统计 run 内已登记的模型请求数。
+     *
+     * @param jdbc 读取使用的连接
+     * @param runId run ID
+     * @return 该 run 已保存的模型请求数
+     * @throws SQLException 统计失败
+     */
+    private long countRequests(Connection jdbc, String runId) throws SQLException {
+        try (PreparedStatement count = jdbc
+                .prepareStatement("SELECT COUNT(*) FROM model_requests WHERE run_id = ?")) {
+            count.setString(1, runId);
+            try (ResultSet rows = count.executeQuery()) {
+                rows.next();
+                return rows.getLong(1);
+            }
+        }
+    }
+
+    /**
+     * 判断模型请求的持久位置是否已被占用。
+     *
+     * @param jdbc 读取使用的连接
+     * @param request 待保存的模型请求
+     * @return 位置已登记时为 true
+     * @throws SQLException 查询失败
+     */
+    private boolean requestPositionTaken(Connection jdbc, ModelRequest request) throws SQLException {
+        try (PreparedStatement count = jdbc.prepareStatement(request.verificationId().isEmpty()
+                ? "SELECT COUNT(*) FROM model_requests WHERE run_id = ? AND turn_no = ? AND verification_id IS NULL"
+                : "SELECT COUNT(*) FROM model_requests WHERE verification_id = ? AND turn_no = ?")) {
+            count.setString(1, request.verificationId().isEmpty() ? request.runId()
+                    : request.verificationId().get());
+            count.setLong(2, request.turnNumber());
+            try (ResultSet rows = count.executeQuery()) {
+                rows.next();
+                return rows.getLong(1) > 0;
+            }
+        }
+    }
+
+    /**
+     * 判断指定 run 是否已处于中止终态。
+     *
+     * @param jdbc 读取使用的连接
+     * @param runId run ID
+     * @return run 已中止时为 true
+     * @throws SQLException 查询失败
+     */
+    private boolean abortedRun(Connection jdbc, String runId) throws SQLException {
+        try (PreparedStatement count = jdbc
+                .prepareStatement("SELECT COUNT(*) FROM runs WHERE id = ? AND status = 'ABORTED'")) {
+            count.setString(1, runId);
+            try (ResultSet rows = count.executeQuery()) {
+                rows.next();
+                return rows.getLong(1) > 0;
+            }
+        }
+    }
+
+    /**
+     * 复核 run 处于进行中且没有待处理的中止意图。
+     *
+     * @param row run 的持久化行
+     * @param action 被拒绝时写入错误信息的操作名称
+     * @throws IllegalStateException run 未处于进行中或已登记中止意图
+     */
+    private void requireRunningWithoutAbort(RunRow row, String action) {
+        if (row.run().status() != Run.Status.RUNNING) {
+            throw new IllegalStateException("Run 未处于进行中，无法" + action + ": " + row.run().id());
+        }
+        if (row.abortIntent().isPresent()) {
+            throw new IllegalStateException("Run 已登记中止意图，无法" + action + ": " + row.run().id());
+        }
+    }
+
+    /**
+     * 读取一条调用的完整位置信息。
+     *
+     * @param jdbc 读取使用的连接
+     * @param toolCallId Tool Call ID
+     * @return 调用所属的回复、请求和 run 位置
+     * @throws NoSuchElementException Tool Call 不存在
+     * @throws SQLException 查询失败
+     */
+    private ToolCallSite requireToolCallSite(Connection jdbc, String toolCallId) throws SQLException {
+        try (PreparedStatement find = jdbc.prepareStatement(
+                "SELECT c.id AS call_id, c.block_index AS call_block, v.id AS reply_id, "
+                        + "v.model_request_id AS request_id, r.id AS run_id, r.run_no AS run_number, "
+                        + "q.turn_no AS turn_number FROM tool_calls c "
+                        + "JOIN model_responses v ON c.model_response_id = v.id "
+                        + "JOIN model_requests q ON v.model_request_id = q.id "
+                        + "JOIN runs r ON q.run_id = r.id WHERE c.id = ?")) {
+            find.setString(1, toolCallId);
+            try (ResultSet rows = find.executeQuery()) {
+                if (!rows.next()) {
+                    throw new NoSuchElementException("Tool call " + toolCallId);
+                }
+                return new ToolCallSite(rows.getString("call_id"), rows.getInt("call_block"),
+                        rows.getString("reply_id"), rows.getString("request_id"), rows.getString("run_id"),
+                        rows.getLong("run_number"), rows.getLong("turn_number"));
+            }
+        }
+    }
+
+    /**
+     * 读取调用已登记的启动记录，按尝试序号排列。
+     *
+     * @param jdbc 读取使用的连接
+     * @param toolCallId Tool Call ID
+     * @return 该调用已保存的启动记录
+     * @throws SQLException 查询失败
+     */
+    private List<ToolAttempt> attemptsOf(Connection jdbc, String toolCallId) throws SQLException {
+        try (PreparedStatement list = jdbc.prepareStatement(
+                "SELECT * FROM tool_attempts WHERE tool_call_id = ? ORDER BY attempt_no")) {
+            list.setString(1, toolCallId);
+            try (ResultSet rows = list.executeQuery()) {
+                List<ToolAttempt> attempts = new ArrayList<>();
+                while (rows.next()) {
+                    attempts.add(SqliteDatabase.mapToolAttempt(rows));
+                }
+                return attempts;
+            }
+        }
+    }
+
+    /**
+     * 统计调用已登记的启动记录数。
+     *
+     * @param jdbc 读取使用的连接
+     * @param toolCallId Tool Call ID
+     * @return 该调用已保存的启动记录数
+     * @throws SQLException 统计失败
+     */
+    private long attemptCount(Connection jdbc, String toolCallId) throws SQLException {
+        try (PreparedStatement count = jdbc
+                .prepareStatement("SELECT COUNT(*) FROM tool_attempts WHERE tool_call_id = ?")) {
+            count.setString(1, toolCallId);
+            try (ResultSet rows = count.executeQuery()) {
+                rows.next();
+                return rows.getLong(1);
+            }
+        }
+    }
+
+    /**
+     * 读取调用的下一个尝试序号。
+     *
+     * @param jdbc 读取使用的连接
+     * @param toolCallId Tool Call ID
+     * @return 该调用的下一个尝试序号，从一开始递增
+     * @throws SQLException 查询失败
+     */
+    private int nextAttemptNumber(Connection jdbc, String toolCallId) throws SQLException {
+        try (PreparedStatement find = jdbc.prepareStatement(
+                "SELECT COALESCE(MAX(attempt_no), 0) + 1 FROM tool_attempts WHERE tool_call_id = ?")) {
+            find.setString(1, toolCallId);
+            try (ResultSet rows = find.executeQuery()) {
+                rows.next();
+                return (int) rows.getLong(1);
+            }
+        }
+    }
+
+    /**
+     * 复核批次中前序调用都已保存最终结果。
+     *
+     * @param jdbc 读取使用的连接
+     * @param replyId 调用所属的模型回复 ID
+     * @param blockIndex 当前调用的内容块下标
+     * @throws IllegalStateException 存在尚无最终结果的前序调用
+     * @throws SQLException 查询失败
+     */
+    private void requirePrecedingResults(Connection jdbc, String replyId, int blockIndex) throws SQLException {
+        try (PreparedStatement list = jdbc.prepareStatement(
+                "SELECT c.id FROM tool_calls c LEFT JOIN tool_results t ON t.tool_call_id = c.id "
+                        + "WHERE c.model_response_id = ? AND c.block_index < ? AND t.tool_call_id IS NULL")) {
+            list.setString(1, replyId);
+            list.setInt(2, blockIndex);
+            try (ResultSet rows = list.executeQuery()) {
+                if (rows.next()) {
+                    throw new IllegalStateException("前序调用尚无最终结果: " + rows.getString(1));
+                }
+            }
+        }
+    }
+
+    /**
+     * 读取一个回复中位于指定调用之后的全部调用 ID，按块下标排列。
+     *
+     * @param jdbc 读取使用的连接
+     * @param replyId 模型回复 ID
+     * @param blockIndex 排除的块下标下界
+     * @return 批次中尚未覆盖的尾部调用 ID
+     * @throws SQLException 查询失败
+     */
+    private List<String> callsAfter(Connection jdbc, String replyId, int blockIndex) throws SQLException {
+        try (PreparedStatement list = jdbc.prepareStatement(
+                "SELECT id FROM tool_calls WHERE model_response_id = ? AND block_index > ? ORDER BY block_index")) {
+            list.setString(1, replyId);
+            list.setInt(2, blockIndex);
+            try (ResultSet rows = list.executeQuery()) {
+                List<String> calls = new ArrayList<>();
+                while (rows.next()) {
+                    calls.add(rows.getString(1));
+                }
+                return calls;
+            }
+        }
+    }
+
+    /**
+     * 保存一条 Tool Call 的完整位置信息。
+     *
+     * @param toolCallId Tool Call ID
+     * @param blockIndex 调用块在原回复中的下标
+     * @param replyId 调用所属的模型回复 ID
+     * @param requestId 回复对应的模型请求 ID
+     * @param runId 请求归属的 run ID
+     * @param runNumber 该 run 在会话内的序号
+     * @param turnNumber 模型请求在该 run 内的位置
+     */
+    private record ToolCallSite(String toolCallId, int blockIndex, String replyId, String requestId, String runId,
+            long runNumber, long turnNumber) {
+    }
+}
