@@ -80,12 +80,12 @@ public interface HistoryReader {
     }
 
     /**
-     * 表示 Executor 历史中一个模型请求位置上的回复和工具结果。
+     * 表示一个执行历史中某个模型请求位置上的回复和工具结果。
      * 完整回复携带按模型原顺序排列的整批 Tool Calls，工具结果按持久调用 ID 与原调用配对。
      *
      * @param turnId 模型步骤所属的大轮次 ID
      * @param requestId 模型请求 ID，用于定位实际纳入该请求的消息
-     * @param step 模型请求在该大轮次 Executor 历史中的序号
+     * @param step 模型请求在对应 Executor 历史或该次 Verifier 历史中的序号
      * @param reply 已提交且位于读取范围内的完整回复
      * @param results 位于读取范围内的已提交工具结果，按原批次中的调用位置排列
      */
@@ -99,7 +99,7 @@ public interface HistoryReader {
      *
      * @param <T> 原始记录类型
      * @param sequence 原始证据的正整数序号
-     * @param value 已提交的消息、完整回复或工具结果
+     * @param value 已提交的原始记录，例如消息、完整回复、工具结果或验收报告
      */
     record Evidence<T>(long sequence, T value) {
     }

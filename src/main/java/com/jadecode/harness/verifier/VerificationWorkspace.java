@@ -1,0 +1,40 @@
+package com.jadecode.harness.verifier;
+
+import java.io.IOException;
+import java.nio.file.Path;
+
+/** 准备和清理 Verifier 使用的可写 Workspace 副本。 */
+public interface VerificationWorkspace {
+
+    /**
+     * 从当前 Workspace 准备包含未提交改动的完整可写副本。
+     * 准备期间中断且提交尚未受理时，按原提交动作定位并清理遗留的临时副本，再按恢复时的 Workspace 重建。
+     * 正式受理后，恢复直接使用已登记的同一副本。
+     *
+     * @param workspace Executor 当前使用的原 Workspace
+     * @param submissionToolCallId 尚未受理的提交验收动作 ID
+     * @return 已准备就绪的副本标识和路径
+     * @throws IOException 无法清理遗留副本或完整复制工作目录
+     * @throws InterruptedException 准备副本期间执行线程被中断
+     */
+    Copy prepare(Path workspace, String submissionToolCallId) throws IOException, InterruptedException;
+
+    /**
+     * 在正式验收结束且该副本中的执行已停止后清理副本。
+     * 已清理的副本可以重复确认，原 Workspace 中的文件继续按用户工作目录使用。
+     *
+     * @param copy 待清理的已登记副本
+     * @throws IOException 无法确认副本归属或移除副本
+     * @throws InterruptedException 清理副本期间执行线程被中断
+     */
+    void remove(Copy copy) throws IOException, InterruptedException;
+
+    /**
+     * 标识验收工具应使用的独立工作目录。
+     *
+     * @param id 验收副本的持久标识
+     * @param directory 供 Verifier Sandbox 挂载的宿主机目录
+     */
+    record Copy(String id, Path directory) {
+    }
+}
