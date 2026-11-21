@@ -29,9 +29,11 @@ import com.jadecode.harness.tool.Sandbox.WorkerResult;
 import com.jadecode.harness.tool.Sandbox.WorkerStatus;
 import com.jadecode.harness.tool.ToolAttempt;
 import com.jadecode.harness.tool.ToolCall;
+import com.jadecode.harness.tool.ToolCatalog;
 import com.jadecode.harness.tool.ToolRecovery;
 import com.jadecode.harness.tool.ToolRecovery.RetryPolicy;
 import com.jadecode.harness.tool.ToolResult;
+import com.jadecode.harness.tool.ToolRoute;
 import com.jadecode.harness.tool.ToolTimeoutPolicy;
 import com.jadecode.harness.verifier.StandardDeliveryRequirementJudge;
 import com.jadecode.harness.verifier.VerificationCoordinator;
@@ -350,13 +352,19 @@ public final class StandardAgentLoop implements AgentLoop {
         String runId = execution.runId();
         ToolCall call = callProgress.call();
         ToolCallBlock block = reply.resolveToolCall(call);
-        if (VerificationTools.isSubmission(block.name())) {
+        Optional<ToolCatalog.Entry> entry = execution.toolCatalog().find(block.name());
+        if (entry.isEmpty()) {
+            saveFailureIfAbsent(call.id(), "当前工具目录没有 `" + block.name() + "`");
+            return null;
+        }
+        ToolRoute route = entry.orElseThrow().route();
+        if (route == ToolRoute.SUBMIT_VERIFICATION) {
             return handleSubmissionCall(execution, reply, call, block, active);
         }
-        if (VerificationTools.isReport(block.name())) {
+        if (route == ToolRoute.SUBMIT_VERIFICATION_REPORT) {
             return handleReportCall(execution, reply, call, block, active);
         }
-        if (harnessTools.handles(block.name())) {
+        if (route == ToolRoute.CONTEXT) {
             // Harness 工具在进程内执行，不登记 Sandbox 启动记录；中断后按同一调用重做并行幂等
             store.saveToolResult(harnessTools.execute(call.id(), block, execution,
                     settings.contextLimits().toolResultExcerptChars()));
@@ -920,7 +928,7 @@ public final class StandardAgentLoop implements AgentLoop {
                 ? List.of()
                 : store.readPendingExecutorMessages(runId);
         Optional<DeliveryJudgement> judgement = execution.verificationId().isPresent()
-                || !settings.deliveryJudgementEnabled()
+                || !execution.toolCatalog().hasRoute(ToolRoute.SUBMIT_VERIFICATION)
                         ? Optional.empty()
                         : deliveryJudge.judge(execution, nextTurn, pending);
         Assembly assembly = assemble(execution, pending, verification);
@@ -958,13 +966,9 @@ public final class StandardAgentLoop implements AgentLoop {
         String instructions = verification.isPresent()
                 ? settings.verifierSystemInstructions()
                 : settings.executorSystemInstructions();
-        List<com.jadecode.harness.model.ModelInput.ToolDefinition> tools = verification.isPresent()
-                ? VerificationTools.verifierTools(settings.verifierTools())
-                : settings.deliveryJudgementEnabled()
-                        ? VerificationTools.withAction(settings.tools(), VerificationTools.submissionDefinition())
-                        : settings.tools();
         return assembler.assemble(new ContextAssembler.Request(execution, settings.modelOptions(),
-                instructions, tools, pending, Optional.empty(), settings.contextLimits(), verification));
+                instructions, execution.toolCatalog().definitions(), pending, Optional.empty(),
+                settings.contextLimits(), verification));
     }
 
     /**

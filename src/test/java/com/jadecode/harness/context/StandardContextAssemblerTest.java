@@ -32,6 +32,7 @@ import com.jadecode.harness.model.ScriptedModelAdapter;
 import com.jadecode.harness.model.StoredModelReply;
 import com.jadecode.harness.runtime.AgentLoop.Execution;
 import com.jadecode.harness.runtime.AgentLoop.StopReason;
+import com.jadecode.harness.runtime.AgentRole;
 import com.jadecode.harness.session.SessionMessage;
 import com.jadecode.harness.storage.ExecutionStore.ModelProgress;
 import com.jadecode.harness.tool.Sandbox.WorkerResult;
@@ -209,11 +210,13 @@ class StandardContextAssemblerTest {
             assertThrows(IllegalArgumentException.class,
                     () -> assemble(fixture, started.execution(), pending, new Limits(100, 50, 0)));
             Execution verifier = new Execution(started.execution().sessionId(), started.run().id(),
-                    Optional.of("verification-1"), fixture.workspace(), 8);
+                    Optional.of("verification-1"), fixture.workspace(), 8, fixture.workspace(),
+                    fixture.settings().toolCatalog(AgentRole.EXECUTOR));
             assertThrows(IllegalArgumentException.class,
                     () -> assemble(fixture, verifier, pending, wide));
             Execution unknownSession = new Execution("session-missing", started.run().id(), Optional.empty(),
-                    fixture.workspace(), 8);
+                    fixture.workspace(), 8, fixture.workspace(),
+                    fixture.settings().toolCatalog(AgentRole.EXECUTOR));
             assertThrows(NoSuchElementException.class,
                     () -> assemble(fixture, unknownSession, List.of(), wide));
         }
@@ -382,7 +385,8 @@ class StandardContextAssemblerTest {
     private static Assembly assemble(ContextExecutionFixture fixture, Execution execution,
             List<SessionMessage> pending, Limits limits) {
         return fixture.assembler().assemble(new Request(execution, fixture.settings().modelOptions(),
-                fixture.settings().executorSystemInstructions(), fixture.settings().tools(), pending,
+                fixture.settings().executorSystemInstructions(),
+                fixture.settings().toolCatalog(AgentRole.EXECUTOR).definitions(), pending,
                 Optional.empty(), limits));
     }
 
@@ -401,7 +405,7 @@ class StandardContextAssemblerTest {
                     fixture.settings().executorSystemInstructions(),
                     List.of(new Message(Message.Role.USER, List.of(new TextBlock(message.body())),
                             Optional.of(SessionMessage.Source.USER))),
-                    fixture.settings().tools());
+                    fixture.settings().toolCatalog(AgentRole.EXECUTOR).definitions());
             fixture.store().saveExecutorModelRequest(
                     new ModelRequest(requestId, runId, Optional.empty(), 1, seededInput), List.of(messageId));
             String replyId = "reply-" + runId + "-t1";
@@ -423,7 +427,8 @@ class StandardContextAssemblerTest {
 
             // 系统指令变化时对整份新输入重新估算
             Assembly changed = fixture.assembler().assemble(new Request(run.execution(),
-                    fixture.settings().modelOptions(), "另一套指令", fixture.settings().tools(), List.of(),
+                    fixture.settings().modelOptions(), "另一套指令",
+                    fixture.settings().toolCatalog(AgentRole.EXECUTOR).definitions(), List.of(),
                     Optional.empty(), wide));
             assertEquals(ContextTokenEstimator.estimateInput(changed.input()), changed.estimatedInputTokens());
             // 摘要替换历史前缀后同样重新估算整份输入

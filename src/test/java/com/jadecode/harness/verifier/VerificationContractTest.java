@@ -15,6 +15,7 @@ import com.jadecode.harness.model.ModelAdapter.Success;
 import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.runtime.AgentLoop.Execution;
+import com.jadecode.harness.runtime.AgentRole;
 import com.jadecode.harness.session.Run;
 import com.jadecode.harness.session.Session;
 import com.jadecode.harness.session.SessionMessage;
@@ -68,10 +69,11 @@ class VerificationContractTest {
                     fixture.database().contextSummaryStore());
             Execution verifierExecution = new Execution(session.id(), first.runId(),
                     Optional.of(verification.id()), verification.copy().directory(), verification.replyLimit(),
-                    session.workspace());
+                    session.workspace(), fixture.settings().toolCatalog(AgentRole.VERIFIER));
             ContextAssembler.Assembly verifierAssembly = assembler.assemble(new ContextAssembler.Request(
                     verifierExecution, fixture.settings().modelOptions(),
-                    fixture.settings().verifierSystemInstructions(), fixture.settings().verifierTools(), List.of(),
+                    fixture.settings().verifierSystemInstructions(),
+                    fixture.settings().toolCatalog(AgentRole.VERIFIER).definitions(), List.of(),
                     Optional.empty(), fixture.settings().contextLimits(), Optional.of(verification)));
             String verifierText = textOf(verifierAssembly.input());
             assertTrue(verifierText.contains("实现 notes.txt。"));
@@ -90,11 +92,13 @@ class VerificationContractTest {
                     fixture.coordinator().checkCompletion(first.runId()));
 
             Execution executorExecution = new Execution(session.id(), first.runId(), Optional.empty(),
-                    session.workspace(), 20, session.workspace());
+                    session.workspace(), 20, session.workspace(),
+                    fixture.settings().toolCatalog(AgentRole.EXECUTOR));
             List<SessionMessage> next = fixture.store().readPendingExecutorMessages(first.runId());
             ContextAssembler.Assembly executorAssembly = assembler.assemble(new ContextAssembler.Request(
                     executorExecution, fixture.settings().modelOptions(),
-                    fixture.settings().executorSystemInstructions(), fixture.settings().tools(), next,
+                    fixture.settings().executorSystemInstructions(),
+                    fixture.settings().toolCatalog(AgentRole.EXECUTOR).definitions(), next,
                     Optional.empty(), fixture.settings().contextLimits()));
             String executorText = textOf(executorAssembly.input());
             assertTrue(executorText.contains("说明文档"));
@@ -212,7 +216,8 @@ class VerificationContractTest {
                     fixture.database().contextSummaryStore(), summaryAdapter, fixture.settings().modelOptions(),
                     128, "压缩验收历史", fixture.settings().contextLimits(), 0);
             Execution execution = new Execution(session.id(), first.runId(), Optional.of(verification.id()),
-                    verification.copy().directory(), verification.replyLimit(), session.workspace());
+                    verification.copy().directory(), verification.replyLimit(), session.workspace(),
+                    fixture.settings().toolCatalog(AgentRole.VERIFIER));
             ContextCompactor.Result result = compactor.compact(execution, 1);
             assertEquals(ContextCompactor.Status.COMMITTED, result.status());
             var summary = fixture.database().contextSummaryStore()
@@ -226,7 +231,7 @@ class VerificationContractTest {
                     fixture.database().contextSummaryStore());
             ContextAssembler.Assembly assembly = assembler.assemble(new ContextAssembler.Request(execution,
                     fixture.settings().modelOptions(), fixture.settings().verifierSystemInstructions(),
-                    fixture.settings().verifierTools(), List.of(), Optional.empty(),
+                    fixture.settings().toolCatalog(AgentRole.VERIFIER).definitions(), List.of(), Optional.empty(),
                     fixture.settings().contextLimits(), Optional.of(verification)));
             String text = textOf(assembly.input());
             assertTrue(text.contains("上下文摘要:\n验收摘要"));

@@ -12,6 +12,7 @@ import com.jadecode.harness.context.ContextCompactor;
 import com.jadecode.harness.context.HarnessContextTools;
 import com.jadecode.harness.fixture.LinearContextAssembler;
 import com.jadecode.harness.fixture.NoVerificationCoordinator;
+import com.jadecode.harness.fixture.TestCatalogs;
 import com.jadecode.harness.model.ContentBlock.TextBlock;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
 import com.jadecode.harness.model.Message;
@@ -433,8 +434,9 @@ class StandardAgentLoopTest {
             assembler = new LinearContextAssembler(database.historyReader());
             settings = new AgentRuntimeSettings(8, 2, 2,
                     new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
-                    "在当前 Workspace 内处理用户请求。", List.of(), new Limits(100000, 80000, 4000), "test-image",
-                    List.of(), Duration.ofSeconds(30), Map.of());
+                    "在当前 Workspace 内处理用户请求。", new Limits(100000, 80000, 4000), "test-image",
+                    List.of(), Duration.ofSeconds(30), Map.of(), 10, "独立 Verifier。",
+                    Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(List.of(), false)));
             stopper = new EnvironmentStopper(unusedSandbox, Duration.ofSeconds(5), List.of(Duration.ofMillis(1)),
                     wait -> {
                     });
@@ -465,7 +467,8 @@ class StandardAgentLoopTest {
             String runId = receipt.runId();
             assertEquals(StartResult.STARTED, store.tryStartRun(runId));
             Execution execution = new Execution(session.id(), runId, Optional.empty(),
-                    folder.resolve("workspace"), replyLimit);
+                    folder.resolve("workspace"), replyLimit, folder.resolve("workspace"),
+                    settings.toolCatalog(AgentRole.EXECUTOR));
             return new StartedRun(session.id(), runId, receipt.messageId(), folder.resolve("workspace"), execution);
         }
 

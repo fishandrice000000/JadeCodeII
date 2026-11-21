@@ -500,6 +500,159 @@ class VerificationFlowTest {
     }
 
     /**
+     * Executor 误发报告动作时，目录缺项保存失败结果，同批普通调用继续，下一次请求仍会发出。
+     */
+    @Test
+    void executorWrongReportActionGetsCatalogFailureAndContinuesBatch() {
+        String submit = "call-run-1-t2-b0";
+        String verificationId = "verification-" + submit;
+        var read = new com.jadecode.harness.model.ContentBlock.ToolCallBlock("provider-read", "read_file",
+                VerificationFixture.pathArguments("notes.txt"));
+        var wrongReport = new com.jadecode.harness.model.ContentBlock.ToolCallBlock("provider-report",
+                VerificationTools.SUBMIT_VERIFICATION_REPORT, VerificationFixture.reportArguments(true));
+        Map<String, List<AttemptResult>> script = Map.of(
+                "delivery-run-1-t1", List.of(VerificationFixture.decision(true)),
+                "mr-run-1-t1", List.of(VerificationFixture.calls(read, wrongReport)),
+                "mr-run-1-t2", List.of(VerificationFixture.submission("交付 notes.txt")),
+                "vr-" + verificationId + "-t1", List.of(VerificationFixture.report(true)));
+        try (VerificationFixture fixture = new VerificationFixture(folder, script)) {
+            fixture.write("notes.txt", "hello\n");
+            Session session = fixture.createSession();
+            String runId = fixture.submit(session, "request-1", "读取并交付。");
+            fixture.awaitStatus(runId, Run.Status.COMPLETED);
+            var batch = fixture.store().readToolProgress("reply-run-1-t1");
+            assertEquals(2, batch.size());
+            assertEquals(com.jadecode.harness.tool.ToolResult.Status.SUCCESS,
+                    batch.get(0).result().orElseThrow().status());
+            assertEquals(com.jadecode.harness.tool.ToolResult.Status.FAILURE,
+                    batch.get(1).result().orElseThrow().status());
+            assertTrue(batch.get(1).result().orElseThrow().output()
+                    .contains("当前工具目录没有 `" + VerificationTools.SUBMIT_VERIFICATION_REPORT + "`"));
+            assertTrue(fixture.store().readModelProgress("mr-run-1-t2").isPresent());
+            ModelInput input = fixture.store().readModelProgress("mr-run-1-t1").orElseThrow().request().input();
+            assertTrue(input.tools().stream()
+                    .anyMatch(tool -> tool.name().equals(VerificationTools.SUBMIT_VERIFICATION)));
+            assertTrue(input.tools().stream()
+                    .noneMatch(tool -> tool.name().equals(VerificationTools.SUBMIT_VERIFICATION_REPORT)));
+        } catch (Exception failure) {
+            throw new AssertionError(failure);
+        }
+    }
+
+    /**
+     * Verifier 误发写文件动作时，目录缺项保存失败结果，同批读取继续，下一次 Verifier 请求仍会发出。
+     */
+    @Test
+    void verifierWrongWriteActionGetsCatalogFailureAndContinuesBatch() {
+        String submit = "call-run-1-t1-b0";
+        String verificationId = "verification-" + submit;
+        var read = new com.jadecode.harness.model.ContentBlock.ToolCallBlock("provider-read", "read_file",
+                VerificationFixture.pathArguments("notes.txt"));
+        var wrongWrite = new com.jadecode.harness.model.ContentBlock.ToolCallBlock("provider-write", "write_file",
+                VerificationFixture.writeArguments("x.txt", "x\n"));
+        var wrongSubmit = new com.jadecode.harness.model.ContentBlock.ToolCallBlock("provider-submit",
+                VerificationTools.SUBMIT_VERIFICATION, VerificationFixture.deliveryArguments("交付功能"));
+        Map<String, List<AttemptResult>> script = Map.of(
+                "delivery-run-1-t1", List.of(VerificationFixture.decision(true)),
+                "mr-run-1-t1", List.of(VerificationFixture.submission("交付 notes.txt")),
+                "vr-" + verificationId + "-t1", List.of(VerificationFixture.calls(read, wrongWrite, wrongSubmit)),
+                "vr-" + verificationId + "-t2", List.of(VerificationFixture.report(true)));
+        try (VerificationFixture fixture = new VerificationFixture(folder, script)) {
+            fixture.write("notes.txt", "hello\n");
+            Session session = fixture.createSession();
+            String runId = fixture.submit(session, "request-1", "读取并交付。");
+            fixture.awaitStatus(runId, Run.Status.COMPLETED);
+            var firstTurn = fixture.history().readVerifierHistory(verificationId).getFirst();
+            assertEquals(3, firstTurn.results().size());
+            assertEquals(com.jadecode.harness.tool.ToolResult.Status.SUCCESS,
+                    firstTurn.results().get(0).value().status());
+            assertEquals(com.jadecode.harness.tool.ToolResult.Status.FAILURE,
+                    firstTurn.results().get(1).value().status());
+            assertTrue(firstTurn.results().get(1).value().output()
+                    .contains("当前工具目录没有 `write_file`"));
+            assertEquals(com.jadecode.harness.tool.ToolResult.Status.FAILURE,
+                    firstTurn.results().get(2).value().status());
+            assertTrue(firstTurn.results().get(2).value().output()
+                    .contains("当前工具目录没有 `" + VerificationTools.SUBMIT_VERIFICATION + "`"));
+            assertTrue(fixture.store().readModelProgress("vr-" + verificationId + "-t2").isPresent());
+            ModelInput input = fixture.store().readModelProgress("vr-" + verificationId + "-t1").orElseThrow()
+                    .request().input();
+            assertTrue(input.tools().stream()
+                    .anyMatch(tool -> tool.name().equals(VerificationTools.SUBMIT_VERIFICATION_REPORT)));
+            assertTrue(input.tools().stream().noneMatch(tool -> tool.name().equals("write_file")));
+            assertTrue(input.tools().stream()
+                    .noneMatch(tool -> tool.name().equals(VerificationTools.SUBMIT_VERIFICATION)));
+        } catch (Exception failure) {
+            throw new AssertionError(failure);
+        }
+    }
+
+    /**
+     * 关闭交付验收时，提交动作同时从模型定义和分派中移除；误发时按目录缺项失败并继续。
+     */
+    @Test
+    void deliveryDisabledRemovesSubmissionDefinitionAndDispatch() {
+        var wrongSubmit = new com.jadecode.harness.model.ContentBlock.ToolCallBlock("provider-submit",
+                VerificationTools.SUBMIT_VERIFICATION, VerificationFixture.deliveryArguments("交付功能"));
+        Map<String, List<AttemptResult>> script = Map.of(
+                "mr-run-1-t1", List.of(VerificationFixture.calls(wrongSubmit)),
+                "mr-run-1-t2", List.of(VerificationFixture.text("已完成。")));
+        try (VerificationFixture fixture = new VerificationFixture(folder, script, List.of(), false)) {
+            Session session = fixture.createSession();
+            String runId = fixture.submit(session, "request-1", "实现功能。");
+            fixture.awaitStatus(runId, Run.Status.COMPLETED);
+            var progress = fixture.store().readToolProgress("reply-run-1-t1").getFirst();
+            assertEquals(com.jadecode.harness.tool.ToolResult.Status.FAILURE,
+                    progress.result().orElseThrow().status());
+            assertTrue(progress.result().orElseThrow().output()
+                    .contains("当前工具目录没有 `" + VerificationTools.SUBMIT_VERIFICATION + "`"));
+            assertTrue(fixture.store().readModelProgress("mr-run-1-t2").isPresent());
+            assertTrue(fixture.store().readDeliveryJudgement("mr-run-1-t1").isEmpty());
+            assertTrue(fixture.verifications().readReports(runId).isEmpty());
+            ModelInput input = fixture.store().readModelProgress("mr-run-1-t1").orElseThrow().request().input();
+            assertTrue(input.tools().stream()
+                    .noneMatch(tool -> tool.name().equals(VerificationTools.SUBMIT_VERIFICATION)));
+        } catch (Exception failure) {
+            throw new AssertionError(failure);
+        }
+    }
+
+    /**
+     * 从已保存但尚未执行的错误验收动作恢复时，仍按目录缺项保存失败结果并发出下一次请求。
+     */
+    @Test
+    void savedWrongActionRecoversToSameCatalogFailure() {
+        String runId;
+        try (VerificationFixture first = new VerificationFixture(folder, Map.of())) {
+            Session session = first.createSession();
+            var receipt = (com.jadecode.harness.storage.ExecutionStore.MessageReceipt) first.store()
+                    .acceptUserMessage(session.id(), "request-1", "读取并交付。", 20);
+            runId = receipt.runId();
+            assertEquals(com.jadecode.harness.storage.ExecutionStore.StartResult.STARTED,
+                    first.store().tryStartRun(runId));
+            first.write("notes.txt", "hello\n");
+            first.seedExecutorTool(runId, List.of(receipt.messageId()), 1, "call-run-1-t1-b0",
+                    VerificationTools.SUBMIT_VERIFICATION_REPORT, VerificationFixture.reportArguments(true));
+        } catch (Exception failure) {
+            throw new AssertionError(failure);
+        }
+        Map<String, List<AttemptResult>> script = Map.of(
+                "mr-run-1-t2", List.of(VerificationFixture.text("已完成。")));
+        try (VerificationFixture recovered = new VerificationFixture(folder, script)) {
+            recovered.runtime().recoverAfterRestart();
+            recovered.awaitStatus(runId, Run.Status.COMPLETED);
+            var progress = recovered.store().readToolProgress("reply-run-1-t1").getFirst();
+            assertEquals(com.jadecode.harness.tool.ToolResult.Status.FAILURE,
+                    progress.result().orElseThrow().status());
+            assertTrue(progress.result().orElseThrow().output()
+                    .contains("当前工具目录没有 `" + VerificationTools.SUBMIT_VERIFICATION_REPORT + "`"));
+            assertTrue(recovered.store().readModelProgress("mr-run-1-t2").isPresent());
+        } catch (Exception failure) {
+            throw new AssertionError(failure);
+        }
+    }
+
+    /**
      * 在调用执行前把指定正文写入当前 Sandbox 的挂载目录。
      *
      * @param directory 目标目录

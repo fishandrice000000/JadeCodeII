@@ -9,6 +9,7 @@ import com.jadecode.harness.context.HarnessContextTools;
 import com.jadecode.harness.context.StandardContextAssembler;
 import com.jadecode.harness.context.StandardContextCompactor;
 import com.jadecode.harness.fixture.RecordingSandbox;
+import com.jadecode.harness.fixture.TestCatalogs;
 import com.jadecode.harness.model.ContentBlock.TextBlock;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
 import com.jadecode.harness.model.Message;
@@ -18,6 +19,7 @@ import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.model.ScriptedModelAdapter;
 import com.jadecode.harness.model.StoredModelReply;
+import com.jadecode.harness.runtime.AgentRole;
 import com.jadecode.harness.runtime.AgentRuntimeSettings;
 import com.jadecode.harness.runtime.EnvironmentStopper;
 import com.jadecode.harness.runtime.StandardAgentLoop;
@@ -33,6 +35,7 @@ import com.jadecode.harness.storage.SqliteHistoryReader;
 import com.jadecode.harness.storage.SqliteVerificationStore;
 import com.jadecode.harness.tool.Sandbox;
 import com.jadecode.harness.tool.ToolAttempt;
+import com.jadecode.harness.tool.ToolCatalog;
 import com.jadecode.harness.tool.ToolCall;
 import com.jadecode.harness.verifier.VerificationStore.VerificationRun;
 import java.io.IOException;
@@ -116,7 +119,7 @@ final class VerificationFixture implements AutoCloseable {
      * @param script 按请求 ID 键控的固定模型回复
      */
     VerificationFixture(Path folder, Map<String, List<AttemptResult>> script) {
-        this(folder, script, List.of());
+        this(folder, script, List.of(), true);
     }
 
     /**
@@ -127,6 +130,19 @@ final class VerificationFixture implements AutoCloseable {
      * @param preapprovedCommands 原 Workspace 预授权的完整 Shell 命令
      */
     VerificationFixture(Path folder, Map<String, List<AttemptResult>> script, List<String> preapprovedCommands) {
+        this(folder, script, preapprovedCommands, true);
+    }
+
+    /**
+     * 打开测试设施，并按配置决定是否启用交付验收目录。
+     *
+     * @param folder 测试临时根目录
+     * @param script 按请求 ID 键控的固定模型回复
+     * @param preapprovedCommands 原 Workspace 预授权的完整 Shell 命令
+     * @param deliveryEnabled 是否同时登记提交动作和报告动作
+     */
+    VerificationFixture(Path folder, Map<String, List<AttemptResult>> script, List<String> preapprovedCommands,
+            boolean deliveryEnabled) {
         this.folder = folder;
         this.databaseFile = folder.resolve("store.db");
         this.workspace = folder.resolve("workspace");
@@ -156,13 +172,16 @@ final class VerificationFixture implements AutoCloseable {
         Map<Path, List<String>> preapproved = preapprovedCommands.isEmpty()
                 ? Map.of()
                 : Map.of(workspace, List.copyOf(preapprovedCommands));
+        ToolCatalog executorCatalog = TestCatalogs.executor(executorTools, deliveryEnabled);
+        Map<AgentRole, ToolCatalog> catalogs = deliveryEnabled
+                ? Map.of(AgentRole.EXECUTOR, executorCatalog, AgentRole.VERIFIER,
+                        TestCatalogs.verifier(verifierTools))
+                : Map.of(AgentRole.EXECUTOR, executorCatalog);
         this.settings = new AgentRuntimeSettings(20, 2, 2,
                 new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 512),
-                "在当前 Workspace 内处理用户请求。交付时调用 submit_verification。",
-                List.copyOf(executorTools), limits, "test-image",
+                "在当前 Workspace 内处理用户请求。交付时调用 submit_verification。", limits, "test-image",
                 List.of(new Sandbox.CacheMount(workspace.resolve("cache"), "/cache")), Duration.ofSeconds(30),
-                preapproved, 10, "你是独立 Verifier，只检查副本中的代码、Diff、构建与测试证据。",
-                List.copyOf(verifierTools));
+                preapproved, 10, "你是独立 Verifier，只检查副本中的代码、Diff、构建与测试证据。", catalogs);
         this.adapter = new ScriptedModelAdapter(script, text("已完成。"));
         StandardContextAssembler assembler = new StandardContextAssembler(history, database.contextSummaryStore());
         StandardContextCompactor compactor = new StandardContextCompactor(history, database.contextSummaryStore(),
@@ -280,6 +299,31 @@ final class VerificationFixture implements AutoCloseable {
     }
 
     /**
+     * 直接写入一个带指定工具调用的 Executor 轮次，供错误动作恢复测试构造断点。
+     *
+     * @param runId 目标 run ID
+     * @param messageIds 本次纳入的用户消息 ID
+     * @param turn 请求序号
+     * @param callId 工具调用 ID
+     * @param toolName 工具名
+     * @param arguments 工具参数
+     * @return 回复 ID
+     */
+    String seedExecutorTool(String runId, List<String> messageIds, long turn, String callId, String toolName,
+            ObjectNode arguments) {
+        String requestId = "mr-" + runId + "-t" + turn;
+        ModelInput input = new ModelInput(settings.modelOptions(), "固定输入", List.of(), List.of());
+        store.saveExecutorModelRequest(new ModelRequest(requestId, runId, Optional.empty(), turn, input),
+                messageIds, Optional.empty());
+        Message message = new Message(Message.Role.ASSISTANT,
+                List.of(new ToolCallBlock("provider-" + callId, toolName, arguments)), Optional.empty());
+        String replyId = "reply-" + runId + "-t" + turn;
+        store.saveModelReply(new StoredModelReply(replyId, requestId, message,
+                List.of(new ToolCall(callId, replyId, 0))));
+        return replyId;
+    }
+
+    /**
      * 直接写入一个带报告动作的 Verifier 轮次。
      *
      * @param runId 原 run ID
@@ -390,6 +434,10 @@ final class VerificationFixture implements AutoCloseable {
         arguments.put("requiresDelivery", required);
         arguments.put("reason", "测试判定");
         return toolReply(StandardDeliveryRequirementJudge.DECISION_TOOL, arguments);
+    }
+
+    static Success calls(ToolCallBlock... blocks) {
+        return new Success(new Message(Message.Role.ASSISTANT, List.of(blocks), Optional.empty()));
     }
 
     static Success text(String value) {

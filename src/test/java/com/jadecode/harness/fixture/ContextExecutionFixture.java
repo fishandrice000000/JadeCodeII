@@ -10,6 +10,7 @@ import com.jadecode.harness.model.ModelAdapter;
 import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.runtime.AgentLoop.Execution;
 import com.jadecode.harness.runtime.AgentLoop.StopReason;
+import com.jadecode.harness.runtime.AgentRole;
 import com.jadecode.harness.runtime.AgentRuntimeSettings;
 import com.jadecode.harness.runtime.EnvironmentStopper;
 import com.jadecode.harness.runtime.StandardAgentLoop;
@@ -181,8 +182,9 @@ public final class ContextExecutionFixture implements AutoCloseable {
         List<ModelInput.ToolDefinition> tools = new ArrayList<>(codingTools.definitions());
         tools.addAll(harnessTools.definitions());
         settings = new AgentRuntimeSettings(8, 2, 2, SUMMARY_OPTIONS, "在当前 Workspace 内处理用户请求。",
-                List.copyOf(tools), limits, "test-image", List.of(), Duration.ofSeconds(30),
-                Map.of());
+                limits, "test-image", List.of(), Duration.ofSeconds(30), Map.of(), 10,
+                "独立 Verifier。", Map.of(AgentRole.EXECUTOR,
+                        TestCatalogs.executor(List.copyOf(tools), false)));
         loop = new StandardAgentLoop(store, database.toolAuthorizationStore(), adapter, assembler, compactor,
                 harnessTools, sandbox, (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(),
                 codingTools, codingTools, stopper, settings, database.historyReader(),
@@ -211,7 +213,8 @@ public final class ContextExecutionFixture implements AutoCloseable {
             List<com.jadecode.harness.session.SessionMessage> pending,
             ContextAssembler.Limits probeLimits) {
         return assembler.assemble(new ContextAssembler.Request(execution, settings.modelOptions(),
-                settings.executorSystemInstructions(), settings.tools(), pending, Optional.empty(), probeLimits));
+                settings.executorSystemInstructions(),
+                settings.toolCatalog(AgentRole.EXECUTOR).definitions(), pending, Optional.empty(), probeLimits));
     }
 
     /**
@@ -266,7 +269,8 @@ public final class ContextExecutionFixture implements AutoCloseable {
      */
     public Execution execution(String runId, int replyLimit) {
         requireSession();
-        return new Execution(session.id(), runId, Optional.empty(), workspace, replyLimit);
+        return new Execution(session.id(), runId, Optional.empty(), workspace, replyLimit, workspace,
+                settings.toolCatalog(AgentRole.EXECUTOR));
     }
 
     /**

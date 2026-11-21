@@ -374,10 +374,11 @@ public final class StandardAgentRuntime implements AgentRuntime {
             VerificationRun verification = verifications.findActive(runId)
                     .orElseThrow(() -> new IllegalStateException("验收阶段缺少在途验收: " + runId));
             execution = new Execution(session.id(), runId, Optional.of(verification.id()),
-                    verification.copy().directory(), verification.replyLimit(), session.workspace());
+                    verification.copy().directory(), verification.replyLimit(), session.workspace(),
+                    settings.toolCatalog(AgentRole.VERIFIER));
         } else {
             execution = new Execution(session.id(), runId, Optional.empty(), session.workspace(),
-                    progress.executorReplyLimit(), session.workspace());
+                    progress.executorReplyLimit(), session.workspace(), settings.toolCatalog(AgentRole.EXECUTOR));
         }
         return loop.run(execution, this::broadcastUpdate);
     }

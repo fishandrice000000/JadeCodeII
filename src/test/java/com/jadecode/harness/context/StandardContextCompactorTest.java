@@ -26,6 +26,7 @@ import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.model.ScriptedModelAdapter;
 import com.jadecode.harness.model.StoredModelReply;
 import com.jadecode.harness.runtime.AgentLoop.Execution;
+import com.jadecode.harness.runtime.AgentRole;
 import com.jadecode.harness.storage.SqliteDatabase;
 import com.jadecode.harness.tool.ToolCall;
 import java.nio.file.Path;
@@ -319,7 +320,8 @@ class StandardContextCompactorTest {
             StandardContextCompactor compactor = compactor(fixture, adapter, LIMITS, 0);
             assertThrows(IllegalArgumentException.class, () -> compactor.compact(run.execution(), 0));
             Execution verifier = new Execution(run.execution().sessionId(), run.run().id(),
-                    Optional.of("verification-1"), fixture.workspace(), 8);
+                    Optional.of("verification-1"), fixture.workspace(), 8, fixture.workspace(),
+                    fixture.settings().toolCatalog(AgentRole.EXECUTOR));
             assertThrows(NoSuchElementException.class, () -> compactor.compact(verifier, 1));
             assertThrows(IllegalArgumentException.class,
                     () -> new StandardContextCompactor(fixture.history(), fixture.summaries(), adapter,

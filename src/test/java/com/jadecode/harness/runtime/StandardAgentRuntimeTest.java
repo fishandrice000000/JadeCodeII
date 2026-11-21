@@ -12,6 +12,7 @@ import com.jadecode.harness.context.ContextCompactor;
 import com.jadecode.harness.context.HarnessContextTools;
 import com.jadecode.harness.fixture.LinearContextAssembler;
 import com.jadecode.harness.fixture.RecordingSandbox;
+import com.jadecode.harness.fixture.TestCatalogs;
 import com.jadecode.harness.model.ContentBlock.TextBlock;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
 import com.jadecode.harness.model.ContentBlock.ToolResultContent;
@@ -467,9 +468,10 @@ class StandardAgentRuntimeTest {
             StandardCodingTools tools = new StandardCodingTools();
             AgentRuntimeSettings settings = new AgentRuntimeSettings(replyLimit, 2, 2,
                     new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
-                    "在当前 Workspace 内处理用户请求。", tools.definitions(),
+                    "在当前 Workspace 内处理用户请求。",
                     new com.jadecode.harness.context.ContextAssembler.Limits(100000, 80000, 4000), "test-image",
-                    List.of(), Duration.ofSeconds(30), Map.of());
+                    List.of(), Duration.ofSeconds(30), Map.of(), 10, "独立 Verifier。",
+                    Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(tools.definitions(), false)));
             StandardAgentLoop loop = new StandardAgentLoop(store, database.toolAuthorizationStore(),
                     new ScriptedModelAdapter(script, new Success(new Message(Message.Role.ASSISTANT,
                             List.of(new TextBlock("已完成。")), Optional.empty()))),

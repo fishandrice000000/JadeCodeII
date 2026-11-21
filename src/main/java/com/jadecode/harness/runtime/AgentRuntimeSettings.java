@@ -3,25 +3,27 @@ package com.jadecode.harness.runtime;
 import com.jadecode.harness.context.ContextAssembler;
 import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.tool.Sandbox;
+import com.jadecode.harness.tool.ToolCatalog;
+import com.jadecode.harness.tool.ToolRoute;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Objects;
 
 /**
  * 保存 Runtime 与执行循环推进一个 run 所需的本地设置。
+ * 工具能力由每个角色一份不可变 {@link ToolCatalog} 表达，目录项同时决定模型可见定义和执行路径。
  * 额度、重试上限、模型路由和工具超时按运行配置固定，受理排队时随 run 持久化的额度以这里的默认值为准。
  * 预授权 Shell 清单按 Workspace 提供完整命令的精确匹配，只用于普通模式下的离线 Shell，
  * 与工具结果丢失后能否自动重试的恢复清单相互独立。
- * Verifier 使用独立的系统指令和工具集，完整回复额度以对应 run 的 Executor 总额度为依据。
  *
  * @param defaultExecutorReplyLimit 新建 run 时使用的 Executor 完整回复额度
  * @param modelRetryLimit 同一个逻辑模型请求允许的最大尝试次数，跨重启累计
  * @param compactionAttemptLimit 一次自动或主动压缩允许的摘要生成尝试次数
  * @param modelOptions 新模型请求选用的供应商、模型与输出上限
  * @param executorSystemInstructions Executor 组装输入时使用的系统指令
- * @param tools Executor 模型请求可使用的工具定义
  * @param contextLimits 上下文组装的窗口与片段限制
  * @param sandboxImageIdentity 工具 Sandbox 使用的确定镜像标识
  * @param sandboxCacheMounts 项目显式声明的依赖缓存挂载
@@ -29,51 +31,23 @@ import java.util.Objects;
  * @param preapprovedShellCommands 每个 Workspace 预授权的离线 Shell 完整命令清单
  * @param verifierReplyLimitMinimum 单次 Verifier 完整回复额度的配置下限
  * @param verifierSystemInstructions Verifier 组装输入时使用的系统指令
- * @param verifierTools Verifier 模型请求可使用的工具定义，不包含结构化写入工具
- * @param deliveryJudgementEnabled 是否在新用户消息首次纳入请求前执行独立交付判定
+ * @param toolCatalogs 每个启用角色的完整工具目录
  */
 public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetryLimit, int compactionAttemptLimit,
-        ModelInput.Options modelOptions, String executorSystemInstructions, List<ModelInput.ToolDefinition> tools,
+        ModelInput.Options modelOptions, String executorSystemInstructions,
         ContextAssembler.Limits contextLimits, String sandboxImageIdentity,
         List<Sandbox.CacheMount> sandboxCacheMounts, Duration toolTimeout,
         Map<Path, List<String>> preapprovedShellCommands, int verifierReplyLimitMinimum,
-        String verifierSystemInstructions, List<ModelInput.ToolDefinition> verifierTools,
-        boolean deliveryJudgementEnabled) {
+        String verifierSystemInstructions, Map<AgentRole, ToolCatalog> toolCatalogs) {
 
     /**
-     * 固定 Runtime 与执行循环使用的本地设置，并为较早的调用方提供候选 Verifier 配置。
-     *
-     * @param defaultExecutorReplyLimit 新建 run 时使用的 Executor 完整回复额度
-     * @param modelRetryLimit 同一个逻辑模型请求允许的最大尝试次数，跨重启累计
-     * @param compactionAttemptLimit 一次自动或主动压缩允许的摘要生成尝试次数
-     * @param modelOptions 新模型请求选用的供应商、模型与输出上限
-     * @param executorSystemInstructions Executor 组装输入时使用的系统指令
-     * @param tools Executor 模型请求可使用的工具定义
-     * @param contextLimits 上下文组装的窗口与片段限制
-     * @param sandboxImageIdentity 工具 Sandbox 使用的确定镜像标识
-     * @param sandboxCacheMounts 项目显式声明的依赖缓存挂载
-     * @param toolTimeout 未显式指定时限时等待单次工具执行回执的时限
-     * @param preapprovedShellCommands 每个 Workspace 预授权的离线 Shell 完整命令清单
-     */
-    public AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetryLimit, int compactionAttemptLimit,
-            ModelInput.Options modelOptions, String executorSystemInstructions, List<ModelInput.ToolDefinition> tools,
-            ContextAssembler.Limits contextLimits, String sandboxImageIdentity,
-            List<Sandbox.CacheMount> sandboxCacheMounts, Duration toolTimeout,
-            Map<Path, List<String>> preapprovedShellCommands) {
-        this(defaultExecutorReplyLimit, modelRetryLimit, compactionAttemptLimit, modelOptions,
-                executorSystemInstructions, tools, contextLimits, sandboxImageIdentity, sandboxCacheMounts,
-                toolTimeout, preapprovedShellCommands, 10, executorSystemInstructions, tools, false);
-    }
-
-    /**
-     * 固定 Runtime 设置并启用独立交付判定。
+     * 固定 Runtime 与执行循环使用的本地设置，并校验角色工具目录的启用关系。
      *
      * @param defaultExecutorReplyLimit 新建 run 时使用的 Executor 完整回复额度
      * @param modelRetryLimit 同一个逻辑模型请求允许的最大尝试次数
      * @param compactionAttemptLimit 一次自动或主动压缩允许的摘要生成尝试次数
      * @param modelOptions 新模型请求选用的供应商、模型与输出上限
      * @param executorSystemInstructions Executor 组装输入时使用的系统指令
-     * @param tools Executor 模型请求可使用的工具定义
      * @param contextLimits 上下文组装的窗口与片段限制
      * @param sandboxImageIdentity 工具 Sandbox 使用的确定镜像标识
      * @param sandboxCacheMounts 项目显式声明的依赖缓存挂载
@@ -81,38 +55,9 @@ public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetry
      * @param preapprovedShellCommands 每个 Workspace 预授权的离线 Shell 完整命令清单
      * @param verifierReplyLimitMinimum 单次 Verifier 完整回复额度的配置下限
      * @param verifierSystemInstructions Verifier 组装输入时使用的系统指令
-     * @param verifierTools Verifier 模型请求可使用的工具定义
-     */
-    public AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetryLimit, int compactionAttemptLimit,
-            ModelInput.Options modelOptions, String executorSystemInstructions, List<ModelInput.ToolDefinition> tools,
-            ContextAssembler.Limits contextLimits, String sandboxImageIdentity,
-            List<Sandbox.CacheMount> sandboxCacheMounts, Duration toolTimeout,
-            Map<Path, List<String>> preapprovedShellCommands, int verifierReplyLimitMinimum,
-            String verifierSystemInstructions, List<ModelInput.ToolDefinition> verifierTools) {
-        this(defaultExecutorReplyLimit, modelRetryLimit, compactionAttemptLimit, modelOptions,
-                executorSystemInstructions, tools, contextLimits, sandboxImageIdentity, sandboxCacheMounts,
-                toolTimeout, preapprovedShellCommands, verifierReplyLimitMinimum, verifierSystemInstructions,
-                verifierTools, true);
-    }
-
-    /**
-     * 固定 Runtime 与执行循环使用的本地设置。
-     *
-     * @param defaultExecutorReplyLimit 新建 run 时使用的 Executor 完整回复额度
-     * @param modelRetryLimit 同一个逻辑模型请求允许的最大尝试次数，跨重启累计
-     * @param compactionAttemptLimit 一次自动或主动压缩允许的摘要生成尝试次数
-     * @param modelOptions 新模型请求选用的供应商、模型与输出上限
-     * @param executorSystemInstructions Executor 组装输入时使用的系统指令
-     * @param tools Executor 模型请求可使用的工具定义
-     * @param contextLimits 上下文组装的窗口与片段限制
-     * @param sandboxImageIdentity 工具 Sandbox 使用的确定镜像标识
-     * @param sandboxCacheMounts 项目显式声明的依赖缓存挂载
-     * @param toolTimeout 未显式指定时限时等待单次工具执行回执的时限
-     * @param preapprovedShellCommands 每个 Workspace 预授权的离线 Shell 完整命令清单
-     * @param verifierReplyLimitMinimum 单次 Verifier 完整回复额度的配置下限
-     * @param verifierSystemInstructions Verifier 组装输入时使用的系统指令
-     * @param verifierTools Verifier 模型请求可使用的工具定义
-     * @throws IllegalArgumentException 任一额度、尝试次数或时限小于一，或工具超时非正数
+     * @param toolCatalogs 每个启用角色的完整工具目录
+     * @throws IllegalArgumentException 任一额度、尝试次数或时限小于一，缺少 Executor 目录，
+     *         提交动作与报告动作只启用一边，或角色目录登记了另一角色的验收动作
      */
     public AgentRuntimeSettings {
         Objects.requireNonNull(modelOptions, "modelOptions");
@@ -122,10 +67,10 @@ public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetry
         Objects.requireNonNull(toolTimeout, "toolTimeout");
         Objects.requireNonNull(preapprovedShellCommands, "preapprovedShellCommands");
         Objects.requireNonNull(verifierSystemInstructions, "verifierSystemInstructions");
-        tools = List.copyOf(tools);
+        Objects.requireNonNull(toolCatalogs, "toolCatalogs");
         sandboxCacheMounts = List.copyOf(sandboxCacheMounts);
         preapprovedShellCommands = Map.copyOf(preapprovedShellCommands);
-        verifierTools = List.copyOf(verifierTools);
+        toolCatalogs = Map.copyOf(toolCatalogs);
         if (defaultExecutorReplyLimit < 1 || modelRetryLimit < 1 || compactionAttemptLimit < 1) {
             throw new IllegalArgumentException("Reply, retry and compaction limits must be positive");
         }
@@ -135,6 +80,59 @@ public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetry
         if (toolTimeout.isZero() || toolTimeout.isNegative()) {
             throw new IllegalArgumentException("Tool timeout must be positive");
         }
+        ToolCatalog executor = toolCatalogs.get(AgentRole.EXECUTOR);
+        if (executor == null) {
+            throw new IllegalArgumentException("必须提供 Executor 工具目录");
+        }
+        ToolCatalog verifier = toolCatalogs.get(AgentRole.VERIFIER);
+        boolean submission = executor.hasRoute(ToolRoute.SUBMIT_VERIFICATION);
+        boolean report = verifier != null && verifier.hasRoute(ToolRoute.SUBMIT_VERIFICATION_REPORT);
+        if (submission != report) {
+            throw new IllegalArgumentException("提交验收动作与验收报告动作必须同时启用或同时关闭");
+        }
+        if (executor.hasRoute(ToolRoute.SUBMIT_VERIFICATION_REPORT)) {
+            throw new IllegalArgumentException("Executor 工具目录不能登记验收报告动作");
+        }
+        if (verifier != null && verifier.hasRoute(ToolRoute.SUBMIT_VERIFICATION)) {
+            throw new IllegalArgumentException("Verifier 工具目录不能登记提交验收动作");
+        }
+    }
+
+    /**
+     * 按角色读取工具目录。
+     *
+     * @param role Agent 角色
+     * @return 该角色的完整工具目录
+     * @throws NoSuchElementException 该角色没有启用目录
+     */
+    public ToolCatalog toolCatalog(AgentRole role) {
+        Objects.requireNonNull(role, "role");
+        ToolCatalog catalog = toolCatalogs.get(role);
+        if (catalog == null) {
+            throw new NoSuchElementException("角色没有工具目录: " + role);
+        }
+        return catalog;
+    }
+
+    /**
+     * 判断角色是否配置了工具目录。
+     *
+     * @param role Agent 角色
+     * @return 已配置时为 true
+     */
+    public boolean hasToolCatalog(AgentRole role) {
+        Objects.requireNonNull(role, "role");
+        return toolCatalogs.containsKey(role);
+    }
+
+    /**
+     * 判断当前配置是否启用交付验收。
+     * 提交动作和报告动作由目录一致性校验保证同时存在。
+     *
+     * @return Executor 目录登记提交动作时为 true
+     */
+    public boolean deliveryEnabled() {
+        return toolCatalogs.get(AgentRole.EXECUTOR).hasRoute(ToolRoute.SUBMIT_VERIFICATION);
     }
 
     /**

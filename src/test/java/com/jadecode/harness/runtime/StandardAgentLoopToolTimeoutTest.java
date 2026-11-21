@@ -15,6 +15,7 @@ import com.jadecode.harness.context.ContextCompactor;
 import com.jadecode.harness.context.HarnessContextTools;
 import com.jadecode.harness.fixture.LinearContextAssembler;
 import com.jadecode.harness.fixture.NoVerificationCoordinator;
+import com.jadecode.harness.fixture.TestCatalogs;
 import com.jadecode.harness.fixture.RecordingSandbox;
 import com.jadecode.harness.model.ContentBlock.TextBlock;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
@@ -327,8 +328,9 @@ class StandardAgentLoopToolTimeoutTest {
                     : Map.of(workspace, preapprovedCommands);
             settings = new AgentRuntimeSettings(8, 2, 2,
                     new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
-                    "在当前 Workspace 内处理用户请求。", tools.definitions(), new Limits(100000, 80000, 4000),
-                    "test-image", List.of(), DEFAULT_TIMEOUT, preapproved);
+                    "在当前 Workspace 内处理用户请求。", new Limits(100000, 80000, 4000),
+                    "test-image", List.of(), DEFAULT_TIMEOUT, preapproved, 10, "独立 Verifier。",
+                    Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(tools.definitions(), false)));
             ScriptedModelAdapter adapter = new ScriptedModelAdapter(script, textReply("默认回复"));
             loop = new StandardAgentLoop(store, authorizations, adapter,
                     new LinearContextAssembler(database.historyReader()), unusedCompactor(),
@@ -350,7 +352,7 @@ class StandardAgentLoopToolTimeoutTest {
                     body, 8));
             assertEquals(StartResult.STARTED, store.tryStartRun(receipt.runId()));
             return new StartedRun(receipt.runId(), new Execution(session.id(), receipt.runId(), Optional.empty(),
-                    workspace, 8));
+                    workspace, 8, workspace, settings.toolCatalog(AgentRole.EXECUTOR)));
         }
 
         /**

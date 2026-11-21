@@ -15,6 +15,7 @@ import com.jadecode.harness.context.ContextCompactor;
 import com.jadecode.harness.context.HarnessContextTools;
 import com.jadecode.harness.fixture.LinearContextAssembler;
 import com.jadecode.harness.fixture.RecordingSandbox;
+import com.jadecode.harness.fixture.TestCatalogs;
 import com.jadecode.harness.model.ContentBlock.TextBlock;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
 import com.jadecode.harness.model.Message;
@@ -91,7 +92,8 @@ class AgentRuntimeReviewRegressionTest {
                     List.of(first.messageId()));
             receipt(fixture.store.acceptUserMessage(session.id(), "request-2", "还有一件事。", 8));
             Execution execution = new Execution(session.id(), runId, Optional.empty(),
-                    folder.resolve("workspace"), 8);
+                    folder.resolve("workspace"), 8, folder.resolve("workspace"),
+                    fixture.settings.toolCatalog(AgentRole.EXECUTOR));
             // 续接组装下一次请求，而不是把旧回复再次当成最终答复
             assertEquals(StopReason.FINAL_REPLY, fixture.loop.run(execution, update -> {
             }));
@@ -202,7 +204,8 @@ class AgentRuntimeReviewRegressionTest {
             fixture.authorizations.requestApproval("call-run-1-t1-b0", List.of("repo.example:443"));
             fixture.authorizations.saveDecision("call-run-1-t1-b0", Decision.APPROVED);
             fixture.sandbox.failStops(50);
-            Execution execution = new Execution(session.id(), runId, Optional.empty(), workspace, 8);
+            Execution execution = new Execution(session.id(), runId, Optional.empty(), workspace, 8, workspace,
+                    fixture.settings.toolCatalog(AgentRole.EXECUTOR));
             assertEquals(StopReason.WAITING_FOR_SANDBOX_STOP, fixture.loop.run(execution, update -> {
             }));
             // 同批下一项没有启动记录，run 仍进行中且等待原因带具体失败原因
@@ -262,7 +265,8 @@ class AgentRuntimeReviewRegressionTest {
             // 执行阶段成功，完成前的停止操作忽略中断并挂起
             fixture.sandbox.hangStops();
             Execution execution = new Execution(session.id(), runId, Optional.empty(),
-                    folder.resolve("workspace"), 8);
+                    folder.resolve("workspace"), 8, folder.resolve("workspace"),
+                    fixture.settings.toolCatalog(AgentRole.EXECUTOR));
             long start = System.nanoTime();
             assertEquals(StopReason.WAITING_FOR_SANDBOX_STOP, fixture.loop.run(execution, update -> {
             }));
@@ -309,7 +313,7 @@ class AgentRuntimeReviewRegressionTest {
                 Runnable::run, file)) {
             // 当前设置为 test-image，恢复必须沿用原登记的 old-image
             Execution execution = new Execution(sessionId, runId, Optional.empty(), folder.resolve("workspace"),
-                    8);
+                    8, folder.resolve("workspace"), fixture.settings.toolCatalog(AgentRole.EXECUTOR));
             assertEquals(StopReason.FINAL_REPLY, fixture.loop.run(execution, update -> {
             }));
             assertTrue(fixture.sandbox.events().stream().anyMatch(event -> event.endsWith(":old-image")),
@@ -350,7 +354,7 @@ class AgentRuntimeReviewRegressionTest {
         try (Fixture fixture = new Fixture(Map.of("mr-run-1-t2", List.of(textReply("已处理。"))), 8,
                 Runnable::run, file)) {
             Execution execution = new Execution(sessionId, runId, Optional.empty(), folder.resolve("workspace"),
-                    8);
+                    8, folder.resolve("workspace"), fixture.settings.toolCatalog(AgentRole.EXECUTOR));
             assertEquals(StopReason.FINAL_REPLY, fixture.loop.run(execution, update -> {
             }));
             List<ToolProgress> progress = fixture.store.readToolProgress("reply-run-1-t1");
@@ -378,7 +382,9 @@ class AgentRuntimeReviewRegressionTest {
                     shellCall("provider-shell"), List.of(holding.messageId()));
             fixture.authorizations.requestApproval("call-run-1-t1-b0", List.of());
             assertEquals(StopReason.WAITING_FOR_APPROVAL, fixture.loop.run(new Execution(holder.id(),
-                    holding.runId(), Optional.empty(), folder.resolve("workspace"), 8), update -> {
+                    holding.runId(), Optional.empty(), folder.resolve("workspace"), 8,
+                    folder.resolve("workspace"), fixture.settings.toolCatalog(AgentRole.EXECUTOR)),
+                    update -> {
                     }));
             // 同一 Workspace 的候选保持排队，取消后直接进入中止终态
             Session newcomer = fixture.createSession("workspace");
@@ -537,7 +543,7 @@ class AgentRuntimeReviewRegressionTest {
         try (Fixture fixture = new Fixture(Map.of("mr-run-1-t2", List.of(textReply("已读取。"))), 8,
                 Runnable::run, file)) {
             Execution execution = new Execution(sessionId, runId, Optional.empty(), folder.resolve("workspace"),
-                    8);
+                    8, folder.resolve("workspace"), fixture.settings.toolCatalog(AgentRole.EXECUTOR));
             assertEquals(StopReason.FINAL_REPLY, fixture.loop.run(execution, update -> {
             }));
             assertTrue(fixture.sandbox.events().stream().anyMatch(event -> event.endsWith(":old-image")),
@@ -573,7 +579,7 @@ class AgentRuntimeReviewRegressionTest {
         try (Fixture fixture = new Fixture(Map.of(), 8, Runnable::run, file)) {
             fixture.sandbox.reportImageMissing();
             Execution execution = new Execution(sessionId, runId, Optional.empty(), folder.resolve("workspace"),
-                    8);
+                    8, folder.resolve("workspace"), fixture.settings.toolCatalog(AgentRole.EXECUTOR));
             assertEquals(StopReason.ABORTED, fixture.loop.run(execution, update -> {
             }));
             String reason = fixture.store.findRun(runId).orElseThrow().run().reason().orElseThrow();
@@ -923,6 +929,9 @@ class AgentRuntimeReviewRegressionTest {
         /** 记录请求的脚本适配器。 */
         private final RecordingAdapter adapter;
 
+        /** Runtime 设置。 */
+        private final AgentRuntimeSettings settings;
+
         /** 待验证的执行循环。 */
         private final AgentLoop loop;
 
@@ -984,10 +993,11 @@ class AgentRuntimeReviewRegressionTest {
                     java.util.Collections.nCopies(stopRetryWaits, Duration.ofMillis(1)), wait -> {
                     });
             StandardCodingTools tools = new StandardCodingTools();
-            AgentRuntimeSettings settings = new AgentRuntimeSettings(replyLimit, 2, 2,
+            settings = new AgentRuntimeSettings(replyLimit, 2, 2,
                     new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
-                    "在当前 Workspace 内处理用户请求。", tools.definitions(), new Limits(100000, 80000, 4000),
-                    "test-image", List.of(), Duration.ofSeconds(30), preapproved);
+                    "在当前 Workspace 内处理用户请求。", new Limits(100000, 80000, 4000),
+                    "test-image", List.of(), Duration.ofSeconds(30), preapproved, 10, "独立 Verifier。",
+                    Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(tools.definitions(), false)));
             StandardAgentLoop standard = new StandardAgentLoop(store, authorizations, adapter,
                     new LinearContextAssembler(database.historyReader()), unusedCompactor(),
                     new HarnessContextTools(database.historyReader()), sandbox,

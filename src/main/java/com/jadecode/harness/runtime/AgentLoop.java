@@ -1,6 +1,7 @@
 package com.jadecode.harness.runtime;
 
 import com.jadecode.harness.model.ModelAdapter.StreamUpdate;
+import com.jadecode.harness.tool.ToolCatalog;
 import java.nio.file.Path;
 import java.util.Objects;
 import java.util.Optional;
@@ -42,26 +43,13 @@ public interface AgentLoop {
      * @param workingDirectory Executor 使用 Workspace，Verifier 使用已登记的验收副本
      * @param replyLimit 当前角色的完整回复额度，恢复时沿用已保存的值
      * @param workspace 原 Session 的 Workspace，用于按项目查找预授权命令和重映射副本缓存
+     * @param toolCatalog 当前角色提供给模型的工具目录和验收动作分派入口
      */
     record Execution(String sessionId, String runId, Optional<String> verificationId, Path workingDirectory,
-            int replyLimit, Path workspace) {
+            int replyLimit, Path workspace, ToolCatalog toolCatalog) {
 
         /**
-         * 创建沿用工作目录作为原 Workspace 的执行描述，供 Executor 路径使用。
-         *
-         * @param sessionId 原 Session ID
-         * @param runId 原 run ID
-         * @param verificationId 正式验收 ID，Executor 时为空
-         * @param workingDirectory Executor 使用 Workspace，Verifier 使用验收副本
-         * @param replyLimit 当前角色的完整回复额度
-         */
-        public Execution(String sessionId, String runId, Optional<String> verificationId, Path workingDirectory,
-                int replyLimit) {
-            this(sessionId, runId, verificationId, workingDirectory, replyLimit, workingDirectory);
-        }
-
-        /**
-         * 保存一段循环使用的角色和历史位置。
+         * 保存一段循环使用的角色、历史和工具目录。
          *
          * @param sessionId 原 Session ID
          * @param runId 原 run ID
@@ -69,6 +57,7 @@ public interface AgentLoop {
          * @param workingDirectory Executor 使用 Workspace，Verifier 使用已登记的验收副本
          * @param replyLimit 当前角色的完整回复额度，恢复时沿用已保存的值
          * @param workspace 原 Session 的 Workspace
+         * @param toolCatalog 当前角色的工具目录
          * @throws IllegalArgumentException 回复额度小于一
          */
         public Execution {
@@ -77,6 +66,7 @@ public interface AgentLoop {
             Objects.requireNonNull(verificationId, "verificationId");
             Objects.requireNonNull(workingDirectory, "workingDirectory");
             Objects.requireNonNull(workspace, "workspace");
+            Objects.requireNonNull(toolCatalog, "toolCatalog");
             if (replyLimit < 1) {
                 throw new IllegalArgumentException("Reply limit must be positive");
             }
