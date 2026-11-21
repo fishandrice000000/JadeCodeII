@@ -120,9 +120,10 @@ public final class DockerSandbox implements Sandbox {
             }
             internalNetwork = registration.containerName() + NETWORK_SUFFIX;
             egressNetwork = registration.containerName() + EGRESS_SUFFIX;
-            // 内部网桥启用 isolated 网关模式：阻断容器对宿主网桥地址与全部地址监听服务的直连。
+            // 内部网桥启用 IPv4 isolated 网关模式：网桥不分配 IPv4 网关地址，
+            // 容器没有到宿主网桥的路径，范围限定只能经代理出网。
             requireSuccess(List.of(dockerBinary, "network", "create", "--internal", "-o",
-                    "com.docker.network.bridge.gateway_mode=isolated", "--label",
+                    "com.docker.network.bridge.gateway_mode_ipv4=isolated", "--label",
                     LABEL_SANDBOX + "=" + registration.id(), internalNetwork));
             requireSuccess(List.of(dockerBinary, "network", "create", "--label",
                     LABEL_SANDBOX + "=" + registration.id(), egressNetwork));
@@ -423,11 +424,12 @@ public final class DockerSandbox implements Sandbox {
     }
 
     /**
-     * 按标签归属核对并移除 Docker 网络，复核其已消失。网络不存在同样视为清理完成。
+     * 按标签归属核对后移除 Docker 网络，以 {@code docker network rm} 的成功回执作为
+     * 清理完成依据。网络不存在同样视为清理完成，移除失败按错误返回。
      *
      * @param networkName 网络名
      * @param sandboxId 期望归属的沙箱实例 ID
-     * @throws IOException 无法核对状态、归属不符、移除失败或网络仍存在
+     * @throws IOException 无法核对状态、归属不符或移除失败
      * @throws InterruptedException 清理期间执行线程被中断
      */
     private void removeOwnedNetwork(String networkName, String sandboxId) throws IOException, InterruptedException {
@@ -445,10 +447,6 @@ public final class DockerSandbox implements Sandbox {
         CommandResult removed = run(List.of(dockerBinary, "network", "rm", networkName));
         if (removed.exitCode() != 0) {
             throw new IOException("无法移除网络，可能有容器仍接入: " + networkName + " " + excerpt(removed.stderr()));
-        }
-        CommandResult confirmed = run(List.of(dockerBinary, "network", "inspect", networkName));
-        if (confirmed.exitCode() == 0) {
-            throw new IOException("网络未被移除: " + networkName);
         }
     }
 

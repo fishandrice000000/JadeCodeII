@@ -64,15 +64,21 @@ class DockerSandboxTest {
     private final List<String> targetContainers = new ArrayList<>();
 
     /**
-     * 确认 docker 可用且执行镜像已构建。
+     * 确认 docker、openssl 可用且两个镜像已构建。
      *
-     * @throws Exception docker 或镜像不可用
+     * @throws Exception docker、openssl 或镜像不可用
      */
     @BeforeAll
     static void requireDockerAndImage() throws Exception {
         Process check = new ProcessBuilder("docker", "image", "inspect", IMAGE).start();
         assertTrue(check.waitFor(60, TimeUnit.SECONDS), "docker 命令不可用");
         assertEquals(0, check.exitValue(), "缺少执行镜像 " + IMAGE + "，先运行 scripts/build-sandbox-image.sh");
+        Process proxyImage = new ProcessBuilder("docker", "image", "inspect", "jadecodeii-gatekeeper:dev").start();
+        assertTrue(proxyImage.waitFor(60, TimeUnit.SECONDS), "docker 命令不可用");
+        assertEquals(0, proxyImage.exitValue(), "缺少代理镜像 jadecodeii-gatekeeper:dev");
+        Process openssl = new ProcessBuilder("openssl", "version").start();
+        assertTrue(openssl.waitFor(30, TimeUnit.SECONDS), "openssl 不可用");
+        assertEquals(0, openssl.exitValue(), "本机缺少 openssl，无法生成测试证书");
     }
 
     /**
@@ -208,47 +214,70 @@ class DockerSandboxTest {
     }
 
     /**
-     * 默认断网沙箱无法访问测试目标，联网临时沙箱经代理只可达获准目标：
-     * 显式「主机:端口」登记放行，裸主机登记只放行 443，未登记目标拒绝，
-     * 宿主网桥地址上的服务不可直连，且临时环境只接受登记绑定的调用。
+     * 默认断网沙箱无法访问测试目标；联网临时沙箱经代理只可达获准的 HTTPS 目标，
+     * 裸主机登记按 443 放行，TLS 由客户端校验，明文请求与未登记目标拒绝，
+     * 宿主网桥不分配 IPv4 地址且宿主服务不可直连，临时环境只接受登记绑定的调用。
      */
     @Test
     void networkedSandboxReachesOnlyAuthorizedTargets() throws Exception {
         Path workspace = Files.createDirectories(folder.resolve("workspace"));
         String targetA = uniqueContainerName() + "-target-a";
         String targetB = uniqueContainerName() + "-target-b";
-        String targetC = uniqueContainerName() + "-target-c";
-        // 默认断网沙箱：普通访问失败
+        Path certificatesA = generateCertificates(targetA);
+        Path certificatesB = generateCertificates(targetB);
+        // 默认断网沙箱：访问失败
         Registration offline = offlineRegistration("sandbox-offline");
         assertEquals(CreationResult.CREATED, sandbox.create(offlineEnvironment(offline, workspace)));
         created.add(offline);
-        WorkerResult direct = execute(offline, "tool-off", "shell",
-                NODES.objectNode().put("command", "curl -sSf --max-time 20 http://" + targetA + ":8080/hello"));
+        WorkerResult direct = execute(offline, "tool-off", "shell", NODES.objectNode()
+                .put("command", "curl -sSf --max-time 20 https://" + targetA + "/hello"));
         assertFalse(direct.payload().contains("TARGET-A-OK"), direct.payload());
-        // 联网临时沙箱：显式登记 A，裸主机登记 B，C 不登记
+        // 联网临时沙箱：证书目录以依赖缓存挂载进沙箱供客户端校验，裸主机登记 A（默认 443），B 不登记
         Registration networked = new Registration("sandbox-net", "run-x", "execution-x", uniqueContainerName(),
                 IMAGE, Optional.of("tool-net"));
-        Environment networkedEnvironment = new Environment(networked, workspace, List.of(),
-                List.of(targetA + ":8080", targetB));
+        Environment networkedEnvironment = new Environment(networked, workspace,
+                List.of(new Sandbox.CacheMount(certificatesA.toAbsolutePath(), "/certs")), List.of(targetA));
         assertEquals(CreationResult.CREATED, sandbox.create(networkedEnvironment));
         created.add(networked);
-        // 三个受控测试目标挂在出口网络上，代理只能按登记放行
-        startServeTarget(targetA, networked.containerName() + "-egress", "TARGET-A-OK");
-        startServeTarget(targetB, networked.containerName() + "-egress", "TARGET-B-OK");
-        startServeTarget(targetC, networked.containerName() + "-egress", "TARGET-C-OK");
-        WorkerResult reach = execute(networked, "tool-net", "shell",
-                NODES.objectNode().put("command", "curl -sSf --max-time 20 http://" + targetA + ":8080/hello"));
+        // 两个受控 TLS 测试目标挂在出口网络上，代理只能按登记放行 CONNECT
+        startTlsTarget(targetA, networked.containerName() + "-egress", "TARGET-A-OK", certificatesA);
+        startTlsTarget(targetB, networked.containerName() + "-egress", "TARGET-B-OK", certificatesB);
+        WorkerResult reach = execute(networked, "tool-net", "shell", NODES.objectNode()
+                .put("command", "curl --cacert /certs/server.pem -sSf --max-time 20 https://" + targetA + "/hello"));
         assertTrue(reach.payload().contains("TARGET-A-OK"), reach.payload());
-        // 裸主机登记不放行 8080 明文请求
-        WorkerResult bareRejected = execute(networked, "tool-net", "shell",
-                NODES.objectNode().put("command", "curl -sS -o /dev/null -w %{http_code} --max-time 20 http://"
-                        + targetB + ":8080/hello"));
-        assertTrue(bareRejected.payload().contains("403"), bareRejected.payload());
         // 未登记目标拒绝
-        WorkerResult blocked = execute(networked, "tool-net", "shell",
-                NODES.objectNode().put("command", "curl -sSf --max-time 20 http://" + targetC + ":8080/hello"));
-        assertFalse(blocked.payload().contains("TARGET-C-OK"), blocked.payload());
-        // 宿主网桥地址上的服务（含 0.0.0.0 监听）不可直连，隔离网关模式阻断
+        WorkerResult blocked = execute(networked, "tool-net", "shell", NODES.objectNode()
+                .put("command", "curl --cacert /certs/server.pem -sSf --max-time 20 https://" + targetB + "/hello"));
+        assertFalse(blocked.payload().contains("TARGET-B-OK"), blocked.payload());
+        // 明文 HTTP 一律拒绝
+        WorkerResult plainRejected = execute(networked, "tool-net", "shell",
+                NODES.objectNode().put("command", "curl --cacert /certs/server.pem -sS -o /dev/null "
+                        + "-w %{http_code} --max-time 20 http://" + targetA + "/hello"));
+        assertTrue(plainRejected.payload().contains("403"), plainRejected.payload());
+        // 内部网桥不分配 IPv4 地址：网段无网关，宿主侧接口无 IPv4
+        String ipam = dockerOutput("network", "inspect", "--format", "{{json .IPAM.Config}}",
+                networked.containerName() + "-net");
+        assertFalse(ipam.contains("Gateway"), ipam);
+        String networkId = dockerOutput("network", "inspect", "--format", "{{.Id}}",
+                networked.containerName() + "-net");
+        Process bridgeAddress = new ProcessBuilder("ip", "-4", "-o", "addr", "show",
+                "br-" + networkId.substring(0, 12)).start();
+        ByteArrayOutputStream bridgeOutput = new ByteArrayOutputStream();
+        Thread bridgeDrain = new Thread(() -> {
+            try {
+                bridgeAddress.getInputStream().transferTo(bridgeOutput);
+            } catch (IOException failure) {
+                // 流中断按已读内容处理
+            }
+        });
+        bridgeDrain.setDaemon(true);
+        bridgeDrain.start();
+        assertTrue(bridgeAddress.waitFor(30, TimeUnit.SECONDS), "ip 命令超时");
+        bridgeDrain.join(2000);
+        assertEquals(0, bridgeAddress.exitValue(), "网桥接口查询失败");
+        assertTrue(bridgeOutput.toString(StandardCharsets.UTF_8).isBlank(),
+                "宿主侧网桥不应分配 IPv4 地址: " + bridgeOutput);
+        // 宿主网桥地址上的服务（含 0.0.0.0 监听）不可直连
         HttpServer hostService = HttpServer.create(new InetSocketAddress("0.0.0.0", 0), 0);
         hostService.createContext("/hello", exchange -> {
             byte[] body = "HOST-SERVICE-OK".getBytes(StandardCharsets.UTF_8);
@@ -259,9 +288,7 @@ class DockerSandboxTest {
         });
         hostService.start();
         try {
-            String gateway = dockerOutput("network", "inspect", "--format", "{{(index .IPAM.Config 0).Gateway}}",
-                    networked.containerName() + "-net");
-            String hostAddress = "http://" + gateway + ":" + hostService.getAddress().getPort() + "/hello";
+            String hostAddress = "http://172.17.0.1:" + hostService.getAddress().getPort() + "/hello";
             WorkerResult directHost = execute(networked, "tool-net", "shell", NODES.objectNode()
                     .put("command", "curl --noproxy '*' -sSf --max-time 8 " + hostAddress));
             assertFalse(directHost.payload().contains("HOST-SERVICE-OK"), directHost.payload());
@@ -270,11 +297,12 @@ class DockerSandboxTest {
         }
         // 无代理直连获准目标也无法解析，范围限定只能经代理
         WorkerResult directTarget = execute(networked, "tool-net", "shell", NODES.objectNode()
-                .put("command", "curl --noproxy '*' -sSf --max-time 8 http://" + targetA + ":8080/hello"));
+                .put("command", "curl --noproxy '*' --cacert /certs/server.pem -sSf --max-time 8 https://"
+                        + targetA + "/hello"));
         assertFalse(directTarget.payload().contains("TARGET-A-OK"), directTarget.payload());
         // 后续普通调用仍使用默认断网环境
-        WorkerResult stillOffline = execute(offline, "tool-off-2", "shell",
-                NODES.objectNode().put("command", "curl -sSf --max-time 20 http://" + targetA + ":8080/hello"));
+        WorkerResult stillOffline = execute(offline, "tool-off-2", "shell", NODES.objectNode()
+                .put("command", "curl -sSf --max-time 20 https://" + targetA + "/hello"));
         assertFalse(stillOffline.payload().contains("TARGET-A-OK"), stillOffline.payload());
         // 临时联网环境只接受登记绑定的调用
         assertThrows(IllegalArgumentException.class, () -> execute(networked, "tool-other", "shell",
@@ -426,16 +454,38 @@ class DockerSandboxTest {
     }
 
     /**
-     * 在出口网络上启动一个返回固定正文的容器化受控目标。
+     * 为指定主机名生成自签名的服务证书与私钥。
+     *
+     * @param host 证书对应的主机名
+     * @return 含 server.pem 与 server.key 的目录
+     * @throws Exception 证书生成失败
+     */
+    private Path generateCertificates(String host) throws Exception {
+        Path directory = Files.createDirectories(folder.resolve("certs-" + host));
+        Process generate = new ProcessBuilder("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days",
+                "1", "-keyout", directory.resolve("server.key").toString(),
+                "-out", directory.resolve("server.pem").toString(), "-subj", "/CN=" + host,
+                "-addext", "subjectAltName=DNS:" + host).start();
+        assertTrue(generate.waitFor(60, TimeUnit.SECONDS), "openssl 生成证书超时: " + host);
+        assertEquals(0, generate.exitValue(), "openssl 生成证书失败: " + host);
+        return directory;
+    }
+
+    /**
+     * 在出口网络上启动一个返回固定正文的容器化受控 TLS 目标。
      *
      * @param containerName 目标容器名
      * @param egressNetwork 目标接入的出口网络
      * @param marker 目标返回的正文标记
+     * @param certificateDirectory 含服务证书与私钥的目录
      * @throws Exception 目标创建或启动失败
      */
-    private void startServeTarget(String containerName, String egressNetwork, String marker) throws Exception {
+    private void startTlsTarget(String containerName, String egressNetwork, String marker,
+            Path certificateDirectory) throws Exception {
         Process create = new ProcessBuilder("docker", "create", "--name", containerName, "--network", egressNetwork,
-                "--entrypoint", "/usr/local/bin/jadecode-worker", IMAGE, "-serve", marker).start();
+                "-v", certificateDirectory.toAbsolutePath() + ":/certs:ro", "--entrypoint",
+                "/usr/local/bin/jadecode-worker", IMAGE, "-tlsserve", marker, "/certs/server.pem",
+                "/certs/server.key").start();
         assertTrue(create.waitFor(60, TimeUnit.SECONDS), "目标容器创建超时");
         assertEquals(0, create.exitValue(), "目标容器创建失败: " + containerName);
         Process start = new ProcessBuilder("docker", "start", containerName).start();

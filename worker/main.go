@@ -8,6 +8,7 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -50,7 +51,7 @@ const readFileLimit = 2 << 20
 const searchMatchLimit = 200
 
 // main 按首参数分派运行模式：无参数时按次执行工具调用，-proxy 常驻白名单转发代理，
-// -serve 常驻受控测试目标。
+// -tlsserve 常驻受控 TLS 测试目标。
 func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
@@ -60,9 +61,9 @@ func main() {
 				os.Exit(4)
 			}
 			return
-		case "-serve":
-			if err := runServe(os.Args[2:]); err != nil {
-				fmt.Fprintln(os.Stderr, "受控目标模式启动失败: "+err.Error())
+		case "-tlsserve":
+			if err := runTlsServe(os.Args[2:]); err != nil {
+				fmt.Fprintln(os.Stderr, "受控 TLS 目标模式启动失败: "+err.Error())
 				os.Exit(4)
 			}
 			return
@@ -100,14 +101,18 @@ func runProxy(args []string) error {
 	}
 }
 
-// runServe 以受控测试目标模式常驻运行，对任意请求返回登记的固定正文。
-// 只供联网范围验收使用，不提供其他能力。
-func runServe(args []string) error {
-	if len(args) == 0 {
-		return errors.New("-serve 需要一个正文参数")
+// runTlsServe 以受控 TLS 测试目标模式常驻运行：加载调用方提供的证书私钥监听 443，
+// 对任意请求返回登记的固定正文。只供联网范围验收使用，不提供其他能力。
+func runTlsServe(args []string) error {
+	if len(args) < 3 {
+		return errors.New("-tlsserve 需要 正文、证书路径与私钥路径 三个参数")
 	}
 	marker := args[0]
-	listener, err := net.Listen("tcp", ":8080")
+	certificate, err := tls.LoadX509KeyPair(args[1], args[2])
+	if err != nil {
+		return err
+	}
+	listener, err := tls.Listen("tcp", ":443", &tls.Config{Certificates: []tls.Certificate{certificate}})
 	if err != nil {
 		return err
 	}
@@ -121,8 +126,8 @@ func runServe(args []string) error {
 }
 
 // handleProxy 解析一个代理请求并按白名单转发或拒绝。
-// 每条客户端连接只处理一个已校验的请求：明文请求强制 Connection: close，
-// 后续请求必须重新建连并再次校验目标，无法在同一连接上夹带未校验的请求。
+// 首版联网只支持 HTTPS 仓库：代理只放行 CONNECT 隧道，TLS 证书由客户端校验，
+// 明文 HTTP 一律拒绝，不存在需要逐请求改写的转发分支。
 func handleProxy(client net.Conn, allows []string) {
 	defer client.Close()
 	reader := bufio.NewReader(client)
@@ -158,15 +163,9 @@ func handleProxy(client net.Conn, allows []string) {
 			return
 		}
 		relayConnect(client, reader, parts[1])
-	} else if strings.HasPrefix(parts[1], "http://") {
-		target := authorityOf(parts[1])
-		if !allowedTarget(target, allows) {
-			writeStatus(client, "403 Forbidden")
-			return
-		}
-		relayPlainRequest(client, reader, requestLine, headers, parts[1])
 	} else {
-		writeStatus(client, "400 Bad Request")
+		// 明文 HTTP 不受支持：首版联网只面向 HTTPS 仓库目标。
+		writeStatus(client, "403 Forbidden")
 	}
 }
 
@@ -179,39 +178,6 @@ func relayConnect(client net.Conn, reader *bufio.Reader, target string) {
 		return
 	}
 	if _, err := client.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n")); err != nil {
-		upstream.Close()
-		return
-	}
-	splice(client, reader, upstream)
-}
-
-// relayPlainRequest 处理绝对 URI 形式的普通请求：把请求行改写为源形式转发并双向转发剩余流量。
-func relayPlainRequest(client net.Conn, reader *bufio.Reader, requestLine string, headers []string,
-	absoluteUri string) {
-	target := authorityOf(absoluteUri)
-	host, port := splitTarget(target, 80)
-	upstream, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), 15*time.Second)
-	if err != nil {
-		writeStatus(client, "502 Bad Gateway")
-		return
-	}
-	parts := strings.SplitN(requestLine, " ", 3)
-	var request bytes.Buffer
-	request.WriteString(parts[0] + " " + pathOf(absoluteUri) + " HTTP/1.1\r\n")
-	for _, header := range headers {
-		// 丢弃连接控制头并强制单请求：上游响应完成后关闭连接，
-		// 客户端的后续请求必须重新建连并重新校验目标。
-		name := strings.TrimSpace(header)
-		if index := strings.Index(name, ":"); index > 0 {
-			lower := strings.ToLower(name[:index])
-			if lower == "connection" || lower == "proxy-connection" {
-				continue
-			}
-		}
-		request.WriteString(header + "\r\n")
-	}
-	request.WriteString("Connection: close\r\n\r\n")
-	if _, err := upstream.Write(request.Bytes()); err != nil {
 		upstream.Close()
 		return
 	}
@@ -289,24 +255,6 @@ func splitTarget(target string, fallback int) (string, string) {
 		return host, port
 	}
 	return target, fmt.Sprintf("%d", fallback)
-}
-
-// authorityOf 从绝对 URI 中取出授权部分。
-func authorityOf(absoluteUri string) string {
-	rest := strings.TrimPrefix(absoluteUri, "http://")
-	if slash := strings.Index(rest, "/"); slash >= 0 {
-		return rest[:slash]
-	}
-	return rest
-}
-
-// pathOf 从绝对 URI 中取出源形式的路径部分。
-func pathOf(absoluteUri string) string {
-	rest := strings.TrimPrefix(absoluteUri, "http://")
-	if slash := strings.Index(rest, "/"); slash >= 0 {
-		return rest[slash:]
-	}
-	return "/"
 }
 
 // writeStatus 向客户端写出一个无正文的状态响应并结束连接。
