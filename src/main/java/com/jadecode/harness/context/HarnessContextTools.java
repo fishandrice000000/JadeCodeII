@@ -44,8 +44,8 @@ public final class HarnessContextTools {
     /** Harness 直接执行的工具定义，随模型请求一起声明。 */
     private static final List<ModelInput.ToolDefinition> DEFINITIONS = List.of(
             new ModelInput.ToolDefinition(READ_TOOL_RESULT,
-                    "按持久 Tool Call ID 读取当前 History 中一条工具结果的完整正文。"
-                            + "大结果可先用 offset 与 length 分次读取，offset 从零开始",
+                    "按持久 Tool Call ID 读取当前 History 中一条工具结果。大结果用 offset 与 length 分次读取，"
+                            + "offset 从零开始；整条回执不超过当前片段额度，范围说明的结束位置即模型实际收到的末字符",
                     readResultSchema()),
             new ModelInput.ToolDefinition(COMPACT_CONTEXT,
                     "请求压缩较早的会话历史。压缩在当前工具批次收尾后、下一次模型请求组装前执行，"
@@ -91,20 +91,25 @@ public final class HarnessContextTools {
     /**
      * 执行一条 Harness 工具调用并返回可提交的最终结果。
      * 参数错误、结果不属于当前 History 或偏移越界时返回失败结果，不抛出异常。
+     * 回读分页按调用方给出的片段额度裁剪，使整条回执进入下一次模型输入时不因组装截断而丢失正文。
      *
      * @param toolCallId 该调用的持久 ID
      * @param block 根据持久引用读取的原始调用块
      * @param execution 本次执行使用的会话与角色历史
+     * @param excerptChars 单条工具结果进入模型输入的片段字符上限，须为正数
      * @return 成功读取的片段或说明失败原因的结果
-     * @throws IllegalArgumentException 工具名不由本工具集执行
+     * @throws IllegalArgumentException 工具名不由本工具集执行，或片段额度不为正数
      * @throws NoSuchElementException 会话不存在
      */
-    public ToolResult execute(String toolCallId, ToolCallBlock block, Execution execution) {
+    public ToolResult execute(String toolCallId, ToolCallBlock block, Execution execution, int excerptChars) {
         Objects.requireNonNull(toolCallId, "toolCallId");
         Objects.requireNonNull(block, "block");
         Objects.requireNonNull(execution, "execution");
+        if (excerptChars < 1) {
+            throw new IllegalArgumentException("工具结果片段额度必须为正数");
+        }
         if (READ_TOOL_RESULT.equals(block.name())) {
-            return readToolResult(toolCallId, block, execution);
+            return readToolResult(toolCallId, block, execution, excerptChars);
         }
         if (COMPACT_CONTEXT.equals(block.name())) {
             return compactionReceipt(toolCallId);
@@ -173,10 +178,11 @@ public final class HarnessContextTools {
      * @param toolCallId 该读取调用的持久 ID
      * @param block 原始调用块，携带目标结果 ID 与可选的偏移和长度
      * @param execution 本次执行使用的会话与角色历史
+     * @param excerptChars 整条回执可用的字符额度
      * @return 结果片段或说明失败原因的结果
      * @throws NoSuchElementException 会话不存在
      */
-    private ToolResult readToolResult(String toolCallId, ToolCallBlock block, Execution execution) {
+    private ToolResult readToolResult(String toolCallId, ToolCallBlock block, Execution execution, int excerptChars) {
         if (execution.verificationId().isPresent()) {
             return failure(toolCallId, "验收 History 的结果回读随 SPEC 06 接入");
         }
@@ -209,9 +215,32 @@ public final class HarnessContextTools {
             return failure(toolCallId, "offset 超出结果长度 " + output.length() + ": " + offset);
         }
         int end = (int) Math.min((long) output.length(), (long) offset + length);
-        String text = "工具结果 " + resultId + "（状态 " + result.status() + "，来源 " + result.source() + "，共 "
-                + output.length() + " 字符）第 " + offset + " 至 " + end + " 字符:\n" + output.substring(offset, end);
+        String text = page(result, offset, end, output.substring(offset, end));
+        for (int guard = 0; guard < 8 && text.length() > excerptChars && end > offset; guard++) {
+            // 页头也占用片段额度，逐步收缩正文直到整条回执可完整进入下一次输入
+            end = Math.max(offset, end - (text.length() - excerptChars));
+            text = page(result, offset, end, output.substring(offset, end));
+        }
+        if (text.length() > excerptChars) {
+            return new ToolResult(toolCallId, ToolResult.Status.SUCCESS, "工具结果 " + resultId + " 共 "
+                    + output.length() + " 字符；当前片段额度不足以包含回执页头与正文。",
+                    ToolResult.Source.HARNESS, Optional.empty());
+        }
         return new ToolResult(toolCallId, ToolResult.Status.SUCCESS, text, ToolResult.Source.HARNESS, Optional.empty());
+    }
+
+    /**
+     * 生成一页工具结果回执。范围说明中的结束位置是本次实际返回的最后一个字符位置。
+     *
+     * @param result 被读取的完整工具结果
+     * @param offset 本次读取起点
+     * @param end 本次读取终点，不含
+     * @param content 本次返回的正文片段
+     * @return 含目标结果信息、实际范围和正文的回执
+     */
+    private static String page(ToolResult result, int offset, int end, String content) {
+        return "工具结果 " + result.toolCallId() + "（状态 " + result.status() + "，来源 " + result.source()
+                + "，共 " + result.output().length() + " 字符）第 " + offset + " 至 " + end + " 字符:\n" + content;
     }
 
     /**
@@ -323,7 +352,8 @@ public final class HarnessContextTools {
         ObjectNode length = properties.putObject("length");
         length.put("type", "integer");
         length.put("minimum", 1);
-        length.put("description", "本次读取的最大字符数，缺省为 " + DEFAULT_READ_LENGTH);
+        length.put("description", "本次读取的最大字符数，缺省为 " + DEFAULT_READ_LENGTH
+                + "；整条回执仍受当前片段额度约束");
         schema.putArray("required").add("toolCallId");
         return schema;
     }

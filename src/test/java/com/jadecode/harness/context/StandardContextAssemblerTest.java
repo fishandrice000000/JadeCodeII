@@ -255,10 +255,119 @@ class StandardContextAssemblerTest {
             ToolResult outOfRange = fixture.harnessTools().execute("call-out-of-range",
                     new ToolCallBlock("provider-over", "read_tool_result", args("""
                             {"toolCallId":"call-run-1-t1-b1","offset":100000,"length":10}
-                            """)), second.execution());
+                            """)), second.execution(), EXCERPT_CHARS);
             assertEquals(ToolResult.Status.FAILURE, outOfRange.status());
             assertTrue(outOfRange.output().contains("offset 超出结果长度"));
         }
+    }
+
+    /**
+     * 回读页按片段额度裁剪，范围说明的终点即模型下一次输入实际收到的末字符，续读从该位置衔接。
+     */
+    @Test
+    void readToolResultPageFitsExcerptAndReportsVisibleRange() throws Exception {
+        String largeOutput = "前缀" + "0123456789".repeat(120) + "尾部";
+        int excerpt = 250;
+        ScriptedModelAdapter firstScript = new ScriptedModelAdapter(Map.of(
+                "mr-run-1-t1", List.of(toolBatchReply()),
+                "mr-run-1-t2", List.of(textReply("已完成。"))), textReply("默认回复"));
+        try (ContextExecutionFixture fixture = fixture(Map.of(
+                "mr-run-1-t1", List.of(toolBatchReply()),
+                "mr-run-1-t2", List.of(textReply("已完成。"))), textReply("默认回复"), excerpt)) {
+            fixture.sandbox().plan("call-run-1-t1-b1",
+                    ExecutionPlan.success(new WorkerResult(WorkerStatus.SUCCESS, largeOutput)));
+            StartedRun first = fixture.startRun("生成大结果。", 8);
+            assertEquals(StopReason.FINAL_REPLY, fixture.advance(first.execution()));
+            fixture.complete(first.run().id());
+
+            // 先计算第一页的实际终点，再据此构造第二次续读
+            ToolResult probe = fixture.harnessTools().execute("probe",
+                    readBlock("call-run-1-t1-b1", 200, 4000), first.execution(), excerpt);
+            assertEquals(ToolResult.Status.SUCCESS, probe.status());
+            int end = pageEnd(probe.output());
+            assertTrue(end > 200);
+            assertTrue(probe.output().length() <= excerpt);
+            assertEquals(largeOutput.substring(200, end), pageContent(probe.output()));
+
+            fixture.reopen(new ScriptedModelAdapter(Map.of(
+                    "mr-run-2-t1", List.of(new Success(new Message(Message.Role.ASSISTANT, List.of(
+                            readBlock("call-run-1-t1-b1", 200, 4000),
+                            readBlock("call-run-1-t1-b1", end, 4000)), Optional.empty()))),
+                    "mr-run-2-t2", List.of(textReply("已读取。"))), textReply("默认回复")));
+            StartedRun second = fixture.startRun("续读大结果。", 8);
+            assertEquals(StopReason.FINAL_REPLY, fixture.advance(second.execution()));
+
+            ToolResult firstPage = fixture.history().readToolResult("call-run-2-t1-b0").orElseThrow();
+            ToolResult secondPage = fixture.history().readToolResult("call-run-2-t1-b1").orElseThrow();
+            assertTrue(firstPage.output().length() <= excerpt);
+            assertTrue(secondPage.output().length() <= excerpt);
+            // 第二页从第一页声明的终点开始，中间没有跳过的字符
+            assertEquals(end, pageStart(secondPage.output()));
+            assertEquals(largeOutput.substring(200, end), pageContent(firstPage.output()));
+            assertEquals(largeOutput.charAt(end), pageContent(secondPage.output()).charAt(0));
+            // 下一次模型输入完整呈现两条回执，未因片段额度再次截断
+            List<ToolResultContent> results = latestInput(fixture, second.run().id()).messages().stream()
+                    .flatMap(message -> message.content().stream())
+                    .filter(ToolResultContent.class::isInstance).map(ToolResultContent.class::cast)
+                    .filter(block -> block.content().contains("工具结果 call-run-1-t1-b1（")).toList();
+            assertEquals(2, results.size());
+            assertTrue(results.get(0).content().contains(firstPage.output()));
+            assertTrue(results.get(1).content().contains(secondPage.output()));
+            assertTrue(results.stream().noneMatch(block -> block.content().contains("片段已截断")));
+            assertTrue(results.get(0).content().contains(largeOutput.substring(end - 10, end)));
+            assertTrue(results.get(1).content().contains(largeOutput.substring(end, end + 10)));
+        }
+    }
+
+    /**
+     * 构造按偏移与长度读取结果的调用块。
+     *
+     * @param resultId 目标工具结果 ID
+     * @param offset 读取起点
+     * @param length 读取长度
+     * @return 回读调用块
+     */
+    private static ToolCallBlock readBlock(String resultId, int offset, int length) {
+        return new ToolCallBlock("provider-read-" + offset, "read_tool_result",
+                args("{\"toolCallId\":\"" + resultId + "\",\"offset\":" + offset + ",\"length\":" + length + "}"));
+    }
+
+    /**
+     * 解析回执声明的读取终点。
+     *
+     * @param receipt 回执正文
+     * @return 声明的结束位置，不含
+     */
+    private static int pageEnd(String receipt) {
+        java.util.regex.Matcher matcher = java.util.regex.Pattern
+                .compile("第 (\\d+) 至 (\\d+) 字符").matcher(receipt);
+        assertTrue(matcher.find(), receipt);
+        return Integer.parseInt(matcher.group(2));
+    }
+
+    /**
+     * 解析回执声明的读取起点。
+     *
+     * @param receipt 回执正文
+     * @return 声明的起始位置
+     */
+    private static int pageStart(String receipt) {
+        java.util.regex.Matcher matcher = java.util.regex.Pattern
+                .compile("第 (\\d+) 至 (\\d+) 字符").matcher(receipt);
+        assertTrue(matcher.find(), receipt);
+        return Integer.parseInt(matcher.group(1));
+    }
+
+    /**
+     * 读取回执中的正文片段。
+     *
+     * @param receipt 回执正文
+     * @return 页头之后的正文
+     */
+    private static String pageContent(String receipt) {
+        int index = receipt.indexOf("字符:\n");
+        assertTrue(index > 0, receipt);
+        return receipt.substring(index + 4);
     }
 
     /**

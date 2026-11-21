@@ -265,7 +265,8 @@ public final class StandardAgentLoop implements AgentLoop {
         ToolCallBlock block = reply.resolveToolCall(call);
         if (harnessTools.handles(block.name())) {
             // Harness 工具在进程内执行，不登记 Sandbox 启动记录；中断后按同一调用重做并行幂等
-            store.saveToolResult(harnessTools.execute(call.id(), block, execution));
+            store.saveToolResult(harnessTools.execute(call.id(), block, execution,
+                    settings.contextLimits().toolResultExcerptChars()));
             return null;
         }
         if (!callProgress.attempts().isEmpty()) {
