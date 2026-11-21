@@ -228,6 +228,30 @@ class StandardContextCompactorTest {
     }
 
     /**
+     * 供应商声明输出被额度截断时摘要不可发布，保留上一份已提交摘要且不再用同一输入重试。
+     */
+    @Test
+    void rejectsTruncatedSummaryWithoutPublishing() throws Exception {
+        Success truncated = new Success(textMessage("半截摘要"), Optional.empty(), Optional.of("max_tokens"));
+        RecordingAdapter adapter = new RecordingAdapter(List.of(truncated), null);
+        try (ContextExecutionFixture fixture = fixture(LIMITS, 0, adapter)) {
+            StartedRun run = fixture.startRun("开始工作。", 8);
+            for (long turn = 1; turn <= 3; turn++) {
+                seedTextTurn(fixture, run.run().id(), turn, "要求 " + turn);
+            }
+            String sessionId = fixture.session().id();
+            ContextSummary previous = new ContextSummary(sessionId, Optional.empty(), "mr-run-1-t1", "S1");
+            assertTrue(fixture.summaries().publish(previous, Optional.empty()));
+
+            Result result = compactor(fixture, adapter, LIMITS, 0).compact(run.execution(), 3);
+            assertEquals(Status.FAILED, result.status());
+            assertEquals(Optional.of(previous), result.summary());
+            assertEquals(1, adapter.requests().size());
+            assertEquals(Optional.of(previous), fixture.summaries().findLatest(sessionId, Optional.empty()));
+        }
+    }
+
+    /**
      * 生成期间基线被其他摘要推进时丢弃候选，读取最新已提交摘要。
      */
     @Test

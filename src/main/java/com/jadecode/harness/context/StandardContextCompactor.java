@@ -26,6 +26,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * 按完整工具批次边界压缩已提交 History，发布新的 Context Summary 与累计覆盖端点。
@@ -34,6 +35,7 @@ import java.util.Optional;
  * 摘要输入本身也按窗口限制选取能让摘要请求放得下的最长前缀，生成调用复用同一份固定输入。
  * 模型生成在数据库事务之外，发布时由 {@link ContextSummaryStore#publish} 核对基线、归属、
  * 推进顺序与批次完整性。生成失败按允许次数重试，仍失败时保留上一份已提交摘要。
+ * 供应商声明输出被额度截断（例如 {@code max_tokens}）的摘要视为不可用，按失败回退而不是发布。
  */
 public final class StandardContextCompactor implements ContextCompactor {
 
@@ -45,6 +47,10 @@ public final class StandardContextCompactor implements ContextCompactor {
 
     /** 尚无上一份摘要时填入的占位文本。 */
     private static final String NO_SUMMARY = "（无）";
+
+    /** 表示输出未完成、摘要不可发布的供应商结束原因。 */
+    private static final Set<String> TRUNCATED_STOP_REASONS = Set.of("max_tokens",
+            "model_context_window_exceeded");
 
     /** 读取已提交 History 的读取器。 */
     private final HistoryReader history;
@@ -230,6 +236,10 @@ public final class StandardContextCompactor implements ContextCompactor {
             AttemptResult result = adapter.complete(request, attempt, update -> {
             });
             if (result instanceof Success success) {
+                if (success.stopReason().filter(TRUNCATED_STOP_REASONS::contains).isPresent()) {
+                    // 输出被供应商截断，摘要会丢失已在原始 History 中的信息；同一输入重试仍会截断
+                    return new Result(Status.FAILED, summaries.findLatest(sessionId, Optional.empty()));
+                }
                 String text = summaryText(success.reply());
                 if (text.isBlank()) {
                     // 空白摘要不可用，按一次失败的生成处理

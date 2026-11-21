@@ -70,8 +70,9 @@ class AnthropicModelAdapterTest {
         AttemptResult result = adapter
                 .complete(executorRequest("deepseek-official", "deepseek-flash", Optional.empty()), 1, updates::add);
         Success success = assertInstanceOf(Success.class, result);
-        // 供应商报告的输入 token 总量随完整回复保存，包含 message_start 中的用量
+        // 供应商报告的输入 token 总量与结束原因随完整回复保存
         assertEquals(Optional.of(12), success.inputTokens());
+        assertEquals(Optional.of("tool_use"), success.stopReason());
         List<ContentBlock> blocks = success.reply().content();
         assertEquals(3, blocks.size());
         assertEquals(new TextBlock("写入完成。"), blocks.get(0));
@@ -90,6 +91,23 @@ class AnthropicModelAdapterTest {
                 new ToolArgumentsDelta("provider-write", "write_file", "{\"path\":\"notes"),
                 new ToolArgumentsDelta("provider-write", "write_file", ".txt\",\"content\":\"hello\\n\"}")),
                 updates);
+    }
+
+    /**
+     * 输出额度耗尽的回复仍可组装，但结束原因标记为 max_tokens，供调用方拒绝截断内容。
+     */
+    @Test
+    void reportsTruncatingStopReasonForPartialReply() throws Exception {
+        stub = AnthropicStubServer.start();
+        stub.enqueue(new StubResponse(200, "text/event-stream", sse(messageStart(), textBlockStart(0, ""),
+                textDelta(0, "半截摘要"), blockStop(0), messageDelta("max_tokens"), messageStop())));
+        AnthropicModelAdapter adapter = bothProviders(stub);
+        AttemptResult result = adapter
+                .complete(executorRequest("deepseek-official", "deepseek-flash", Optional.empty()), 1, update -> {
+                });
+        Success success = assertInstanceOf(Success.class, result);
+        assertEquals(Optional.of("max_tokens"), success.stopReason());
+        assertEquals(new TextBlock("半截摘要"), success.reply().content().getFirst());
     }
 
     /**

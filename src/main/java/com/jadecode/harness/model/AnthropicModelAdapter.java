@@ -181,7 +181,7 @@ public final class AnthropicModelAdapter implements ModelAdapter {
                 return new Failure(FailureKind.MISSING_COMPLETION, true, "模型回复缺少结束标记");
             }
             return new Success(toInternalMessage(accumulator.message(), tools),
-                    inputTokens(accumulator.message()));
+                    inputTokens(accumulator.message()), stopReason(accumulator.message()));
         } catch (AnthropicServiceException failure) {
             int status = failure.statusCode();
             return new Failure(FailureKind.REQUEST_FAILED, status == 429 || status >= 500,
@@ -427,6 +427,21 @@ public final class AnthropicModelAdapter implements ModelAdapter {
             long total = usage.inputTokens() + usage.cacheCreationInputTokens().orElse(0L)
                     + usage.cacheReadInputTokens().orElse(0L);
             return Optional.of((int) Math.min(Integer.MAX_VALUE, Math.max(0L, total)));
+        } catch (RuntimeException missing) {
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * 读取供应商声明的结束原因，供调用方识别被输出额度截断的回复。
+     * 结束原因缺失或不是协议字符串时返回空值，不因此丢弃已经组装完成的回复。
+     *
+     * @param message 组装完成的 SDK 消息
+     * @return 结束原因文本，例如 {@code end_turn} 或 {@code max_tokens}
+     */
+    private static Optional<String> stopReason(com.anthropic.models.messages.Message message) {
+        try {
+            return message.stopReason().map(reason -> reason.asString());
         } catch (RuntimeException missing) {
             return Optional.empty();
         }

@@ -60,34 +60,51 @@ public interface ModelAdapter {
      *
      * @param reply 包含原始有序内容块的助手回复
      * @param inputTokens 供应商报告的本次输入 token 总量（含缓存命中的输入），未提供时为空
+     * @param stopReason 供应商声明的结束原因，缺省或未提供时为空；截断输出为 {@code max_tokens}
      */
-    record Success(Message reply, Optional<Integer> inputTokens) implements AttemptResult {
+    record Success(Message reply, Optional<Integer> inputTokens, Optional<String> stopReason)
+            implements AttemptResult {
 
         /**
-         * 保存可以整体提交的完整回复及其供应商实测输入量。
+         * 保存可以整体提交的完整回复、供应商实测输入量与结束原因。
          *
          * @param reply 包含原始有序内容块的助手回复
          * @param inputTokens 供应商报告的本次输入 token 总量，未提供时为空
-         * @throws IllegalArgumentException 消息角色不是助手，或输入 token 数为负
+         * @param stopReason 供应商声明的结束原因，未提供时为空
+         * @throws IllegalArgumentException 消息角色不是助手，输入 token 数为负，或结束原因为空白
          */
         public Success {
             Objects.requireNonNull(reply, "reply");
             Objects.requireNonNull(inputTokens, "inputTokens");
+            Objects.requireNonNull(stopReason, "stopReason");
             if (reply.role() != Message.Role.ASSISTANT) {
                 throw new IllegalArgumentException("Model replies require the assistant role");
             }
             if (inputTokens.isPresent() && inputTokens.orElseThrow() < 0) {
                 throw new IllegalArgumentException("Input token count cannot be negative");
             }
+            if (stopReason.isPresent() && stopReason.orElseThrow().isBlank()) {
+                throw new IllegalArgumentException("Stop reason cannot be blank");
+            }
         }
 
         /**
-         * 保存未报告实测输入量的完整回复。
+         * 保存未报告实测输入量或结束原因的完整回复。
          *
          * @param reply 包含原始有序内容块的助手回复
          */
         public Success(Message reply) {
-            this(reply, Optional.empty());
+            this(reply, Optional.empty(), Optional.empty());
+        }
+
+        /**
+         * 保存供应商实测输入量但未报告结束原因的完整回复。
+         *
+         * @param reply 包含原始有序内容块的助手回复
+         * @param inputTokens 供应商报告的本次输入 token 总量，未提供时为空
+         */
+        public Success(Message reply, Optional<Integer> inputTokens) {
+            this(reply, inputTokens, Optional.empty());
         }
     }
 
