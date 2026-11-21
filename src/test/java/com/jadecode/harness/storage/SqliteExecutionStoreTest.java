@@ -374,6 +374,45 @@ class SqliteExecutionStoreTest {
     }
 
     /**
+     * 核对取消的排队 run 的首条消息不带入下一 run，真正的追加消息仍按 Q130 带入。
+     */
+    @Test
+    void canceledQueuedRunKeepsItsFirstMessageOutOfTheNextRun() {
+        Path workspace = folder.resolve("workspace");
+        try (SqliteDatabase database = SqliteDatabase.open(folder.resolve("store.db"))) {
+            SqliteExecutionStore store = database.executionStore();
+            Session session = store.createSession(workspace);
+            // 排队 run 在启动前被取消，首条消息从未纳入任何请求
+            MessageReceipt canceledFirst = receipt(store.acceptUserMessage(session.id(), "request-1",
+                    "取消前的原始任务。", 16));
+            String canceledRunId = canceledFirst.runId();
+            MessageReceipt append = receipt(store.acceptUserMessage(session.id(), "request-2",
+                    "排队中补充的要求。", 16));
+            assertEquals(canceledRunId, append.runId());
+            store.recordAbortIntent(canceledRunId, "用户取消");
+            store.commitAbortedRun(canceledRunId);
+            // 同一会话的下一条消息开启新 run
+            MessageReceipt fresh = receipt(store.acceptUserMessage(session.id(), "request-3",
+                    "新的任务。", 16));
+            String nextRunId = fresh.runId();
+            assertNotEquals(canceledRunId, nextRunId);
+            // 候选查询只带入取消 run 的追加消息，原首条消息保留原归属
+            List<SessionMessage> pending = store.readPendingExecutorMessages(nextRunId);
+            assertEquals(List.of(append.messageId(), fresh.messageId()),
+                    pending.stream().map(SessionMessage::id).toList());
+            assertEquals(canceledRunId, pending.getFirst().originalRunId());
+            // 保存时的纳入校验同样拒绝取消 run 的首条消息
+            ModelRequest request = StorageStory.request("model-request-next", nextRunId, scenario);
+            assertEquals(StartResult.STARTED, store.tryStartRun(nextRunId));
+            assertThrows(IllegalArgumentException.class, () -> store.saveExecutorModelRequest(request,
+                    List.of(canceledFirst.messageId())));
+            assertTrue(store.readModelProgress("model-request-next").isEmpty());
+            store.saveExecutorModelRequest(request, pending.stream().map(SessionMessage::id).toList());
+            assertTrue(store.readPendingExecutorMessages(nextRunId).isEmpty());
+        }
+    }
+
+    /**
      * 核对用户补充阻止完成、完成提交后新消息开启新 run，以及排队 run 的直接中止与幂等终态。
      */
     @Test

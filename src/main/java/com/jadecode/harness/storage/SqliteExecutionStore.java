@@ -231,7 +231,9 @@ public final class SqliteExecutionStore implements ExecutionStore {
                         "SELECT m.* FROM session_messages m JOIN runs r ON m.original_run_id = r.id "
                                 + "WHERE m.session_id = ? AND m.source = 'USER' "
                                 + "AND m.included_model_request_id IS NULL AND r.status = 'ABORTED' "
-                                + "AND m.original_run_id <> ? ORDER BY m.message_no")) {
+                                + "AND m.original_run_id <> ? AND m.message_no > (SELECT MIN(c.message_no) "
+                                + "FROM session_messages c WHERE c.original_run_id = m.original_run_id) "
+                                + "ORDER BY m.message_no")) {
                     carried.setString(1, row.run().sessionId());
                     carried.setString(2, runId);
                     try (ResultSet rows = carried.executeQuery()) {
@@ -516,7 +518,7 @@ public final class SqliteExecutionStore implements ExecutionStore {
                 }
                 if (!message.originalRunId().equals(request.runId())) {
                     boolean carried = firstRequest && message.source() == SessionMessage.Source.USER
-                            && abortedRun(jdbc, message.originalRunId());
+                            && abortedRun(jdbc, message.originalRunId()) && appendMessage(jdbc, message);
                     if (!carried) {
                         throw new IllegalArgumentException("消息不满足当前请求的纳入条件: " + messageId);
                     }
@@ -1359,6 +1361,27 @@ public final class SqliteExecutionStore implements ExecutionStore {
         try (PreparedStatement count = jdbc
                 .prepareStatement("SELECT COUNT(*) FROM runs WHERE id = ? AND status = 'ABORTED'")) {
             count.setString(1, runId);
+            try (ResultSet rows = count.executeQuery()) {
+                rows.next();
+                return rows.getLong(1) > 0;
+            }
+        }
+    }
+
+    /**
+     * 判断消息是其原 run 的追加消息，而不是受理时创建该 run 的首条消息。
+     * 追加消息的会话消息序号大于原 run 内最早受理的消息，只有这类消息可以按 Q130 带入新 run。
+     *
+     * @param jdbc 读取使用的连接
+     * @param message 待检查的会话消息
+     * @return 原 run 内存在受理更早的同归属消息时为 true
+     * @throws SQLException 查询失败
+     */
+    private boolean appendMessage(Connection jdbc, SessionMessage message) throws SQLException {
+        try (PreparedStatement count = jdbc.prepareStatement(
+                "SELECT COUNT(*) FROM session_messages WHERE original_run_id = ? AND message_no < ?")) {
+            count.setString(1, message.originalRunId());
+            count.setLong(2, message.number());
             try (ResultSet rows = count.executeQuery()) {
                 rows.next();
                 return rows.getLong(1) > 0;
