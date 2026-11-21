@@ -15,11 +15,16 @@ import com.jadecode.harness.tool.Sandbox.Observation;
 import com.jadecode.harness.tool.Sandbox.Registration;
 import com.jadecode.harness.tool.Sandbox.WorkerResult;
 import com.jadecode.harness.tool.Sandbox.WorkerStatus;
+import com.sun.net.httpserver.HttpServer;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -71,12 +76,17 @@ class DockerSandboxTest {
     }
 
     /**
-     * 清理本测试创建的全部沙箱与容器化受控目标。
+     * 清理本测试创建的全部容器化受控目标与沙箱。目标容器先于沙箱清理，
+     * 否则仍接在出口网络上的容器会让网络移除失败并残留。
      *
      * @throws Exception 清理失败
      */
     @AfterEach
     void cleanUpSandboxes() throws Exception {
+        for (String target : targetContainers) {
+            new ProcessBuilder("docker", "rm", "-f", target).start().waitFor(30, TimeUnit.SECONDS);
+        }
+        targetContainers.clear();
         for (Registration registration : created) {
             try {
                 sandbox.stop(registration);
@@ -86,10 +96,6 @@ class DockerSandboxTest {
             }
         }
         created.clear();
-        for (String target : targetContainers) {
-            new ProcessBuilder("docker", "rm", "-f", target).start().waitFor(30, TimeUnit.SECONDS);
-        }
-        targetContainers.clear();
     }
 
     /**
@@ -202,14 +208,16 @@ class DockerSandboxTest {
     }
 
     /**
-     * 默认断网沙箱无法访问测试目标，联网临时沙箱经代理只可达获准目标，范围外访问失败，
-     * 且临时环境只接受登记绑定的调用。受控目标为出口网络上的容器。
+     * 默认断网沙箱无法访问测试目标，联网临时沙箱经代理只可达获准目标：
+     * 显式「主机:端口」登记放行，裸主机登记只放行 443，未登记目标拒绝，
+     * 宿主网桥地址上的服务不可直连，且临时环境只接受登记绑定的调用。
      */
     @Test
     void networkedSandboxReachesOnlyAuthorizedTargets() throws Exception {
         Path workspace = Files.createDirectories(folder.resolve("workspace"));
         String targetA = uniqueContainerName() + "-target-a";
         String targetB = uniqueContainerName() + "-target-b";
+        String targetC = uniqueContainerName() + "-target-c";
         // 默认断网沙箱：普通访问失败
         Registration offline = offlineRegistration("sandbox-offline");
         assertEquals(CreationResult.CREATED, sandbox.create(offlineEnvironment(offline, workspace)));
@@ -217,23 +225,53 @@ class DockerSandboxTest {
         WorkerResult direct = execute(offline, "tool-off", "shell",
                 NODES.objectNode().put("command", "curl -sSf --max-time 20 http://" + targetA + ":8080/hello"));
         assertFalse(direct.payload().contains("TARGET-A-OK"), direct.payload());
-        // 联网临时沙箱：只登记获准目标
+        // 联网临时沙箱：显式登记 A，裸主机登记 B，C 不登记
         Registration networked = new Registration("sandbox-net", "run-x", "execution-x", uniqueContainerName(),
                 IMAGE, Optional.of("tool-net"));
         Environment networkedEnvironment = new Environment(networked, workspace, List.of(),
-                List.of(targetA + ":8080"));
+                List.of(targetA + ":8080", targetB));
         assertEquals(CreationResult.CREATED, sandbox.create(networkedEnvironment));
         created.add(networked);
-        // 两个受控测试目标挂在出口网络上，代理只能按登记解析获准目标
+        // 三个受控测试目标挂在出口网络上，代理只能按登记放行
         startServeTarget(targetA, networked.containerName() + "-egress", "TARGET-A-OK");
         startServeTarget(targetB, networked.containerName() + "-egress", "TARGET-B-OK");
+        startServeTarget(targetC, networked.containerName() + "-egress", "TARGET-C-OK");
         WorkerResult reach = execute(networked, "tool-net", "shell",
                 NODES.objectNode().put("command", "curl -sSf --max-time 20 http://" + targetA + ":8080/hello"));
         assertTrue(reach.payload().contains("TARGET-A-OK"), reach.payload());
-        // 范围外访问失败
+        // 裸主机登记不放行 8080 明文请求
+        WorkerResult bareRejected = execute(networked, "tool-net", "shell",
+                NODES.objectNode().put("command", "curl -sS -o /dev/null -w %{http_code} --max-time 20 http://"
+                        + targetB + ":8080/hello"));
+        assertTrue(bareRejected.payload().contains("403"), bareRejected.payload());
+        // 未登记目标拒绝
         WorkerResult blocked = execute(networked, "tool-net", "shell",
-                NODES.objectNode().put("command", "curl -sSf --max-time 20 http://" + targetB + ":8080/hello"));
-        assertFalse(blocked.payload().contains("TARGET-B-OK"), blocked.payload());
+                NODES.objectNode().put("command", "curl -sSf --max-time 20 http://" + targetC + ":8080/hello"));
+        assertFalse(blocked.payload().contains("TARGET-C-OK"), blocked.payload());
+        // 宿主网桥地址上的服务（含 0.0.0.0 监听）不可直连，隔离网关模式阻断
+        HttpServer hostService = HttpServer.create(new InetSocketAddress("0.0.0.0", 0), 0);
+        hostService.createContext("/hello", exchange -> {
+            byte[] body = "HOST-SERVICE-OK".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, body.length);
+            try (var output = exchange.getResponseBody()) {
+                output.write(body);
+            }
+        });
+        hostService.start();
+        try {
+            String gateway = dockerOutput("network", "inspect", "--format", "{{(index .IPAM.Config 0).Gateway}}",
+                    networked.containerName() + "-net");
+            String hostAddress = "http://" + gateway + ":" + hostService.getAddress().getPort() + "/hello";
+            WorkerResult directHost = execute(networked, "tool-net", "shell", NODES.objectNode()
+                    .put("command", "curl --noproxy '*' -sSf --max-time 8 " + hostAddress));
+            assertFalse(directHost.payload().contains("HOST-SERVICE-OK"), directHost.payload());
+        } finally {
+            hostService.stop(0);
+        }
+        // 无代理直连获准目标也无法解析，范围限定只能经代理
+        WorkerResult directTarget = execute(networked, "tool-net", "shell", NODES.objectNode()
+                .put("command", "curl --noproxy '*' -sSf --max-time 8 http://" + targetA + ":8080/hello"));
+        assertFalse(directTarget.payload().contains("TARGET-A-OK"), directTarget.payload());
         // 后续普通调用仍使用默认断网环境
         WorkerResult stillOffline = execute(offline, "tool-off-2", "shell",
                 NODES.objectNode().put("command", "curl -sSf --max-time 20 http://" + targetA + ":8080/hello"));
@@ -241,6 +279,17 @@ class DockerSandboxTest {
         // 临时联网环境只接受登记绑定的调用
         assertThrows(IllegalArgumentException.class, () -> execute(networked, "tool-other", "shell",
                 NODES.objectNode().put("command", "true")));
+    }
+
+    /**
+     * docker 查询失败不能被当作容器不存在：命令不可执行时按核对失败抛出。
+     */
+    @Test
+    void queryFailureIsNotTreatedAsAbsence() {
+        DockerSandbox broken = new DockerSandbox("docker-definitely-missing-command");
+        assertThrows(IOException.class, () -> broken.find("some-container"));
+        assertThrows(IOException.class, () -> broken
+                .create(offlineEnvironment(offlineRegistration("sandbox-broken"), folder.resolve("ws"))));
     }
 
     /**
@@ -347,6 +396,33 @@ class DockerSandboxTest {
      */
     private static String uniqueContainerName() {
         return "jadecodeii-test-" + UUID.randomUUID();
+    }
+
+    /**
+     * 执行一条 docker 命令并返回标准输出。
+     *
+     * @param arguments 不含 docker 可执行文件的命令参数
+     * @return 标准输出文本
+     * @throws Exception 命令失败或中断
+     */
+    private static String dockerOutput(String... arguments) throws Exception {
+        List<String> command = new ArrayList<>(List.of("docker"));
+        command.addAll(Arrays.asList(arguments));
+        Process process = new ProcessBuilder(command).start();
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        Thread drain = new Thread(() -> {
+            try {
+                process.getInputStream().transferTo(output);
+            } catch (IOException failure) {
+                // 流中断按已读内容处理
+            }
+        });
+        drain.setDaemon(true);
+        drain.start();
+        assertTrue(process.waitFor(60, TimeUnit.SECONDS), "docker 命令超时: " + String.join(" ", arguments));
+        assertEquals(0, process.exitValue(), "docker 命令失败: " + String.join(" ", arguments));
+        drain.join(2000);
+        return output.toString(StandardCharsets.UTF_8).trim();
     }
 
     /**
