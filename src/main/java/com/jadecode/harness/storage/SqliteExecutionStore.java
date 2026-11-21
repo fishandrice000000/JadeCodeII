@@ -458,6 +458,41 @@ public final class SqliteExecutionStore implements ExecutionStore {
      *
      * @return 可恢复的 run、原 Executor 回复额度及中止意图
      */
+    /**
+     * 记录或清除进行中 run 的等待原因，并在同一事务登记回放视图。
+     * 授权等待的原因由授权存储维护，本方法只处理执行循环的其他等待状态。
+     *
+     * @param runId 进行中的 run ID
+     * @param reason 新的等待原因，清除时为空
+     * @throws NoSuchElementException run 不存在
+     * @throws IllegalStateException run 未处于进行中
+     */
+    @Override
+    public void recordWaitingReason(String runId, Optional<String> reason) {
+        Objects.requireNonNull(runId, "runId");
+        Objects.requireNonNull(reason, "reason");
+        database.write(db -> {
+            Connection jdbc = db.jdbc();
+            RunRow row = db.requireRunRow(jdbc, runId);
+            Run run = row.run();
+            if (run.status() != Run.Status.RUNNING) {
+                throw new IllegalStateException("Run " + runId + " 未处于进行中，无法记录等待原因");
+            }
+            try (PreparedStatement update = jdbc
+                    .prepareStatement("UPDATE runs SET status_reason = ? WHERE id = ?")) {
+                update.setString(1, reason.orElse(null));
+                update.setString(2, runId);
+                update.executeUpdate();
+            }
+            Run updated = new Run(runId, run.sessionId(), run.number(), run.acceptedOrder(), run.status(),
+                    run.phase(), reason);
+            long position = db.nextCommitPosition(jdbc, run.sessionId());
+            db.logCommitEntry(jdbc, run.sessionId(), position, CommitLogJson.RUN_KIND, runId,
+                    CommitLogJson.writeRunView(updated));
+            return null;
+        });
+    }
+
     @Override
     public List<RunProgress> listRecoverableRuns() {
         return database.read(db -> {

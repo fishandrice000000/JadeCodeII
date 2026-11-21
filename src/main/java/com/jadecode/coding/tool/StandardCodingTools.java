@@ -17,6 +17,7 @@ import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -29,7 +30,8 @@ import java.util.regex.Pattern;
 /**
  * 首版 Coding 工具的模型定义、参数契约、恢复策略与文件核对。
  * 工具名和参数结构与沙箱 Worker 的输入契约一致：read_file 与 search_files 可安全重试，
- * write_file 按原调用声明的新内容核对，shell 只对显式安全清单内的单条只读命令允许自动重试。
+ * write_file 按原调用声明的新内容核对，shell 只对显式安全清单内的单条只读命令允许自动重试，
+ * 声明联网目标的 shell 一律按结果不可自动重试处理。
  * 文件核对在宿主机上进行，路径以工作目录为根按相对路径解析并核验符号链接。
  */
 public final class StandardCodingTools implements CodingTools {
@@ -57,8 +59,10 @@ public final class StandardCodingTools implements CodingTools {
                     schema(descriptions("path", "工作目录内的相对路径", "content", "写入目标文件的新内容，UTF-8 编码",
                             "expectedContent", "覆盖条件：现有文件须匹配的旧内容", "expectedSha256",
                             "覆盖条件：现有字节的 SHA-256 摘要"), List.of("path", "content"))),
-            new ModelInput.ToolDefinition("shell", "在工作环境内执行一条离线 Shell 命令，正文保留退出码与输出",
-                    schema(descriptions("command", "提交给 Shell 的命令正文"), List.of("command"))));
+            new ModelInput.ToolDefinition("shell",
+                    "在工作环境内执行一条 Shell 命令，正文保留退出码与输出。缺省或不声明 networkTargets 时"
+                            + "在断网环境执行；声明非空 networkTargets 时申请受控联网，批准后在临时联网环境执行",
+                    shellSchema()));
 
     /**
      * 创建 Coding 工具集。实例无状态，恢复策略与核对可由多个角色共用。
@@ -115,7 +119,7 @@ public final class StandardCodingTools implements CodingTools {
                 if (command.isBlank()) {
                     throw new IllegalArgumentException("shell 命令不能为空白");
                 }
-                return new Shell(command);
+                return new Shell(command, optionalStringArray(arguments, "networkTargets"));
             default:
                 throw new IllegalArgumentException("未知工具: " + block.name());
         }
@@ -140,6 +144,12 @@ public final class StandardCodingTools implements CodingTools {
             case "shell":
                 JsonNode command = block.arguments().get("command");
                 if (command == null || !command.isTextual()) {
+                    return RetryPolicy.NO_AUTO_RETRY;
+                }
+                JsonNode targets = block.arguments().get("networkTargets");
+                boolean networked = targets != null && !targets.isNull()
+                        && (!targets.isArray() || !targets.isEmpty());
+                if (networked) {
                     return RetryPolicy.NO_AUTO_RETRY;
                 }
                 return safeToRetry(command.asText()) ? RetryPolicy.SAFE_RETRY : RetryPolicy.NO_AUTO_RETRY;
@@ -322,6 +332,48 @@ public final class StandardCodingTools implements CodingTools {
             map.put(pairs[index], pairs[index + 1]);
         }
         return map;
+    }
+
+    /**
+     * 构造 shell 工具的参数 Schema，命令为必填，联网目标为可选的字符串数组。
+     *
+     * @return 完整的 Schema 对象
+     */
+    private static ObjectNode shellSchema() {
+        ObjectNode root = schema(descriptions("command", "提交给 Shell 的命令正文"), List.of("command"));
+        ObjectNode properties = (ObjectNode) root.get("properties");
+        ObjectNode targets = NODES.objectNode();
+        targets.put("type", "array");
+        targets.set("items", property("允许访问的联网目标，例如主机或主机:端口"));
+        targets.put("description", "可选的联网目标列表，非空时申请受控联网并逐次审批");
+        properties.set("networkTargets", targets);
+        return root;
+    }
+
+    /**
+     * 读取可选的字符串数组参数字段，字段缺失或为空数组时返回空列表。
+     *
+     * @param arguments 原调用块中的参数对象
+     * @param field 字段名
+     * @return 目标列表，缺失时为空列表
+     * @throws IllegalArgumentException 字段存在但不是字符串数组，或含有非字符串元素
+     */
+    private static List<String> optionalStringArray(ObjectNode arguments, String field) {
+        JsonNode node = arguments.get(field);
+        if (node == null || node.isNull()) {
+            return List.of();
+        }
+        if (!node.isArray()) {
+            throw new IllegalArgumentException(field + " 参数必须是 string 数组类型");
+        }
+        List<String> values = new ArrayList<>();
+        for (JsonNode item : node) {
+            if (item == null || !item.isTextual()) {
+                throw new IllegalArgumentException(field + " 参数的元素必须是 string 类型");
+            }
+            values.add(item.asText());
+        }
+        return List.copyOf(values);
     }
 
     /**

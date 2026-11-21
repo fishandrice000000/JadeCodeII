@@ -6,6 +6,7 @@ import com.jadecode.harness.tool.ToolRecovery;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 
 /**
@@ -81,11 +82,24 @@ public interface CodingTools extends ToolRecovery {
 
     /**
      * {@code shell} 的参数。Worker 在已授权的 Sandbox 中执行命令，输出保留退出码、标准输出和标准错误。
-     * 常规环境断网，联网运行使用绑定该调用和目标范围的临时环境。
+     * 常规环境断网；声明非空 networkTargets 的调用申请受控联网，授权后在临时联网环境执行。
      *
      * @param command 提交给工作环境 Shell 的命令正文
+     * @param networkTargets 该调用申请访问的联网目标，缺省或空列表表示离线执行
      */
-    record Shell(String command) implements Arguments {
+    record Shell(String command, List<String> networkTargets) implements Arguments {
+
+        /**
+         * 保存 Shell 调用的命令正文和申请的联网目标。
+         *
+         * @param command 提交给工作环境 Shell 的命令正文
+         * @param networkTargets 该调用申请访问的联网目标，缺省或空列表表示离线执行
+         */
+        public Shell {
+            Objects.requireNonNull(command, "command");
+            Objects.requireNonNull(networkTargets, "networkTargets");
+            networkTargets = List.copyOf(networkTargets);
+        }
     }
 
     /** 描述结构化单文件写入执行前必须满足的目标状态。 */

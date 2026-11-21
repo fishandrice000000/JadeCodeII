@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.jadecode.harness.context.ContextAssembler.Limits;
+import com.jadecode.coding.tool.StandardCodingTools;
 import com.jadecode.harness.fixture.LinearContextAssembler;
 import com.jadecode.harness.model.ContentBlock.TextBlock;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
@@ -186,8 +187,10 @@ class StandardAgentLoopTest {
                 attempted.add(request.id());
                 return textReply("不应到达");
             };
-            StandardAgentLoop loop = new StandardAgentLoop(fixture.store(), recording, fixture.assembler(),
-                    unusedSandbox, fixture.settings());
+            StandardAgentLoop loop = new StandardAgentLoop(fixture.store(),
+                    fixture.database().toolAuthorizationStore(), recording, fixture.assembler(), unusedSandbox,
+                    (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(), fixture.tools(),
+                    fixture.stopper(), fixture.settings());
             assertEquals(StopReason.ABORTED, loop.run(started.execution(), update -> {
             }));
             assertTrue(attempted.isEmpty());
@@ -407,6 +410,12 @@ class StandardAgentLoopTest {
         /** 循环使用的本地设置。 */
         private final AgentRuntimeSettings settings;
 
+        /** 立即重试的停止确认器，模型请求推进不应触碰环境。 */
+        private final EnvironmentStopper stopper;
+
+        /** 提供恢复策略占位，模型请求推进不应触碰工具。 */
+        private final StandardCodingTools tools = new StandardCodingTools();
+
         /**
          * 为指定适配器建立测试设施。
          *
@@ -420,7 +429,18 @@ class StandardAgentLoopTest {
                     new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
                     "在当前 Workspace 内处理用户请求。", List.of(), new Limits(100000, 80000, 4000), "test-image",
                     List.of(), Duration.ofSeconds(30), Map.of());
-            loop = new StandardAgentLoop(store, adapter, assembler, unusedSandbox, settings);
+            stopper = new EnvironmentStopper(unusedSandbox, Duration.ofSeconds(5), List.of(Duration.ofMillis(1)),
+                    wait -> {
+                    });
+            loop = new StandardAgentLoop(store, database.toolAuthorizationStore(), adapter, assembler,
+                    unusedSandbox, (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(), tools,
+                    stopper, settings);
+        }
+
+        @Override
+        public void close() {
+            stopper.close();
+            database.close();
         }
 
         /**
@@ -438,11 +458,6 @@ class StandardAgentLoopTest {
             Execution execution = new Execution(session.id(), runId, Optional.empty(),
                     folder.resolve("workspace"), replyLimit);
             return new StartedRun(session.id(), runId, receipt.messageId(), folder.resolve("workspace"), execution);
-        }
-
-        @Override
-        public void close() {
-            database.close();
         }
 
         private SqliteDatabase database() {
@@ -463,6 +478,14 @@ class StandardAgentLoopTest {
 
         private AgentRuntimeSettings settings() {
             return settings;
+        }
+
+        private StandardCodingTools tools() {
+            return tools;
+        }
+
+        private EnvironmentStopper stopper() {
+            return stopper;
         }
     }
 

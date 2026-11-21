@@ -156,6 +156,18 @@ public interface ExecutionStore {
     CompletionResult tryCompleteRun(String runId);
 
     /**
+     * 记录或清除进行中 run 的等待原因，同一事务登记回放视图。
+     * 授权等待的原因由授权存储在登记请求和保存决定时维护，本方法供执行循环记录
+     * 其他等待状态，例如确认旧环境停止失败后的等待。
+     *
+     * @param runId 进行中的 run ID
+     * @param reason 新的等待原因，清除时为空
+     * @throws NoSuchElementException run 不存在
+     * @throws IllegalStateException run 未处于进行中
+     */
+    void recordWaitingReason(String runId, Optional<String> reason);
+
+    /**
      * 读取进程重启后需要处理的进行中 run 及已登记中止意图的排队 run。
      * 先返回尚待完成中止的 run，再返回其余进行中 run，各组按受理顺序排列。
      * 进行中 run 沿用原有执行资格。

@@ -51,6 +51,11 @@ class StandardCodingToolsTest {
         assertEquals("path", writeSchema.path("required").get(0).asText());
         assertEquals("content", writeSchema.path("required").get(1).asText());
         assertEquals(4, writeSchema.path("properties").size());
+        ObjectNode shellSchema = tools.definitions().get(3).inputSchema();
+        assertEquals("command", shellSchema.path("required").get(0).asText());
+        assertEquals("array", shellSchema.path("properties").path("networkTargets").path("type").asText());
+        assertEquals("string", shellSchema.path("properties").path("networkTargets").path("items")
+                .path("type").asText());
     }
 
     /**
@@ -77,8 +82,18 @@ class StandardCodingToolsTest {
         assertThrows(IllegalArgumentException.class, () -> tools.parseArguments(block("write_file",
                 NODES.objectNode().put("path", "a").put("content", "b").put("expectedContent", "c")
                         .put("expectedSha256", "d"))));
-        assertEquals(new Shell("echo hi"), tools.parseArguments(block("shell",
+        assertEquals(new Shell("echo hi", List.of()), tools.parseArguments(block("shell",
                 NODES.objectNode().put("command", "echo hi"))));
+        assertEquals(new Shell("curl https://repo.example/v1", List.of("repo.example:443")),
+                tools.parseArguments(block("shell", NODES.objectNode()
+                        .put("command", "curl https://repo.example/v1")
+                        .set("networkTargets", NODES.arrayNode().add("repo.example:443")))));
+        assertEquals(new Shell("ls", List.of()), tools.parseArguments(block("shell", NODES.objectNode()
+                .put("command", "ls").set("networkTargets", NODES.arrayNode()))));
+        assertThrows(IllegalArgumentException.class, () -> tools.parseArguments(block("shell", NODES.objectNode()
+                .put("command", "ls").put("networkTargets", "repo.example"))));
+        assertThrows(IllegalArgumentException.class, () -> tools.parseArguments(block("shell", NODES.objectNode()
+                .put("command", "ls").set("networkTargets", NODES.arrayNode().add(3)))));
         assertThrows(IllegalArgumentException.class,
                 () -> tools.parseArguments(block("shell", NODES.objectNode().put("command", "  "))));
         assertThrows(IllegalArgumentException.class, () -> tools.parseArguments(block("rm",
@@ -102,6 +117,10 @@ class StandardCodingToolsTest {
                 NODES.objectNode().put("command", "ls -la /workspace"))));
         assertEquals(RetryPolicy.SAFE_RETRY, tools.retryPolicy(block("shell",
                 NODES.objectNode().put("command", "cat notes.txt"))));
+        assertEquals(RetryPolicy.NO_AUTO_RETRY, tools.retryPolicy(block("shell", NODES.objectNode()
+                .put("command", "cat notes.txt").set("networkTargets", NODES.arrayNode().add("h:443")))));
+        assertEquals(RetryPolicy.SAFE_RETRY, tools.retryPolicy(block("shell", NODES.objectNode()
+                .put("command", "cat notes.txt").set("networkTargets", NODES.arrayNode()))));
         assertEquals(RetryPolicy.NO_AUTO_RETRY, tools.retryPolicy(block("shell",
                 NODES.objectNode().put("command", "cat notes.txt | grep x"))));
         assertEquals(RetryPolicy.NO_AUTO_RETRY, tools.retryPolicy(block("shell",

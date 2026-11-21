@@ -18,8 +18,18 @@ import com.jadecode.harness.storage.ExecutionStore.ModelProgress;
 import com.jadecode.harness.storage.ExecutionStore.RunProgress;
 import com.jadecode.harness.storage.ExecutionStore.ToolProgress;
 import com.jadecode.harness.tool.Sandbox;
+import com.jadecode.harness.tool.Sandbox.CreationResult;
+import com.jadecode.harness.tool.Sandbox.Environment;
+import com.jadecode.harness.tool.Sandbox.Registration;
+import com.jadecode.harness.tool.Sandbox.WorkerResult;
+import com.jadecode.harness.tool.Sandbox.WorkerStatus;
+import com.jadecode.harness.tool.ToolAttempt;
 import com.jadecode.harness.tool.ToolCall;
+import com.jadecode.harness.tool.ToolRecovery;
+import com.jadecode.harness.tool.ToolRecovery.RetryPolicy;
+import com.jadecode.harness.tool.ToolResult;
 import java.io.IOException;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -28,20 +38,30 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
 
 /**
  * 在持久执行规则下推进 Executor 或某次独立验收的 Verifier。
- * 每次推进从已提交断点定位：先处理已登记的中止意图，再按最近模型请求的位置组装新请求、
- * 沿用原输入重试或续接工具批次。完整回复与整批调用引用原子提交，提交后才计入额度。
+ * 每次推进从已提交断点定位：先处理已登记的中止意图，再确认旧执行环境停止，然后按最近模型请求的位置
+ * 组装新请求、沿用原输入重试或续接工具批次。完整回复与整批调用引用原子提交，提交后才计入额度。
  * 重试复用首次发送前保存的输入快照，尝试次数经存储跨重启累计，可重试错误在上限内重发，
  * 耗尽或不可重试时记录原因并完成中止流程。回复额度用尽后仅在需要新模型请求时中止。
- * 本进程内的每个 run 使用一个执行实例身份，重启恢复时由 Runtime 先确认旧环境停止。
+ * 工具按回复中的调用顺序串行处理：先评估授权，等待期间保留进行中状态与执行资格；
+ * 获准后登记启动记录再交给 Worker，结果提交后才推进下一条。执行超时或环境异常时先确认整个
+ * 环境停止，安全调用自动重放一次，结构化写入按声明内容核对，无法确认的结果与同批尾部
+ * 未执行项原子提交。联网调用使用绑定该调用的临时环境，结束后确认停止并清理。
  */
 public final class StandardAgentLoop implements AgentLoop {
 
+    /** 确认旧环境停止失败时写入 run 的等待原因前缀。 */
+    private static final String WAITING_FOR_STOP_REASON = "等待 Sandbox 停止确认";
+
     /** 提供断点、受理和中止边界的执行存储。 */
     private final ExecutionStore store;
+
+    /** 保存授权模式与绑定原 Tool Call 的逐次授权。 */
+    private final ToolAuthorizationStore authorizations;
 
     /** 发送固定输入并交付完整回复或错误的模型适配器。 */
     private final ModelAdapter adapter;
@@ -49,8 +69,17 @@ public final class StandardAgentLoop implements AgentLoop {
     /** 为新模型请求组装上下文并报告窗口占用。 */
     private final ContextAssembler assembler;
 
-    /** 执行 Sandbox，中止流程先确认其环境停止。 */
+    /** 执行、停止和清理工具环境。 */
     private final Sandbox sandbox;
+
+    /** 按当前授权模式评估工具调用。 */
+    private final ToolAuthorizationPolicy policy;
+
+    /** 提供工具调用的恢复策略与副作用核对。 */
+    private final ToolRecovery toolRecovery;
+
+    /** 以有限退避确认环境停止。 */
+    private final EnvironmentStopper stopper;
 
     /** 循环使用的本地设置。 */
     private final AgentRuntimeSettings settings;
@@ -62,25 +91,32 @@ public final class StandardAgentLoop implements AgentLoop {
      * 创建按持久断点推进的执行循环。
      *
      * @param store 提供断点、受理和中止边界的执行存储
+     * @param authorizations 保存授权模式与逐次授权
      * @param adapter 发送固定输入并交付完整回复或错误的模型适配器
      * @param assembler 为新模型请求组装上下文
-     * @param sandbox 执行与停止工具环境
+     * @param sandbox 执行、停止和清理工具环境
+     * @param policy 按当前授权模式评估工具调用
+     * @param toolRecovery 提供工具调用的恢复策略与副作用核对
+     * @param stopper 以有限退避确认环境停止
      * @param settings 循环使用的本地设置
      */
-    public StandardAgentLoop(ExecutionStore store, ModelAdapter adapter, ContextAssembler assembler,
-            Sandbox sandbox, AgentRuntimeSettings settings) {
+    public StandardAgentLoop(ExecutionStore store, ToolAuthorizationStore authorizations, ModelAdapter adapter,
+            ContextAssembler assembler, Sandbox sandbox, ToolAuthorizationPolicy policy, ToolRecovery toolRecovery,
+            EnvironmentStopper stopper, AgentRuntimeSettings settings) {
         this.store = Objects.requireNonNull(store, "store");
+        this.authorizations = Objects.requireNonNull(authorizations, "authorizations");
         this.adapter = Objects.requireNonNull(adapter, "adapter");
         this.assembler = Objects.requireNonNull(assembler, "assembler");
         this.sandbox = Objects.requireNonNull(sandbox, "sandbox");
+        this.policy = Objects.requireNonNull(policy, "policy");
+        this.toolRecovery = Objects.requireNonNull(toolRecovery, "toolRecovery");
+        this.stopper = Objects.requireNonNull(stopper, "stopper");
         this.settings = Objects.requireNonNull(settings, "settings");
     }
 
     /**
      * 从指定角色已提交的断点推进，直到产生最终答复、切换阶段、等待授权或中止。
-     * 新模型请求先提交输入快照及消息关联，每次尝试先登记再发送，重试复用原快照，
-     * 完整回复与整批 Tool Calls 原子提交后计入额度，需要新请求时先检查额度。
-     * 恢复时优先完成已登记的中止流程。
+     * 每次进入先确认其他执行实例遗留的环境停止，再按断点位置推进。
      *
      * @param execution 本次推进使用的会话、角色历史、工作目录和回复额度
      * @param onUpdate 接收当前执行角色的实时模型片段
@@ -101,7 +137,11 @@ public final class StandardAgentLoop implements AgentLoop {
             throw new IllegalStateException(
                     "Run " + runId + " 未处于进行中，无法推进: " + progress.run().status());
         }
-        executions.computeIfAbsent(runId, ignored -> new ActiveExecution("exec-" + UUID.randomUUID()));
+        ActiveExecution active = executions.computeIfAbsent(runId,
+                ignored -> new ActiveExecution("exec-" + UUID.randomUUID()));
+        if (!ensureOldEnvironmentsStopped(runId, active)) {
+            return StopReason.WAITING_FOR_SANDBOX_STOP;
+        }
         while (true) {
             if (abortPending(runId)) {
                 return completeAbort(runId);
@@ -114,7 +154,7 @@ public final class StandardAgentLoop implements AgentLoop {
                     if (reply.toolCalls().isEmpty()) {
                         return StopReason.FINAL_REPLY;
                     }
-                    StopReason batch = advanceBatch(execution, reply, onUpdate);
+                    StopReason batch = advanceBatch(execution, reply, active, onUpdate);
                     if (batch != null) {
                         return batch;
                     }
@@ -140,6 +180,390 @@ public final class StandardAgentLoop implements AgentLoop {
             }
             // 循环回到回复处理：最终答复或工具批次
         }
+    }
+
+    /**
+     * 处理已提交回复中的整批工具调用，按块下标顺序串行推进。
+     * 已有最终结果的调用直接复用，批次停止于等待授权、确认停止或中止。
+     *
+     * @param execution 本次推进使用的会话、角色历史、工作目录和回复额度
+     * @param reply 已提交的完整模型回复
+     * @param active 当前 run 的执行实例状态
+     * @param onUpdate 接收当前执行角色的实时模型片段
+     * @return 批次结果齐备时为空值，等待授权、确认停止或中止时为对应停止原因
+     * @throws InterruptedException 工具或环境操作中线程被中断
+     */
+    private StopReason advanceBatch(Execution execution, StoredModelReply reply, ActiveExecution active,
+            Consumer<ModelUpdate> onUpdate) throws InterruptedException {
+        String runId = execution.runId();
+        while (true) {
+            ToolProgress callProgress = firstUnsettledCall(reply.id());
+            if (callProgress == null) {
+                return null;
+            }
+            if (abortPending(runId)) {
+                return completeAbort(runId);
+            }
+            StopReason outcome = processCall(execution, reply, callProgress, active, onUpdate);
+            if (outcome != null) {
+                return outcome;
+            }
+            // 每条调用后按最新提交重读批次进度，未知批次会直接结束本轮循环
+        }
+    }
+
+    /**
+     * 读取批次中首条尚无最终结果的调用进度。
+     *
+     * @param replyId 调用所属的模型回复 ID
+     * @return 首条未结束的调用，批次结果齐备时为空
+     */
+    private ToolProgress firstUnsettledCall(String replyId) {
+        return store.readToolProgress(replyId).stream()
+                .filter(progress -> progress.result().isEmpty()).findFirst().orElse(null);
+    }
+
+    /**
+     * 处理批次中的一条调用。有启动记录且缺少结果的调用按恢复分支处理，
+     * 未启动的调用先评估授权，再进入执行。
+     *
+     * @param execution 本次推进使用的会话、角色历史、工作目录和回复额度
+     * @param reply 调用所属的完整模型回复
+     * @param callProgress 调用的持久执行进度
+     * @param active 当前 run 的执行实例状态
+     * @param onUpdate 接收当前执行角色的实时模型片段
+     * @return 调用已结束且批次可继续时为空值，等待授权、确认停止或中止时为对应停止原因
+     * @throws InterruptedException 工具或环境操作中线程被中断
+     */
+    private StopReason processCall(Execution execution, StoredModelReply reply, ToolProgress callProgress,
+            ActiveExecution active, Consumer<ModelUpdate> onUpdate) throws InterruptedException {
+        String runId = execution.runId();
+        ToolCall call = callProgress.call();
+        ToolCallBlock block = reply.resolveToolCall(call);
+        if (!callProgress.attempts().isEmpty()) {
+            return resumeInterruptedCall(execution, reply, call, block, active, onUpdate);
+        }
+        ToolAuthorizationStore.Mode runMode = authorizations.readRunMode(runId).orElseThrow();
+        ToolAuthorizationPolicy.Assessment assessment = policy.assess(block, runMode, execution.workingDirectory());
+        if (assessment instanceof ToolAuthorizationPolicy.RejectArguments rejected) {
+            store.saveToolResult(new ToolResult(call.id(), ToolResult.Status.FAILURE,
+                    "参数错误: " + rejected.reason(), ToolResult.Source.HARNESS, Optional.empty()));
+            return null;
+        }
+        List<String> networkTargets = List.of();
+        if (assessment instanceof ToolAuthorizationPolicy.RequireApproval required) {
+            ToolAuthorizationStore.Approval approval = authorizations.requestApproval(call.id(),
+                    required.networkTargets());
+            if (approval.decision().isEmpty()) {
+                return StopReason.WAITING_FOR_APPROVAL;
+            }
+            if (approval.decision().get() == ToolAuthorizationStore.Decision.DENIED) {
+                store.saveToolResult(new ToolResult(call.id(), ToolResult.Status.FAILURE, deniedOutput(approval),
+                        ToolResult.Source.HARNESS, Optional.empty()));
+                return null;
+            }
+            networkTargets = approval.networkTargets();
+        }
+        return executeCall(execution, reply, call, block, networkTargets, true, onUpdate);
+    }
+
+    /**
+     * 恢复一条有启动记录但缺少最终结果的调用。先确认最近一次尝试的环境停止，
+     * 再按恢复策略重放安全调用、核对结构化写入，或提交结果未知与同批尾部未执行项。
+     *
+     * @param execution 本次推进使用的会话、角色历史、工作目录和回复额度
+     * @param reply 调用所属的完整模型回复
+     * @param call 待恢复的调用引用
+     * @param block 根据持久引用读取的原始调用块
+     * @param active 当前 run 的执行实例状态
+     * @param onUpdate 接收当前执行角色的实时模型片段
+     * @return 调用已结束且批次可继续时为空值，确认停止或中止时为对应停止原因
+     * @throws InterruptedException 停止环境或核对文件时线程被中断
+     */
+    private StopReason resumeInterruptedCall(Execution execution, StoredModelReply reply, ToolCall call,
+            ToolCallBlock block, ActiveExecution active, Consumer<ModelUpdate> onUpdate)
+            throws InterruptedException {
+        String runId = execution.runId();
+        String lastSandboxId = callAttempts(reply, call).getLast().sandboxId();
+        Optional<Environment> lastEnvironment = store.listSandboxEnvironments(runId).stream()
+                .filter(environment -> environment.registration().id().equals(lastSandboxId)).findFirst();
+        if (lastEnvironment.isPresent() && lastEnvironment.orElseThrow().registration().executionId()
+                .equals(active.executionId())) {
+            // 旧执行实例的环境已在进入时确认停止，这里只处理本实例的残留
+            if (!stopper.stopConfirmed(lastEnvironment.orElseThrow().registration())) {
+                recordStopWaiting(runId, lastEnvironment.orElseThrow().registration().containerName());
+                return StopReason.WAITING_FOR_SANDBOX_STOP;
+            }
+            clearStopWaiting(runId);
+            if (lastEnvironment.orElseThrow().registration().networkToolCallId().isEmpty()) {
+                // 默认环境已确认停止，重放前按新登记重建
+                active.clearDefaultEnvironment();
+            }
+        }
+        // 恢复重放即是该调用的自动重试，重放失败后不再叠加第二次
+        return settleByRecoveryPolicy(execution, reply, call, block, "恢复", true, null, onUpdate);
+    }
+
+    /**
+     * 执行一条已获准的调用。联网调用为本次执行登记并创建绑定该调用的临时环境，
+     * 离线调用复用当前执行实例的默认环境。启动记录提交后再交给 Worker，
+     * Worker 回执映射为最终结果，联网临时环境在调用结束后确认停止并清理。
+     *
+     * @param execution 本次推进使用的会话、角色历史、工作目录和回复额度
+     * @param reply 调用所属的完整模型回复
+     * @param call 待执行的调用引用
+     * @param block 根据持久引用读取的原始调用块
+     * @param networkTargets 联网授权批准的目标，离线调用为空列表
+     * @param allowSafeRetry 本次执行失败后是否允许安全调用自动重放一次
+     * @param onUpdate 接收当前执行角色的实时模型片段
+     * @return 调用已结束且批次可继续时为空值，等待授权、确认停止或中止时为对应停止原因
+     * @throws InterruptedException 工具或环境操作中线程被中断
+     */
+    private StopReason executeCall(Execution execution, StoredModelReply reply, ToolCall call, ToolCallBlock block,
+            List<String> networkTargets, boolean allowSafeRetry, Consumer<ModelUpdate> onUpdate)
+            throws InterruptedException {
+        String runId = execution.runId();
+        ActiveExecution active = executions.get(runId);
+        Environment environment = networkTargets.isEmpty() ? ensureDefaultEnvironment(execution, active)
+                : createNetworkedEnvironment(execution, call, networkTargets, active);
+        if (environment == null) {
+            return abortRun(runId, "缺少 Sandbox 镜像: " + settings.sandboxImageIdentity());
+        }
+        int attemptNumber = callAttempts(reply, call).size() + 1;
+        store.recordToolStart(
+                new ToolAttempt(call.id(), environment.registration().id(), attemptNumber, Instant.now()));
+        WorkerResult worker;
+        try {
+            worker = sandbox.execute(environment.registration(), call.id(), block, settings.toolTimeout());
+        } catch (TimeoutException | IOException failure) {
+            return handleExecutionFailure(execution, reply, call, block, environment, allowSafeRetry, failure,
+                    onUpdate);
+        }
+        store.saveToolResult(workerResult(call.id(), worker));
+        if (!networkTargets.isEmpty()) {
+            if (!stopper.stopConfirmed(environment.registration())) {
+                recordStopWaiting(runId, environment.registration().containerName());
+                return StopReason.WAITING_FOR_SANDBOX_STOP;
+            }
+            clearStopWaiting(runId);
+        }
+        return null;
+    }
+
+    /**
+     * 处理一次执行中发生的超时或环境异常。先确认整个环境停止并清理，
+     * 再按恢复策略决定：安全调用自动重放一次，结构化写入核对声明内容，
+     * 其余情况提交结果未知与同批尾部的未执行项。
+     *
+     * @param execution 本次推进使用的会话、角色历史、工作目录和回复额度
+     * @param reply 调用所属的完整模型回复
+     * @param call 执行中断的调用引用
+     * @param block 根据持久引用读取的原始调用块
+     * @param environment 该次执行使用的环境
+     * @param allowSafeRetry 是否允许安全调用自动重放一次
+     * @param failure 执行中发生的异常
+     * @param onUpdate 接收当前执行角色的实时模型片段
+     * @return 调用已结束且批次可继续时为空值，确认停止或中止时为对应停止原因
+     * @throws InterruptedException 停止环境或核对文件时线程被中断
+     */
+    private StopReason handleExecutionFailure(Execution execution, StoredModelReply reply, ToolCall call,
+            ToolCallBlock block, Environment environment, boolean allowSafeRetry, Exception failure,
+            Consumer<ModelUpdate> onUpdate) throws InterruptedException {
+        String runId = execution.runId();
+        if (!stopper.stopConfirmed(environment.registration())) {
+            recordStopWaiting(runId, environment.registration().containerName());
+            return StopReason.WAITING_FOR_SANDBOX_STOP;
+        }
+        clearStopWaiting(runId);
+        if (environment.registration().networkToolCallId().isEmpty()) {
+            // 默认环境已停止，重放时按新登记重建
+            executions.get(runId).clearDefaultEnvironment();
+        }
+        return settleByRecoveryPolicy(execution, reply, call, block, failure.getMessage(), allowSafeRetry,
+                failure, onUpdate);
+    }
+
+    /**
+     * 按恢复策略结束一条结果待定的调用。安全策略允许时自动重放一次，
+     * 结构化写入先核对声明内容，核对不到或策略不允许重放时提交结果未知与同批尾部未执行项。
+     *
+     * @param execution 本次推进使用的会话、角色历史、工作目录和回复额度
+     * @param reply 调用所属的完整模型回复
+     * @param call 结果待定的调用引用
+     * @param block 根据持久引用读取的原始调用块
+     * @param cause 结果待定的原因说明
+     * @param allowSafeRetry 是否允许安全调用自动重放一次
+     * @param failure 触发本次处理的异常，启动新执行时为空
+     * @param onUpdate 接收当前执行角色的实时模型片段
+     * @return 调用已结束且批次可继续时为空值，确认停止或中止时为对应停止原因
+     * @throws InterruptedException 重放执行或核对文件时线程被中断
+     */
+    private StopReason settleByRecoveryPolicy(Execution execution, StoredModelReply reply, ToolCall call,
+            ToolCallBlock block, String cause, boolean allowSafeRetry, Exception failure,
+            Consumer<ModelUpdate> onUpdate) throws InterruptedException {
+        RetryPolicy retryPolicy = toolRecovery.retryPolicy(block);
+        if (retryPolicy == RetryPolicy.SAFE_RETRY && allowSafeRetry) {
+            return executeCall(execution, reply, call, block, List.of(), false, onUpdate);
+        }
+        if (retryPolicy == RetryPolicy.RECONCILE) {
+            Optional<ToolResult> reconciled;
+            try {
+                reconciled = toolRecovery.reconcile(call.id(), block, execution.workingDirectory());
+            } catch (IOException unreadable) {
+                // 核对所需的状态无法读取，按无法确认处理
+                reconciled = Optional.empty();
+            }
+            if (reconciled.isPresent()) {
+                store.saveToolResult(reconciled.orElseThrow());
+                return null;
+            }
+        }
+        saveUnknownBatch(reply, call, "旧 Sandbox 已停止，原调用可能已执行并产生副作用: " + cause);
+        return null;
+    }
+
+    /**
+     * 在一个事务中保存结果未知的结论和同批尚未启动调用的未执行结果。
+     *
+     * @param reply 调用所属的完整模型回复
+     * @param call 结果未知的调用引用
+     * @param note 供 Executor 重规划参考的说明
+     */
+    private void saveUnknownBatch(StoredModelReply reply, ToolCall call, String note) {
+        List<ToolResult> unstartedTail = new ArrayList<>();
+        List<ToolCall> calls = reply.toolCalls();
+        for (int index = calls.indexOf(call) + 1; index < calls.size(); index++) {
+            ToolCall tailCall = calls.get(index);
+            unstartedTail.add(new ToolResult(tailCall.id(), ToolResult.Status.NOT_EXECUTED,
+                    "批次因前一条调用的结果未知而结束。", ToolResult.Source.HARNESS, Optional.empty()));
+        }
+        store.saveUnknownToolBatch(new ToolResult(call.id(), ToolResult.Status.OUTCOME_UNKNOWN, note,
+                ToolResult.Source.HARNESS, Optional.empty()), unstartedTail);
+    }
+
+    /**
+     * 取得当前执行实例的默认环境，首次使用时登记并创建。
+     * 创建返回缺少镜像时返回空值，由调用方记录镜像版本并中止。
+     *
+     * @param execution 本次推进使用的会话、角色历史、工作目录和回复额度
+     * @param active 当前 run 的执行实例状态
+     * @return 可用的默认环境，缺少本地镜像时为空值
+     * @throws InterruptedException 创建环境时线程被中断
+     */
+    private Environment ensureDefaultEnvironment(Execution execution, ActiveExecution active)
+            throws InterruptedException {
+        Optional<Environment> existing = active.defaultEnvironment();
+        if (existing.isPresent()) {
+            return existing.orElseThrow();
+        }
+        Registration registration = new Registration(active.nextDefaultSandboxId(), execution.runId(),
+                active.executionId(), "jadecodeii-" + active.nextDefaultSandboxId(),
+                settings.sandboxImageIdentity(), Optional.empty());
+        Environment environment = new Environment(registration, execution.workingDirectory(),
+                settings.sandboxCacheMounts(), List.of());
+        store.registerSandbox(environment);
+        try {
+            if (sandbox.create(environment) != CreationResult.CREATED) {
+                return null;
+            }
+        } catch (IOException failure) {
+            throw new IllegalStateException("Sandbox 创建失败: " + failure.getMessage(), failure);
+        }
+        active.replaceDefaultEnvironment(environment);
+        return environment;
+    }
+
+    /**
+     * 为一条联网调用登记并创建绑定该调用的临时环境。
+     * 创建返回缺少镜像时返回空值，由调用方记录镜像版本并中止。
+     *
+     * @param execution 本次推进使用的会话、角色历史、工作目录和回复额度
+     * @param call 使用临时环境的调用引用
+     * @param networkTargets 该调用获准访问的目标
+     * @param active 当前 run 的执行实例状态
+     * @return 可用的临时联网环境，缺少本地镜像时为空值
+     * @throws InterruptedException 创建环境时线程被中断
+     */
+    private Environment createNetworkedEnvironment(Execution execution, ToolCall call, List<String> networkTargets,
+            ActiveExecution active) throws InterruptedException {
+        String sandboxId = "sb-" + active.executionId() + "-net-" + call.id();
+        Registration registration = new Registration(sandboxId, execution.runId(), active.executionId(),
+                "jadecodeii-" + sandboxId, settings.sandboxImageIdentity(), Optional.of(call.id()));
+        Environment environment = new Environment(registration, execution.workingDirectory(),
+                settings.sandboxCacheMounts(), networkTargets);
+        store.registerSandbox(environment);
+        try {
+            if (sandbox.create(environment) != CreationResult.CREATED) {
+                return null;
+            }
+        } catch (IOException failure) {
+            throw new IllegalStateException("Sandbox 创建失败: " + failure.getMessage(), failure);
+        }
+        return environment;
+    }
+
+    /**
+     * 把 Worker 回执映射为该调用的最终结果。
+     *
+     * @param toolCallId 结果对应的调用 ID
+     * @param worker Worker 返回的结构化回执
+     * @return 可提交的最终结果
+     */
+    private static ToolResult workerResult(String toolCallId, WorkerResult worker) {
+        if (worker.status() == WorkerStatus.SUCCESS) {
+            return new ToolResult(toolCallId, ToolResult.Status.SUCCESS, worker.payload(),
+                    ToolResult.Source.WORKER, Optional.empty());
+        }
+        return new ToolResult(toolCallId, ToolResult.Status.FAILURE,
+                worker.status() + ": " + worker.payload(), ToolResult.Source.WORKER, Optional.empty());
+    }
+
+    /**
+     * 生成拒绝执行调用的结构化说明。
+     *
+     * @param approval 被拒绝的授权记录
+     * @return 含联网目标的拒绝说明
+     */
+    private static String deniedOutput(ToolAuthorizationStore.Approval approval) {
+        String text = "用户拒绝执行该调用。";
+        return approval.networkTargets().isEmpty() ? text : text + "申请的联网目标: " + approval.networkTargets();
+    }
+
+    /**
+     * 读取一条调用已登记的启动记录。
+     *
+     * @param reply 调用所属的完整模型回复
+     * @param call 待读取的调用引用
+     * @return 按尝试序号排列的启动记录
+     */
+    private List<ToolAttempt> callAttempts(StoredModelReply reply, ToolCall call) {
+        return store.readToolProgress(reply.id()).stream()
+                .filter(progress -> progress.call().id().equals(call.id())).findFirst()
+                .orElseThrow(() -> new NoSuchElementException("Tool call " + call.id())).attempts();
+    }
+
+    /**
+     * 确认本执行实例之外登记的环境已经停止并清理，包括重启前遗留的实例。
+     * 全部确认后清除此前因停止失败记录的等待原因。
+     *
+     * @param runId 待确认的 run ID
+     * @param active 当前 run 的执行实例状态
+     * @return 全部遗留环境已确认停止时为 true，仍有环境无法确认时为 false
+     * @throws InterruptedException 停止环境时线程被中断
+     */
+    private boolean ensureOldEnvironmentsStopped(String runId, ActiveExecution active)
+            throws InterruptedException {
+        for (Environment environment : store.listSandboxEnvironments(runId)) {
+            if (environment.registration().executionId().equals(active.executionId())) {
+                continue;
+            }
+            if (!stopper.stopConfirmed(environment.registration())) {
+                recordStopWaiting(runId, environment.registration().containerName());
+                return false;
+            }
+        }
+        clearStopWaiting(runId);
+        return true;
     }
 
     /**
@@ -213,23 +637,6 @@ public final class StandardAgentLoop implements AgentLoop {
     }
 
     /**
-     * 处理已提交回复中的工具批次。本提交只识别批次结果是否齐备：
-     * 齐备时返回空值表示回到模型请求边界，尚有调用未结束时由工具批次推进交付。
-     *
-     * @param execution 本次推进使用的会话、角色历史、工作目录和回复额度
-     * @param reply 已提交的完整模型回复
-     * @param onUpdate 接收当前执行角色的实时模型片段
-     * @return 批次结果齐备时为空值，等待授权、确认停止或中止时为对应停止原因
-     */
-    private StopReason advanceBatch(Execution execution, StoredModelReply reply, Consumer<ModelUpdate> onUpdate) {
-        List<ToolProgress> progress = store.readToolProgress(reply.id());
-        if (progress.stream().allMatch(item -> item.result().isPresent())) {
-            return null;
-        }
-        throw new UnsupportedOperationException("工具批次推进随工具批次提交交付");
-    }
-
-    /**
      * 为适配器交付的完整回复分配持久回复 ID 和每条调用块的引用 ID。
      *
      * @param runId 回复归属的 run ID
@@ -297,7 +704,7 @@ public final class StandardAgentLoop implements AgentLoop {
     }
 
     /**
-     * 完成已登记的中止流程：先确认该 run 的已登记环境停止并清理，再提交中止终态。
+     * 完成已登记的中止流程：先确认该 run 的全部已登记环境停止并清理，再提交中止终态。
      * 环境停止无法确认时保留进行中状态和执行资格，返回等待停止确认。
      *
      * @param runId 正在中止的 run ID
@@ -306,11 +713,9 @@ public final class StandardAgentLoop implements AgentLoop {
      * @throws InterruptedException 停止环境时线程被中断
      */
     private StopReason completeAbort(String runId) throws InterruptedException {
-        for (Sandbox.Environment environment : store.listSandboxEnvironments(runId)) {
-            try {
-                sandbox.stop(environment.registration());
-                sandbox.remove(environment.registration());
-            } catch (IOException unconfirmed) {
+        for (Environment environment : store.listSandboxEnvironments(runId)) {
+            if (!stopper.stopConfirmed(environment.registration())) {
+                recordStopWaiting(runId, environment.registration().containerName());
                 return StopReason.WAITING_FOR_SANDBOX_STOP;
             }
         }
@@ -320,10 +725,92 @@ public final class StandardAgentLoop implements AgentLoop {
     }
 
     /**
-     * 保存本进程内一个 run 的执行实例身份，供 Sandbox 登记跨调用复用。
+     * 记录确认旧环境停止失败的等待原因。
      *
-     * @param executionId 当前进程内该 run 的执行实例 ID
+     * @param runId 等待停止确认的 run ID
+     * @param containerName 无法确认停止的容器名
      */
-    private record ActiveExecution(String executionId) {
+    private void recordStopWaiting(String runId, String containerName) {
+        store.recordWaitingReason(runId,
+                Optional.of(WAITING_FOR_STOP_REASON + ": " + containerName));
+    }
+
+    /**
+     * 清除因停止确认失败记录的等待原因，其他原因保持原样。
+     *
+     * @param runId 待清除等待原因的 run ID
+     */
+    private void clearStopWaiting(String runId) {
+        store.findRun(runId).map(RunProgress::run).flatMap(Run::reason).filter(
+                reason -> reason.startsWith(WAITING_FOR_STOP_REASON))
+                .ifPresent(ignored -> store.recordWaitingReason(runId, Optional.empty()));
+    }
+
+    /**
+     * 保存本进程内一个 run 的执行实例身份和默认环境状态。
+     */
+    private static final class ActiveExecution {
+
+        /** 当前进程内该 run 的执行实例 ID。 */
+        private final String executionId;
+
+        /** 已创建的默认环境，尚未创建或已停止待重建时为空。 */
+        private Environment defaultEnvironment;
+
+        /** 默认环境的登记序号，重建时递增。 */
+        private int defaultEnvironmentSequence;
+
+        /**
+         * 以指定执行实例身份创建状态。
+         *
+         * @param executionId 当前进程内该 run 的执行实例 ID
+         */
+        private ActiveExecution(String executionId) {
+            this.executionId = executionId;
+        }
+
+        /**
+         * 读取当前执行实例身份。
+         *
+         * @return 本进程内该 run 的执行实例 ID
+         */
+        private String executionId() {
+            return executionId;
+        }
+
+        /**
+         * 生成本执行实例下一个默认环境的登记 ID。
+         *
+         * @return 未使用的默认环境登记 ID
+         */
+        private String nextDefaultSandboxId() {
+            defaultEnvironmentSequence += 1;
+            return "sb-" + executionId + "-" + defaultEnvironmentSequence;
+        }
+
+        /**
+         * 读取当前默认环境。
+         *
+         * @return 已创建的默认环境，尚未创建时为空
+         */
+        private Optional<Environment> defaultEnvironment() {
+            return Optional.ofNullable(defaultEnvironment);
+        }
+
+        /**
+         * 记录新建的默认环境。
+         *
+         * @param environment 新建的默认环境
+         */
+        private void replaceDefaultEnvironment(Environment environment) {
+            this.defaultEnvironment = environment;
+        }
+
+        /**
+         * 清除已停止待重建的默认环境。
+         */
+        private void clearDefaultEnvironment() {
+            this.defaultEnvironment = null;
+        }
     }
 }
