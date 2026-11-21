@@ -1,0 +1,259 @@
+package com.jadecode.harness.verifier;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.jadecode.harness.context.ContextAssembler;
+import com.jadecode.harness.context.ContextCompactor;
+import com.jadecode.harness.context.StandardContextAssembler;
+import com.jadecode.harness.context.StandardContextCompactor;
+import com.jadecode.harness.model.ContentBlock.TextBlock;
+import com.jadecode.harness.model.Message;
+import com.jadecode.harness.model.ModelAdapter;
+import com.jadecode.harness.model.ModelAdapter.Success;
+import com.jadecode.harness.model.ModelInput;
+import com.jadecode.harness.model.ModelRequest;
+import com.jadecode.harness.runtime.AgentLoop.Execution;
+import com.jadecode.harness.session.Run;
+import com.jadecode.harness.session.Session;
+import com.jadecode.harness.session.SessionMessage;
+import com.jadecode.harness.storage.ExecutionStore.DeliveryJudgement;
+import com.jadecode.harness.storage.ExecutionStore.MessageReceipt;
+import com.jadecode.harness.tool.ToolResult;
+import com.jadecode.harness.verifier.VerificationCoordinator.CompletionDecision;
+import com.jadecode.harness.verifier.VerificationStore.VerificationReport;
+import com.jadecode.harness.verifier.VerificationStore.VerificationRun;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+/**
+ * 直接核对 SPEC 06 的冻结要求、验收期间待处理消息、交付代次和 Q130 带入边界。
+ */
+class VerificationContractTest {
+
+    /** 每个测试独立的临时目录。 */
+    @TempDir
+    Path folder;
+
+    /**
+     * 验收期间追加的用户消息不进入当前 Verifier 输入；报告通过后回到 WORK，交由 Executor 纳入。
+     */
+    @Test
+    void messageDuringVerificationKeepsFrozenInputAndReturnsToExecutor() {
+        try (VerificationFixture fixture = new VerificationFixture(folder, Map.of())) {
+            Session session = fixture.createSession();
+            MessageReceipt first = (MessageReceipt) fixture.store()
+                    .acceptUserMessage(session.id(), "request-1", "实现 notes.txt。", 20);
+            assertEquals(com.jadecode.harness.storage.ExecutionStore.StartResult.STARTED,
+                    fixture.store().tryStartRun(first.runId()));
+            fixture.write("notes.txt", "hello\n");
+            fixture.seedExecutorSubmission(first.runId(), List.of(first.messageId()), 1,
+                    "call-run-1-t1-b0", "交付 notes.txt");
+            VerificationRun verification = fixture.coordinator().submit(new VerificationCoordinator.Submission(
+                    first.runId(), "reply-run-1-t1", "call-run-1-t1-b0",
+                    new VerificationStore.Delivery("交付 notes.txt", List.of("测试通过"))))
+                    .verification().orElseThrow();
+
+            fixture.store().acceptUserMessage(session.id(), "request-2", "补充：还需要说明文档。", 20);
+            List<SessionMessage> pending = fixture.store().readPendingExecutorMessages(first.runId());
+            assertEquals(1, pending.size());
+            assertTrue(pending.getFirst().body().contains("说明文档"));
+
+            StandardContextAssembler assembler = new StandardContextAssembler(fixture.history(),
+                    fixture.database().contextSummaryStore());
+            Execution verifierExecution = new Execution(session.id(), first.runId(),
+                    Optional.of(verification.id()), verification.copy().directory(), verification.replyLimit(),
+                    session.workspace());
+            ContextAssembler.Assembly verifierAssembly = assembler.assemble(new ContextAssembler.Request(
+                    verifierExecution, fixture.settings().modelOptions(),
+                    fixture.settings().verifierSystemInstructions(), fixture.settings().verifierTools(), List.of(),
+                    Optional.empty(), fixture.settings().contextLimits(), Optional.of(verification)));
+            String verifierText = textOf(verifierAssembly.input());
+            assertTrue(verifierText.contains("实现 notes.txt。"));
+            assertFalse(verifierText.contains("说明文档"));
+
+            String reportCall = "vcall-" + verification.id() + "-t1-b0";
+            fixture.seedVerifierReport(first.runId(), verification.id(), 1, reportCall, true);
+            VerificationReport report = new VerificationReport(verification.id(), true, "验收通过",
+                    List.of("测试通过"));
+            ToolResult reportResult = new ToolResult(reportCall, ToolResult.Status.SUCCESS, "报告已提交",
+                    ToolResult.Source.HARNESS, Optional.empty());
+            VerificationStore.ReportCommit commit = fixture.verifications().commitReport(report, reportResult);
+            assertEquals(Run.Status.RUNNING, commit.run().status());
+            assertEquals(Run.Phase.WORK, commit.run().phase().orElseThrow());
+            assertEquals(CompletionDecision.USER_MESSAGES_PENDING,
+                    fixture.coordinator().checkCompletion(first.runId()));
+
+            Execution executorExecution = new Execution(session.id(), first.runId(), Optional.empty(),
+                    session.workspace(), 20, session.workspace());
+            List<SessionMessage> next = fixture.store().readPendingExecutorMessages(first.runId());
+            ContextAssembler.Assembly executorAssembly = assembler.assemble(new ContextAssembler.Request(
+                    executorExecution, fixture.settings().modelOptions(),
+                    fixture.settings().executorSystemInstructions(), fixture.settings().tools(), next,
+                    Optional.empty(), fixture.settings().contextLimits()));
+            String executorText = textOf(executorAssembly.input());
+            assertTrue(executorText.contains("说明文档"));
+            assertTrue(executorText.contains("验收报告 " + verification.id()));
+        } catch (Exception failure) {
+            throw new AssertionError(failure);
+        }
+    }
+
+    /**
+     * 通过后出现新的交付要求会递增交付代次并作废旧报告；咨询判定保持代次，旧报告仍可用。
+     */
+    @Test
+    void newDeliveryRequirementInvalidatesPassWhileConsultationReusesIt() {
+        assertCompletionAfterJudgement(true, CompletionDecision.SUBMISSION_REQUIRED);
+        assertCompletionAfterJudgement(false, CompletionDecision.READY);
+    }
+
+    /**
+     * 构造“通过但仍有补充”的状态，再按指定判定纳入补充并核对完成条件。
+     *
+     * @param newDeliveryRequired 补充是否要求新的交付
+     * @param expected 期望的完成判断
+     */
+    private void assertCompletionAfterJudgement(boolean newDeliveryRequired, CompletionDecision expected) {
+        Path caseFolder = folder.resolve(newDeliveryRequired ? "delivery" : "consultation");
+        try (VerificationFixture fixture = new VerificationFixture(caseFolder, Map.of())) {
+            Session session = fixture.createSession();
+            MessageReceipt first = (MessageReceipt) fixture.store()
+                    .acceptUserMessage(session.id(), "request-1", "实现 notes.txt。", 20);
+            assertEquals(com.jadecode.harness.storage.ExecutionStore.StartResult.STARTED,
+                    fixture.store().tryStartRun(first.runId()));
+            fixture.write("notes.txt", "hello\n");
+            fixture.seedExecutorSubmission(first.runId(), List.of(first.messageId()), 1,
+                    "call-run-1-t1-b0", "交付 notes.txt");
+            VerificationRun verification = fixture.coordinator().submit(new VerificationCoordinator.Submission(
+                    first.runId(), "reply-run-1-t1", "call-run-1-t1-b0",
+                    new VerificationStore.Delivery("交付 notes.txt", List.of("测试通过"))))
+                    .verification().orElseThrow();
+            fixture.store().acceptUserMessage(session.id(), "request-2",
+                    newDeliveryRequired ? "再实现一个功能。" : "为什么这样实现？", 20);
+            String reportCall = "vcall-" + verification.id() + "-t1-b0";
+            fixture.seedVerifierReport(first.runId(), verification.id(), 1, reportCall, true);
+            fixture.verifications().commitReport(new VerificationReport(verification.id(), true, "验收通过",
+                    List.of("测试通过")),
+                    new ToolResult(reportCall, ToolResult.Status.SUCCESS, "报告已提交",
+                            ToolResult.Source.HARNESS, Optional.empty()));
+
+            List<SessionMessage> pending = fixture.store().readPendingExecutorMessages(first.runId());
+            List<String> pendingIds = pending.stream().map(SessionMessage::id).toList();
+            ModelInput input = new ModelInput(fixture.settings().modelOptions(), "固定输入", List.of(),
+                    List.of());
+            fixture.store().saveExecutorModelRequest(new ModelRequest("mr-run-1-t2", first.runId(),
+                    Optional.empty(), 2, input), pendingIds,
+                    Optional.of(new DeliveryJudgement(newDeliveryRequired, "测试判定", 1)));
+            assertEquals(newDeliveryRequired ? 2 : 1, fixture.store().readDeliveryState(first.runId()).generation());
+            assertEquals(expected, fixture.coordinator().checkCompletion(first.runId()));
+        } catch (Exception failure) {
+            throw new AssertionError(failure);
+        }
+    }
+
+    /**
+     * Q130 只把旧中止 run 未处理的追加消息带入新 run，旧 run 未被纳入的首条消息仍归旧 run。
+     */
+    @Test
+    void q130CarriesOnlyAppendedMessagesFromAbortedRun() {
+        try (VerificationFixture fixture = new VerificationFixture(folder, Map.of())) {
+            Session session = fixture.createSession();
+            MessageReceipt first = (MessageReceipt) fixture.store()
+                    .acceptUserMessage(session.id(), "request-1", "旧 run 首条消息。", 20);
+            assertEquals(com.jadecode.harness.storage.ExecutionStore.StartResult.STARTED,
+                    fixture.store().tryStartRun(first.runId()));
+            MessageReceipt appended = (MessageReceipt) fixture.store()
+                    .acceptUserMessage(session.id(), "request-2", "旧 run 未处理的追加消息。", 20);
+            assertTrue(fixture.store().recordAbortIntent(first.runId(), "测试中止"));
+            fixture.store().commitAbortedRun(first.runId());
+
+            MessageReceipt next = (MessageReceipt) fixture.store()
+                    .acceptUserMessage(session.id(), "request-3", "新 run 首条消息。", 20);
+            assertEquals(com.jadecode.harness.storage.ExecutionStore.StartResult.STARTED,
+                    fixture.store().tryStartRun(next.runId()));
+            List<SessionMessage> pending = fixture.store().readPendingExecutorMessages(next.runId());
+            assertEquals(List.of(appended.messageId(), next.messageId()),
+                    pending.stream().map(SessionMessage::id).toList());
+            assertFalse(pending.stream().anyMatch(message -> message.id().equals(first.messageId())));
+        } catch (Exception failure) {
+            throw new AssertionError(failure);
+        }
+    }
+
+    /**
+     * Verifier 的压缩使用独立摘要作用域，覆盖自己的完整 turn，不影响 Executor 摘要。
+     */
+    @Test
+    void verifierCompactionUsesIndependentSummaryScope() {
+        try (VerificationFixture fixture = new VerificationFixture(folder, Map.of())) {
+            Session session = fixture.createSession();
+            MessageReceipt first = (MessageReceipt) fixture.store()
+                    .acceptUserMessage(session.id(), "request-1", "实现 notes.txt。", 20);
+            assertEquals(com.jadecode.harness.storage.ExecutionStore.StartResult.STARTED,
+                    fixture.store().tryStartRun(first.runId()));
+            fixture.write("notes.txt", "hello\n");
+            fixture.seedExecutorSubmission(first.runId(), List.of(first.messageId()), 1,
+                    "call-run-1-t1-b0", "交付 notes.txt");
+            VerificationRun verification = fixture.coordinator().submit(new VerificationCoordinator.Submission(
+                    first.runId(), "reply-run-1-t1", "call-run-1-t1-b0",
+                    new VerificationStore.Delivery("交付 notes.txt", List.of("测试通过"))))
+                    .verification().orElseThrow();
+            fixture.seedVerifierText(first.runId(), verification.id(), 1, "验收第一轮");
+            fixture.seedVerifierText(first.runId(), verification.id(), 2, "验收第二轮");
+            ModelAdapter summaryAdapter = (request, attempt, onUpdate) -> new Success(new Message(
+                    Message.Role.ASSISTANT, List.of(new TextBlock("验收摘要")), Optional.empty()));
+            StandardContextCompactor compactor = new StandardContextCompactor(fixture.history(),
+                    fixture.database().contextSummaryStore(), summaryAdapter, fixture.settings().modelOptions(),
+                    128, "压缩验收历史", fixture.settings().contextLimits(), 0);
+            Execution execution = new Execution(session.id(), first.runId(), Optional.of(verification.id()),
+                    verification.copy().directory(), verification.replyLimit(), session.workspace());
+            ContextCompactor.Result result = compactor.compact(execution, 1);
+            assertEquals(ContextCompactor.Status.COMMITTED, result.status());
+            var summary = fixture.database().contextSummaryStore()
+                    .findLatest(session.id(), Optional.of(verification.id())).orElseThrow();
+            assertEquals("验收摘要", summary.text());
+            assertEquals("vr-" + verification.id() + "-t2", summary.coveredThroughRequestId());
+            assertTrue(fixture.database().contextSummaryStore()
+                    .findLatest(session.id(), Optional.empty()).isEmpty());
+
+            StandardContextAssembler assembler = new StandardContextAssembler(fixture.history(),
+                    fixture.database().contextSummaryStore());
+            ContextAssembler.Assembly assembly = assembler.assemble(new ContextAssembler.Request(execution,
+                    fixture.settings().modelOptions(), fixture.settings().verifierSystemInstructions(),
+                    fixture.settings().verifierTools(), List.of(), Optional.empty(),
+                    fixture.settings().contextLimits(), Optional.of(verification)));
+            String text = textOf(assembly.input());
+            assertTrue(text.contains("上下文摘要:\n验收摘要"));
+            assertFalse(text.contains("验收第一轮"));
+            assertFalse(text.contains("验收第二轮"));
+        } catch (Exception failure) {
+            throw new AssertionError(failure);
+        }
+    }
+
+    /**
+     * 拼接模型输入中的文本和工具结果正文。
+     *
+     * @param input 模型输入
+     * @return 拼接后的文本
+     */
+    private static String textOf(ModelInput input) {
+        StringBuilder text = new StringBuilder();
+        for (com.jadecode.harness.model.Message message : input.messages()) {
+            for (var block : message.content()) {
+                if (block instanceof com.jadecode.harness.model.ContentBlock.TextBlock value) {
+                    text.append(value.text()).append('\n');
+                } else if (block instanceof com.jadecode.harness.model.ContentBlock.ToolResultContent value) {
+                    text.append(value.content()).append('\n');
+                }
+            }
+        }
+        return text.toString();
+    }
+}
