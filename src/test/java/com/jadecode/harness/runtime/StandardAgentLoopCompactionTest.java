@@ -97,7 +97,8 @@ class StandardAgentLoopCompactionTest {
                 "compact-session-1-mr-run-1-t1", List.of(textReply("S2: 已整理早期要求。")),
                 "mr-run-1-t2", List.of(textReply("继续执行。"))), textReply("默认回复"));
         ModelAdapter counting = new CountingAdapter(script);
-        try (ContextExecutionFixture fixture = fixture(new Limits(100000, 90000, 40), 0, counting)) {
+        // 默认保留两个完整 turn 时，主动请求也必须一次处理完毕
+        try (ContextExecutionFixture fixture = fixture(new Limits(100000, 90000, 40), 2, counting)) {
             StartedRun run = fixture.startRun("先整理上下文。", 8);
             assertEquals(StopReason.FINAL_REPLY, fixture.advance(run.execution()));
             var summary = fixture.summaries().findLatest(fixture.session().id(), Optional.empty()).orElseThrow();
@@ -106,6 +107,8 @@ class StandardAgentLoopCompactionTest {
             // 压缩请求已被摘要覆盖，下一次组装不再重复触发
             assertFalse(fixture.harnessTools().compactionRequested(run.execution()));
             assertEquals(1, ((CountingAdapter) counting).compactionRequests().size());
+            // 主动请求所在的 turn 被摘要覆盖，端点因此越过默认保留的最近完整 turn
+            assertEquals("mr-run-1-t1", summary.coveredThroughRequestId());
             assertTrue(textOf(latestInput(fixture, run.run().id()).messages().getFirst())
                     .contains("S2: 已整理早期要求。"));
         }

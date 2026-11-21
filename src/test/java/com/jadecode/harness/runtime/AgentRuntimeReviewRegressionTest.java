@@ -1067,7 +1067,7 @@ class AgentRuntimeReviewRegressionTest {
      * @return 被调用时直接失败的压缩器
      */
     private static ContextCompactor unusedCompactor() {
-        return (execution, maxAttempts) -> {
+        return (execution, maxAttempts, minimumCoveredRequestId) -> {
             throw new AssertionError("模型请求推进不应触发上下文压缩");
         };
     }

@@ -117,15 +117,19 @@ public final class StandardContextCompactor implements ContextCompactor {
      *
      * @param execution 需要压缩的 Executor 会话历史
      * @param maxAttempts 本轮摘要生成允许的总尝试次数
+     * @param minimumCoveredRequestId 本次必须覆盖的模型请求 ID，通常为主动压缩请求所在的完整 turn；
+     *        指定时覆盖端点至少包含该请求，仍须落在完整批次末尾
      * @return 已提交、无需修改或生成失败的结果及当前最新已提交摘要
      * @throws IllegalArgumentException 允许的尝试次数小于一
      * @throws UnsupportedOperationException 请求属于需压缩独立 History 的 Verifier 执行
-     * @throws NoSuchElementException 会话不存在，或摘要覆盖端点不属于该历史
+     * @throws NoSuchElementException 会话不存在，最小覆盖端点或摘要覆盖端点不属于该历史
      * @throws InterruptedException 生成摘要期间执行线程被中断
      */
     @Override
-    public Result compact(Execution execution, int maxAttempts) throws InterruptedException {
+    public Result compact(Execution execution, int maxAttempts, Optional<String> minimumCoveredRequestId)
+            throws InterruptedException {
         Objects.requireNonNull(execution, "execution");
+        Objects.requireNonNull(minimumCoveredRequestId, "minimumCoveredRequestId");
         if (maxAttempts < 1) {
             throw new IllegalArgumentException("摘要生成尝试次数必须为正数");
         }
@@ -138,7 +142,12 @@ public final class StandardContextCompactor implements ContextCompactor {
                 .orElseThrow(() -> new NoSuchElementException("Session " + sessionId));
         List<ModelTurn> turns = committed.turns();
         int base = baseIndex(turns, latest);
-        List<Integer> boundaries = compressibleBoundaries(turns, base, retainedCompleteTurns);
+        int floor = minimumCoveredRequestId.map(requestId -> requiredIndex(turns, requestId)).orElse(-1);
+        if (floor >= 0 && floor <= base) {
+            // 必须覆盖的请求已在摘要范围内，本轮无需再压缩
+            return new Result(Status.UNCHANGED, latest);
+        }
+        List<Integer> boundaries = compressibleBoundaries(turns, base, retainedCompleteTurns, floor);
         if (boundaries.isEmpty()) {
             return new Result(Status.UNCHANGED, latest);
         }
@@ -179,23 +188,72 @@ public final class StandardContextCompactor implements ContextCompactor {
     }
 
     /**
+     * 定位必须覆盖的模型请求在历史中的下标。
+     *
+     * @param turns 已提交的 Executor 模型 turn
+     * @param requestId 必须覆盖的模型请求 ID
+     * @return 该请求所在 turn 的下标
+     * @throws NoSuchElementException 请求不属于该历史
+     */
+    private static int requiredIndex(List<ModelTurn> turns, String requestId) {
+        for (int index = 0; index < turns.size(); index++) {
+            if (turns.get(index).requestId().equals(requestId)) {
+                return index;
+            }
+        }
+        throw new NoSuchElementException("必须覆盖的模型请求不属于该历史: " + requestId);
+    }
+
+    /**
      * 列出可作为覆盖端点的完整 turn 下标，并去掉需要保留原文的最近若干个完整 turn。
+     * 指定必须覆盖的请求时，端点至少包含该请求，因此保留数不会让请求停留在摘要之外。
      * 端点必须位于完整工具批次末尾，因此残缺 turn 只会出现在被覆盖的区间中间。
      *
      * @param turns 已提交的 Executor 模型 turn
      * @param base 上一份摘要覆盖端点的下标，尚无摘要时为负一
      * @param retained 保留在摘要之外的最近完整 turn 数
+     * @param floor 必须覆盖的请求下标，无需覆盖时为负一
      * @return 按历史顺序排列的候选端点下标
      */
-    private static List<Integer> compressibleBoundaries(List<ModelTurn> turns, int base, int retained) {
+    private static List<Integer> compressibleBoundaries(List<ModelTurn> turns, int base, int retained, int floor) {
         List<Integer> complete = new ArrayList<>();
         for (int index = base + 1; index < turns.size(); index++) {
             if (ContextTexts.isCompleteBatch(turns.get(index))) {
                 complete.add(index);
             }
         }
-        int keep = Math.min(retained, complete.size());
-        return List.copyOf(complete.subList(0, complete.size() - keep));
+        if (complete.isEmpty()) {
+            return List.of();
+        }
+        int desiredPosition = complete.size() - 1 - retained;
+        if (desiredPosition < 0) {
+            if (floor < 0) {
+                return List.of();
+            }
+            desiredPosition = 0;
+        }
+        int desired = complete.get(desiredPosition);
+        if (floor >= 0 && desired < floor) {
+            // 主动请求所在的 turn 必须被覆盖，把端点扩展到该 turn 起的首个完整批次
+            desired = -1;
+            for (int index : complete) {
+                if (index >= floor) {
+                    desired = index;
+                    break;
+                }
+            }
+            if (desired < 0) {
+                return List.of();
+            }
+        }
+        int lower = floor >= 0 ? floor : base + 1;
+        List<Integer> boundaries = new ArrayList<>();
+        for (int index : complete) {
+            if (index >= lower && index <= desired) {
+                boundaries.add(index);
+            }
+        }
+        return List.copyOf(boundaries);
     }
 
     /**

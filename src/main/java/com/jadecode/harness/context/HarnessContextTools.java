@@ -122,14 +122,27 @@ public final class HarnessContextTools {
      * @throws NoSuchElementException 会话不存在
      */
     public boolean compactionRequested(Execution execution) {
+        return pendingCompactionRequest(execution).isPresent();
+    }
+
+    /**
+     * 读取当前 History 中尚未被摘要覆盖的最后一个压缩请求所在 turn 的请求 ID。
+     * 该 ID 用作本轮压缩的最小覆盖端点，使请求的处理状态不再依赖保留数自然覆盖其 turn。
+     *
+     * @param execution 本次推进使用的会话与角色历史
+     * @return 待执行的压缩请求所在 turn 的请求 ID，没有待执行请求时为空
+     * @throws NoSuchElementException 会话不存在
+     */
+    public Optional<String> pendingCompactionRequest(Execution execution) {
         Objects.requireNonNull(execution, "execution");
         if (execution.verificationId().isPresent()) {
-            return false;
+            return Optional.empty();
         }
         SessionHistory committed = history.readHistory(execution.sessionId())
                 .orElseThrow(() -> new NoSuchElementException("Session " + execution.sessionId()));
         Optional<ContextSummary> latest = summaries.findLatest(execution.sessionId(), Optional.empty());
         boolean afterBoundary = latest.isEmpty();
+        Optional<String> pending = Optional.empty();
         for (ModelTurn turn : committed.turns()) {
             if (!afterBoundary) {
                 afterBoundary = turn.requestId().equals(latest.orElseThrow().coveredThroughRequestId());
@@ -146,11 +159,11 @@ public final class HarnessContextTools {
                 boolean settled = turn.results().stream()
                         .anyMatch(result -> result.value().toolCallId().equals(call.id()));
                 if (settled) {
-                    return true;
+                    pending = Optional.of(turn.requestId());
                 }
             }
         }
-        return false;
+        return pending;
     }
 
     /**

@@ -670,6 +670,7 @@ public final class StandardAgentLoop implements AgentLoop {
     /**
      * 组装并保存下一个模型请求的输入快照和消息关联。
      * 输入达到压缩阈值或存在主动压缩请求时，先执行一轮压缩再重新组装；同一次组装最多触发一轮压缩。
+     * 主动压缩请求所在 turn 作为本轮最小覆盖端点，摘要覆盖该请求后待执行状态随之消除。
      * 重新组装后仍超出模型窗口时记录原因并完成中止流程，把中止流程的实际结论交回调用方。
      *
      * @param execution 本次推进使用的会话、角色历史、工作目录和回复额度
@@ -682,9 +683,10 @@ public final class StandardAgentLoop implements AgentLoop {
                 .orElse(0L) + 1;
         List<SessionMessage> pending = store.readPendingExecutorMessages(runId);
         Assembly assembly = assemble(execution, pending);
-        if (harnessTools.compactionRequested(execution)
-                || assembly.windowStatus() != WindowStatus.WITHIN_THRESHOLD) {
-            compactor.compact(execution, settings.compactionAttemptLimit());
+        Optional<String> activeCompaction = harnessTools.pendingCompactionRequest(execution);
+        if (activeCompaction.isPresent() || assembly.windowStatus() != WindowStatus.WITHIN_THRESHOLD) {
+            // 主动请求所在 turn 作为最小覆盖端点，保留数不会让请求反复触发
+            compactor.compact(execution, settings.compactionAttemptLimit(), activeCompaction);
             assembly = assemble(execution, pending);
         }
         if (assembly.windowStatus() == WindowStatus.OVER_LIMIT) {

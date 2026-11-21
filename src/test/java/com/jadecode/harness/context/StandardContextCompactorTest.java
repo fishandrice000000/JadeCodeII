@@ -170,6 +170,30 @@ class StandardContextCompactorTest {
     }
 
     /**
+     * 主动压缩请求所在 turn 作为最小覆盖端点，越过默认保留的最近完整 turn。
+     */
+    @Test
+    void includesRequiredRequestBeyondRetainedTurns() throws Exception {
+        RecordingAdapter adapter = new RecordingAdapter(List.of(textReply("S: 主动压缩前缀。")), null);
+        try (ContextExecutionFixture fixture = fixture(LIMITS, 2, adapter)) {
+            StartedRun run = fixture.startRun("开始工作。", 8);
+            for (long turn = 1; turn <= 4; turn++) {
+                seedTextTurn(fixture, run.run().id(), turn, "要求 " + turn);
+            }
+            // 常规保留两个完整 turn 时端点为 t2，主动请求要求至少覆盖 t4
+            Result result = compactor(fixture, adapter, LIMITS, 2)
+                    .compact(run.execution(), 1, Optional.of("mr-run-1-t4"));
+            assertEquals(Status.COMMITTED, result.status());
+            assertEquals("mr-run-1-t4", result.summary().orElseThrow().coveredThroughRequestId());
+            String body = textOf(adapter.requests().getFirst().input().messages().getFirst());
+            assertTrue(body.contains("要求 1"));
+            assertTrue(body.contains("要求 4"));
+            assertThrows(java.util.NoSuchElementException.class, () -> compactor(fixture, adapter, LIMITS, 2)
+                    .compact(run.execution(), 1, Optional.of("mr-missing-t1")));
+        }
+    }
+
+    /**
      * 摘要请求超出窗口时按完整 turn 缩短覆盖前缀。
      */
     @Test
