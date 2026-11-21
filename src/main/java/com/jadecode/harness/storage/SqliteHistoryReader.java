@@ -57,6 +57,51 @@ public final class SqliteHistoryReader implements HistoryReader {
     }
 
     /**
+     * 按正式验收 ID 读取 Verifier 的独立模型历史。
+     *
+     * @param verificationId 正式验收 ID
+     * @return 按请求位置排列的 Verifier 模型 turn
+     * @throws NoSuchElementException 验收不存在
+     */
+    @Override
+    public List<ModelTurn> readVerifierHistory(String verificationId) {
+        Objects.requireNonNull(verificationId, "verificationId");
+        return database.read(db -> {
+            Connection jdbc = db.jdbc();
+            try (PreparedStatement check = jdbc
+                    .prepareStatement("SELECT COUNT(*) FROM verifications WHERE id = ?")) {
+                check.setString(1, verificationId);
+                try (ResultSet rows = check.executeQuery()) {
+                    rows.next();
+                    if (rows.getLong(1) == 0) {
+                        throw new NoSuchElementException("Verification " + verificationId);
+                    }
+                }
+            }
+            List<RequestFrame> frames = new ArrayList<>();
+            try (PreparedStatement list = jdbc.prepareStatement(
+                    "SELECT id AS request_id, run_id AS frame_run_id, turn_no AS frame_turn "
+                            + "FROM model_requests WHERE verification_id = ? ORDER BY turn_no")) {
+                list.setString(1, verificationId);
+                try (ResultSet rows = list.executeQuery()) {
+                    while (rows.next()) {
+                        frames.add(new RequestFrame(rows.getString("request_id"), rows.getString("frame_run_id"),
+                                rows.getLong("frame_turn")));
+                    }
+                }
+            }
+            List<ModelTurn> turns = new ArrayList<>();
+            for (RequestFrame frame : frames) {
+                Optional<Evidence<StoredModelReply>> reply = db.findReply(jdbc, frame.requestId())
+                        .map(row -> new Evidence<>(row.evidenceSequence(), row.reply()));
+                List<Evidence<ToolResult>> results = resultsInRange(jdbc, frame.requestId(), 0, Long.MAX_VALUE);
+                turns.add(new ModelTurn(frame.runId(), frame.requestId(), frame.turnNumber(), reply, results));
+            }
+            return turns;
+        });
+    }
+
+    /**
      * 读取同一会话中证据序号大于下界且小于等于上界的原始证据。
      *
      * @param sessionId 证据所属的会话 ID

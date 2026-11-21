@@ -2,6 +2,7 @@ package com.jadecode.harness.verifier;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.Set;
 
 /** 准备和清理 Verifier 使用的可写 Workspace 副本。 */
 public interface VerificationWorkspace {
@@ -30,11 +31,38 @@ public interface VerificationWorkspace {
     void remove(Copy copy) throws IOException, InterruptedException;
 
     /**
+     * 删除副本根下不属于任何在途验收的残留目录，包括受理前中断留下的不完整副本。
+     * 实现通过副本归属标记确认目录身份，不删除无法确认归属的目录。
+     *
+     * @param retainedCopyIds 当前在途验收仍需保留的副本 ID
+     * @throws IOException 无法确认副本根或删除已确认归属的残留目录
+     * @throws InterruptedException 清理期间执行线程被中断
+     */
+    default void removeOrphans(Set<String> retainedCopyIds) throws IOException, InterruptedException {
+        // 不支持清扫的替身实现保持无操作，真实实现覆盖此方法
+    }
+
+    /**
      * 标识验收工具应使用的独立工作目录。
      *
      * @param id 验收副本的持久标识
      * @param directory 供 Verifier Sandbox 挂载的宿主机目录
      */
     record Copy(String id, Path directory) {
+
+        /**
+         * 保存验收副本的持久身份和挂载目录。
+         *
+         * @param id 验收副本的持久标识
+         * @param directory 供 Verifier Sandbox 挂载的宿主机目录
+         * @throws IllegalArgumentException 标识为空或目录不是绝对路径
+         */
+        public Copy {
+            java.util.Objects.requireNonNull(id, "id");
+            java.util.Objects.requireNonNull(directory, "directory");
+            if (id.isBlank() || !directory.isAbsolute()) {
+                throw new IllegalArgumentException("Verification copy identity and absolute directory are required");
+            }
+        }
     }
 }

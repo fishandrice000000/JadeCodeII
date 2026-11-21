@@ -14,6 +14,7 @@ import com.jadecode.harness.context.ContextAssembler.Limits;
 import com.jadecode.harness.context.ContextCompactor;
 import com.jadecode.harness.context.HarnessContextTools;
 import com.jadecode.harness.fixture.LinearContextAssembler;
+import com.jadecode.harness.fixture.NoVerificationCoordinator;
 import com.jadecode.harness.fixture.RecordingSandbox;
 import com.jadecode.harness.model.ContentBlock.TextBlock;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
@@ -332,7 +333,8 @@ class StandardAgentLoopToolTimeoutTest {
             loop = new StandardAgentLoop(store, authorizations, adapter,
                     new LinearContextAssembler(database.historyReader()), unusedCompactor(),
                     new HarnessContextTools(database.historyReader()), sandbox,
-                    new CodingToolAuthorizationPolicy(tools, preapproved), tools, tools, stopper, settings);
+                    new CodingToolAuthorizationPolicy(tools, preapproved), tools, tools, stopper, settings,
+                    database.historyReader(), database.verificationStore(), new NoVerificationCoordinator());
         }
 
         /**

@@ -12,6 +12,7 @@ import com.jadecode.harness.storage.HistoryReader.ModelTurn;
 import com.jadecode.harness.storage.HistoryReader.SessionHistory;
 import com.jadecode.harness.tool.ToolCall;
 import com.jadecode.harness.tool.ToolResult;
+import com.jadecode.harness.verifier.VerificationStore.VerificationRun;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -52,29 +53,49 @@ public final class StandardContextAssembler implements ContextAssembler {
      *
      * @param request 当前角色、模型配置及 Executor 本次可纳入的待处理消息
      * @return 组装后的输入、纳入的消息 ID、估算的输入 token 数和窗口状态
-     * @throws UnsupportedOperationException 请求属于 Verifier 验收历史
-     * @throws IllegalArgumentException 窗口与片段限制不合法
-     * @throws NoSuchElementException 会话不存在，或摘要边界不属于该历史
+     * @throws IllegalArgumentException 窗口与片段限制不合法，或 Verifier 请求携带待处理会话消息
+     * @throws NoSuchElementException 会话或验收不存在，或摘要边界不属于该历史
      */
     @Override
     public Assembly assemble(Request request) {
         Objects.requireNonNull(request, "request");
-        if (request.execution().verificationId().isPresent()) {
-            throw new UnsupportedOperationException("Verifier 的独立 History 组装随 SPEC 06 接入");
-        }
         Limits limits = request.limits();
         validateLimits(limits);
         String sessionId = request.execution().sessionId();
         SessionHistory committed = history.readHistory(sessionId)
                 .orElseThrow(() -> new NoSuchElementException("Session " + sessionId));
-        Optional<ContextSummary> summary = summaries.findLatest(sessionId, Optional.empty());
         List<Message> messages = new ArrayList<>();
+        List<ModelTurn> turns;
+        Optional<ContextSummary> summary;
+        Map<String, List<SessionMessage>> includedByRequest;
+        Map<String, Run> runsById;
+        if (request.verification().isPresent()) {
+            VerificationRun verification = request.verification().orElseThrow();
+            if (request.execution().verificationId().isEmpty()
+                    || !request.execution().verificationId().orElseThrow().equals(verification.id())) {
+                throw new IllegalArgumentException("Verifier 请求与验收执行描述不一致");
+            }
+            if (!request.pendingMessages().isEmpty()) {
+                throw new IllegalArgumentException("Verifier 请求不能携带待处理会话消息");
+            }
+            messages.add(verificationTask(verification, committed));
+            summary = summaries.findLatest(sessionId, Optional.of(verification.id()));
+            turns = history.readVerifierHistory(verification.id());
+            includedByRequest = Map.of();
+            runsById = Map.of();
+        } else {
+            if (request.execution().verificationId().isPresent()) {
+                throw new IllegalArgumentException("Verifier 执行缺少正式验收资料");
+            }
+            summary = summaries.findLatest(sessionId, Optional.empty());
+            turns = committed.turns();
+            includedByRequest = includedMessages(committed);
+            runsById = runsById(committed);
+        }
         summary.ifPresent(value -> messages.add(summaryMessage(value.text())));
-        Map<String, List<SessionMessage>> includedByRequest = includedMessages(committed);
-        Map<String, Run> runsById = runsById(committed);
-        int firstTurn = firstTurnAfter(committed.turns(), summary);
-        for (int index = firstTurn; index < committed.turns().size(); index++) {
-            appendTurn(messages, committed.turns().get(index), includedByRequest, runsById,
+        int firstTurn = firstTurnAfter(turns, summary);
+        for (int index = firstTurn; index < turns.size(); index++) {
+            appendTurn(messages, turns.get(index), includedByRequest, runsById,
                     limits.toolResultExcerptChars());
         }
         for (SessionMessage pending : request.pendingMessages()) {
@@ -83,7 +104,7 @@ public final class StandardContextAssembler implements ContextAssembler {
         }
         ModelInput input = new ModelInput(request.options(), systemInstructions(request), List.copyOf(messages),
                 request.tools());
-        int estimated = estimate(input, committed);
+        int estimated = estimate(input, turns);
         return new Assembly(input, request.pendingMessages().stream().map(SessionMessage::id).toList(), estimated,
                 windowStatus(estimated, limits));
     }
@@ -95,11 +116,11 @@ public final class StandardContextAssembler implements ContextAssembler {
      * 压缩替换历史前缀、请求配置变化或实测用量缺失时都会回到整份估算。
      *
      * @param input 本次组装完成的输入
-     * @param committed 已提交的会话历史
+     * @param turns 本次历史作用域中已提交的模型 turn
      * @return 估算的输入 token 数
      */
-    private int estimate(ModelInput input, SessionHistory committed) {
-        Optional<ModelTurn> lastCompleted = lastCompletedTurn(committed.turns());
+    private int estimate(ModelInput input, List<ModelTurn> turns) {
+        Optional<ModelTurn> lastCompleted = lastCompletedTurn(turns);
         if (lastCompleted.isEmpty()) {
             return ContextTokenEstimator.estimateInput(input);
         }
@@ -158,6 +179,42 @@ public final class StandardContextAssembler implements ContextAssembler {
         if (limits.toolResultExcerptChars() < 1) {
             throw new IllegalArgumentException("工具结果片段上限必须为正数");
         }
+    }
+
+    /**
+     * 生成 Verifier 的固定验收任务消息，包含冻结要求、交付目标和验收条件。
+     * 该消息位于每次 Verifier 输入开头，不进入摘要覆盖范围，因此压缩后仍保留。
+     *
+     * @param verification 本次正式验收的受理资料
+     * @param committed 已提交的会话历史，用于按消息 ID 读取冻结要求正文
+     * @return 保留 Harness 来源的验收任务消息
+     * @throws NoSuchElementException 冻结的要求消息不存在
+     */
+    private static Message verificationTask(VerificationRun verification, SessionHistory committed) {
+        Map<String, SessionMessage> byId = new LinkedHashMap<>();
+        for (HistoryReader.Evidence<SessionMessage> evidence : committed.messages()) {
+            byId.put(evidence.value().id(), evidence.value());
+        }
+        StringBuilder text = new StringBuilder();
+        text.append("验收任务 ").append(verification.id()).append('\n')
+                .append("交付目标:\n").append(verification.delivery().goal()).append('\n')
+                .append("验收条件:\n");
+        for (String criterion : verification.delivery().acceptanceCriteria()) {
+            text.append("- ").append(criterion).append('\n');
+        }
+        text.append("冻结的用户要求（按会话顺序）:\n");
+        for (String messageId : verification.requirementMessageIds()) {
+            SessionMessage message = byId.get(messageId);
+            if (message == null) {
+                throw new NoSuchElementException("要求消息不存在: " + messageId);
+            }
+            text.append("【消息 #").append(message.number()).append("】\n")
+                    .append(message.body()).append('\n');
+        }
+        text.append("请在验收副本中独立检查代码、Diff、构建和测试证据，"
+                + "并使用 submit_verification_report 提交结构化结论。");
+        return new Message(Message.Role.USER, List.of(new TextBlock(text.toString())),
+                Optional.of(SessionMessage.Source.HARNESS));
     }
 
     /**

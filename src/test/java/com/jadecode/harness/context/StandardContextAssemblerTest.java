@@ -210,7 +210,7 @@ class StandardContextAssemblerTest {
                     () -> assemble(fixture, started.execution(), pending, new Limits(100, 50, 0)));
             Execution verifier = new Execution(started.execution().sessionId(), started.run().id(),
                     Optional.of("verification-1"), fixture.workspace(), 8);
-            assertThrows(UnsupportedOperationException.class,
+            assertThrows(IllegalArgumentException.class,
                     () -> assemble(fixture, verifier, pending, wide));
             Execution unknownSession = new Execution("session-missing", started.run().id(), Optional.empty(),
                     fixture.workspace(), 8);

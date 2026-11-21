@@ -189,7 +189,43 @@ public interface ExecutionStore {
      * @throws IllegalArgumentException 请求带有验收 ID，或消息不满足纳入条件、重复出现或顺序不符
      * @throws IllegalStateException run 未处于进行中、已登记中止意图、请求身份或位置已登记，或指定消息已纳入
      */
-    void saveExecutorModelRequest(ModelRequest request, List<String> includedMessageIds);
+    default void saveExecutorModelRequest(ModelRequest request, List<String> includedMessageIds) {
+        saveExecutorModelRequest(request, includedMessageIds, Optional.empty());
+    }
+
+    /**
+     * 在保存 Executor 输入快照和消息纳入关系时，一并提交本批新用户消息的交付判定。
+     * 判定为要求交付时推进 run 的交付代次；判定为咨询时不回退此前尚未完成的交付要求。
+     * 没有新用户消息或沿用已有判定时，交付参数为空。
+     *
+     * @param request 带有输入快照及稳定位置的 Executor 请求，验收 ID 为空
+     * @param includedMessageIds 本次纳入的待处理会话消息 ID，按会话消息序号排列
+     * @param judgement 本批新用户消息的交付判定，没有新用户消息时为空
+     * @throws NoSuchElementException 请求归属的 run 或指定消息不存在
+     * @throws IllegalArgumentException 请求带有验收 ID，判定形状不合法，或消息不满足纳入条件
+     * @throws IllegalStateException run 未处于进行中、已登记中止意图、请求身份或位置已登记，或指定消息已纳入
+     */
+    void saveExecutorModelRequest(ModelRequest request, List<String> includedMessageIds,
+            Optional<DeliveryJudgement> judgement);
+
+    /**
+     * 读取 run 当前累计的交付要求。
+     * 一旦某批新用户消息要求交付，要求持续到 run 终结；咨询判定只保持原状态。
+     * 每次出现新的交付要求时交付代次递增，用于判断已有通过报告是否仍覆盖当前交付。
+     *
+     * @param runId run ID
+     * @return 当前交付要求及代次
+     * @throws NoSuchElementException run 不存在
+     */
+    DeliveryState readDeliveryState(String runId);
+
+    /**
+     * 读取某个 Executor 模型请求保存的交付判定。
+     *
+     * @param modelRequestId Executor 模型请求 ID
+     * @return 已保存的交付判定，该请求没有新用户消息或尚未保存时为空
+     */
+    Optional<DeliveryJudgement> readDeliveryJudgement(String modelRequestId);
 
     /**
      * 在首次发送 Verifier 请求前保存展开后的完整输入和验收内的请求位置。
@@ -286,6 +322,17 @@ public interface ExecutionStore {
     List<Sandbox.Environment> listSandboxEnvironments(String runId);
 
     /**
+     * 按所属角色读取 run 已持久化的 Sandbox 环境。
+     * Executor 环境使用空验收 ID，Verifier 环境使用对应正式验收 ID。
+     *
+     * @param runId 原 run ID
+     * @param verificationId 正式验收 ID，Executor 环境使用空值
+     * @return 属于该 run 和角色的环境记录，按登记顺序排列
+     * @throws NoSuchElementException run 不存在
+     */
+    List<Sandbox.Environment> listSandboxEnvironments(String runId, Optional<String> verificationId);
+
+    /**
      * 在发起工具执行前保存该次启动记录。
      * 本次尝试沿用调用的持久 ID，使用该调用的下一个尝试序号。批次前序调用的最终结果先于本次启动提交。
      *
@@ -336,6 +383,53 @@ public interface ExecutionStore {
      * @param abortIntentReason 尚待处理的中止原因，当前无待处理中止意图时为空
      */
     record RunProgress(Run run, int executorReplyLimit, Optional<String> abortIntentReason) {
+    }
+
+    /**
+     * 保存一批新用户消息是否要求交付的判定。
+     *
+     * @param required 本批新用户消息要求实际交付时为 true
+     * @param reason 判定依据或判定失败后的回退说明
+     * @param attemptCount 取得该结论使用的模型尝试次数
+     */
+    record DeliveryJudgement(boolean required, String reason, int attemptCount) {
+
+        /**
+         * 保存交付判定及其来源说明。
+         *
+         * @param required 本批新用户消息要求实际交付时为 true
+         * @param reason 判定依据或判定失败后的回退说明
+         * @param attemptCount 取得该结论使用的模型尝试次数
+         * @throws IllegalArgumentException 尝试次数小于一
+         */
+        public DeliveryJudgement {
+            Objects.requireNonNull(reason, "reason");
+            if (attemptCount < 1) {
+                throw new IllegalArgumentException("Delivery judgement attempts must be positive");
+            }
+        }
+    }
+
+    /**
+     * 保存 run 当前累计的交付要求和交付代次。
+     *
+     * @param required 当前 run 是否已经出现过要求交付的用户消息
+     * @param generation 当前交付代次，新的交付要求出现时递增
+     */
+    record DeliveryState(boolean required, long generation) {
+
+        /**
+         * 保存交付状态。
+         *
+         * @param required 当前 run 是否已经出现过要求交付的用户消息
+         * @param generation 当前交付代次，新的交付要求出现时递增
+         * @throws IllegalArgumentException 交付代次为负数
+         */
+        public DeliveryState {
+            if (generation < 0) {
+                throw new IllegalArgumentException("Delivery generation cannot be negative");
+            }
+        }
     }
 
     /**

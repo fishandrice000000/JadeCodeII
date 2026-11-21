@@ -408,6 +408,16 @@ class StandardAgentRuntimeTest {
         public SubmissionResult submit(Submission submission) {
             throw new UnsupportedOperationException("SPEC 04 不覆盖验收提交");
         }
+
+        @Override
+        public void cleanupEnded(String runId) {
+            // 没有验收副本
+        }
+
+        @Override
+        public void recoverCleanup() {
+            // 没有验收副本
+        }
     }
 
     /**
@@ -465,9 +475,10 @@ class StandardAgentRuntimeTest {
                             List.of(new TextBlock("已完成。")), Optional.empty()))),
                     new LinearContextAssembler(database.historyReader()), unusedCompactor(),
                     new HarnessContextTools(database.historyReader()), sandbox,
-                    new CodingToolAuthorizationPolicy(tools, Map.of()), tools, tools, stopper, settings);
+                    new CodingToolAuthorizationPolicy(tools, Map.of()), tools, tools, stopper, settings,
+                    database.historyReader(), database.verificationStore(), new ConstantCoordinator());
             runtime = new StandardAgentRuntime(store, database.toolAuthorizationStore(), loop, stopper,
-                    new ConstantCoordinator(), settings, executor);
+                    new ConstantCoordinator(), database.verificationStore(), settings, executor);
         }
 
         /**
@@ -544,6 +555,11 @@ class StandardAgentRuntimeTest {
         public void close() {
             if (ownedPool != null) {
                 ownedPool.shutdownNow();
+                try {
+                    ownedPool.awaitTermination(20, TimeUnit.SECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
             }
             stopper.close();
             database.close();

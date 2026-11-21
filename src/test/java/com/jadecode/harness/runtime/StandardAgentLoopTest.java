@@ -11,6 +11,7 @@ import com.jadecode.coding.tool.StandardCodingTools;
 import com.jadecode.harness.context.ContextCompactor;
 import com.jadecode.harness.context.HarnessContextTools;
 import com.jadecode.harness.fixture.LinearContextAssembler;
+import com.jadecode.harness.fixture.NoVerificationCoordinator;
 import com.jadecode.harness.model.ContentBlock.TextBlock;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
 import com.jadecode.harness.model.Message;
@@ -194,7 +195,8 @@ class StandardAgentLoopTest {
                     new HarnessContextTools(fixture.database().historyReader()),
                     unusedSandbox,
                     (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(), fixture.tools(),
-                    fixture.tools(), fixture.stopper(), fixture.settings());
+                    fixture.tools(), fixture.stopper(), fixture.settings(), fixture.database().historyReader(),
+                    fixture.database().verificationStore(), new NoVerificationCoordinator());
             assertEquals(StopReason.ABORTED, loop.run(started.execution(), update -> {
             }));
             assertTrue(attempted.isEmpty());
@@ -440,7 +442,8 @@ class StandardAgentLoopTest {
                     unusedCompactor(),
                     new HarnessContextTools(database.historyReader()), unusedSandbox,
                     (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(), tools, tools, stopper,
-                    settings);
+                    settings, database.historyReader(), database.verificationStore(),
+                    new NoVerificationCoordinator());
         }
 
         @Override

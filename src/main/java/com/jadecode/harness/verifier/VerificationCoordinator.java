@@ -35,6 +35,23 @@ public interface VerificationCoordinator {
     SubmissionResult submit(Submission submission) throws IOException, InterruptedException;
 
     /**
+     * 在 run 验收结束并确认 Verifier 执行停止后标记并清理该次验收副本。
+     * 已有报告的验收保持报告记录；删除失败时保留待清理状态，供重启后继续处理。
+     *
+     * @param runId 原 run ID
+     * @throws InterruptedException 清理副本期间执行线程被中断
+     */
+    void cleanupEnded(String runId) throws InterruptedException;
+
+    /**
+     * 在服务启动时处理上次未完成的副本清理，并删除未被任何在途验收登记的残留副本。
+     * 单个副本无法删除时保留待清理记录并继续处理其他副本。
+     *
+     * @throws InterruptedException 清理副本期间执行线程被中断
+     */
+    void recoverCleanup() throws InterruptedException;
+
+    /**
      * 描述 Executor 通过已提交的工具调用请求验收的交付。
      *
      * @param runId 原 run ID

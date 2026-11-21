@@ -65,6 +65,8 @@ public final class SqliteDatabase implements AutoCloseable {
                     + "reply_limit INTEGER NOT NULL, "
                     + "authorization_mode TEXT NOT NULL, "
                     + "abort_intent TEXT, "
+                    + "delivery_required INTEGER NOT NULL DEFAULT 0, "
+                    + "delivery_generation INTEGER NOT NULL DEFAULT 0, "
                     + "UNIQUE(session_id, run_no))",
             "CREATE UNIQUE INDEX IF NOT EXISTS runs_accepted_order ON runs(accepted_order)",
             "CREATE TABLE IF NOT EXISTS session_messages ("
@@ -118,13 +120,41 @@ public final class SqliteDatabase implements AutoCloseable {
                     + "network_tool_call_id TEXT REFERENCES tool_calls(id), "
                     + "working_directory TEXT NOT NULL, "
                     + "cache_mounts TEXT NOT NULL, "
-                    + "network_targets TEXT NOT NULL)",
+                    + "network_targets TEXT NOT NULL, "
+                    + "verification_id TEXT)",
             "CREATE TABLE IF NOT EXISTS tool_attempts ("
                     + "tool_call_id TEXT NOT NULL REFERENCES tool_calls(id), "
                     + "sandbox_id TEXT NOT NULL REFERENCES sandbox_instances(id), "
                     + "attempt_no INTEGER NOT NULL, "
                     + "started_at TEXT NOT NULL, "
                     + "PRIMARY KEY(tool_call_id, attempt_no))",
+            "CREATE TABLE IF NOT EXISTS delivery_judgements ("
+                    + "model_request_id TEXT PRIMARY KEY REFERENCES model_requests(id), "
+                    + "required INTEGER NOT NULL, "
+                    + "reason TEXT NOT NULL, "
+                    + "attempt_count INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS verifications ("
+                    + "id TEXT PRIMARY KEY, "
+                    + "run_id TEXT NOT NULL REFERENCES runs(id), "
+                    + "submission_tool_call_id TEXT NOT NULL UNIQUE REFERENCES tool_calls(id), "
+                    + "delivery_goal TEXT NOT NULL, "
+                    + "acceptance_criteria TEXT NOT NULL, "
+                    + "requirement_message_ids TEXT NOT NULL, "
+                    + "copy_id TEXT NOT NULL, "
+                    + "copy_path TEXT NOT NULL, "
+                    + "reply_limit INTEGER NOT NULL, "
+                    + "delivery_generation INTEGER NOT NULL, "
+                    + "created_order INTEGER NOT NULL, "
+                    + "report_submitted INTEGER NOT NULL DEFAULT 0, "
+                    + "copy_state TEXT NOT NULL)",
+            "CREATE UNIQUE INDEX IF NOT EXISTS verifications_active_run"
+                    + " ON verifications(run_id) WHERE report_submitted = 0 AND copy_state = 'ACTIVE'",
+            "CREATE TABLE IF NOT EXISTS verification_reports ("
+                    + "verification_id TEXT PRIMARY KEY REFERENCES verifications(id), "
+                    + "passed INTEGER NOT NULL, "
+                    + "summary TEXT NOT NULL, "
+                    + "evidence TEXT NOT NULL, "
+                    + "evidence_sequence INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS tool_authorizations ("
                     + "tool_call_id TEXT PRIMARY KEY REFERENCES tool_calls(id), "
                     + "network_targets TEXT NOT NULL, "
@@ -201,6 +231,37 @@ public final class SqliteDatabase implements AutoCloseable {
                 ddl.execute(statement);
             }
         }
+        // 旧数据库沿用原表，只补充新增列；新数据库已由建表语句包含这些列
+        ensureColumn("runs", "delivery_required", "INTEGER NOT NULL DEFAULT 0");
+        ensureColumn("runs", "delivery_generation", "INTEGER NOT NULL DEFAULT 0");
+        ensureColumn("sandbox_instances", "verification_id", "TEXT");
+        try (Statement ddl = connection.createStatement()) {
+            ddl.execute("CREATE INDEX IF NOT EXISTS sandbox_instances_verification"
+                    + " ON sandbox_instances(run_id, verification_id)");
+        }
+    }
+
+    /**
+     * 在旧数据库中补充缺失列。建表语句只对新建数据库生效，已有数据库需要逐列核对。
+     *
+     * @param table 需要检查的表名
+     * @param column 需要补充的列名
+     * @param definition 列定义
+     * @throws SQLException 查询列或补充列失败
+     */
+    private void ensureColumn(String table, String column, String definition) throws SQLException {
+        try (PreparedStatement info = connection.prepareStatement("PRAGMA table_info(" + table + ")")) {
+            try (ResultSet rows = info.executeQuery()) {
+                while (rows.next()) {
+                    if (column.equals(rows.getString("name"))) {
+                        return;
+                    }
+                }
+            }
+        }
+        try (Statement ddl = connection.createStatement()) {
+            ddl.execute("ALTER TABLE " + table + " ADD COLUMN " + column + " " + definition);
+        }
     }
 
     /**
@@ -237,6 +298,15 @@ public final class SqliteDatabase implements AutoCloseable {
      */
     public SqliteContextSummaryStore contextSummaryStore() {
         return new SqliteContextSummaryStore(this);
+    }
+
+    /**
+     * 创建包裹本数据库的验收存储。
+     *
+     * @return 供 Runtime、Verifier 和交互端读取受理、报告与副本状态的存储
+     */
+    public SqliteVerificationStore verificationStore() {
+        return new SqliteVerificationStore(this);
     }
 
     /**

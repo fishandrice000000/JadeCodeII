@@ -448,6 +448,8 @@ class AgentRuntimeReviewRegressionTest {
                 // 原操作退出后再次进入即确认成功，沿用其成功结果
                 fixture.sandbox.releaseHangingStops();
                 await(() -> fixture.sandbox.stopOperationsInFlight() == 0);
+                // 停止操作线程还会执行清理并退出，留出短暂时间让占位句柄结算
+                Thread.sleep(20);
                 EnvironmentStopper.Confirmation third = stopper.stopConfirmed(registration);
                 assertTrue(third.confirmed(), third.detail());
                 assertEquals(1, fixture.sandbox.stopCount("jadecodeii-sb-hang"));
@@ -479,6 +481,16 @@ class AgentRuntimeReviewRegressionTest {
                 @Override
                 public SubmissionResult submit(Submission submission) {
                     throw new UnsupportedOperationException("本轮回归不覆盖验收提交");
+                }
+
+                @Override
+                public void cleanupEnded(String runId) {
+                    // 没有验收副本
+                }
+
+                @Override
+                public void recoverCleanup() {
+                    // 没有验收副本
                 }
             };
             try (Fixture fixture = new Fixture(Map.of("mr-run-1-t1", List.of(textReply("已完成。"))), 8, pool,
@@ -857,6 +869,16 @@ class AgentRuntimeReviewRegressionTest {
         public SubmissionResult submit(Submission submission) {
             throw new UnsupportedOperationException("本轮回归不覆盖验收提交");
         }
+
+        @Override
+        public void cleanupEnded(String runId) {
+            // 没有验收副本
+        }
+
+        @Override
+        public void recoverCleanup() {
+            // 没有验收副本
+        }
     }
 
     /** 供测试替换执行循环行为的推进实现。 */
@@ -969,9 +991,11 @@ class AgentRuntimeReviewRegressionTest {
             StandardAgentLoop standard = new StandardAgentLoop(store, authorizations, adapter,
                     new LinearContextAssembler(database.historyReader()), unusedCompactor(),
                     new HarnessContextTools(database.historyReader()), sandbox,
-                    new CodingToolAuthorizationPolicy(tools, preapproved), tools, tools, stopper, settings);
+                    new CodingToolAuthorizationPolicy(tools, preapproved), tools, tools, stopper, settings,
+                    database.historyReader(), database.verificationStore(), coordinator);
             loop = behavior == null ? standard : behavior::run;
-            runtime = new StandardAgentRuntime(store, authorizations, loop, stopper, coordinator, settings, executor);
+            runtime = new StandardAgentRuntime(store, authorizations, loop, stopper, coordinator,
+                    database.verificationStore(), settings, executor);
         }
 
         /**

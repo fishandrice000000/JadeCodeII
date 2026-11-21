@@ -119,8 +119,7 @@ public final class StandardContextCompactor implements ContextCompactor {
      * @param maxAttempts 本轮摘要生成允许的总尝试次数
      * @return 已提交、无需修改或生成失败的结果及当前最新已提交摘要
      * @throws IllegalArgumentException 允许的尝试次数小于一
-     * @throws UnsupportedOperationException 请求属于需压缩独立 History 的 Verifier 执行
-     * @throws NoSuchElementException 会话不存在，或摘要覆盖端点不属于该历史
+     * @throws NoSuchElementException 会话或验收不存在，或摘要覆盖端点不属于该历史
      * @throws InterruptedException 生成摘要期间执行线程被中断
      */
     @Override
@@ -129,21 +128,27 @@ public final class StandardContextCompactor implements ContextCompactor {
         if (maxAttempts < 1) {
             throw new IllegalArgumentException("摘要生成尝试次数必须为正数");
         }
-        if (execution.verificationId().isPresent()) {
-            throw new UnsupportedOperationException("Verifier 的独立 History 压缩随 SPEC 06 接入");
-        }
         String sessionId = execution.sessionId();
-        Optional<ContextSummary> latest = summaries.findLatest(sessionId, Optional.empty());
-        SessionHistory committed = history.readHistory(sessionId)
-                .orElseThrow(() -> new NoSuchElementException("Session " + sessionId));
-        List<ModelTurn> turns = committed.turns();
+        Optional<ContextSummary> latest = summaries.findLatest(sessionId, execution.verificationId());
+        List<ModelTurn> turns;
+        Map<String, List<SessionMessage>> includedByRequest;
+        Map<String, Run> runsById;
+        if (execution.verificationId().isPresent()) {
+            turns = history.readVerifierHistory(execution.verificationId().orElseThrow());
+            includedByRequest = Map.of();
+            runsById = Map.of();
+        } else {
+            SessionHistory committed = history.readHistory(sessionId)
+                    .orElseThrow(() -> new NoSuchElementException("Session " + sessionId));
+            turns = committed.turns();
+            includedByRequest = includedMessages(committed);
+            runsById = runsById(committed);
+        }
         int base = baseIndex(turns, latest);
         List<Integer> boundaries = compressibleBoundaries(turns, base, retainedCompleteTurns);
         if (boundaries.isEmpty()) {
             return new Result(Status.UNCHANGED, latest);
         }
-        Map<String, List<SessionMessage>> includedByRequest = includedMessages(committed);
-        Map<String, Run> runsById = runsById(committed);
         for (int index = boundaries.size() - 1; index >= 0; index--) {
             int end = boundaries.get(index);
             String transcript = transcript(turns.subList(base + 1, end + 1), includedByRequest, runsById);
@@ -238,30 +243,31 @@ public final class StandardContextCompactor implements ContextCompactor {
             if (result instanceof Success success) {
                 if (success.stopReason().filter(TRUNCATED_STOP_REASONS::contains).isPresent()) {
                     // 输出被供应商截断，摘要会丢失已在原始 History 中的信息；同一输入重试仍会截断
-                    return new Result(Status.FAILED, summaries.findLatest(sessionId, Optional.empty()));
+                    return new Result(Status.FAILED, summaries.findLatest(sessionId, execution.verificationId()));
                 }
                 String text = summaryText(success.reply());
                 if (text.isBlank()) {
                     // 空白摘要不可用，按一次失败的生成处理
                     continue;
                 }
-                ContextSummary candidate = new ContextSummary(sessionId, Optional.empty(),
+                ContextSummary candidate = new ContextSummary(sessionId, execution.verificationId(),
                         boundary.requestId(), text);
                 try {
                     if (summaries.publish(candidate, latest.map(ContextSummary::coveredThroughRequestId))) {
-                        return new Result(Status.COMMITTED, summaries.findLatest(sessionId, Optional.empty()));
+                        return new Result(Status.COMMITTED,
+                                summaries.findLatest(sessionId, execution.verificationId()));
                     }
                 } catch (IllegalArgumentException invalidBoundary) {
-                    return new Result(Status.FAILED, summaries.findLatest(sessionId, Optional.empty()));
+                    return new Result(Status.FAILED, summaries.findLatest(sessionId, execution.verificationId()));
                 }
                 // 基线已被其他摘要推进，丢弃候选并继续使用最新已提交摘要
-                return new Result(Status.UNCHANGED, summaries.findLatest(sessionId, Optional.empty()));
+                return new Result(Status.UNCHANGED, summaries.findLatest(sessionId, execution.verificationId()));
             }
             if (!((Failure) result).retryable()) {
                 break;
             }
         }
-        return new Result(Status.FAILED, summaries.findLatest(sessionId, Optional.empty()));
+        return new Result(Status.FAILED, summaries.findLatest(sessionId, execution.verificationId()));
     }
 
     /**

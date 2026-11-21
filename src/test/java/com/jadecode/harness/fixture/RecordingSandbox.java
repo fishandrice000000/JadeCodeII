@@ -29,6 +29,12 @@ public final class RecordingSandbox implements Sandbox {
     /** 每次执行按调用 ID 记录收到的等待时限，按尝试顺序排列。 */
     private final Map<String, List<Duration>> timeoutsByCall = new java.util.concurrent.ConcurrentHashMap<>();
 
+    /** 每次执行按调用 ID 记录使用的环境，供核对挂载目录和缓存。 */
+    private final Map<String, Environment> environmentsByCall = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** 按登记 ID 保存创建时使用的环境，供执行时关联调用与挂载目录。 */
+    private final Map<String, Environment> environmentsByRegistration = new java.util.concurrent.ConcurrentHashMap<>();
+
     /** 每条调用按尝试序号排列的执行计划，超出计划后使用默认成功回执。 */
     private final Map<String, List<ExecutionPlan>> plansByCall = new java.util.concurrent.ConcurrentHashMap<>();
 
@@ -71,6 +77,7 @@ public final class RecordingSandbox implements Sandbox {
     @Override
     public CreationResult create(Environment environment) {
         Objects.requireNonNull(environment, "environment");
+        environmentsByRegistration.put(environment.registration().id(), environment);
         events.add("create:" + environment.registration().containerName() + ":"
                 + environment.registration().imageIdentity());
         return imageMissing ? CreationResult.IMAGE_MISSING : CreationResult.CREATED;
@@ -107,6 +114,10 @@ public final class RecordingSandbox implements Sandbox {
         Objects.requireNonNull(toolCallId, "toolCallId");
         Objects.requireNonNull(block, "block");
         events.add("execute:" + toolCallId + ":" + registration.id());
+        Environment environment = environmentsByRegistration.get(registration.id());
+        if (environment != null) {
+            environmentsByCall.put(toolCallId, environment);
+        }
         timeoutsByCall.computeIfAbsent(toolCallId, ignored -> new CopyOnWriteArrayList<>()).add(timeout);
         List<ExecutionPlan> plans = plansByCall.get(toolCallId);
         int attempt = (int) events.stream().filter(event -> event.startsWith("execute:" + toolCallId + ":")).count();
@@ -260,6 +271,17 @@ public final class RecordingSandbox implements Sandbox {
      */
     public long stopCount(String containerName) {
         return events.stream().filter(event -> event.equals("stop:" + containerName)).count();
+    }
+
+    /**
+     * 读取一条调用执行时使用的环境。
+     *
+     * @param toolCallId 持久调用 ID
+     * @return 该调用使用的环境，尚未执行时为空
+     */
+    public Environment environmentOf(String toolCallId) {
+        Objects.requireNonNull(toolCallId, "toolCallId");
+        return environmentsByCall.get(toolCallId);
     }
 
     /**

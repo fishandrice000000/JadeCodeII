@@ -32,6 +32,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
@@ -319,7 +320,7 @@ class StandardContextCompactorTest {
             assertThrows(IllegalArgumentException.class, () -> compactor.compact(run.execution(), 0));
             Execution verifier = new Execution(run.execution().sessionId(), run.run().id(),
                     Optional.of("verification-1"), fixture.workspace(), 8);
-            assertThrows(UnsupportedOperationException.class, () -> compactor.compact(verifier, 1));
+            assertThrows(NoSuchElementException.class, () -> compactor.compact(verifier, 1));
             assertThrows(IllegalArgumentException.class,
                     () -> new StandardContextCompactor(fixture.history(), fixture.summaries(), adapter,
                             fixture.settings().modelOptions(), ContextExecutionFixture.SUMMARY_OUTPUT_TOKENS,

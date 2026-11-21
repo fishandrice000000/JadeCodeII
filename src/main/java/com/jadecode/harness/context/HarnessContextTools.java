@@ -125,15 +125,14 @@ public final class HarnessContextTools {
      */
     public boolean compactionRequested(Execution execution) {
         Objects.requireNonNull(execution, "execution");
-        if (execution.verificationId().isPresent()) {
+        List<ModelTurn> turns = execution.verificationId().isPresent()
+                ? history.readVerifierHistory(execution.verificationId().orElseThrow())
+                : history.readHistory(execution.sessionId())
+                        .orElseThrow(() -> new NoSuchElementException("Session " + execution.sessionId())).turns();
+        if (turns.isEmpty()) {
             return false;
         }
-        SessionHistory committed = history.readHistory(execution.sessionId())
-                .orElseThrow(() -> new NoSuchElementException("Session " + execution.sessionId()));
-        if (committed.turns().isEmpty()) {
-            return false;
-        }
-        ModelTurn latest = committed.turns().getLast();
+        ModelTurn latest = turns.getLast();
         if (latest.reply().isEmpty()) {
             return false;
         }
@@ -168,9 +167,6 @@ public final class HarnessContextTools {
      * @throws NoSuchElementException 会话不存在
      */
     private ToolResult readToolResult(String toolCallId, ToolCallBlock block, Execution execution, int excerptChars) {
-        if (execution.verificationId().isPresent()) {
-            return failure(toolCallId, "验收 History 的结果回读随 SPEC 06 接入");
-        }
         ObjectNode arguments = block.arguments();
         String resultId;
         int offset;
@@ -188,9 +184,11 @@ public final class HarnessContextTools {
         if (length < 1) {
             return failure(toolCallId, "length 必须为正数: " + length);
         }
-        SessionHistory committed = history.readHistory(execution.sessionId())
-                .orElseThrow(() -> new NoSuchElementException("Session " + execution.sessionId()));
-        if (!belongsToHistory(committed, resultId)) {
+        List<ModelTurn> turns = execution.verificationId().isPresent()
+                ? history.readVerifierHistory(execution.verificationId().orElseThrow())
+                : history.readHistory(execution.sessionId())
+                        .orElseThrow(() -> new NoSuchElementException("Session " + execution.sessionId())).turns();
+        if (!belongsToHistory(turns, resultId)) {
             return failure(toolCallId, "Tool Call ID 不属于当前 History: " + resultId);
         }
         ToolResult result = history.readToolResult(resultId)
@@ -235,8 +233,8 @@ public final class HarnessContextTools {
      * @param resultId 目标 Tool Call ID
      * @return 该历史中存在此调用的已提交结果时为 true
      */
-    private static boolean belongsToHistory(SessionHistory committed, String resultId) {
-        for (HistoryReader.ModelTurn turn : committed.turns()) {
+    private static boolean belongsToHistory(List<ModelTurn> turns, String resultId) {
+        for (ModelTurn turn : turns) {
             for (Evidence<ToolResult> evidence : turn.results()) {
                 if (evidence.value().toolCallId().equals(resultId)) {
                     return true;

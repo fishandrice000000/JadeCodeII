@@ -16,9 +16,11 @@ import com.jadecode.harness.model.StoredModelReply;
 import com.jadecode.harness.session.Run;
 import com.jadecode.harness.session.SessionMessage;
 import com.jadecode.harness.storage.ExecutionStore;
+import com.jadecode.harness.storage.ExecutionStore.DeliveryJudgement;
 import com.jadecode.harness.storage.ExecutionStore.ModelProgress;
 import com.jadecode.harness.storage.ExecutionStore.RunProgress;
 import com.jadecode.harness.storage.ExecutionStore.ToolProgress;
+import com.jadecode.harness.storage.HistoryReader;
 import com.jadecode.harness.tool.Sandbox;
 import com.jadecode.harness.tool.Sandbox.CreationResult;
 import com.jadecode.harness.tool.Sandbox.Environment;
@@ -31,7 +33,16 @@ import com.jadecode.harness.tool.ToolRecovery;
 import com.jadecode.harness.tool.ToolRecovery.RetryPolicy;
 import com.jadecode.harness.tool.ToolResult;
 import com.jadecode.harness.tool.ToolTimeoutPolicy;
+import com.jadecode.harness.verifier.StandardDeliveryRequirementJudge;
+import com.jadecode.harness.verifier.VerificationCoordinator;
+import com.jadecode.harness.verifier.VerificationCoordinator.Submission;
+import com.jadecode.harness.verifier.VerificationCoordinator.SubmissionResult;
+import com.jadecode.harness.verifier.VerificationStore;
+import com.jadecode.harness.verifier.VerificationStore.VerificationReport;
+import com.jadecode.harness.verifier.VerificationStore.VerificationRun;
+import com.jadecode.harness.verifier.VerificationTools;
 import java.io.IOException;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -101,7 +112,16 @@ public final class StandardAgentLoop implements AgentLoop {
     /** 循环使用的本地设置。 */
     private final AgentRuntimeSettings settings;
 
-    /** 本进程内每个 run 的执行实例状态，按 run ID 定位。 */
+    /** 提供验收历史、额度和报告提交。 */
+    private final VerificationStore verifications;
+
+    /** 受理 Executor 的显式提交动作。 */
+    private final VerificationCoordinator coordinator;
+
+    /** 判断新用户消息是否要求交付。 */
+    private final StandardDeliveryRequirementJudge deliveryJudge;
+
+    /** 本进程内每个 run 和角色的执行实例状态。 */
     private final Map<String, ActiveExecution> executions = new ConcurrentHashMap<>();
 
     /**
@@ -119,11 +139,15 @@ public final class StandardAgentLoop implements AgentLoop {
      * @param timeoutPolicy 读取调用显式声明的执行时限
      * @param stopper 以有限退避确认环境停止
      * @param settings 循环使用的本地设置
+     * @param history 读取会话历史，用于交付判定
+     * @param verifications 提供验收历史、额度和报告提交
+     * @param coordinator 受理 Executor 的显式提交动作
      */
     public StandardAgentLoop(ExecutionStore store, ToolAuthorizationStore authorizations, ModelAdapter adapter,
             ContextAssembler assembler, ContextCompactor compactor, HarnessContextTools harnessTools,
             Sandbox sandbox, ToolAuthorizationPolicy policy, ToolRecovery toolRecovery,
-            ToolTimeoutPolicy timeoutPolicy, EnvironmentStopper stopper, AgentRuntimeSettings settings) {
+            ToolTimeoutPolicy timeoutPolicy, EnvironmentStopper stopper, AgentRuntimeSettings settings,
+            HistoryReader history, VerificationStore verifications, VerificationCoordinator coordinator) {
         this.store = Objects.requireNonNull(store, "store");
         this.authorizations = Objects.requireNonNull(authorizations, "authorizations");
         this.adapter = Objects.requireNonNull(adapter, "adapter");
@@ -136,6 +160,10 @@ public final class StandardAgentLoop implements AgentLoop {
         this.timeoutPolicy = Objects.requireNonNull(timeoutPolicy, "timeoutPolicy");
         this.stopper = Objects.requireNonNull(stopper, "stopper");
         this.settings = Objects.requireNonNull(settings, "settings");
+        this.verifications = Objects.requireNonNull(verifications, "verifications");
+        this.coordinator = Objects.requireNonNull(coordinator, "coordinator");
+        this.deliveryJudge = new StandardDeliveryRequirementJudge(adapter, Objects.requireNonNull(history, "history"),
+                settings);
     }
 
     /**
@@ -161,27 +189,42 @@ public final class StandardAgentLoop implements AgentLoop {
             throw new IllegalStateException(
                     "Run " + runId + " 未处于进行中，无法推进: " + progress.run().status());
         }
-        ActiveExecution active = executions.computeIfAbsent(runId,
+        Optional<VerificationRun> verification = Optional.empty();
+        if (execution.verificationId().isPresent()) {
+            if (progress.run().phase().orElse(null) != Run.Phase.VERIFICATION) {
+                throw new IllegalStateException("Verifier 执行时 run 不处于验收阶段: " + runId);
+            }
+            VerificationRun activeVerification = verifications.findActive(runId)
+                    .orElseThrow(() -> new IllegalStateException("验收阶段缺少在途验收: " + runId));
+            if (!activeVerification.id().equals(execution.verificationId().orElseThrow())) {
+                throw new IllegalStateException("执行描述与在途验收不一致: " + runId);
+            }
+            verification = Optional.of(activeVerification);
+        } else if (progress.run().phase().orElse(null) != Run.Phase.WORK) {
+            throw new IllegalStateException("Executor 执行时 run 不处于工作阶段: " + runId);
+        }
+        ActiveExecution active = executions.computeIfAbsent(executionKey(execution),
                 ignored -> new ActiveExecution("exec-" + UUID.randomUUID()));
         // 进入时先确认本实例之外的遗留环境停止，联网调用遗留的临时环境由此挡在后续工具之前
         if (!stopEnvironments(runId, active, false)) {
             return StopReason.WAITING_FOR_SANDBOX_STOP;
         }
+        clearStopWaiting(runId);
         while (true) {
             if (abortPending(runId)) {
                 return completeAbort(runId);
             }
-            ModelProgress current = store.readLatestExecutorModelProgress(runId).orElse(null);
+            ModelProgress current = latestModelProgress(execution).orElse(null);
             boolean needNewRequest;
             if (current == null || current.reply().isPresent()) {
                 if (current != null) {
                     StoredModelReply reply = current.reply().orElseThrow();
                     if (reply.toolCalls().isEmpty()) {
-                        if (store.readPendingExecutorMessages(runId).isEmpty()) {
+                        if (verification.isEmpty() && store.readPendingExecutorMessages(runId).isEmpty()) {
                             // 结束前先确认环境停止，确认后才交出最终答复
                             return finishReply(runId, active);
                         }
-                        // 结束判定前仍有用户补充，在原 run 组装下一次请求
+                        // Executor 仍有补充，或 Verifier 尚未提交报告时组装下一次请求
                     } else {
                         StopReason batch = advanceBatch(execution, reply, active, onUpdate);
                         if (batch != null) {
@@ -196,21 +239,57 @@ public final class StandardAgentLoop implements AgentLoop {
                 needNewRequest = false;
             }
             if (needNewRequest) {
-                if (store.countCommittedExecutorReplies(runId) >= execution.replyLimit()) {
-                    return abortRun(runId, "回复额度已用尽");
+                if (committedReplyCount(execution) >= execution.replyLimit()) {
+                    return abortRun(runId, verification.isPresent()
+                            ? "Verifier 回复额度已用尽"
+                            : "回复额度已用尽");
                 }
-                Optional<StopReason> rejected = prepareNewRequest(execution);
+                Optional<StopReason> rejected = prepareNewRequest(execution, verification);
                 if (rejected.isPresent()) {
                     return rejected.orElseThrow();
                 }
             }
-            current = store.readLatestExecutorModelProgress(runId).orElseThrow();
+            current = latestModelProgress(execution).orElseThrow();
             Optional<ModelProgress> completed = driveAttempts(execution, current, onUpdate);
             if (completed.isEmpty()) {
                 return StopReason.ABORTED;
             }
             // 循环回到回复处理：最终答复或工具批次
         }
+    }
+
+    /**
+     * 读取当前角色最近一次模型请求的已提交进度。
+     *
+     * @param execution 当前执行描述
+     * @return 最近请求进度，尚无请求时为空
+     */
+    private Optional<ModelProgress> latestModelProgress(Execution execution) {
+        return execution.verificationId().isPresent()
+                ? verifications.readLatestModelProgress(execution.verificationId().orElseThrow())
+                : store.readLatestExecutorModelProgress(execution.runId());
+    }
+
+    /**
+     * 统计当前角色已经提交的完整模型回复。
+     *
+     * @param execution 当前执行描述
+     * @return 当前角色已消耗的回复额度
+     */
+    private int committedReplyCount(Execution execution) {
+        return execution.verificationId().isPresent()
+                ? verifications.countCommittedReplies(execution.verificationId().orElseThrow())
+                : store.countCommittedExecutorReplies(execution.runId());
+    }
+
+    /**
+     * 生成本进程内 run 和角色的执行实例键。
+     *
+     * @param execution 当前执行描述
+     * @return 区分 Executor 与各次验收的执行实例键
+     */
+    private static String executionKey(Execution execution) {
+        return execution.runId() + "|" + execution.verificationId().orElse("WORK");
     }
 
     /**
@@ -271,6 +350,12 @@ public final class StandardAgentLoop implements AgentLoop {
         String runId = execution.runId();
         ToolCall call = callProgress.call();
         ToolCallBlock block = reply.resolveToolCall(call);
+        if (VerificationTools.isSubmission(block.name())) {
+            return handleSubmissionCall(execution, reply, call, block, active);
+        }
+        if (VerificationTools.isReport(block.name())) {
+            return handleReportCall(execution, reply, call, block, active);
+        }
         if (harnessTools.handles(block.name())) {
             // Harness 工具在进程内执行，不登记 Sandbox 启动记录；中断后按同一调用重做并行幂等
             store.saveToolResult(harnessTools.execute(call.id(), block, execution,
@@ -281,7 +366,7 @@ public final class StandardAgentLoop implements AgentLoop {
             return resumeInterruptedCall(execution, reply, call, block, active, onUpdate);
         }
         ToolAuthorizationStore.Mode runMode = authorizations.readRunMode(runId).orElseThrow();
-        ToolAuthorizationPolicy.Assessment assessment = policy.assess(block, runMode, execution.workingDirectory());
+        ToolAuthorizationPolicy.Assessment assessment = policy.assess(block, runMode, execution.workspace());
         if (assessment instanceof ToolAuthorizationPolicy.RejectArguments rejected) {
             store.saveToolResult(new ToolResult(call.id(), ToolResult.Status.FAILURE,
                     "参数错误: " + rejected.reason(), ToolResult.Source.HARNESS, Optional.empty()));
@@ -303,6 +388,114 @@ public final class StandardAgentLoop implements AgentLoop {
         }
         Duration timeout = timeoutPolicy.explicitTimeout(block).orElse(settings.toolTimeout());
         return executeCall(execution, reply, call, block, networkTargets, true, timeout, onUpdate);
+    }
+
+    /**
+     * 处理 Executor 的显式提交验收动作。混合批次只保存单独提交提示；
+     * 独占批次先确认 Executor 环境停止，再解析交付目标并交由协调器准备副本和原子受理。
+     *
+     * @param execution 当前 Executor 执行描述
+     * @param reply 提交动作所属的完整模型回复
+     * @param call 提交动作的持久调用
+     * @param block 原调用块
+     * @param active 当前 run 的执行实例状态
+     * @return 验收已受理时为阶段切换，否则为空
+     * @throws InterruptedException 停止环境或准备副本时线程被中断
+     */
+    private StopReason handleSubmissionCall(Execution execution, StoredModelReply reply, ToolCall call,
+            ToolCallBlock block, ActiveExecution active) throws InterruptedException {
+        String runId = execution.runId();
+        if (reply.toolCalls().size() > 1) {
+            saveFailureIfAbsent(call.id(),
+                    "提交验收动作必须独占工具批次；请单独调用 " + VerificationTools.SUBMIT_VERIFICATION + "。");
+            return null;
+        }
+        VerificationStore.Delivery delivery;
+        try {
+            delivery = VerificationTools.parseDelivery(block);
+        } catch (IllegalArgumentException invalid) {
+            saveFailureIfAbsent(call.id(), "提交验收参数错误: " + invalid.getMessage());
+            return null;
+        }
+        if (!stopEnvironments(runId, active, true)) {
+            return StopReason.WAITING_FOR_SANDBOX_STOP;
+        }
+        clearStopWaiting(runId);
+        active.clearDefaultEnvironment();
+        executions.remove(executionKey(execution));
+        try {
+            SubmissionResult result = coordinator.submit(
+                    new Submission(runId, reply.id(), call.id(), delivery));
+            return result.verification().isPresent() ? StopReason.PHASE_CHANGED : null;
+        } catch (IOException failure) {
+            saveFailureIfAbsent(call.id(), "无法准备验收副本: " + failure.getMessage());
+            return null;
+        } catch (IllegalArgumentException | IllegalStateException failure) {
+            saveFailureIfAbsent(call.id(), "无法受理验收: " + failure.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * 处理 Verifier 的结构化报告动作。混合批次只保存单独提交提示；
+     * 独占批次先确认 Verifier 环境停止，再原子提交报告和报告工具结果。
+     *
+     * @param execution 当前 Verifier 执行描述
+     * @param reply 报告动作所属的完整模型回复
+     * @param call 报告动作的持久调用
+     * @param block 原调用块
+     * @param active 当前验收的执行实例状态
+     * @return 报告已提交时为阶段切换，否则为空
+     * @throws InterruptedException 停止环境时线程被中断
+     */
+    private StopReason handleReportCall(Execution execution, StoredModelReply reply, ToolCall call,
+            ToolCallBlock block, ActiveExecution active) throws InterruptedException {
+        String runId = execution.runId();
+        if (reply.toolCalls().size() > 1) {
+            saveFailureIfAbsent(call.id(),
+                    "验收报告动作必须独占工具批次；请单独调用 " + VerificationTools.SUBMIT_VERIFICATION_REPORT + "。");
+            return null;
+        }
+        String verificationId = execution.verificationId()
+                .orElseThrow(() -> new IllegalStateException("Executor 不能提交验收报告"));
+        VerificationReport report;
+        try {
+            report = VerificationTools.parseReport(block, verificationId);
+        } catch (IllegalArgumentException invalid) {
+            saveFailureIfAbsent(call.id(), "验收报告参数错误: " + invalid.getMessage());
+            return null;
+        }
+        if (!stopEnvironments(runId, active, true)) {
+            return StopReason.WAITING_FOR_SANDBOX_STOP;
+        }
+        clearStopWaiting(runId);
+        active.clearDefaultEnvironment();
+        executions.remove(executionKey(execution));
+        ToolResult result = new ToolResult(call.id(), ToolResult.Status.SUCCESS,
+                "验收报告已提交: " + (report.passed() ? "通过" : "未通过") + "。", ToolResult.Source.HARNESS,
+                Optional.empty());
+        try {
+            verifications.commitReport(report, result);
+            return StopReason.PHASE_CHANGED;
+        } catch (IllegalArgumentException | IllegalStateException failure) {
+            saveFailureIfAbsent(call.id(), "无法提交验收报告: " + failure.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * 在调用尚无最终结果时保存一条 Harness 失败结果，已有结果时保持幂等。
+     *
+     * @param toolCallId 需要结束的调用 ID
+     * @param message 失败原因
+     */
+    private void saveFailureIfAbsent(String toolCallId, String message) {
+        try {
+            store.saveToolResult(new ToolResult(toolCallId, ToolResult.Status.FAILURE, message,
+                    ToolResult.Source.HARNESS, Optional.empty()));
+        } catch (IllegalStateException alreadySettled) {
+            // 并发恢复或重试已经提交了结果，保持原结果
+        }
     }
 
     /**
@@ -365,7 +558,7 @@ public final class StandardAgentLoop implements AgentLoop {
             List<String> networkTargets, boolean allowSafeRetry, Duration timeout, Consumer<ModelUpdate> onUpdate)
             throws InterruptedException {
         String runId = execution.runId();
-        ActiveExecution active = executions.get(runId);
+        ActiveExecution active = executions.get(executionKey(execution));
         PreparedEnvironment prepared = networkTargets.isEmpty()
                 ? ensureDefaultEnvironment(execution, active)
                 : createNetworkedEnvironment(execution, call, networkTargets, active);
@@ -425,7 +618,7 @@ public final class StandardAgentLoop implements AgentLoop {
         clearStopWaiting(runId);
         if (environment.registration().networkToolCallId().isEmpty()) {
             // 默认环境已停止，重放时按新登记重建
-            executions.get(runId).clearDefaultEnvironment();
+            executions.get(executionKey(execution)).clearDefaultEnvironment();
         }
         return settleByRecoveryPolicy(execution, reply, call, block, failure.getMessage(), allowSafeRetry,
                 failure, onUpdate);
@@ -508,11 +701,11 @@ public final class StandardAgentLoop implements AgentLoop {
             return new PreparedEnvironment(existing.orElseThrow(),
                     existing.orElseThrow().registration().imageIdentity());
         }
-        Environment definition = registeredDefaultDefinition(execution.runId())
+        Environment definition = registeredDefaultDefinition(execution)
                 .orElse(new Environment(
                         new Registration("definition", execution.runId(), active.executionId(), "definition",
                                 settings.sandboxImageIdentity(), Optional.empty()),
-                        execution.workingDirectory(), settings.sandboxCacheMounts(), List.of()));
+                        execution.workingDirectory(), cacheMountsFor(execution), List.of()));
         String sandboxId = active.nextDefaultSandboxId();
         Registration registration = new Registration(sandboxId, execution.runId(), active.executionId(),
                 "jadecodeii-" + sandboxId, definition.registration().imageIdentity(), Optional.empty());
@@ -547,7 +740,7 @@ public final class StandardAgentLoop implements AgentLoop {
         Registration registration = new Registration(sandboxId, execution.runId(), active.executionId(),
                 "jadecodeii-" + sandboxId, settings.sandboxImageIdentity(), Optional.of(call.id()));
         Environment environment = new Environment(registration, execution.workingDirectory(),
-                settings.sandboxCacheMounts(), networkTargets);
+                cacheMountsFor(execution), networkTargets);
         store.registerSandbox(environment);
         try {
             if (sandbox.create(environment) != CreationResult.CREATED) {
@@ -661,7 +854,7 @@ public final class StandardAgentLoop implements AgentLoop {
         }
         clearStopWaiting(runId);
         active.clearDefaultEnvironment();
-        executions.remove(runId);
+        executions.keySet().removeIf(key -> key.startsWith(runId + "|"));
         return StopReason.FINAL_REPLY;
     }
 
@@ -671,61 +864,107 @@ public final class StandardAgentLoop implements AgentLoop {
      * 首次登记按环境的写入顺序识别，后续重建的登记沿用同一份镜像与挂载，
      * 因此该 run 的默认环境定义始终不变。
      *
-     * @param runId 待读取的 run ID
-     * @return 首次登记的默认环境定义，该 run 从未登记默认环境时为空
+     * @param execution 当前执行描述，用于限定 Executor 或某次验收的环境
+     * @return 首次登记的默认环境定义，该角色从未登记默认环境时为空
      */
-    private Optional<Environment> registeredDefaultDefinition(String runId) {
-        return store.listSandboxEnvironments(runId).stream()
+    private Optional<Environment> registeredDefaultDefinition(Execution execution) {
+        return store.listSandboxEnvironments(execution.runId(), execution.verificationId()).stream()
                 .filter(environment -> environment.registration().networkToolCallId().isEmpty())
                 .filter(environment -> environment.networkTargets().isEmpty())
                 .findFirst();
     }
 
     /**
+     * 生成当前角色使用的缓存挂载。Verifier 使用副本时，原 Workspace 内的缓存源重映射到副本对应位置。
+     *
+     * @param execution 当前执行描述
+     * @return 当前角色使用的缓存挂载
+     */
+    private List<Sandbox.CacheMount> cacheMountsFor(Execution execution) {
+        Path workspace = execution.workspace().toAbsolutePath().normalize();
+        Path working = execution.workingDirectory().toAbsolutePath().normalize();
+        if (workspace.equals(working)) {
+            return settings.sandboxCacheMounts();
+        }
+        List<Sandbox.CacheMount> mounts = new ArrayList<>();
+        for (Sandbox.CacheMount mount : settings.sandboxCacheMounts()) {
+            Path source = mount.source().toAbsolutePath().normalize();
+            if (source.startsWith(workspace)) {
+                Path remapped = working.resolve(workspace.relativize(source)).normalize();
+                mounts.add(new Sandbox.CacheMount(remapped, mount.destination()));
+            } else {
+                mounts.add(mount);
+            }
+        }
+        return List.copyOf(mounts);
+    }
+
+    /**
      * 组装并保存下一个模型请求的输入快照和消息关联。
+     * Executor 在首次纳入新用户消息前执行独立交付判定，并把结论与输入快照一起提交。
      * 输入达到压缩阈值或紧邻批次要求主动压缩时，先执行一轮压缩再重新组装；同一次组装最多触发一轮压缩。
      * 主动请求只检查紧邻的已完成批次，本次请求快照保存后触发范围随之退出。
      * 重新组装后仍超出模型窗口时记录原因并完成中止流程，把中止流程的实际结论交回调用方。
      *
      * @param execution 本次推进使用的会话、角色历史、工作目录和回复额度
+     * @param verification 当前正式验收资料，Executor 请求为空
      * @return 请求已保存时为空值，中止或等待环境停止时为对应的停止原因
-     * @throws InterruptedException 压缩、中止或停止环境时线程被中断
+     * @throws InterruptedException 压缩、判定、中止或停止环境时线程被中断
      */
-    private Optional<StopReason> prepareNewRequest(Execution execution) throws InterruptedException {
+    private Optional<StopReason> prepareNewRequest(Execution execution, Optional<VerificationRun> verification)
+            throws InterruptedException {
         String runId = execution.runId();
-        long nextTurn = store.readLatestExecutorModelProgress(runId).map(progress -> progress.request().turnNumber())
+        long nextTurn = latestModelProgress(execution).map(progress -> progress.request().turnNumber())
                 .orElse(0L) + 1;
-        List<SessionMessage> pending = store.readPendingExecutorMessages(runId);
-        Assembly assembly = assemble(execution, pending);
+        List<SessionMessage> pending = execution.verificationId().isPresent()
+                ? List.of()
+                : store.readPendingExecutorMessages(runId);
+        Optional<DeliveryJudgement> judgement = execution.verificationId().isPresent()
+                || !settings.deliveryJudgementEnabled()
+                        ? Optional.empty()
+                        : deliveryJudge.judge(execution, nextTurn, pending);
+        Assembly assembly = assemble(execution, pending, verification);
         if (harnessTools.compactionRequested(execution)
                 || assembly.windowStatus() != WindowStatus.WITHIN_THRESHOLD) {
             // 主动请求只在紧邻批次后触发一次；端点仍按完整批次、保留数与窗口规则选择
             compactor.compact(execution, settings.compactionAttemptLimit());
-            assembly = assemble(execution, pending);
+            assembly = assemble(execution, pending, verification);
         }
         if (assembly.windowStatus() == WindowStatus.OVER_LIMIT) {
             return Optional.of(abortRun(runId, "上下文超过模型窗口限制: 估算 "
                     + assembly.estimatedInputTokens() + " tokens，窗口 "
                     + settings.contextLimits().inputWindowTokens() + " tokens"));
         }
-        String requestId = requestId(runId, nextTurn);
-        store.saveExecutorModelRequest(
-                new ModelRequest(requestId, runId, execution.verificationId(), nextTurn, assembly.input()),
-                assembly.includedMessageIds());
+        ModelRequest request = new ModelRequest(requestId(execution, nextTurn), runId,
+                execution.verificationId(), nextTurn, assembly.input());
+        if (execution.verificationId().isPresent()) {
+            store.saveVerifierModelRequest(request);
+        } else {
+            store.saveExecutorModelRequest(request, assembly.includedMessageIds(), judgement);
+        }
         return Optional.empty();
     }
 
     /**
-     * 用当前设置组装一次新请求的输入。
+     * 用当前角色设置组装一次新请求的输入。
      *
      * @param execution 本次推进使用的会话、角色历史、工作目录和回复额度
      * @param pending 本次可纳入的待处理消息
+     * @param verification 当前正式验收资料，Executor 请求为空
      * @return 组装结果与窗口状态
      */
-    private Assembly assemble(Execution execution, List<SessionMessage> pending) {
+    private Assembly assemble(Execution execution, List<SessionMessage> pending,
+            Optional<VerificationRun> verification) {
+        String instructions = verification.isPresent()
+                ? settings.verifierSystemInstructions()
+                : settings.executorSystemInstructions();
+        List<com.jadecode.harness.model.ModelInput.ToolDefinition> tools = verification.isPresent()
+                ? VerificationTools.verifierTools(settings.verifierTools())
+                : settings.deliveryJudgementEnabled()
+                        ? VerificationTools.withAction(settings.tools(), VerificationTools.submissionDefinition())
+                        : settings.tools();
         return assembler.assemble(new ContextAssembler.Request(execution, settings.modelOptions(),
-                settings.executorSystemInstructions(), settings.tools(), pending, Optional.empty(),
-                settings.contextLimits()));
+                instructions, tools, pending, Optional.empty(), settings.contextLimits(), verification));
     }
 
     /**
@@ -759,7 +998,7 @@ public final class StandardAgentLoop implements AgentLoop {
                     update -> onUpdate.accept(
                             new ModelUpdate(runId, execution.verificationId(), request.id(), attempt, update)));
             if (result instanceof Success success) {
-                store.saveModelReply(storedReply(runId, request, success), success.inputTokens());
+                store.saveModelReply(storedReply(execution, request, success), success.inputTokens());
                 return store.readModelProgress(request.id());
             }
             Failure failure = (Failure) result;
@@ -774,45 +1013,62 @@ public final class StandardAgentLoop implements AgentLoop {
     /**
      * 为适配器交付的完整回复分配持久回复 ID 和每条调用块的引用 ID。
      *
-     * @param runId 回复归属的 run ID
+     * @param execution 回复所属的执行描述
      * @param request 回复对应的模型请求
      * @param success 适配器交付的完整回复
      * @return 含全部有序内容块和调用引用的完整回复
      */
-    private static StoredModelReply storedReply(String runId, ModelRequest request, Success success) {
+    private static StoredModelReply storedReply(Execution execution, ModelRequest request, Success success) {
         long turn = request.turnNumber();
-        String replyId = "reply-" + runId + "-t" + turn;
+        String replyId = replyId(execution, turn);
         List<ToolCall> calls = new ArrayList<>();
         List<ContentBlock> blocks = success.reply().content();
         for (int index = 0; index < blocks.size(); index++) {
             if (blocks.get(index) instanceof ToolCallBlock) {
-                calls.add(new ToolCall(toolCallId(runId, turn, index), replyId, index));
+                calls.add(new ToolCall(toolCallId(execution, turn, index), replyId, index));
             }
         }
         return new StoredModelReply(replyId, request.id(), success.reply(), calls);
     }
 
     /**
-     * 生成一个逻辑模型请求的持久 ID。
+     * 生成一个逻辑模型请求的持久 ID。Verifier 使用验收 ID 区分自己的请求空间。
      *
-     * @param runId 请求归属的 run ID
-     * @param turn 请求在 run 内的序号
+     * @param execution 请求所属的执行描述
+     * @param turn 请求在当前角色历史内的序号
      * @return 确定的请求持久 ID
      */
-    private static String requestId(String runId, long turn) {
-        return "mr-" + runId + "-t" + turn;
+    private static String requestId(Execution execution, long turn) {
+        return execution.verificationId()
+                .map(verificationId -> "vr-" + verificationId + "-t" + turn)
+                .orElseGet(() -> "mr-" + execution.runId() + "-t" + turn);
     }
 
     /**
-     * 生成一条工具调用的持久 ID。
+     * 生成完整模型回复的持久 ID。
      *
-     * @param runId 调用归属的 run ID
+     * @param execution 回复所属的执行描述
+     * @param turn 回复对应的请求序号
+     * @return 确定的回复持久 ID
+     */
+    private static String replyId(Execution execution, long turn) {
+        return execution.verificationId()
+                .map(verificationId -> "vreply-" + verificationId + "-t" + turn)
+                .orElseGet(() -> "reply-" + execution.runId() + "-t" + turn);
+    }
+
+    /**
+     * 生成一条工具调用的持久 ID。Verifier 调用使用验收 ID 区分自己的调用空间。
+     *
+     * @param execution 调用所属的执行描述
      * @param turn 调用所属回复的请求序号
      * @param blockIndex 调用块在回复中的内容块下标
      * @return 确定的调用持久 ID
      */
-    private static String toolCallId(String runId, long turn, int blockIndex) {
-        return "call-" + runId + "-t" + turn + "-b" + blockIndex;
+    private static String toolCallId(Execution execution, long turn, int blockIndex) {
+        return execution.verificationId()
+                .map(verificationId -> "vcall-" + verificationId + "-t" + turn + "-b" + blockIndex)
+                .orElseGet(() -> "call-" + execution.runId() + "-t" + turn + "-b" + blockIndex);
     }
 
     /**
@@ -856,7 +1112,7 @@ public final class StandardAgentLoop implements AgentLoop {
             }
         }
         store.commitAbortedRun(runId);
-        executions.remove(runId);
+        executions.keySet().removeIf(key -> key.startsWith(runId + "|"));
         return StopReason.ABORTED;
     }
 

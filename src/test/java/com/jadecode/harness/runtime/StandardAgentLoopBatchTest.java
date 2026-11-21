@@ -14,6 +14,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.jadecode.harness.context.ContextCompactor;
 import com.jadecode.harness.context.HarnessContextTools;
 import com.jadecode.harness.fixture.LinearContextAssembler;
+import com.jadecode.harness.fixture.NoVerificationCoordinator;
 import com.jadecode.harness.fixture.RecordingSandbox;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
 import com.jadecode.harness.model.ContentBlock.ToolResultContent;
@@ -683,7 +684,8 @@ class StandardAgentLoopBatchTest {
             loop = new StandardAgentLoop(store, database.toolAuthorizationStore(), adapter,
                     new LinearContextAssembler(database.historyReader()), unusedCompactor(),
                     new HarnessContextTools(database.historyReader()), sandbox,
-                    new CodingToolAuthorizationPolicy(tools, preapproved), tools, tools, stopper, settings);
+                    new CodingToolAuthorizationPolicy(tools, preapproved), tools, tools, stopper, settings,
+                    database.historyReader(), database.verificationStore(), new NoVerificationCoordinator());
         }
 
         /**

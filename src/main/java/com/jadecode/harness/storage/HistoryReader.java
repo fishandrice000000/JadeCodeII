@@ -29,6 +29,16 @@ public interface HistoryReader {
     Optional<SessionHistory> readHistory(String sessionId);
 
     /**
+     * 按正式验收 ID 读取 Verifier 的独立模型历史。
+     * 结果只包含该次验收的模型请求、完整回复和工具结果，不包含 Session 消息或 Executor 模型 turn。
+     *
+     * @param verificationId 正式验收 ID
+     * @return 按请求位置排列的 Verifier 模型 turn
+     * @throws NoSuchElementException 验收不存在
+     */
+    List<ModelTurn> readVerifierHistory(String verificationId);
+
+    /**
      * 读取同一会话中证据序号大于下界且小于等于上界的原始证据。
      * 返回证据所属的 run 和模型请求位置，按完整 History 的规则组织。
      * 调用方为 Compaction 选择区间时，以结果齐备的工具批次作为边界。

@@ -185,7 +185,8 @@ public final class ContextExecutionFixture implements AutoCloseable {
                 Map.of());
         loop = new StandardAgentLoop(store, database.toolAuthorizationStore(), adapter, assembler, compactor,
                 harnessTools, sandbox, (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(),
-                codingTools, codingTools, stopper, settings);
+                codingTools, codingTools, stopper, settings, database.historyReader(),
+                database.verificationStore(), new NoVerificationCoordinator());
     }
 
     /**

@@ -14,6 +14,8 @@ import com.jadecode.harness.storage.ExecutionStore.RunProgress;
 import com.jadecode.harness.storage.ExecutionStore.StartResult;
 import com.jadecode.harness.tool.Sandbox.Environment;
 import com.jadecode.harness.verifier.VerificationCoordinator;
+import com.jadecode.harness.verifier.VerificationStore;
+import com.jadecode.harness.verifier.VerificationStore.VerificationRun;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
@@ -54,6 +56,9 @@ public final class StandardAgentRuntime implements AgentRuntime {
     /** 判断交付完成条件并受理验收提交。 */
     private final VerificationCoordinator coordinator;
 
+    /** 读取在途验收，供重启后按验收阶段续接。 */
+    private final VerificationStore verifications;
+
     /** Runtime 使用的本地设置。 */
     private final AgentRuntimeSettings settings;
 
@@ -83,17 +88,19 @@ public final class StandardAgentRuntime implements AgentRuntime {
      * @param loop 从断点推进单个 run 的执行循环
      * @param stopper 以有限退避确认环境停止
      * @param coordinator 判断交付完成条件并受理验收提交
+     * @param verifications 读取在途验收，供验收阶段续接
      * @param settings Runtime 使用的本地设置
      * @param executor 承载 run 推进任务的执行器
      */
     public StandardAgentRuntime(ExecutionStore store, ToolAuthorizationStore authorizations, AgentLoop loop,
-            EnvironmentStopper stopper, VerificationCoordinator coordinator, AgentRuntimeSettings settings,
-            Executor executor) {
+            EnvironmentStopper stopper, VerificationCoordinator coordinator, VerificationStore verifications,
+            AgentRuntimeSettings settings, Executor executor) {
         this.store = Objects.requireNonNull(store, "store");
         this.authorizations = Objects.requireNonNull(authorizations, "authorizations");
         this.loop = Objects.requireNonNull(loop, "loop");
         this.stopper = Objects.requireNonNull(stopper, "stopper");
         this.coordinator = Objects.requireNonNull(coordinator, "coordinator");
+        this.verifications = Objects.requireNonNull(verifications, "verifications");
         this.settings = Objects.requireNonNull(settings, "settings");
         this.executor = Objects.requireNonNull(executor, "executor");
     }
@@ -172,6 +179,12 @@ public final class StandardAgentRuntime implements AgentRuntime {
      */
     @Override
     public void recoverAfterRestart() {
+        try {
+            coordinator.recoverCleanup();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return;
+        }
         for (RunProgress progress : store.listRecoverableRuns()) {
             String runId = progress.run().id();
             if (progress.abortIntentReason().isPresent()) {
@@ -356,8 +369,16 @@ public final class StandardAgentRuntime implements AgentRuntime {
                 .orElseThrow(() -> new NoSuchElementException("Run " + runId));
         Session session = store.findSession(progress.run().sessionId())
                 .orElseThrow(() -> new NoSuchElementException("Session " + progress.run().sessionId()));
-        Execution execution = new Execution(session.id(), runId, Optional.empty(), session.workspace(),
-                progress.executorReplyLimit());
+        Execution execution;
+        if (progress.run().phase().orElse(null) == Run.Phase.VERIFICATION) {
+            VerificationRun verification = verifications.findActive(runId)
+                    .orElseThrow(() -> new IllegalStateException("验收阶段缺少在途验收: " + runId));
+            execution = new Execution(session.id(), runId, Optional.of(verification.id()),
+                    verification.copy().directory(), verification.replyLimit(), session.workspace());
+        } else {
+            execution = new Execution(session.id(), runId, Optional.empty(), session.workspace(),
+                    progress.executorReplyLimit(), session.workspace());
+        }
         return loop.run(execution, this::broadcastUpdate);
     }
 
@@ -370,13 +391,36 @@ public final class StandardAgentRuntime implements AgentRuntime {
     private void handleStopReason(String runId, StopReason stop) {
         switch (stop) {
             case FINAL_REPLY -> handleFinalReply(runId);
-            case ABORTED -> advanceQueue();
+            case ABORTED -> {
+                cleanupEnded(runId);
+                advanceQueue();
+            }
             case WAITING_FOR_APPROVAL, WAITING_FOR_SANDBOX_STOP -> {
                 // 挂起等待用户决定或停止确认，由外部事件重新调度
             }
             case PHASE_CHANGED -> {
-                // 验收阶段切换随 Verifier 模块接入后处理
+                cleanupEnded(runId);
+                RunProgress progress = store.findRun(runId).orElse(null);
+                if (progress != null && progress.run().status() == Run.Status.RUNNING) {
+                    submitRunTask(runId);
+                } else {
+                    advanceQueue();
+                }
             }
+        }
+    }
+
+    /**
+     * 在 run 已停止执行后清理验收副本。清理失败保留待清理记录，不阻塞 run 推进。
+     *
+     * @param runId 已停止执行的 run ID
+     */
+    private void cleanupEnded(String runId) {
+        try {
+            coordinator.cleanupEnded(runId);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            LOGGER.log(Level.WARNING, "验收副本清理被中断，保留待清理记录: " + runId, interrupted);
         }
     }
 
@@ -397,8 +441,8 @@ public final class StandardAgentRuntime implements AgentRuntime {
                 }
             }
             case USER_MESSAGES_PENDING -> submitRunTask(runId);
-            case SUBMISSION_REQUIRED, VERIFICATION_IN_PROGRESS -> {
-                String reminder = "请单独提交当前交付的验收。";
+            case SUBMISSION_REQUIRED -> {
+                String reminder = "请调用 submit_verification 单独提交当前交付的验收。";
                 boolean pending = store.readPendingExecutorMessages(runId).stream()
                         .anyMatch(message -> message.body().equals(reminder));
                 if (!pending) {
@@ -406,6 +450,9 @@ public final class StandardAgentRuntime implements AgentRuntime {
                     store.appendHarnessMessage(runId, reminder);
                 }
                 submitRunTask(runId);
+            }
+            case VERIFICATION_IN_PROGRESS -> {
+                // 验收由 Verifier 推进；Executor 路径不应在此结束
             }
         }
     }
@@ -438,6 +485,7 @@ public final class StandardAgentRuntime implements AgentRuntime {
             // 已终结的 run 没有可收尾的工作
             return null;
         }
+        cleanupEnded(runId);
         store.commitAbortedRun(runId);
         return StopReason.ABORTED;
     }
