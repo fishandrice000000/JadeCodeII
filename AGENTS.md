@@ -17,9 +17,12 @@
 
 ## Java 代码格式
 
-- 项目统一采用根目录 `java-formatter.xml` 中的 Eclipse Formatter 配置。命令行脚本和 VS Code 的 `JadeCodeII.code-workspace` 共用该配置。
-- 编写完 Java 代码后，对本次新增或修改的文件运行 `python3 scripts/format-java.py <文件...>`。脚本调用本机已安装的 VS Code Java 扩展内置的 Eclipse JDT Formatter。`--check` 用于只读检查。
-- 格式化后检查差异，再运行相关验证与提交。字段、构造器、方法和分支按正常缩进展开，每条语句独占一行。
+- 项目统一采用根目录 `java-formatter.xml` 中的 Eclipse Formatter 配置。命令行脚本和 VS Code 的 `JadeCodeII.code-workspace` 共用该配置。脚本调用本机已安装的 VS Code Java 扩展内置的 Eclipse JDT Formatter。
+- Formatter 仅在每个提交批次首次完成 `git add` 后、`git commit` 前调用。对本次提交新增或修改的 Java 文件集中运行一次 `python3 scripts/format-java.py <文件...>`。日常编辑和重新暂存时均不调用 Formatter。
+- 格式化前确认目标文件的工作区内容与暂存区一致。同一文件有部分暂存或其他未暂存改动时，先隔离本次待提交的内容，保留其他改动及其暂存状态。
+- 格式化后，用 `git diff -- <文件...>` 核对格式化产生的差异，再重新暂存确认过的改动，并用 `git diff --cached` 检查最终提交范围。
+- 提交前按改动范围集中执行一次所需的 Maven 验证。开发过程中可按需运行定向测试来定位问题。纯文档改动按文档规范检查。
+- 字段、构造器、方法和分支按正常缩进展开，每条语句独占一行。
 
 ## JavaDoc
 
