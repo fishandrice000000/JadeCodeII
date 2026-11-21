@@ -37,7 +37,7 @@ import java.util.concurrent.locks.ReentrantLock;
 /**
  * 持有本地 SQLite 数据库的单一连接，提供表结构、短事务、计数器和回放提交日志等共享设施。
  * 表结构以 SPEC 01 附录的九张基础表为起点，按已声明接口补充受理顺序、中止意图、受理时授权模式、
- * Task 归属、跨会话证据序号和每会话提交位置等列与辅助表。
+ * Task 归属、跨会话证据序号、每会话提交位置和绑定 Tool Call 的逐次授权等列与辅助表。
  * 全部数据库访问在同一个互斥锁内按获取顺序串行执行，写事务使用 {@code BEGIN IMMEDIATE} 短事务，
  * 模型、Docker 和文件操作一律留在事务之外。数据库读写无法完成时抛出 {@link IllegalStateException}，
  * 失败的写入事务整体回滚。
@@ -124,6 +124,10 @@ public final class SqliteDatabase implements AutoCloseable {
                     + "attempt_no INTEGER NOT NULL, "
                     + "started_at TEXT NOT NULL, "
                     + "PRIMARY KEY(tool_call_id, attempt_no))",
+            "CREATE TABLE IF NOT EXISTS tool_authorizations ("
+                    + "tool_call_id TEXT PRIMARY KEY REFERENCES tool_calls(id), "
+                    + "network_targets TEXT NOT NULL, "
+                    + "decision TEXT)",
             "CREATE TABLE IF NOT EXISTS session_commit_log ("
                     + "session_id TEXT NOT NULL, "
                     + "commit_position INTEGER NOT NULL, "
@@ -208,6 +212,15 @@ public final class SqliteDatabase implements AutoCloseable {
      */
     public SqliteHistoryReader historyReader() {
         return new SqliteHistoryReader(this);
+    }
+
+    /**
+     * 创建包裹本数据库的授权存储。
+     *
+     * @return 供 Runtime 与交互端读写授权模式的授权存储
+     */
+    public SqliteToolAuthorizationStore toolAuthorizationStore() {
+        return new SqliteToolAuthorizationStore(this);
     }
 
     /**
@@ -874,7 +887,7 @@ public final class SqliteDatabase implements AutoCloseable {
      * @return 还原的网络目标列表
      * @throws IllegalStateException 文本无法解析或元素不是文本
      */
-    private static List<String> readNetworkTargets(String json) {
+    static List<String> readNetworkTargets(String json) {
         JsonNode root;
         try {
             root = JSON.readTree(json);

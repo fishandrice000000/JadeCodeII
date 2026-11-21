@@ -1,6 +1,7 @@
 package com.jadecode.harness.runtime;
 
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 
 /**
@@ -99,9 +100,26 @@ public interface ToolAuthorizationStore {
      * 表示按 Tool Call 持久化的授权信息。
      *
      * @param toolCallId 原调用的持久 ID
+     * @param runId 原调用所属的 run ID，供调度方在决定后按 run 续接推进
      * @param networkTargets 此次授权对应的联网目标，离线请求使用空列表
      * @param decision 已保存的用户决定，等待用户处理时为空
      */
-    record Approval(String toolCallId, List<String> networkTargets, Optional<Decision> decision) {
+    record Approval(String toolCallId, String runId, List<String> networkTargets, Optional<Decision> decision) {
+
+        /**
+         * 保存按 Tool Call 持久化的授权信息。
+         *
+         * @param toolCallId 原调用的持久 ID
+         * @param runId 原调用所属的 run ID，供调度方在决定后按 run 续接推进
+         * @param networkTargets 此次授权对应的联网目标，离线请求使用空列表
+         * @param decision 已保存的用户决定，等待用户处理时为空
+         */
+        public Approval {
+            Objects.requireNonNull(toolCallId, "toolCallId");
+            Objects.requireNonNull(runId, "runId");
+            Objects.requireNonNull(networkTargets, "networkTargets");
+            Objects.requireNonNull(decision, "decision");
+            networkTargets = List.copyOf(networkTargets);
+        }
     }
 }
