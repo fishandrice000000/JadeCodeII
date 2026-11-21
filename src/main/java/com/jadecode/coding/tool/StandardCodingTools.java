@@ -10,6 +10,7 @@ import com.jadecode.harness.tool.ToolResult;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
@@ -46,8 +47,11 @@ public final class StandardCodingTools implements CodingTools {
     /** shell 中出现管道、重定向、命令串接、替换或换行时不允许自动重试。 */
     private static final Pattern SHELL_OPERATORS = Pattern.compile("[;&|<>`$(\\)\r\n]");
 
-    /** 模型可调用的四个工具定义，名称与参数结构和 Worker 的输入契约一致。 */
-    private static final List<ModelInput.ToolDefinition> DEFINITIONS = List.of(
+    /** 未显式配置时允许的 Shell 单次最长时限（秒），接线时按应用配置校准。 */
+    public static final int DEFAULT_MAX_SHELL_TIMEOUT_SECONDS = 3600;
+
+    /** 与实例上限无关的三个工具定义，名称和参数结构与 Worker 的输入契约一致。 */
+    private static final List<ModelInput.ToolDefinition> FIXED_DEFINITIONS = List.of(
             new ModelInput.ToolDefinition("read_file", "读取工作目录内一个文本文件的完整内容",
                     schema(descriptions("path", "要读取的文件相对路径"), List.of("path"))),
             new ModelInput.ToolDefinition("search_files", "在指定范围内查找匹配的文件内容，返回「路径:行号:正文」",
@@ -58,16 +62,39 @@ public final class StandardCodingTools implements CodingTools {
                             + "声明 expectedContent 或 expectedSha256 时要求现有内容匹配，不符返回冲突",
                     schema(descriptions("path", "工作目录内的相对路径", "content", "写入目标文件的新内容，UTF-8 编码",
                             "expectedContent", "覆盖条件：现有文件须匹配的旧内容", "expectedSha256",
-                            "覆盖条件：现有字节的 SHA-256 摘要"), List.of("path", "content"))),
-            new ModelInput.ToolDefinition("shell",
-                    "在工作环境内执行一条 Shell 命令，正文保留退出码与输出。缺省或不声明 networkTargets 时"
-                            + "在断网环境执行；声明非空 networkTargets 时申请受控联网，批准后在临时联网环境执行",
-                    shellSchema()));
+                            "覆盖条件：现有字节的 SHA-256 摘要"), List.of("path", "content"))));
+
+    /** 该工具集允许的 Shell 单次最长时限（秒）。 */
+    private final int maxShellTimeoutSeconds;
+
+    /** 按实例上限生成的四个工具定义，Shell 的 Schema 声明 timeoutSeconds 的取值范围。 */
+    private final List<ModelInput.ToolDefinition> definitions;
 
     /**
-     * 创建 Coding 工具集。实例无状态，恢复策略与核对可由多个角色共用。
+     * 创建使用默认 Shell 限时上限的 Coding 工具集。
      */
     public StandardCodingTools() {
+        this(DEFAULT_MAX_SHELL_TIMEOUT_SECONDS);
+    }
+
+    /**
+     * 创建 Coding 工具集。恢复策略与核对无状态，可由多个角色共用。
+     *
+     * @param maxShellTimeoutSeconds Shell 单次显式时限允许的最大秒数，含该上限
+     * @throws IllegalArgumentException 上限小于一
+     */
+    public StandardCodingTools(int maxShellTimeoutSeconds) {
+        if (maxShellTimeoutSeconds < 1) {
+            throw new IllegalArgumentException("Shell 限时上限必须为正数");
+        }
+        this.maxShellTimeoutSeconds = maxShellTimeoutSeconds;
+        List<ModelInput.ToolDefinition> tools = new ArrayList<>(FIXED_DEFINITIONS);
+        tools.add(new ModelInput.ToolDefinition("shell",
+                "在工作环境内执行一条 Shell 命令，正文保留退出码与输出。缺省或不声明 networkTargets 时"
+                        + "在断网环境执行；声明非空 networkTargets 时申请受控联网，批准后在临时联网环境执行。"
+                        + "可用 timeoutSeconds 为本次调用单独指定等待上限",
+                shellSchema(maxShellTimeoutSeconds)));
+        this.definitions = List.copyOf(tools);
     }
 
     /**
@@ -77,7 +104,24 @@ public final class StandardCodingTools implements CodingTools {
      */
     @Override
     public List<ModelInput.ToolDefinition> definitions() {
-        return DEFINITIONS;
+        return definitions;
+    }
+
+    /**
+     * 读取 Shell 调用显式声明的执行时限。其他工具不支持显式时限，返回空值。
+     * 参数已在授权评估阶段校验；恢复重放沿用原调用块中的同一份声明。
+     *
+     * @param block 根据持久调用引用从完整模型回复中读取的原始调用块
+     * @return 显式声明的等待上限，未声明或工具不适用时为空
+     * @throws IllegalArgumentException Shell 参数不符合工具契约
+     */
+    @Override
+    public Optional<Duration> explicitTimeout(ToolCallBlock block) {
+        Objects.requireNonNull(block, "block");
+        if (!"shell".equals(block.name())) {
+            return Optional.empty();
+        }
+        return ((Shell) parseArguments(block)).timeout();
     }
 
     /**
@@ -119,7 +163,8 @@ public final class StandardCodingTools implements CodingTools {
                 if (command.isBlank()) {
                     throw new IllegalArgumentException("shell 命令不能为空白");
                 }
-                return new Shell(command, optionalStringArray(arguments, "networkTargets"));
+                return new Shell(command, optionalStringArray(arguments, "networkTargets"),
+                        optionalTimeoutSeconds(arguments));
             default:
                 throw new IllegalArgumentException("未知工具: " + block.name());
         }
@@ -339,7 +384,7 @@ public final class StandardCodingTools implements CodingTools {
      *
      * @return 完整的 Schema 对象
      */
-    private static ObjectNode shellSchema() {
+    private ObjectNode shellSchema(int maxTimeoutSeconds) {
         ObjectNode root = schema(descriptions("command", "提交给 Shell 的命令正文"), List.of("command"));
         ObjectNode properties = (ObjectNode) root.get("properties");
         ObjectNode targets = NODES.objectNode();
@@ -347,7 +392,38 @@ public final class StandardCodingTools implements CodingTools {
         targets.set("items", property("允许访问的联网目标，例如主机或主机:端口"));
         targets.put("description", "可选的联网目标列表，非空时申请受控联网并逐次审批");
         properties.set("networkTargets", targets);
+        ObjectNode timeout = NODES.objectNode();
+        timeout.put("type", "integer");
+        timeout.put("minimum", 1);
+        timeout.put("maximum", maxTimeoutSeconds);
+        timeout.put("description", "可选：本次调用等待执行结束的最大秒数，1 到 " + maxTimeoutSeconds
+                + "；缺省使用运行配置的默认时限");
+        properties.set("timeoutSeconds", timeout);
         return root;
+    }
+
+    /**
+     * 读取可选的 Shell 显式时限参数。字段缺失时返回空值，字段存在时必须是区间内的整数。
+     *
+     * @param arguments 原调用块中的参数对象
+     * @return 显式声明的等待上限，字段缺失时为空
+     * @throws IllegalArgumentException 字段为 null、不是整数、小于一或超过实例上限
+     */
+    private Optional<Duration> optionalTimeoutSeconds(ObjectNode arguments) {
+        JsonNode value = arguments.get("timeoutSeconds");
+        if (value == null) {
+            return Optional.empty();
+        }
+        if (value.isNull() || !value.isIntegralNumber() || !value.canConvertToLong()) {
+            throw new IllegalArgumentException(
+                    "timeoutSeconds 必须是 1 到 " + maxShellTimeoutSeconds + " 之间的整数");
+        }
+        long seconds = value.asLong();
+        if (seconds < 1 || seconds > maxShellTimeoutSeconds) {
+            throw new IllegalArgumentException(
+                    "timeoutSeconds 必须在 1 到 " + maxShellTimeoutSeconds + " 秒之间，收到: " + seconds);
+        }
+        return Optional.of(Duration.ofSeconds(seconds));
     }
 
     /**

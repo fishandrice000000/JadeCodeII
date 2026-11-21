@@ -194,7 +194,7 @@ class StandardAgentLoopTest {
                     new HarnessContextTools(fixture.database().historyReader()),
                     unusedSandbox,
                     (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(), fixture.tools(),
-                    fixture.stopper(), fixture.settings());
+                    fixture.tools(), fixture.stopper(), fixture.settings());
             assertEquals(StopReason.ABORTED, loop.run(started.execution(), update -> {
             }));
             assertTrue(attempted.isEmpty());
@@ -432,14 +432,15 @@ class StandardAgentLoopTest {
             settings = new AgentRuntimeSettings(8, 2, 2,
                     new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
                     "在当前 Workspace 内处理用户请求。", List.of(), new Limits(100000, 80000, 4000), "test-image",
-                    List.of(), Duration.ofSeconds(30), Map.of());
+                    List.of(), Duration.ofSeconds(30), 600, Map.of());
             stopper = new EnvironmentStopper(unusedSandbox, Duration.ofSeconds(5), List.of(Duration.ofMillis(1)),
                     wait -> {
                     });
             loop = new StandardAgentLoop(store, database.toolAuthorizationStore(), adapter, assembler,
                     unusedCompactor(),
                     new HarnessContextTools(database.historyReader()), unusedSandbox,
-                    (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(), tools, stopper, settings);
+                    (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(), tools, tools, stopper,
+                    settings);
         }
 
         @Override

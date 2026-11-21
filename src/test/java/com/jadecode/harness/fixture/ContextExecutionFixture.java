@@ -52,6 +52,9 @@ public final class ContextExecutionFixture implements AutoCloseable {
     /** 摘要请求使用的独立输出 token 上限。 */
     public static final int SUMMARY_OUTPUT_TOKENS = 256;
 
+    /** 测试设施允许的 Shell 显式时限上限（秒）。 */
+    public static final int MAX_SHELL_TIMEOUT_SECONDS = 600;
+
     /** 记录一次已启动 run 及其推进描述。 */
     public record StartedRun(Session session, Run run, Execution execution) {
     }
@@ -174,13 +177,15 @@ public final class ContextExecutionFixture implements AutoCloseable {
         compactor = new StandardContextCompactor(history, summaries, adapter, SUMMARY_OPTIONS, SUMMARY_OUTPUT_TOKENS,
                 SUMMARY_INSTRUCTIONS, limits, retainedCompleteTurns);
         harnessTools = new HarnessContextTools(history);
-        List<ModelInput.ToolDefinition> tools = new ArrayList<>(new StandardCodingTools().definitions());
+        StandardCodingTools codingTools = new StandardCodingTools(MAX_SHELL_TIMEOUT_SECONDS);
+        List<ModelInput.ToolDefinition> tools = new ArrayList<>(codingTools.definitions());
         tools.addAll(harnessTools.definitions());
         settings = new AgentRuntimeSettings(8, 2, 2, SUMMARY_OPTIONS, "在当前 Workspace 内处理用户请求。",
-                List.copyOf(tools), limits, "test-image", List.of(), Duration.ofSeconds(30), Map.of());
+                List.copyOf(tools), limits, "test-image", List.of(), Duration.ofSeconds(30),
+                MAX_SHELL_TIMEOUT_SECONDS, Map.of());
         loop = new StandardAgentLoop(store, database.toolAuthorizationStore(), adapter, assembler, compactor,
                 harnessTools, sandbox, (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(),
-                new StandardCodingTools(), stopper, settings);
+                codingTools, codingTools, stopper, settings);
     }
 
     /**

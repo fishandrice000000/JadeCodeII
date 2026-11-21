@@ -3,8 +3,10 @@ package com.jadecode.coding.tool;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
 import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.tool.ToolRecovery;
+import com.jadecode.harness.tool.ToolTimeoutPolicy;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -14,7 +16,7 @@ import java.util.Optional;
  * Runtime 通过 Sandbox 把原调用交给 Worker 执行。
  * 文件读取和搜索可安全重试，单文件写入按原调用的预期内容核对，Shell 按显式安全清单判定。
  */
-public interface CodingTools extends ToolRecovery {
+public interface CodingTools extends ToolRecovery, ToolTimeoutPolicy {
 
     /**
      * 返回模型可调用的文件读取、搜索、单文件写入和 Shell 工具定义。
@@ -83,22 +85,40 @@ public interface CodingTools extends ToolRecovery {
     /**
      * {@code shell} 的参数。Worker 在已授权的 Sandbox 中执行命令，输出保留退出码、标准输出和标准错误。
      * 常规环境断网；声明非空 networkTargets 的调用申请受控联网，授权后在临时联网环境执行。
+     * 显式声明的 timeout 只替换本次调用的等待时限，其余工具继续使用运行配置的默认时限。
      *
      * @param command 提交给工作环境 Shell 的命令正文
      * @param networkTargets 该调用申请访问的联网目标，缺省或空列表表示离线执行
+     * @param timeout 原调用显式声明的等待上限，省略时为空并沿用默认时限
      */
-    record Shell(String command, List<String> networkTargets) implements Arguments {
+    record Shell(String command, List<String> networkTargets, Optional<Duration> timeout) implements Arguments {
 
         /**
-         * 保存 Shell 调用的命令正文和申请的联网目标。
+         * 保存 Shell 调用的命令正文、联网目标和可选的显式时限。
          *
          * @param command 提交给工作环境 Shell 的命令正文
          * @param networkTargets 该调用申请访问的联网目标，缺省或空列表表示离线执行
+         * @param timeout 原调用显式声明的等待上限，省略时为空
+         * @throws IllegalArgumentException 联网目标为 null，或显式时限不是正数
          */
         public Shell {
             Objects.requireNonNull(command, "command");
             Objects.requireNonNull(networkTargets, "networkTargets");
+            Objects.requireNonNull(timeout, "timeout");
             networkTargets = List.copyOf(networkTargets);
+            if (timeout.isPresent() && (timeout.orElseThrow().isZero() || timeout.orElseThrow().isNegative())) {
+                throw new IllegalArgumentException("Shell 显式时限必须为正数");
+            }
+        }
+
+        /**
+         * 保存未显式声明时限的 Shell 调用。
+         *
+         * @param command 提交给工作环境 Shell 的命令正文
+         * @param networkTargets 该调用申请访问的联网目标，缺省或空列表表示离线执行
+         */
+        public Shell(String command, List<String> networkTargets) {
+            this(command, networkTargets, Optional.empty());
         }
     }
 

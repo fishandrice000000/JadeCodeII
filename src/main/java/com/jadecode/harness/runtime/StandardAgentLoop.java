@@ -30,7 +30,9 @@ import com.jadecode.harness.tool.ToolCall;
 import com.jadecode.harness.tool.ToolRecovery;
 import com.jadecode.harness.tool.ToolRecovery.RetryPolicy;
 import com.jadecode.harness.tool.ToolResult;
+import com.jadecode.harness.tool.ToolTimeoutPolicy;
 import java.io.IOException;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -54,6 +56,7 @@ import java.util.function.Consumer;
  * 结果提交后才推进下一条。执行超时或环境异常时先确认整个
  * 环境停止，安全调用自动重放一次，结构化写入按声明内容核对，无法确认的结果与同批尾部
  * 未执行项原子提交。联网调用使用绑定该调用的临时环境，结束后确认停止并清理。
+ * 工具显式声明的执行时限优先于默认值，每次尝试独立计时；未声明时使用运行配置的默认时限。
  * 新请求组装前按窗口阈值或已提交的主动压缩请求执行一轮压缩，失败时回退到上一份已提交摘要；
  * 重新组装仍超出窗口时按 run 约定中止，环境停止无法确认时保留进行中状态与执行资格。
  */
@@ -89,6 +92,9 @@ public final class StandardAgentLoop implements AgentLoop {
     /** 提供工具调用的恢复策略与副作用核对。 */
     private final ToolRecovery toolRecovery;
 
+    /** 读取调用显式声明的执行时限，未声明时使用本地默认值。 */
+    private final ToolTimeoutPolicy timeoutPolicy;
+
     /** 以有限退避确认环境停止。 */
     private final EnvironmentStopper stopper;
 
@@ -110,13 +116,14 @@ public final class StandardAgentLoop implements AgentLoop {
      * @param sandbox 执行、停止和清理工具环境
      * @param policy 按当前授权模式评估工具调用
      * @param toolRecovery 提供工具调用的恢复策略与副作用核对
+     * @param timeoutPolicy 读取调用显式声明的执行时限
      * @param stopper 以有限退避确认环境停止
      * @param settings 循环使用的本地设置
      */
     public StandardAgentLoop(ExecutionStore store, ToolAuthorizationStore authorizations, ModelAdapter adapter,
             ContextAssembler assembler, ContextCompactor compactor, HarnessContextTools harnessTools,
             Sandbox sandbox, ToolAuthorizationPolicy policy, ToolRecovery toolRecovery,
-            EnvironmentStopper stopper, AgentRuntimeSettings settings) {
+            ToolTimeoutPolicy timeoutPolicy, EnvironmentStopper stopper, AgentRuntimeSettings settings) {
         this.store = Objects.requireNonNull(store, "store");
         this.authorizations = Objects.requireNonNull(authorizations, "authorizations");
         this.adapter = Objects.requireNonNull(adapter, "adapter");
@@ -126,6 +133,7 @@ public final class StandardAgentLoop implements AgentLoop {
         this.sandbox = Objects.requireNonNull(sandbox, "sandbox");
         this.policy = Objects.requireNonNull(policy, "policy");
         this.toolRecovery = Objects.requireNonNull(toolRecovery, "toolRecovery");
+        this.timeoutPolicy = Objects.requireNonNull(timeoutPolicy, "timeoutPolicy");
         this.stopper = Objects.requireNonNull(stopper, "stopper");
         this.settings = Objects.requireNonNull(settings, "settings");
     }
@@ -337,7 +345,8 @@ public final class StandardAgentLoop implements AgentLoop {
 
     /**
      * 执行一条已获准的调用。联网调用为本次执行登记并创建绑定该调用的临时环境，
-     * 离线调用复用当前执行实例的默认环境。启动记录提交后再交给 Worker，
+     * 离线调用复用当前执行实例的默认环境。调用显式声明的时限优先于默认值，
+     * 每次尝试独立计时；启动记录提交后再交给 Worker，
      * Worker 回执映射为最终结果，联网临时环境在调用结束后确认停止并清理。
      *
      * @param execution 本次推进使用的会话、角色历史、工作目录和回复额度
@@ -366,9 +375,10 @@ public final class StandardAgentLoop implements AgentLoop {
         int attemptNumber = callAttempts(reply, call).size() + 1;
         store.recordToolStart(
                 new ToolAttempt(call.id(), environment.registration().id(), attemptNumber, Instant.now()));
+        Duration timeout = timeoutPolicy.explicitTimeout(block).orElse(settings.toolTimeout());
         WorkerResult worker;
         try {
-            worker = sandbox.execute(environment.registration(), call.id(), block, settings.toolTimeout());
+            worker = sandbox.execute(environment.registration(), call.id(), block, timeout);
         } catch (TimeoutException | IOException failure) {
             return handleExecutionFailure(execution, reply, call, block, environment, allowSafeRetry, failure,
                     onUpdate);

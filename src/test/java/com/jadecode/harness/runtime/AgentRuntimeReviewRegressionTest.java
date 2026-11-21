@@ -965,11 +965,11 @@ class AgentRuntimeReviewRegressionTest {
             AgentRuntimeSettings settings = new AgentRuntimeSettings(replyLimit, 2, 2,
                     new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
                     "在当前 Workspace 内处理用户请求。", tools.definitions(), new Limits(100000, 80000, 4000),
-                    "test-image", List.of(), Duration.ofSeconds(30), preapproved);
+                    "test-image", List.of(), Duration.ofSeconds(30), 600, preapproved);
             StandardAgentLoop standard = new StandardAgentLoop(store, authorizations, adapter,
                     new LinearContextAssembler(database.historyReader()), unusedCompactor(),
                     new HarnessContextTools(database.historyReader()), sandbox,
-                    new CodingToolAuthorizationPolicy(tools, preapproved), tools, stopper, settings);
+                    new CodingToolAuthorizationPolicy(tools, preapproved), tools, tools, stopper, settings);
             loop = behavior == null ? standard : behavior::run;
             runtime = new StandardAgentRuntime(store, authorizations, loop, stopper, coordinator, settings, executor);
         }

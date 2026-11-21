@@ -24,13 +24,14 @@ import java.util.Objects;
  * @param contextLimits 上下文组装的窗口与片段限制
  * @param sandboxImageIdentity 工具 Sandbox 使用的确定镜像标识
  * @param sandboxCacheMounts 项目显式声明的依赖缓存挂载
- * @param toolTimeout 等待单次工具执行回执的时限
+ * @param toolTimeout 未显式指定时限时等待单次工具执行回执的时限
+ * @param maxShellTimeoutSeconds Shell 调用通过 timeoutSeconds 显式声明时限时允许的最大秒数
  * @param preapprovedShellCommands 每个 Workspace 预授权的离线 Shell 完整命令清单
  */
 public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetryLimit, int compactionAttemptLimit,
         ModelInput.Options modelOptions, String executorSystemInstructions, List<ModelInput.ToolDefinition> tools,
         ContextAssembler.Limits contextLimits, String sandboxImageIdentity,
-        List<Sandbox.CacheMount> sandboxCacheMounts, Duration toolTimeout,
+        List<Sandbox.CacheMount> sandboxCacheMounts, Duration toolTimeout, int maxShellTimeoutSeconds,
         Map<Path, List<String>> preapprovedShellCommands) {
 
     /**
@@ -45,9 +46,11 @@ public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetry
      * @param contextLimits 上下文组装的窗口与片段限制
      * @param sandboxImageIdentity 工具 Sandbox 使用的确定镜像标识
      * @param sandboxCacheMounts 项目显式声明的依赖缓存挂载
-     * @param toolTimeout 等待单次工具执行回执的时限
+     * @param toolTimeout 未显式指定时限时等待单次工具执行回执的时限
+     * @param maxShellTimeoutSeconds Shell 调用通过 timeoutSeconds 显式声明时限时允许的最大秒数
      * @param preapprovedShellCommands 每个 Workspace 预授权的离线 Shell 完整命令清单
-     * @throws IllegalArgumentException 任一额度、尝试次数或时限小于一，或工具超时非正数
+     * @throws IllegalArgumentException 任一额度、尝试次数或时限小于一，Shell 限时上限小于一，
+     *         或工具超时非正数
      */
     public AgentRuntimeSettings {
         Objects.requireNonNull(modelOptions, "modelOptions");
@@ -61,6 +64,9 @@ public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetry
         preapprovedShellCommands = Map.copyOf(preapprovedShellCommands);
         if (defaultExecutorReplyLimit < 1 || modelRetryLimit < 1 || compactionAttemptLimit < 1) {
             throw new IllegalArgumentException("Reply, retry and compaction limits must be positive");
+        }
+        if (maxShellTimeoutSeconds < 1) {
+            throw new IllegalArgumentException("Max shell timeout must be positive");
         }
         if (toolTimeout.isZero() || toolTimeout.isNegative()) {
             throw new IllegalArgumentException("Tool timeout must be positive");

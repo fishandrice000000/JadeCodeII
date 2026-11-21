@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.jadecode.coding.tool.CodingTools.ExpectedContent;
@@ -21,6 +22,7 @@ import com.jadecode.harness.tool.ToolResult;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
@@ -100,6 +102,40 @@ class StandardCodingToolsTest {
                 NODES.objectNode())));
         assertThrows(IllegalArgumentException.class, () -> tools.parseArguments(block("read_file",
                 NODES.objectNode().put("path", 3))));
+    }
+
+    /**
+     * Shell 的 timeoutSeconds 在 1 到实例上限之间生效；省略字段与其他工具不使用显式时限。
+     */
+    @Test
+    void parsesShellTimeoutWithinConfiguredBound() {
+        StandardCodingTools bounded = new StandardCodingTools(600);
+        ObjectNode timeoutSchema = bounded.definitions().get(3).inputSchema().path("properties")
+                .path("timeoutSeconds").deepCopy();
+        assertEquals("integer", timeoutSchema.path("type").asText());
+        assertEquals(1, timeoutSchema.path("minimum").asInt());
+        assertEquals(600, timeoutSchema.path("maximum").asInt());
+        // 上下界均包含，省略字段表示沿用默认时限
+        assertEquals(Optional.of(Duration.ofSeconds(600)), ((Shell) bounded.parseArguments(block("shell",
+                NODES.objectNode().put("command", "mvn clean verify").put("timeoutSeconds", 600)))).timeout());
+        assertEquals(Optional.of(Duration.ofSeconds(1)), ((Shell) bounded.parseArguments(block("shell",
+                NODES.objectNode().put("command", "ls").put("timeoutSeconds", 1)))).timeout());
+        assertEquals(Optional.empty(), ((Shell) bounded.parseArguments(block("shell",
+                NODES.objectNode().put("command", "ls")))).timeout());
+        // 显式时限只适用于 Shell
+        assertEquals(Optional.of(Duration.ofSeconds(30)), bounded.explicitTimeout(block("shell",
+                NODES.objectNode().put("command", "ls").put("timeoutSeconds", 30))));
+        assertEquals(Optional.empty(), bounded.explicitTimeout(block("read_file",
+                NODES.objectNode().put("path", "notes.txt"))));
+        // null、字符串、小数、非正数与超过上限都返回参数错误，并带上允许范围
+        for (JsonNode invalid : List.of(NODES.numberNode(0), NODES.numberNode(601), NODES.textNode("600"),
+                NODES.numberNode(600.5), NODES.nullNode())) {
+            IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                    () -> bounded.parseArguments(block("shell", NODES.objectNode().put("command", "ls")
+                            .set("timeoutSeconds", invalid))));
+            assertTrue(failure.getMessage().contains("1 到 600"), failure.getMessage());
+        }
+        assertThrows(IllegalArgumentException.class, () -> new StandardCodingTools(0));
     }
 
     /**

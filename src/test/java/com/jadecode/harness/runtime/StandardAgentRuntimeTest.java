@@ -459,13 +459,13 @@ class StandardAgentRuntimeTest {
                     new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
                     "在当前 Workspace 内处理用户请求。", tools.definitions(),
                     new com.jadecode.harness.context.ContextAssembler.Limits(100000, 80000, 4000), "test-image",
-                    List.of(), Duration.ofSeconds(30), Map.of());
+                    List.of(), Duration.ofSeconds(30), 600, Map.of());
             StandardAgentLoop loop = new StandardAgentLoop(store, database.toolAuthorizationStore(),
                     new ScriptedModelAdapter(script, new Success(new Message(Message.Role.ASSISTANT,
                             List.of(new TextBlock("已完成。")), Optional.empty()))),
                     new LinearContextAssembler(database.historyReader()), unusedCompactor(),
                     new HarnessContextTools(database.historyReader()), sandbox,
-                    new CodingToolAuthorizationPolicy(tools, Map.of()), tools, stopper, settings);
+                    new CodingToolAuthorizationPolicy(tools, Map.of()), tools, tools, stopper, settings);
             runtime = new StandardAgentRuntime(store, database.toolAuthorizationStore(), loop, stopper,
                     new ConstantCoordinator(), settings, executor);
         }
