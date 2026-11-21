@@ -121,6 +121,8 @@ func runServe(args []string) error {
 }
 
 // handleProxy 解析一个代理请求并按白名单转发或拒绝。
+// 每条客户端连接只处理一个已校验的请求：明文请求强制 Connection: close，
+// 后续请求必须重新建连并再次校验目标，无法在同一连接上夹带未校验的请求。
 func handleProxy(client net.Conn, allows []string) {
 	defer client.Close()
 	reader := bufio.NewReader(client)
@@ -150,6 +152,7 @@ func handleProxy(client net.Conn, allows []string) {
 		}
 	}
 	if parts[0] == "CONNECT" {
+		// 隧道转发原始 TCP 字节，TLS 证书由客户端正常校验。
 		if !allowedTarget(parts[1], allows) {
 			writeStatus(client, "403 Forbidden")
 			return
@@ -196,9 +199,18 @@ func relayPlainRequest(client net.Conn, reader *bufio.Reader, requestLine string
 	var request bytes.Buffer
 	request.WriteString(parts[0] + " " + pathOf(absoluteUri) + " HTTP/1.1\r\n")
 	for _, header := range headers {
+		// 丢弃连接控制头并强制单请求：上游响应完成后关闭连接，
+		// 客户端的后续请求必须重新建连并重新校验目标。
+		name := strings.TrimSpace(header)
+		if index := strings.Index(name, ":"); index > 0 {
+			lower := strings.ToLower(name[:index])
+			if lower == "connection" || lower == "proxy-connection" {
+				continue
+			}
+		}
 		request.WriteString(header + "\r\n")
 	}
-	request.WriteString("\r\n")
+	request.WriteString("Connection: close\r\n\r\n")
 	if _, err := upstream.Write(request.Bytes()); err != nil {
 		upstream.Close()
 		return
@@ -251,11 +263,20 @@ func parseAllowList(args []string) []string {
 	return allows
 }
 
-// allowedTarget 判断请求目标是否在白名单内，登记支持「主机」与「主机:端口」两种形式。
+// allowedTarget 判断请求目标是否在白名单内。「主机:端口」登记精确匹配；
+// 裸主机登记只放行该主机的 443 端口（CONNECT 隧道的默认端口），
+// 明文 HTTP 目标必须以主机:端口形式显式登记。
 func allowedTarget(target string, allows []string) bool {
-	host, _ := splitTarget(target, 0)
+	host, port, err := net.SplitHostPort(target)
+	if err != nil {
+		host, port = target, ""
+	}
 	for _, allow := range allows {
-		if allow == target || allow == host {
+		if _, _, allowErr := net.SplitHostPort(allow); allowErr == nil {
+			if allow == target {
+				return true
+			}
+		} else if allow == host && port == "443" {
 			return true
 		}
 	}

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# 构建模块 03 验收使用的沙箱 Worker 镜像。
-# 镜像标识固定为 jadecodeii-sandbox:dev，测试与运行配置以该标识选择执行镜像。
+# 构建模块 03 验收使用的两个镜像。
+# jadecodeii-sandbox:dev 是项目选定的执行镜像，含 Worker、Shell 与网络工具；
+# jadecodeii-gatekeeper:dev 是 Harness 固定的可信代理镜像，只含 Worker 二进制。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 docker build -f worker/Dockerfile -t jadecodeii-sandbox:dev worker/
+docker build -f worker/Dockerfile.proxy -t jadecodeii-gatekeeper:dev worker/

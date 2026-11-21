@@ -1,0 +1,11 @@
+# Harness 可信代理镜像：只保留 Worker 二进制，不含 Shell 与网络工具，
+# 供临时联网沙箱的白名单代理使用，与项目选定的执行镜像分离。
+FROM golang:1.25-bookworm AS build
+WORKDIR /src
+COPY go.mod ./
+COPY main.go ./
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/jadecode-worker .
+
+FROM debian:bookworm-slim
+COPY --from=build /out/jadecode-worker /usr/local/bin/jadecode-worker
+ENTRYPOINT ["/usr/local/bin/jadecode-worker"]
