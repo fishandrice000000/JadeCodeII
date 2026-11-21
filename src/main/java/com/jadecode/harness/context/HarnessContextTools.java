@@ -3,12 +3,16 @@ package com.jadecode.harness.context;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.jadecode.harness.context.ContextSummaryStore.ContextSummary;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
 import com.jadecode.harness.model.ModelInput;
+import com.jadecode.harness.model.StoredModelReply;
 import com.jadecode.harness.runtime.AgentLoop.Execution;
 import com.jadecode.harness.storage.HistoryReader;
 import com.jadecode.harness.storage.HistoryReader.Evidence;
+import com.jadecode.harness.storage.HistoryReader.ModelTurn;
 import com.jadecode.harness.storage.HistoryReader.SessionHistory;
+import com.jadecode.harness.tool.ToolCall;
 import com.jadecode.harness.tool.ToolResult;
 import java.util.List;
 import java.util.NoSuchElementException;
@@ -18,13 +22,18 @@ import java.util.Optional;
 /**
  * 提供由 Harness 直接执行的上下文工具。
  * {@code read_tool_result} 按持久 Tool Call ID 从当前 History 读取完整工具结果，
- * 支持按偏移和长度分次读取大结果。工具在 Harness 进程内执行，
+ * 支持按偏移和长度分次读取大结果；{@code compact_context} 只在工具回执中登记压缩请求，
+ * 由 Runtime 在批次收尾后的下一次模型请求前执行压缩。工具在 Harness 进程内执行，
  * 不登记 Sandbox 启动记录，也不产生文件或网络副作用，因此可直接提交最终结果。
+ * 压缩请求从已提交 History 中识别：尚未被摘要覆盖的完整 turn 内出现已提交的压缩调用即为待执行。
  */
 public final class HarnessContextTools {
 
     /** 读取完整工具结果的工具名。 */
     public static final String READ_TOOL_RESULT = "read_tool_result";
+
+    /** 请求压缩较早会话历史的工具名。 */
+    public static final String COMPACT_CONTEXT = "compact_context";
 
     /** 未指定长度时单次读取的字符数。 */
     public static final int DEFAULT_READ_LENGTH = 4000;
@@ -37,18 +46,27 @@ public final class HarnessContextTools {
             new ModelInput.ToolDefinition(READ_TOOL_RESULT,
                     "按持久 Tool Call ID 读取当前 History 中一条工具结果的完整正文。"
                             + "大结果可先用 offset 与 length 分次读取，offset 从零开始",
-                    readResultSchema()));
+                    readResultSchema()),
+            new ModelInput.ToolDefinition(COMPACT_CONTEXT,
+                    "请求压缩较早的会话历史。压缩在当前工具批次收尾后、下一次模型请求组装前执行，"
+                            + "已提交的近期完整批次保留原文",
+                    emptySchema()));
 
     /** 读取已提交会话 History 的读取器。 */
     private final HistoryReader history;
+
+    /** 读取当前已提交摘要，用于识别尚未覆盖的压缩请求。 */
+    private final ContextSummaryStore summaries;
 
     /**
      * 创建 Harness 侧的上下文工具集。
      *
      * @param history 读取已提交会话 History 的读取器
+     * @param summaries 读取最近已提交摘要的存储
      */
-    public HarnessContextTools(HistoryReader history) {
+    public HarnessContextTools(HistoryReader history, ContextSummaryStore summaries) {
         this.history = Objects.requireNonNull(history, "history");
+        this.summaries = Objects.requireNonNull(summaries, "summaries");
     }
 
     /**
@@ -67,7 +85,7 @@ public final class HarnessContextTools {
      * @return 属于本工具集时为 true
      */
     public boolean handles(String toolName) {
-        return READ_TOOL_RESULT.equals(toolName);
+        return READ_TOOL_RESULT.equals(toolName) || COMPACT_CONTEXT.equals(toolName);
     }
 
     /**
@@ -85,10 +103,54 @@ public final class HarnessContextTools {
         Objects.requireNonNull(toolCallId, "toolCallId");
         Objects.requireNonNull(block, "block");
         Objects.requireNonNull(execution, "execution");
-        if (!handles(block.name())) {
-            throw new IllegalArgumentException("未知的 Harness 工具: " + block.name());
+        if (READ_TOOL_RESULT.equals(block.name())) {
+            return readToolResult(toolCallId, block, execution);
         }
-        return readToolResult(toolCallId, block, execution);
+        if (COMPACT_CONTEXT.equals(block.name())) {
+            return compactionReceipt(toolCallId);
+        }
+        throw new IllegalArgumentException("未知的 Harness 工具: " + block.name());
+    }
+
+    /**
+     * 查询当前 History 中是否有尚未被摘要覆盖的压缩请求。
+     * 识别从最近已提交摘要的覆盖端点之后开始，只统计已有最终结果的压缩调用，
+     * 因此重启后仍可按已提交记录继续执行请求的压缩。
+     *
+     * @param execution 本次推进使用的会话与角色历史
+     * @return 存在待执行的压缩请求时为 true
+     * @throws NoSuchElementException 会话不存在
+     */
+    public boolean compactionRequested(Execution execution) {
+        Objects.requireNonNull(execution, "execution");
+        if (execution.verificationId().isPresent()) {
+            return false;
+        }
+        SessionHistory committed = history.readHistory(execution.sessionId())
+                .orElseThrow(() -> new NoSuchElementException("Session " + execution.sessionId()));
+        Optional<ContextSummary> latest = summaries.findLatest(execution.sessionId(), Optional.empty());
+        boolean afterBoundary = latest.isEmpty();
+        for (ModelTurn turn : committed.turns()) {
+            if (!afterBoundary) {
+                afterBoundary = turn.requestId().equals(latest.orElseThrow().coveredThroughRequestId());
+                continue;
+            }
+            if (turn.reply().isEmpty()) {
+                continue;
+            }
+            StoredModelReply reply = turn.reply().orElseThrow().value();
+            for (ToolCall call : reply.toolCalls()) {
+                if (!COMPACT_CONTEXT.equals(reply.resolveToolCall(call).name())) {
+                    continue;
+                }
+                boolean settled = turn.results().stream()
+                        .anyMatch(result -> result.value().toolCallId().equals(call.id()));
+                if (settled) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /**
@@ -158,6 +220,18 @@ public final class HarnessContextTools {
     }
 
     /**
+     * 生成压缩请求的工具回执。实际压缩由 Runtime 在批次收尾后的下一次模型请求前执行。
+     *
+     * @param toolCallId 该压缩调用的持久 ID
+     * @return 成功回执，说明压缩的执行时点
+     */
+    private static ToolResult compactionReceipt(String toolCallId) {
+        return new ToolResult(toolCallId, ToolResult.Status.SUCCESS,
+                "压缩请求已收到；当前工具批次收尾后、下一次模型请求组装前执行一次上下文压缩。",
+                ToolResult.Source.HARNESS, Optional.empty());
+    }
+
+    /**
      * 生成一条失败的工具结果。
      *
      * @param toolCallId 当前读取调用的持久 ID
@@ -203,6 +277,18 @@ public final class HarnessContextTools {
             throw new IllegalArgumentException("参数 " + name + " 必须是整数");
         }
         return value.asInt();
+    }
+
+    /**
+     * 构造不接受参数的 Harness 工具 Schema。
+     *
+     * @return 空参数对象 Schema
+     */
+    private static ObjectNode emptySchema() {
+        ObjectNode schema = NODES.objectNode();
+        schema.put("type", "object");
+        schema.putArray("required");
+        return schema;
     }
 
     /**

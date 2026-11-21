@@ -681,7 +681,7 @@ class StandardAgentLoopBatchTest {
                     List.of(), Duration.ofSeconds(30), preapproved);
             loop = new StandardAgentLoop(store, database.toolAuthorizationStore(), adapter,
                     new LinearContextAssembler(database.historyReader()),
-                    new HarnessContextTools(database.historyReader()), sandbox,
+                    new HarnessContextTools(database.historyReader(), database.contextSummaryStore()), sandbox,
                     new CodingToolAuthorizationPolicy(tools, preapproved), tools, stopper, settings);
         }
 

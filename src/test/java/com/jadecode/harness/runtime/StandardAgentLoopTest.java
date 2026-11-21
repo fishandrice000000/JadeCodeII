@@ -190,7 +190,9 @@ class StandardAgentLoopTest {
             };
             StandardAgentLoop loop = new StandardAgentLoop(fixture.store(),
                     fixture.database().toolAuthorizationStore(), recording, fixture.assembler(),
-                    new HarnessContextTools(fixture.database().historyReader()), unusedSandbox,
+                    new HarnessContextTools(fixture.database().historyReader(),
+                            fixture.database().contextSummaryStore()),
+                    unusedSandbox,
                     (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(), fixture.tools(),
                     fixture.stopper(), fixture.settings());
             assertEquals(StopReason.ABORTED, loop.run(started.execution(), update -> {
@@ -435,7 +437,7 @@ class StandardAgentLoopTest {
                     wait -> {
                     });
             loop = new StandardAgentLoop(store, database.toolAuthorizationStore(), adapter, assembler,
-                    new HarnessContextTools(database.historyReader()), unusedSandbox,
+                    new HarnessContextTools(database.historyReader(), database.contextSummaryStore()), unusedSandbox,
                     (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(), tools, stopper, settings);
         }
 

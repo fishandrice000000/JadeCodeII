@@ -967,7 +967,7 @@ class AgentRuntimeReviewRegressionTest {
                     "test-image", List.of(), Duration.ofSeconds(30), preapproved);
             StandardAgentLoop standard = new StandardAgentLoop(store, authorizations, adapter,
                     new LinearContextAssembler(database.historyReader()),
-                    new HarnessContextTools(database.historyReader()), sandbox,
+                    new HarnessContextTools(database.historyReader(), database.contextSummaryStore()), sandbox,
                     new CodingToolAuthorizationPolicy(tools, preapproved), tools, stopper, settings);
             loop = behavior == null ? standard : behavior::run;
             runtime = new StandardAgentRuntime(store, authorizations, loop, stopper, coordinator, settings, executor);

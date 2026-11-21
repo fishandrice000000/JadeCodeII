@@ -463,7 +463,7 @@ class StandardAgentRuntimeTest {
                     new ScriptedModelAdapter(script, new Success(new Message(Message.Role.ASSISTANT,
                             List.of(new TextBlock("已完成。")), Optional.empty()))),
                     new LinearContextAssembler(database.historyReader()),
-                    new HarnessContextTools(database.historyReader()), sandbox,
+                    new HarnessContextTools(database.historyReader(), database.contextSummaryStore()), sandbox,
                     new CodingToolAuthorizationPolicy(tools, Map.of()), tools, stopper, settings);
             runtime = new StandardAgentRuntime(store, database.toolAuthorizationStore(), loop, stopper,
                     new ConstantCoordinator(), settings, executor);
