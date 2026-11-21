@@ -139,7 +139,8 @@ public final class StandardAgentLoop implements AgentLoop {
         }
         ActiveExecution active = executions.computeIfAbsent(runId,
                 ignored -> new ActiveExecution("exec-" + UUID.randomUUID()));
-        if (!ensureOldEnvironmentsStopped(runId, active)) {
+        // 进入时先确认本实例之外的遗留环境停止，联网调用遗留的临时环境由此挡在后续工具之前
+        if (!stopEnvironments(runId, active, false)) {
             return StopReason.WAITING_FOR_SANDBOX_STOP;
         }
         while (true) {
@@ -152,13 +153,18 @@ public final class StandardAgentLoop implements AgentLoop {
                 if (current != null) {
                     StoredModelReply reply = current.reply().orElseThrow();
                     if (reply.toolCalls().isEmpty()) {
-                        return StopReason.FINAL_REPLY;
+                        if (store.readPendingExecutorMessages(runId).isEmpty()) {
+                            // 结束前先确认环境停止，确认后才交出最终答复
+                            return finishReply(runId, active);
+                        }
+                        // 结束判定前仍有用户补充，在原 run 组装下一次请求
+                    } else {
+                        StopReason batch = advanceBatch(execution, reply, active, onUpdate);
+                        if (batch != null) {
+                            return batch;
+                        }
+                        // 批次结果齐备，回到模型请求边界
                     }
-                    StopReason batch = advanceBatch(execution, reply, active, onUpdate);
-                    if (batch != null) {
-                        return batch;
-                    }
-                    // 批次结果齐备，回到模型请求边界
                 }
                 needNewRequest = true;
             } else {
@@ -284,24 +290,26 @@ public final class StandardAgentLoop implements AgentLoop {
             ToolCallBlock block, ActiveExecution active, Consumer<ModelUpdate> onUpdate)
             throws InterruptedException {
         String runId = execution.runId();
-        String lastSandboxId = callAttempts(reply, call).getLast().sandboxId();
+        List<ToolAttempt> attempts = callAttempts(reply, call);
+        String lastSandboxId = attempts.getLast().sandboxId();
         Optional<Environment> lastEnvironment = store.listSandboxEnvironments(runId).stream()
                 .filter(environment -> environment.registration().id().equals(lastSandboxId)).findFirst();
-        if (lastEnvironment.isPresent() && lastEnvironment.orElseThrow().registration().executionId()
-                .equals(active.executionId())) {
-            // 旧执行实例的环境已在进入时确认停止，这里只处理本实例的残留
-            if (!stopper.stopConfirmed(lastEnvironment.orElseThrow().registration())) {
-                recordStopWaiting(runId, lastEnvironment.orElseThrow().registration().containerName());
+        if (lastEnvironment.isPresent()) {
+            Environment environment = lastEnvironment.orElseThrow();
+            EnvironmentStopper.Confirmation confirmation = stopper.stopConfirmed(environment.registration());
+            if (!confirmation.confirmed()) {
+                recordStopWaiting(runId, environment.registration().containerName(), confirmation.detail());
                 return StopReason.WAITING_FOR_SANDBOX_STOP;
             }
             clearStopWaiting(runId);
-            if (lastEnvironment.orElseThrow().registration().networkToolCallId().isEmpty()) {
+            if (environment.registration().networkToolCallId().isEmpty()) {
                 // 默认环境已确认停止，重放前按新登记重建
                 active.clearDefaultEnvironment();
             }
         }
-        // 恢复重放即是该调用的自动重试，重放失败后不再叠加第二次
-        return settleByRecoveryPolicy(execution, reply, call, block, "恢复", true, null, onUpdate);
+        // 已有两次以上启动记录说明自动重放额度已经用过，只核对或按未知结果收尾
+        boolean mayReplay = attempts.size() == 1;
+        return settleByRecoveryPolicy(execution, reply, call, block, "恢复", mayReplay, null, onUpdate);
     }
 
     /**
@@ -341,8 +349,10 @@ public final class StandardAgentLoop implements AgentLoop {
         }
         store.saveToolResult(workerResult(call.id(), worker));
         if (!networkTargets.isEmpty()) {
-            if (!stopper.stopConfirmed(environment.registration())) {
-                recordStopWaiting(runId, environment.registration().containerName());
+            // 联网临时环境必须在推进批次下一项之前确认停止并清理
+            EnvironmentStopper.Confirmation confirmation = stopper.stopConfirmed(environment.registration());
+            if (!confirmation.confirmed()) {
+                recordStopWaiting(runId, environment.registration().containerName(), confirmation.detail());
                 return StopReason.WAITING_FOR_SANDBOX_STOP;
             }
             clearStopWaiting(runId);
@@ -370,8 +380,9 @@ public final class StandardAgentLoop implements AgentLoop {
             ToolCallBlock block, Environment environment, boolean allowSafeRetry, Exception failure,
             Consumer<ModelUpdate> onUpdate) throws InterruptedException {
         String runId = execution.runId();
-        if (!stopper.stopConfirmed(environment.registration())) {
-            recordStopWaiting(runId, environment.registration().containerName());
+        EnvironmentStopper.Confirmation confirmation = stopper.stopConfirmed(environment.registration());
+        if (!confirmation.confirmed()) {
+            recordStopWaiting(runId, environment.registration().containerName(), confirmation.detail());
             return StopReason.WAITING_FOR_SANDBOX_STOP;
         }
         clearStopWaiting(runId);
@@ -443,7 +454,8 @@ public final class StandardAgentLoop implements AgentLoop {
 
     /**
      * 取得当前执行实例的默认环境，首次使用时登记并创建。
-     * 创建返回缺少镜像时返回空值，由调用方记录镜像版本并中止。
+     * 该 run 已有默认环境登记时沿用其镜像、工作目录与缓存挂载定义，只有没有登记时才使用当前设置，
+     * 这样重启恢复使用原环境定义而不是新的配置。创建返回缺少镜像时返回空值，由调用方记录镜像版本并中止。
      *
      * @param execution 本次推进使用的会话、角色历史、工作目录和回复额度
      * @param active 当前 run 的执行实例状态
@@ -456,11 +468,16 @@ public final class StandardAgentLoop implements AgentLoop {
         if (existing.isPresent()) {
             return existing.orElseThrow();
         }
-        Registration registration = new Registration(active.nextDefaultSandboxId(), execution.runId(),
-                active.executionId(), "jadecodeii-" + active.nextDefaultSandboxId(),
-                settings.sandboxImageIdentity(), Optional.empty());
-        Environment environment = new Environment(registration, execution.workingDirectory(),
-                settings.sandboxCacheMounts(), List.of());
+        Environment definition = registeredDefaultDefinition(execution.runId())
+                .orElse(new Environment(
+                        new Registration("definition", execution.runId(), active.executionId(), "definition",
+                                settings.sandboxImageIdentity(), Optional.empty()),
+                        execution.workingDirectory(), settings.sandboxCacheMounts(), List.of()));
+        String sandboxId = active.nextDefaultSandboxId();
+        Registration registration = new Registration(sandboxId, execution.runId(), active.executionId(),
+                "jadecodeii-" + sandboxId, definition.registration().imageIdentity(), Optional.empty());
+        Environment environment = new Environment(registration, definition.workingDirectory(),
+                definition.cacheMounts(), List.of());
         store.registerSandbox(environment);
         try {
             if (sandbox.create(environment) != CreationResult.CREATED) {
@@ -543,27 +560,65 @@ public final class StandardAgentLoop implements AgentLoop {
     }
 
     /**
-     * 确认本执行实例之外登记的环境已经停止并清理，包括重启前遗留的实例。
+     * 确认登记的环境已经停止并清理。默认排除当前执行实例正在使用的默认环境，
+     * 因此本实例遗留的联网临时环境和已失效的默认环境都会在进入与推进之间被收尾。
      * 全部确认后清除此前因停止失败记录的等待原因。
      *
      * @param runId 待确认的 run ID
      * @param active 当前 run 的执行实例状态
-     * @return 全部遗留环境已确认停止时为 true，仍有环境无法确认时为 false
+     * @param includeActive 是否连同当前默认环境一起确认
+     * @return 全部所需环境已确认停止时为 true，仍有环境无法确认时为 false
      * @throws InterruptedException 停止环境时线程被中断
      */
-    private boolean ensureOldEnvironmentsStopped(String runId, ActiveExecution active)
+    private boolean stopEnvironments(String runId, ActiveExecution active, boolean includeActive)
             throws InterruptedException {
+        Optional<String> current = active.defaultEnvironment().map(environment -> environment.registration().id());
         for (Environment environment : store.listSandboxEnvironments(runId)) {
-            if (environment.registration().executionId().equals(active.executionId())) {
+            if (!includeActive && current.filter(environment.registration().id()::equals).isPresent()) {
                 continue;
             }
-            if (!stopper.stopConfirmed(environment.registration())) {
-                recordStopWaiting(runId, environment.registration().containerName());
+            EnvironmentStopper.Confirmation confirmation = stopper.stopConfirmed(environment.registration());
+            if (!confirmation.confirmed()) {
+                recordStopWaiting(runId, environment.registration().containerName(), confirmation.detail());
                 return false;
             }
         }
-        clearStopWaiting(runId);
         return true;
+    }
+
+    /**
+     * 结束当前 run 的执行：先确认全部已登记环境停止并清理，再交出最终答复。
+     * 环境确认失败时保留进行中状态与执行资格，等外部事件或重启再次尝试。
+     *
+     * @param runId 给出最终答复的 run ID
+     * @param active 当前 run 的执行实例状态
+     * @return 环境全部确认停止时为 {@link StopReason#FINAL_REPLY}，否则为
+     *         {@link StopReason#WAITING_FOR_SANDBOX_STOP}
+     * @throws InterruptedException 停止环境时线程被中断
+     */
+    private StopReason finishReply(String runId, ActiveExecution active) throws InterruptedException {
+        if (!stopEnvironments(runId, active, true)) {
+            return StopReason.WAITING_FOR_SANDBOX_STOP;
+        }
+        clearStopWaiting(runId);
+        active.clearDefaultEnvironment();
+        executions.remove(runId);
+        return StopReason.FINAL_REPLY;
+    }
+
+    /**
+     * 读取该 run 已登记的非联网默认环境定义，供重启恢复沿用原镜像与挂载。
+     * 同一 run 的默认环境定义由首次创建确定，后续重建沿用同一份镜像与挂载。
+     *
+     * @param runId 待读取的 run ID
+     * @return 已登记的默认环境定义，该 run 从未登记默认环境时为空
+     */
+    private Optional<Environment> registeredDefaultDefinition(String runId) {
+        List<Environment> defaults = store.listSandboxEnvironments(runId).stream()
+                .filter(environment -> environment.registration().networkToolCallId().isEmpty())
+                .filter(environment -> environment.networkTargets().isEmpty())
+                .toList();
+        return defaults.isEmpty() ? Optional.empty() : Optional.of(defaults.getLast());
     }
 
     /**
@@ -714,8 +769,9 @@ public final class StandardAgentLoop implements AgentLoop {
      */
     private StopReason completeAbort(String runId) throws InterruptedException {
         for (Environment environment : store.listSandboxEnvironments(runId)) {
-            if (!stopper.stopConfirmed(environment.registration())) {
-                recordStopWaiting(runId, environment.registration().containerName());
+            EnvironmentStopper.Confirmation confirmation = stopper.stopConfirmed(environment.registration());
+            if (!confirmation.confirmed()) {
+                recordStopWaiting(runId, environment.registration().containerName(), confirmation.detail());
                 return StopReason.WAITING_FOR_SANDBOX_STOP;
             }
         }
@@ -725,14 +781,15 @@ public final class StandardAgentLoop implements AgentLoop {
     }
 
     /**
-     * 记录确认旧环境停止失败的等待原因。
+     * 记录因停止确认失败产生的等待原因，包含容器名与最后一次失败的具体原因。
      *
      * @param runId 等待停止确认的 run ID
      * @param containerName 无法确认停止的容器名
+     * @param detail 最后一次停止尝试失败的原因
      */
-    private void recordStopWaiting(String runId, String containerName) {
+    private void recordStopWaiting(String runId, String containerName, String detail) {
         store.recordWaitingReason(runId,
-                Optional.of(WAITING_FOR_STOP_REASON + ": " + containerName));
+                Optional.of(WAITING_FOR_STOP_REASON + ": " + containerName + "（" + detail + "）"));
     }
 
     /**

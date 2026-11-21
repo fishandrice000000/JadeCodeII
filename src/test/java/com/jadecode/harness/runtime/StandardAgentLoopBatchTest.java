@@ -80,13 +80,18 @@ class StandardAgentLoopBatchTest {
             }
             assertEquals(progress.get(0).attempts().getFirst().sandboxId(),
                     progress.get(1).attempts().getFirst().sandboxId());
-            // 默认环境只创建一次，批次内没有停止与清理
-            assertEquals(1, fixture.sandbox().events().stream()
-                    .filter(event -> event.startsWith("create:")).count());
+            // 默认环境只创建一次，批次推进期间没有停止与清理，完成前才确认停止
+            List<String> events = fixture.sandbox().events();
+            assertEquals(1, events.stream().filter(event -> event.startsWith("create:")).count());
             assertEquals(List.of("call-run-1-t1-b0", "call-run-1-t1-b1"),
-                    fixture.sandbox().events().stream().filter(event -> event.startsWith("execute:"))
+                    events.stream().filter(event -> event.startsWith("execute:"))
                             .map(event -> event.split(":")[1]).toList());
-            assertTrue(fixture.sandbox().events().stream().noneMatch(event -> event.startsWith("stop:")));
+            assertEquals(1, events.stream().filter(event -> event.startsWith("stop:")).count());
+            assertEquals(1, events.stream().filter(event -> event.startsWith("remove:")).count());
+            // 停止与清理发生在两条调用都结束之后
+            int stopIndex = indexOfPrefix(events, "stop:");
+            assertTrue(stopIndex > indexOfExecute(events, "call-run-1-t1-b0"));
+            assertTrue(stopIndex > indexOfExecute(events, "call-run-1-t1-b1"));
             // 工具结果按供应商调用 ID 配对进入第二个请求
             List<ToolResultContent> results = fixture.store().readLatestExecutorModelProgress(started.runId())
                     .orElseThrow().request().input().messages().stream()
@@ -349,8 +354,11 @@ class StandardAgentLoopBatchTest {
             fixture.sandbox().failStops(1);
             assertEquals(StopReason.FINAL_REPLY, fixture.loop().run(started.execution(), update -> {
             }));
+            // 第一次尝试失败后立即重试成功；计数只针对该环境，完成前的收尾不计入
+            String firstContainer = fixture.store().readToolProgress("reply-run-1-t1").getFirst()
+                    .attempts().getFirst().sandboxId();
             assertEquals(2, fixture.sandbox().events().stream()
-                    .filter(event -> event.startsWith("stop:")).count());
+                    .filter(event -> event.equals("stop:" + containerNameOf(fixture, firstContainer))).count());
             assertEquals(2, fixture.store().readToolProgress("reply-run-1-t1").getFirst().attempts().size());
             // 重试耗尽：保留进行中状态与执行资格，等待原因持久化
             StartedRun stuck = fixture.startRun("workspace-2", "读取另一份文件。");
@@ -410,6 +418,52 @@ class StandardAgentLoopBatchTest {
             assertTrue(fixture.sandbox().events().stream()
                     .noneMatch(event -> event.startsWith("execute:call-run-1-t1-b0")));
         }
+    }
+
+    /**
+     * 读取指定 Sandbox 登记对应的容器名。
+     *
+     * @param fixture 测试设施
+     * @param sandboxId Sandbox 登记 ID
+     * @return 该登记的容器名
+     */
+    private static String containerNameOf(BatchFixture fixture, String sandboxId) {
+        return fixture.store().listSandboxEnvironments("run-1").stream()
+                .filter(environment -> environment.registration().id().equals(sandboxId))
+                .map(environment -> environment.registration().containerName())
+                .findFirst().orElseThrow();
+    }
+
+    /**
+     * 查找第一项带指定前缀的事件下标。
+     *
+     * @param events 事件列表
+     * @param prefix 事件前缀
+     * @return 匹配事件的下标，没有匹配时为一
+     */
+    private static int indexOfPrefix(List<String> events, String prefix) {
+        for (int index = 0; index < events.size(); index++) {
+            if (events.get(index).startsWith(prefix)) {
+                return index;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * 查找指定调用执行事件在事件列表中的下标。
+     *
+     * @param events 事件列表
+     * @param toolCallId 调用的持久 ID
+     * @return 执行事件的下标
+     */
+    private static int indexOfExecute(List<String> events, String toolCallId) {
+        for (int index = 0; index < events.size(); index++) {
+            if (events.get(index).startsWith("execute:" + toolCallId + ":")) {
+                return index;
+            }
+        }
+        return -1;
     }
 
     /**

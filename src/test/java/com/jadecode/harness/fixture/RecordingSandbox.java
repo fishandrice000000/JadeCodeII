@@ -13,6 +13,7 @@ import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 /**
  * 供 Runtime 验收使用的可控 Sandbox 替身。
@@ -37,6 +38,21 @@ public final class RecordingSandbox implements Sandbox {
     /** 创建环境时是否报告缺少本地镜像。 */
     private volatile boolean imageMissing;
 
+    /** 当前正在执行的停止操作数。 */
+    private final AtomicInteger stopInFlight = new AtomicInteger();
+
+    /** 观察到的停止操作最大并发数。 */
+    private final AtomicInteger stopConcurrency = new AtomicInteger();
+
+    /** 停止操作开始时的观察回调，用于核对停止发生的时点。 */
+    private volatile Consumer<Registration> stopObserver;
+
+    /** 是否让停止操作忽略中断并挂起，直到测试显式释放。 */
+    private volatile boolean hangStops;
+
+    /** 释放挂起停止操作的闩锁。 */
+    private final java.util.concurrent.CountDownLatch hangRelease = new java.util.concurrent.CountDownLatch(1);
+
     /**
      * 创建可控的 Sandbox 替身。
      */
@@ -52,7 +68,8 @@ public final class RecordingSandbox implements Sandbox {
     @Override
     public CreationResult create(Environment environment) {
         Objects.requireNonNull(environment, "environment");
-        events.add("create:" + environment.registration().containerName());
+        events.add("create:" + environment.registration().containerName() + ":"
+                + environment.registration().imageIdentity());
         return imageMissing ? CreationResult.IMAGE_MISSING : CreationResult.CREATED;
     }
 
@@ -115,11 +132,31 @@ public final class RecordingSandbox implements Sandbox {
      * @throws IOException 配置的停止失败次数未耗尽时抛出
      */
     @Override
-    public void stop(Registration registration) throws IOException {
+    public void stop(Registration registration) throws IOException, InterruptedException {
         Objects.requireNonNull(registration, "registration");
-        events.add("stop:" + registration.containerName());
-        if (stopFailuresRemaining.getAndUpdate(remaining -> remaining > 0 ? remaining - 1 : 0) > 0) {
-            throw new IOException("Docker 不可达: " + registration.containerName());
+        int active = stopInFlight.incrementAndGet();
+        stopConcurrency.accumulateAndGet(active, Math::max);
+        try {
+            events.add("stop:" + registration.containerName());
+            Consumer<Registration> observer = stopObserver;
+            if (observer != null) {
+                observer.accept(registration);
+            }
+            if (hangStops) {
+                // 模拟无视中断的停止操作：只有测试显式释放时才退出
+                while (hangRelease.getCount() > 0) {
+                    try {
+                        Thread.sleep(20);
+                    } catch (InterruptedException ignored) {
+                        // 刻意忽略中断，用于验证停止重试不会重叠
+                    }
+                }
+            }
+            if (stopFailuresRemaining.getAndUpdate(remaining -> remaining > 0 ? remaining - 1 : 0) > 0) {
+                throw new IOException("Docker 不可达: " + registration.containerName());
+            }
+        } finally {
+            stopInFlight.decrementAndGet();
         }
     }
 
@@ -168,6 +205,48 @@ public final class RecordingSandbox implements Sandbox {
      */
     public void reportImageMissing() {
         imageMissing = true;
+    }
+
+    /**
+     * 让停止操作忽略中断并挂起，直到调用 {@link #releaseHangingStops()}。
+     */
+    public void hangStops() {
+        hangStops = true;
+    }
+
+    /**
+     * 释放所有挂起的停止操作。
+     */
+    public void releaseHangingStops() {
+        hangRelease.countDown();
+    }
+
+    /**
+     * 登记停止操作开始时的观察回调。
+     *
+     * @param observer 接收本次停止登记的观察回调
+     */
+    public void observeStop(Consumer<Registration> observer) {
+        stopObserver = observer;
+    }
+
+    /**
+     * 读取观察到的停止操作最大并发数。
+     *
+     * @return 同时执行的停止操作最大数量
+     */
+    public int maxStopConcurrency() {
+        return stopConcurrency.get();
+    }
+
+    /**
+     * 统计指定容器名已发起的停止操作次数。
+     *
+     * @param containerName 容器名
+     * @return 已记录的停止事件数
+     */
+    public long stopCount(String containerName) {
+        return events.stream().filter(event -> event.equals("stop:" + containerName)).count();
     }
 
     /**

@@ -60,8 +60,14 @@ public final class StandardAgentRuntime implements AgentRuntime {
     /** 承载 run 推进任务的执行器。 */
     private final Executor executor;
 
+    /** 保护调度槽与补跑标记的监视器。 */
+    private final Object schedulingLock = new Object();
+
     /** 当前有推进任务的 run，防止同一 run 重复调度。 */
-    private final Set<String> scheduledRuns = ConcurrentHashMap.newKeySet();
+    private final Set<String> scheduledRuns = new java.util.HashSet<>();
+
+    /** 任务执行期间到达的唤醒请求，任务交回控制权后按标记补跑一次。 */
+    private final Set<String> resubmitRequested = new java.util.HashSet<>();
 
     /** 每个有任务的 run 的执行线程，供中止时中断。 */
     private final ConcurrentHashMap<String, Thread> taskThreads = new ConcurrentHashMap<>();
@@ -209,8 +215,12 @@ public final class StandardAgentRuntime implements AgentRuntime {
      * @param runId 待推进的 run ID
      */
     private void submitRunTask(String runId) {
-        if (!scheduledRuns.add(runId)) {
-            return;
+        synchronized (schedulingLock) {
+            if (!scheduledRuns.add(runId)) {
+                // 任务仍在运行，记录补跑请求，交回控制权时再按最新提交推进
+                resubmitRequested.add(runId);
+                return;
+            }
         }
         executor.execute(() -> {
             taskThreads.put(runId, Thread.currentThread());
@@ -230,12 +240,29 @@ public final class StandardAgentRuntime implements AgentRuntime {
                 stop = null;
             } finally {
                 taskThreads.remove(runId);
-                scheduledRuns.remove(runId);
             }
             if (stop != null) {
                 handleStopReason(runId, stop);
             }
+            releaseRunSlot(runId);
         });
+    }
+
+    /**
+     * 任务交回控制权：先释放调度槽，再按期间收到的唤醒请求补跑一次。
+     * 释放与补跑在同一监视器内判定，避免与并发的唤醒请求重复调度。
+     *
+     * @param runId 已完成任务的 run ID
+     */
+    private void releaseRunSlot(String runId) {
+        boolean resubmit;
+        synchronized (schedulingLock) {
+            scheduledRuns.remove(runId);
+            resubmit = resubmitRequested.remove(runId);
+        }
+        if (resubmit) {
+            submitRunTask(runId);
+        }
     }
 
     /**
@@ -244,22 +271,28 @@ public final class StandardAgentRuntime implements AgentRuntime {
      * @param runId 正在中止的 run ID
      */
     private void submitAbortCompletion(String runId) {
-        if (!scheduledRuns.add(runId)) {
-            return;
+        synchronized (schedulingLock) {
+            if (!scheduledRuns.add(runId)) {
+                resubmitRequested.add(runId);
+                return;
+            }
         }
         executor.execute(() -> {
             taskThreads.put(runId, Thread.currentThread());
             try {
-                completeAbort(runId);
+                RunProgress progress = store.findRun(runId).orElse(null);
+                if (progress != null && progress.run().status() == Run.Status.RUNNING) {
+                    completeAbort(runId);
+                }
             } catch (InterruptedException interrupted) {
                 LOGGER.log(Level.WARNING, "中止收尾被中断，保留断点: " + runId, interrupted);
             } catch (RuntimeException failure) {
                 LOGGER.log(Level.WARNING, "中止收尾失败: " + runId, failure);
             } finally {
                 taskThreads.remove(runId);
-                scheduledRuns.remove(runId);
             }
             advanceQueue();
+            releaseRunSlot(runId);
         });
     }
 
@@ -317,7 +350,13 @@ public final class StandardAgentRuntime implements AgentRuntime {
             }
             case USER_MESSAGES_PENDING -> submitRunTask(runId);
             case SUBMISSION_REQUIRED, VERIFICATION_IN_PROGRESS -> {
-                store.appendHarnessMessage(runId, "请单独提交当前交付的验收。");
+                String reminder = "请单独提交当前交付的验收。";
+                boolean pending = store.readPendingExecutorMessages(runId).stream()
+                        .anyMatch(message -> message.body().equals(reminder));
+                if (!pending) {
+                    // 同一提醒只保留一条待纳入记录，避免重复调度时不断累积
+                    store.appendHarnessMessage(runId, reminder);
+                }
                 submitRunTask(runId);
             }
         }
@@ -350,9 +389,10 @@ public final class StandardAgentRuntime implements AgentRuntime {
      */
     private StopReason completeAbort(String runId) throws InterruptedException {
         for (Environment environment : store.listSandboxEnvironments(runId)) {
-            if (!stopper.stopConfirmed(environment.registration())) {
-                store.recordWaitingReason(runId, Optional.of(
-                        "等待 Sandbox 停止确认: " + environment.registration().containerName()));
+            EnvironmentStopper.Confirmation confirmation = stopper.stopConfirmed(environment.registration());
+            if (!confirmation.confirmed()) {
+                store.recordWaitingReason(runId, Optional.of("等待 Sandbox 停止确认: "
+                        + environment.registration().containerName() + "（" + confirmation.detail() + "）"));
                 return StopReason.WAITING_FOR_SANDBOX_STOP;
             }
         }
