@@ -12,7 +12,8 @@ import java.util.concurrent.ConcurrentHashMap;
  * 以有限次数的指数退避确认一个 Sandbox 环境已经停止并清理。
  * 首次尝试立即执行，失败后按配置的等待序列自动重试，单次尝试设有超时。
  * 每次尝试在独立线程上执行；超时后先请求中断，并等待该操作实际退出后才开始下一次尝试。
- * 同一登记同时只允许一次停止操作：超时后仍未退出的操作保留在案，再次进入时若该操作仍在运行，
+ * 同一登记同时只允许一次停止操作：占位检查与发起操作在按登记 ID 取得的独占监视器内完成，
+ * 并发调用不会各自起一次停止；超时后仍未退出的操作保留在案，再次进入时若该操作仍在运行，
  * 直接返回尚未确认，等它实际退出后才允许发起下一次。等待实际退出同样有时限，超期视为无法确认。
  * 已经确认停止并清理的登记在本进程内不再重复核对。
  * 重试计数保存在当前进程内，耗尽后由调用方保留 run 状态并记录最后的失败原因。
@@ -44,6 +45,9 @@ public final class EnvironmentStopper {
 
     /** 每个登记当前已发起且尚未退出的停止操作，用于保证同一登记不会出现重叠的停止操作。 */
     private final java.util.Map<String, InFlightStop> inFlightStops = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** 每个登记的独占监视器，使占位检查与发起操作在同一临界区内完成。 */
+    private final java.util.Map<String, Object> registrationMonitors = new java.util.concurrent.ConcurrentHashMap<>();
 
     /**
      * 以默认退避参数创建停止确认器。
@@ -89,6 +93,21 @@ public final class EnvironmentStopper {
      */
     public Confirmation stopConfirmed(Registration registration) throws InterruptedException {
         Objects.requireNonNull(registration, "registration");
+        // 同一登记同时只允许一个调用方占位并发起停止，避免两个线程各起一次操作
+        synchronized (registrationMonitors.computeIfAbsent(registration.id(), ignored -> new Object())) {
+            return confirmStopped(registration);
+        }
+    }
+
+    /**
+     * 在已取得该登记独占监视器的前提下确认停止。先查已确认记录和在途操作，
+     * 再按退避序列发起尝试。
+     *
+     * @param registration 需要停止并清理的环境登记
+     * @return 确认结果，无法确认时包含最后一次失败的具体原因
+     * @throws InterruptedException 等待重试间隔或等待停止操作退出时线程被中断
+     */
+    private Confirmation confirmStopped(Registration registration) throws InterruptedException {
         if (confirmedRegistrations.contains(registration.id())) {
             return new Confirmation(true, "此前已确认停止并清理");
         }

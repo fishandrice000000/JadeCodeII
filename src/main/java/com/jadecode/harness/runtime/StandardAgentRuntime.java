@@ -224,8 +224,9 @@ public final class StandardAgentRuntime implements AgentRuntime {
         }
         executor.execute(() -> {
             taskThreads.put(runId, Thread.currentThread());
+            StopReason stop = null;
             try {
-                StopReason stop = driveLoopFromCheckpoint(runId);
+                stop = driveLoopFromCheckpoint(runId);
                 if (stop != null) {
                     handleStopReason(runId, stop);
                 }
@@ -235,10 +236,24 @@ public final class StandardAgentRuntime implements AgentRuntime {
                 // 完成条件检查、结果处理或队列推进抛出异常时同样释放调度槽
                 taskThreads.remove(runId);
                 releaseRunSlot(runId);
-                // 任务被中断但未在可中断调用中抛出时，中止意图仍需在这里交给收尾任务
-                drainPendingAbort(runId);
+                if (!abortAlreadySettled(stop)) {
+                    // 任务被中断但未在可中断调用中抛出时，中止意图仍需交给收尾任务；
+                    // 已交出停止等待或中止终态的结论时不再重开一轮停止尝试
+                    drainPendingAbort(runId);
+                }
             }
         });
+    }
+
+    /**
+     * 判断本次任务交回的结论是否已经处理过中止意图。等待 Sandbox 停止确认时，
+     * 停止重试额度已经用尽，run 保留进行中状态与执行资格，等外部事件或重启再试。
+     *
+     * @param stop 本次任务交回的停止原因，没有交回结论时为空
+     * @return 已处理过中止意图时为 true
+     */
+    private static boolean abortAlreadySettled(StopReason stop) {
+        return stop == StopReason.ABORTED || stop == StopReason.WAITING_FOR_SANDBOX_STOP;
     }
 
     /**

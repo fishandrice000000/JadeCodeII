@@ -569,6 +569,86 @@ class AgentRuntimeReviewRegressionTest {
     }
 
     /**
+     * 取消在途 run 且停止确认持续失败时，只按约定尝试一轮停止（首次加五次重试），
+     * run 保留进行中状态与 Workspace 执行资格，等重启或后续事件再试。
+     */
+    @Test
+    void canceledRunRunsSingleStopRetryRoundAndKeepsWorkspace() throws Exception {
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try {
+            CountDownLatch entered = new CountDownLatch(1);
+            CountDownLatch blocking = new CountDownLatch(1);
+            ModelAdapter blockingAdapter = (request, attempt, onUpdate) -> {
+                entered.countDown();
+                blocking.await();
+                return textReply("不应到达");
+            };
+            try (Fixture fixture = new Fixture(Map.of(), 8, pool, folder.resolve("store.db"), blockingAdapter, null,
+                    Map.of(), new ConstantCoordinator(), 5)) {
+                Session session = fixture.createSession("workspace");
+                String runId = receipt(fixture.runtime.submitMessage(session.id(), "request-1", "读取文件。"))
+                        .runId();
+                assertTrue(entered.await(10, TimeUnit.SECONDS));
+                // 在途执行期间登记一个环境，模拟工具正在该环境中运行
+                fixture.store.registerSandbox(new Sandbox.Environment(new Registration("sb-old", runId,
+                        "execution-old", "jadecodeii-sb-old", "test-image", Optional.empty()),
+                        folder.resolve("workspace"), List.of(), List.of()));
+                fixture.sandbox.failStops(500);
+                assertTrue(fixture.runtime.requestAbort(runId, "用户取消"));
+                // 单线程执行器上连续两次静默等待：第一次确保推进任务退出，
+                // 第二次确保它在退出时可能安排的收尾任务也已结束
+                awaitExecutorQuiescent(pool);
+                assertEquals(6, fixture.sandbox.stopCount("jadecodeii-sb-old"));
+                assertEquals(Optional.of(runId),
+                        fixture.store.readExecutionOccupancy(runId).orElseThrow().workspaceHolderRunId());
+                assertEquals(Run.Status.RUNNING, fixture.statusOf(runId));
+                assertTrue(fixture.store.findRun(runId).orElseThrow().run().reason().orElseThrow()
+                        .contains("等待 Sandbox 停止确认"));
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    /**
+     * 两个线程同时对同一登记确认停止时，占位检查与发起操作在同一临界区内完成，
+     * 底层只出现一次停止操作。
+     */
+    @Test
+    void concurrentStopConfirmationStartsSingleOperation() throws Exception {
+        try (Fixture fixture = new Fixture(Map.of(), 8, Runnable::run)) {
+            Sandbox.Registration registration = new Sandbox.Registration("sb-shared", "run-y", "exec-y",
+                    "jadecodeii-sb-shared", "test-image", Optional.empty());
+            fixture.sandbox.hangStops();
+            EnvironmentStopper stopper = new EnvironmentStopper(fixture.sandbox, Duration.ofMillis(300),
+                    List.of(Duration.ofMillis(1)), wait -> {
+                    });
+            ExecutorService callers = Executors.newFixedThreadPool(2);
+            try {
+                CountDownLatch start = new CountDownLatch(1);
+                List<java.util.concurrent.Future<EnvironmentStopper.Confirmation>> results = new java.util.ArrayList<>();
+                for (int index = 0; index < 2; index++) {
+                    results.add(callers.submit(() -> {
+                        start.await();
+                        return stopper.stopConfirmed(registration);
+                    }));
+                }
+                start.countDown();
+                for (var result : results) {
+                    assertFalse(result.get(30, TimeUnit.SECONDS).confirmed());
+                }
+                // 两个调用方都未确认，但底层只发起一次停止操作
+                assertEquals(1, fixture.sandbox.stopCount("jadecodeii-sb-shared"));
+                assertEquals(1, fixture.sandbox.maxStopConcurrency());
+            } finally {
+                fixture.sandbox.releaseHangingStops();
+                callers.shutdownNow();
+                stopper.close();
+            }
+        }
+    }
+
+    /**
      * 构造一条带调用块的完整回复。
      *
      * @param blocks 按内容块顺序排列的调用块
@@ -654,6 +734,20 @@ class AgentRuntimeReviewRegressionTest {
      */
     private static MessageReceipt receipt(ExecutionStore.MessageAcceptance acceptance) {
         return assertInstanceOf(MessageReceipt.class, acceptance);
+    }
+
+    /**
+     * 在单线程执行器上连续提交两个空任务并等待完成，确认队列中的所有任务都已结束。
+     * 第一个空任务覆盖当前在途任务，第二个覆盖该任务在退出时可能追加的收尾任务。
+     *
+     * @param pool 待静默的单线程执行器
+     * @throws Exception 等待任务完成时失败
+     */
+    private static void awaitExecutorQuiescent(ExecutorService pool) throws Exception {
+        for (int round = 0; round < 2; round++) {
+            pool.submit(() -> {
+            }).get(30, TimeUnit.SECONDS);
+        }
     }
 
     /**
@@ -850,14 +944,20 @@ class AgentRuntimeReviewRegressionTest {
         private Fixture(Map<String, List<AttemptResult>> script, int replyLimit, java.util.concurrent.Executor executor,
                 Path file, ModelAdapter adapter, LoopBehavior behavior, Map<Path, List<String>> preapproved,
                 VerificationCoordinator coordinator) {
+            this(script, replyLimit, executor, file, adapter, behavior, preapproved, coordinator, 1);
+        }
+
+        private Fixture(Map<String, List<AttemptResult>> script, int replyLimit, java.util.concurrent.Executor executor,
+                Path file, ModelAdapter adapter, LoopBehavior behavior, Map<Path, List<String>> preapproved,
+                VerificationCoordinator coordinator, int stopRetryWaits) {
             this.file = file;
             this.adapter = adapter instanceof RecordingAdapter recording ? recording : new RecordingAdapter(Map.of());
             database = SqliteDatabase.open(file);
             store = database.executionStore();
             authorizations = database.toolAuthorizationStore();
             sandbox = new RecordingSandbox();
-            stopper = new EnvironmentStopper(sandbox, Duration.ofMillis(1000), List.of(Duration.ofMillis(1)),
-                    wait -> {
+            stopper = new EnvironmentStopper(sandbox, Duration.ofMillis(1000),
+                    java.util.Collections.nCopies(stopRetryWaits, Duration.ofMillis(1)), wait -> {
                     });
             StandardCodingTools tools = new StandardCodingTools();
             AgentRuntimeSettings settings = new AgentRuntimeSettings(replyLimit, 2,

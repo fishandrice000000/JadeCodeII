@@ -854,10 +854,11 @@ public final class SqliteExecutionStore implements ExecutionStore {
     }
 
     /**
-     * 按 run 读取已持久化的 Sandbox 环境及其登记。
+     * 按 run 读取已持久化的 Sandbox 环境及其登记，按登记顺序返回。
+     * 结果包含已经登记容器名但尚未创建的实例，调用方据此取首个登记作为恢复所用的环境定义。
      *
      * @param runId 需要恢复的原 run ID
-     * @return 属于该 run 的环境记录，包括已经登记名称且尚未创建的实例
+     * @return 属于该 run 的环境记录，按写入顺序排列
      * @throws NoSuchElementException run 不存在
      */
     @Override
@@ -868,7 +869,7 @@ public final class SqliteExecutionStore implements ExecutionStore {
             db.requireRunRow(jdbc, runId);
             List<Environment> environments = new ArrayList<>();
             try (PreparedStatement list = jdbc
-                    .prepareStatement("SELECT * FROM sandbox_instances WHERE run_id = ? ORDER BY id")) {
+                    .prepareStatement("SELECT * FROM sandbox_instances WHERE run_id = ? ORDER BY rowid")) {
                 list.setString(1, runId);
                 try (ResultSet rows = list.executeQuery()) {
                     while (rows.next()) {
