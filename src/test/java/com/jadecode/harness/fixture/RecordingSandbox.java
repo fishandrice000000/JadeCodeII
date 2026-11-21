@@ -93,10 +93,16 @@ public final class RecordingSandbox implements Sandbox {
                 : new ExecutionPlan(() -> {
                 }, new WorkerOutcome(new WorkerResult(WorkerStatus.SUCCESS, "工具输出完成。")));
         plan.sideEffect().run();
-        if (plan.outcome() instanceof WorkerOutcome worker) {
+        Outcome outcome = plan.outcome();
+        while (outcome instanceof BlockedOutcome blocked) {
+            // 闩锁释放后交付后续结果，线程被中断时直接抛出中断
+            blocked.release().await();
+            outcome = blocked.after();
+        }
+        if (outcome instanceof WorkerOutcome worker) {
             return worker.result();
         }
-        if (plan.outcome() instanceof TimeoutOutcome) {
+        if (outcome instanceof TimeoutOutcome) {
             throw new TimeoutException("计划超时: " + toolCallId);
         }
         throw new IOException("计划环境异常: " + toolCallId);
@@ -222,10 +228,22 @@ public final class RecordingSandbox implements Sandbox {
             return new ExecutionPlan(() -> {
             }, new TimeoutOutcome());
         }
+
+        /**
+         * 创建一个阻塞至闩锁释放的计划，线程被中断时直接抛出中断。
+         *
+         * @param release 解除阻塞的闩锁
+         * @param after 闩锁释放后交付的回执
+         * @return 等待闩锁的计划
+         */
+        public static ExecutionPlan blocked(java.util.concurrent.CountDownLatch release, WorkerResult after) {
+            return new ExecutionPlan(() -> {
+            }, new BlockedOutcome(release, new WorkerOutcome(after)));
+        }
     }
 
     /** 表示一次执行尝试的结束方式。 */
-    public sealed interface Outcome permits WorkerOutcome, TimeoutOutcome, FailureOutcome {
+    public sealed interface Outcome permits WorkerOutcome, TimeoutOutcome, FailureOutcome, BlockedOutcome {
     }
 
     /**
@@ -242,5 +260,14 @@ public final class RecordingSandbox implements Sandbox {
 
     /** 表示环境异常，实际结果待确认。 */
     record FailureOutcome() implements Outcome {
+    }
+
+    /**
+     * 表示执行阻塞到闩锁释放，线程被中断时直接抛出中断。
+     *
+     * @param release 解除阻塞的闩锁
+     * @param after 释放后交付的后续结果
+     */
+    record BlockedOutcome(java.util.concurrent.CountDownLatch release, Outcome after) implements Outcome {
     }
 }

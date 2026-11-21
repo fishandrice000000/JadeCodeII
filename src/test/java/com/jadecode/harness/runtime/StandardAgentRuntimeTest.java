@@ -1,0 +1,549 @@
+package com.jadecode.harness.runtime;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.jadecode.coding.tool.CodingToolAuthorizationPolicy;
+import com.jadecode.coding.tool.StandardCodingTools;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.jadecode.harness.fixture.LinearContextAssembler;
+import com.jadecode.harness.fixture.RecordingSandbox;
+import com.jadecode.harness.model.ContentBlock.TextBlock;
+import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
+import com.jadecode.harness.model.ContentBlock.ToolResultContent;
+import com.jadecode.harness.model.Message;
+import com.jadecode.harness.model.ModelAdapter;
+import com.jadecode.harness.model.ModelAdapter.AttemptResult;
+import com.jadecode.harness.model.ModelAdapter.Success;
+import com.jadecode.harness.model.ModelInput;
+import com.jadecode.harness.model.ModelRequest;
+import com.jadecode.harness.model.ScriptedModelAdapter;
+import com.jadecode.harness.model.StoredModelReply;
+import com.jadecode.harness.runtime.AgentLoop.ModelUpdate;
+import com.jadecode.harness.runtime.ToolAuthorizationStore.Decision;
+import com.jadecode.harness.session.Run;
+import com.jadecode.harness.session.Session;
+import com.jadecode.harness.storage.ExecutionStore.MessageAcceptance;
+import com.jadecode.harness.storage.ExecutionStore.MessageReceipt;
+import com.jadecode.harness.storage.ExecutionStore.StartResult;
+import com.jadecode.harness.storage.SqliteDatabase;
+import com.jadecode.harness.storage.SqliteExecutionStore;
+import com.jadecode.harness.tool.Sandbox.Registration;
+import com.jadecode.harness.tool.ToolAttempt;
+import com.jadecode.harness.tool.ToolCall;
+import com.jadecode.harness.verifier.VerificationCoordinator;
+import com.jadecode.harness.verifier.VerificationCoordinator.CompletionDecision;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.SQLException;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+/**
+ * 用固定回复、可控 Sandbox 替身与真实 SQLite 验证 Runtime 的受理排队、资格争用、
+ * 审批续接、中止中断、完成条件与重启恢复。
+ */
+class StandardAgentRuntimeTest {
+
+    /** 每个测试独立的临时目录，存放 SQLite 文件与 Workspace。 */
+    @TempDir
+    Path folder;
+
+    /**
+     * 争用同一 Workspace 的候选按受理顺序推进，受 Task 资格阻塞的候选等资格释放后启动。
+     */
+    @Test
+    void contendingRunsStartByEligibilityAndAcceptanceOrder() throws Exception {
+        Map<String, List<AttemptResult>> script = Map.of(
+                "mr-run-1-t1", List.of(replyWithCalls(shellCall("provider-a"))),
+                "mr-run-2-t1", List.of(replyWithCalls(shellCall("provider-d"))));
+        try (RuntimeFixture fixture = new RuntimeFixture(script, 8)) {
+            Session holderA = fixture.createSession("workspace-a");
+            Session holderD = fixture.createSession("workspace-b");
+            Session queuedB = fixture.createSession("workspace-a");
+            Session taskC = fixture.createSession("workspace-c");
+            fixture.bindTask(holderD.id(), "task-x");
+            fixture.bindTask(taskC.id(), "task-x");
+            // A 启动并等待审批，占用第一个 Workspace；D 启动并等待审批，占用 Task
+            String runA = fixture.submit(holderA.id(), "request-a", "清理 A。");
+            assertEquals(Run.Status.RUNNING, fixture.statusOf(runA));
+            String runD = fixture.submit(holderD.id(), "request-d", "清理 D。");
+            assertEquals(Run.Status.RUNNING, fixture.statusOf(runD));
+            // 同 Workspace 的 B 与同 Task 的 C 均排队
+            String runB = fixture.submit(queuedB.id(), "request-b", "接着处理。");
+            assertEquals(Run.Status.QUEUED, fixture.statusOf(runB));
+            String runC = fixture.submit(taskC.id(), "request-c", "处理 Task。");
+            assertEquals(Run.Status.QUEUED, fixture.statusOf(runC));
+            assertTrue(fixture.store().readExecutionOccupancy(runB).orElseThrow().workspaceHolderRunId()
+                    .isPresent());
+            // A 拒绝后完成释放 Workspace，B 按受理顺序自动启动并完成
+            fixture.runtime().decideToolCall("call-run-1-t1-b0", Decision.DENIED);
+            assertEquals(Run.Status.COMPLETED, fixture.statusOf(runA));
+            assertEquals(Run.Status.COMPLETED, fixture.statusOf(runB));
+            assertEquals(Run.Status.QUEUED, fixture.statusOf(runC));
+            // D 完成释放 Task 后，C 自动启动并完成
+            fixture.runtime().decideToolCall("call-run-2-t1-b0", Decision.DENIED);
+            assertEquals(Run.Status.COMPLETED, fixture.statusOf(runD));
+            assertEquals(Run.Status.COMPLETED, fixture.statusOf(runC));
+        }
+    }
+
+    /**
+     * 审批批准后原 run 沿原调用继续执行到完成，实时片段按 run 与请求身份转发。
+     */
+    @Test
+    void approvalDecisionResumesRunAndForwardsUpdates() throws Exception {
+        try (RuntimeFixture fixture = new RuntimeFixture(
+                Map.of("mr-run-1-t1", List.of(replyWithCalls(shellCall("provider-shell")))), 8)) {
+            List<ModelUpdate> updates = new CopyOnWriteArrayList<>();
+            fixture.runtime().addUpdateListener(updates::add);
+            Session session = fixture.createSession("workspace");
+            String runId = fixture.submit(session.id(), "request-1", "清理临时目录。");
+            assertEquals(Run.Status.RUNNING, fixture.statusOf(runId));
+            assertTrue(fixture.authorizations().findPendingApproval(runId).isPresent());
+            fixture.runtime().decideToolCall("call-run-1-t1-b0", Decision.APPROVED);
+            assertEquals(Run.Status.COMPLETED, fixture.statusOf(runId));
+            assertEquals(1, fixture.store().readToolProgress("reply-run-1-t1").getFirst().attempts().size());
+            // 续接后的请求片段携带 run 与请求身份
+            assertTrue(updates.stream().anyMatch(update -> update.runId().equals(runId)
+                    && "mr-run-1-t2".equals(update.modelRequestId()) && update.attemptNumber() == 1));
+        }
+    }
+
+    /**
+     * 重启恢复沿用原授权请求与已保存的工具结果，批准后从原调用位置续接到完成。
+     */
+    @Test
+    void restartRecoversApprovalAndReusesSettledResults() throws Exception {
+        Path file = folder.resolve("store.db");
+        try (RuntimeFixture fixture = new RuntimeFixture(
+                Map.of("mr-run-1-t1", List.of(replyWithCalls(readCall("provider-read"), shellCall("provider-shell")))),
+                8, file, Runnable::run)) {
+            Session session = fixture.createSession("workspace");
+            String runId = fixture.submit(session.id(), "request-1", "读取并清理。");
+            // 首条调用已执行并保存结果，第二条停在授权等待
+            assertEquals(1, fixture.store().readToolProgress("reply-run-1-t1").getFirst().attempts().size());
+            assertTrue(fixture.authorizations().findPendingApproval(runId).isPresent());
+        }
+        try (RuntimeFixture reopened = new RuntimeFixture(Map.of(), 8, file, Runnable::run)) {
+            reopened.runtime().recoverAfterRestart();
+            String runId = "run-1";
+            // 恢复后已保存的结果直接复用，不重复执行首条调用
+            assertEquals(1, reopened.store().readToolProgress("reply-run-1-t1").getFirst().attempts().size());
+            assertTrue(reopened.sandbox().events().stream()
+                    .noneMatch(event -> event.startsWith("execute:call-run-1-t1-b0")));
+            assertEquals(Run.Status.RUNNING, reopened.statusOf(runId));
+            reopened.runtime().decideToolCall("call-run-1-t1-b1", Decision.APPROVED);
+            assertEquals(Run.Status.COMPLETED, reopened.statusOf(runId));
+            assertTrue(reopened.sandbox().events().stream()
+                    .anyMatch(event -> event.startsWith("execute:call-run-1-t1-b1")));
+        }
+    }
+
+    /**
+     * 中止意图先持久化，再中断在途执行并确认环境停止；资格释放后排队项自动推进，
+     * 未纳入模型请求的追加消息随同 Session 的下一个 run 带入。
+     */
+    @Test
+    void requestAbortInterruptsInflightExecutionAndCarriesPendingMessages() throws Exception {
+        ExecutorService pool = Executors.newCachedThreadPool();
+        try {
+            CountDownLatch release = new CountDownLatch(1);
+            try (RuntimeFixture fixture = new RuntimeFixture(Map.of("mr-run-1-t1",
+                    List.of(replyWithCalls(readCall("provider-read")))), 8, pool)) {
+                fixture.sandbox().plan("call-run-1-t1-b0", RecordingSandbox.ExecutionPlan.blocked(release,
+                        new com.jadecode.harness.tool.Sandbox.WorkerResult(
+                                com.jadecode.harness.tool.Sandbox.WorkerStatus.SUCCESS, "工具输出完成。")));
+                Session session = fixture.createSession("workspace");
+                String runId = fixture.submit(session.id(), "request-1", "读取文件。");
+                // 同 Workspace 的排队候选与执行中的追加消息
+                Session contender = fixture.createSession("workspace");
+                String queued = fixture.submit(contender.id(), "request-b", "接着读取。");
+                assertEquals(Run.Status.QUEUED, fixture.statusOf(queued));
+                receipt(fixture.store().acceptUserMessage(session.id(), "request-2", "读取后告诉我内容。", 8));
+                // 在途执行阻塞时登记中止意图并中断，环境停止后提交终态并释放资格
+                await(() -> fixture.sandbox().events().stream()
+                        .anyMatch(event -> event.startsWith("execute:call-run-1-t1-b0")));
+                assertTrue(fixture.runtime().requestAbort(runId, "用户取消"));
+                await(() -> fixture.statusOf(runId) == Run.Status.ABORTED);
+                assertTrue(fixture.sandbox().events().stream().anyMatch(event -> event.startsWith("stop:")));
+                // 资格释放后排队候选自动启动并完成
+                await(() -> fixture.statusOf(queued) == Run.Status.COMPLETED);
+                // 新的用户请求开启下一个 run，未处理的追加消息随首个请求带入
+                receipt(fixture.runtime().submitMessage(session.id(), "request-3", "继续处理。"));
+                String nextRun = "run-3";
+                await(() -> fixture.statusOf(nextRun) == Run.Status.COMPLETED);
+                String input = textOf(fixture.store().readLatestExecutorModelProgress(nextRun).orElseThrow()
+                        .request().input());
+                assertTrue(input.contains("读取后告诉我内容。"));
+                assertTrue(input.contains("继续处理。"));
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    /**
+     * 回复额度用尽时批次先收尾，仍需模型推进才中止；下一个 run 使用新额度正常完成。
+     */
+    @Test
+    void quotaExhaustionAbortsAfterBatchAndNextRunUsesFreshQuota() throws Exception {
+        try (RuntimeFixture fixture = new RuntimeFixture(
+                Map.of("mr-run-1-t1", List.of(replyWithCalls(readCall("provider-read")))), 1)) {
+            Session session = fixture.createSession("workspace");
+            String runId = fixture.submit(session.id(), "request-1", "读取文件。");
+            assertEquals(Run.Status.ABORTED, fixture.statusOf(runId));
+            assertTrue(fixture.store().findRun(runId).orElseThrow().run().reason().orElseThrow()
+                    .contains("额度已用尽"));
+            // 批次已收尾，结果保存后 run 才中止
+            assertEquals(1, fixture.store().readToolProgress("reply-run-1-t1").getFirst().attempts().size());
+            // 新请求开启下一个 run，额度按 run 重新计算
+            receipt(fixture.runtime().submitMessage(session.id(), "request-2", "再读一次。"));
+            assertEquals(Run.Status.COMPLETED, fixture.statusOf("run-2"));
+        }
+    }
+
+    /**
+     * 结束事务中仍有用户补充时 run 继续处理：补充随下一次请求纳入后才完成。
+     */
+    @Test
+    void pendingUserMessagesContinueRunBeforeCompletion() throws Exception {
+        ExecutorService pool = Executors.newCachedThreadPool();
+        try {
+            CountDownLatch release = new CountDownLatch(1);
+            Map<String, List<AttemptResult>> script = Map.of(
+                    "mr-run-1-t1", List.of(replyWithCalls(shellCall("provider-shell"))),
+                    "mr-run-1-t2", List.of(replyWithCalls(readCall("provider-read"))));
+            try (RuntimeFixture fixture = new RuntimeFixture(script, 8, pool)) {
+                fixture.sandbox().plan("call-run-1-t2-b0", RecordingSandbox.ExecutionPlan.blocked(release,
+                        new com.jadecode.harness.tool.Sandbox.WorkerResult(
+                                com.jadecode.harness.tool.Sandbox.WorkerStatus.SUCCESS, "工具输出完成。")));
+                Session session = fixture.createSession("workspace");
+                String runId = fixture.submit(session.id(), "request-1", "先清理再读取。");
+                // 等待授权期间收到的补充随续接后的请求纳入
+                receipt(fixture.store().acceptUserMessage(session.id(), "request-2", "顺便看看内容。", 8));
+                await(() -> fixture.authorizations().findPendingApproval(runId).isPresent());
+                fixture.runtime().decideToolCall("call-run-1-t1-b0", Decision.APPROVED);
+                // 第二轮工具执行期间收到的补充阻止完成，run 继续处理
+                await(() -> fixture.sandbox().events().stream()
+                        .anyMatch(event -> event.startsWith("execute:call-run-1-t2-b0")));
+                receipt(fixture.store().acceptUserMessage(session.id(), "request-3", "还要检查格式。", 8));
+                release.countDown();
+                await(() -> fixture.statusOf(runId) == Run.Status.COMPLETED);
+                assertTrue(textOf(fixture.store().readLatestExecutorModelProgress("run-1").orElseThrow()
+                        .request().input()).contains("还要检查格式。"));
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    /**
+     * 重启恢复先完成已登记的中止：遗留环境确认停止后提交终态，排队项随后自动推进。
+     */
+    @Test
+    void restartCompletesAbortIntentAndStopsLeftoverEnvironment() throws Exception {
+        Path file = folder.resolve("store.db");
+        try (SqliteDatabase database = SqliteDatabase.open(file)) {
+            SqliteExecutionStore store = database.executionStore();
+            Session session = store.createSession(folder.resolve("workspace"));
+            MessageReceipt first = receipt(store.acceptUserMessage(session.id(), "request-1", "清理文件。", 8));
+            assertEquals(StartResult.STARTED, store.tryStartRun(first.runId()));
+            store.registerSandbox(new com.jadecode.harness.tool.Sandbox.Environment(
+                    new Registration("sb-old", first.runId(), "execution-old", "jadecodeii-sb-old", "test-image",
+                            Optional.empty()),
+                    folder.resolve("workspace"), List.of(), List.of()));
+            assertTrue(store.recordAbortIntent(first.runId(), "重启前的取消"));
+            Session contender = store.createSession(folder.resolve("workspace"));
+            MessageReceipt queued = receipt(store.acceptUserMessage(contender.id(), "request-b", "接着处理。", 8));
+            assertEquals(Run.Status.QUEUED, store.findRun(queued.runId()).orElseThrow().run().status());
+        }
+        try (RuntimeFixture reopened = new RuntimeFixture(Map.of(), 8, file, Runnable::run)) {
+            reopened.runtime().recoverAfterRestart();
+            assertEquals(Run.Status.ABORTED, reopened.statusOf("run-1"));
+            assertTrue(reopened.sandbox().events().stream()
+                    .anyMatch(event -> event.equals("stop:jadecodeii-sb-old")));
+            assertEquals(Run.Status.COMPLETED, reopened.statusOf("run-2"));
+        }
+    }
+
+    /**
+     * 停止确认等待不阻塞其他 Workspace 的 run；服务重启后由恢复流程发起新一轮停止尝试并续接。
+     */
+    @Test
+    void stopWaitingDoesNotBlockOtherRunsAndRecoversAfterRestart() throws Exception {
+        Path file = folder.resolve("store.db");
+        try (RuntimeFixture fixture = new RuntimeFixture(Map.of("mr-run-1-t1",
+                List.of(replyWithCalls(readCall("provider-read")))), 8, file, Runnable::run)) {
+            fixture.sandbox().plan("call-run-1-t1-b0", RecordingSandbox.ExecutionPlan.timeout());
+            fixture.sandbox().failStops(50);
+            Session stuck = fixture.createSession("workspace-a");
+            String stuckRun = fixture.submit(stuck.id(), "request-1", "读取文件。");
+            assertEquals(Run.Status.RUNNING, fixture.statusOf(stuckRun));
+            assertTrue(fixture.store().findRun(stuckRun).orElseThrow().run().reason().orElseThrow()
+                    .contains("等待 Sandbox 停止确认"));
+            // 其他 Workspace 的 run 不受影响，照常完成
+            Session other = fixture.createSession("workspace-b");
+            assertEquals(Run.Status.COMPLETED, fixture.statusOf(fixture.submit(other.id(), "request-2", "正常处理。")));
+        }
+        try (RuntimeFixture reopened = new RuntimeFixture(Map.of(), 8, file, Runnable::run)) {
+            reopened.runtime().recoverAfterRestart();
+            assertEquals(Run.Status.COMPLETED, reopened.statusOf("run-1"));
+            assertTrue(reopened.sandbox().events().stream()
+                    .anyMatch(event -> event.startsWith("execute:call-run-1-t1-b0")));
+        }
+    }
+
+    /**
+     * 构造一条带调用块的完整回复。
+     *
+     * @param blocks 按内容块顺序排列的调用块
+     * @return 助手角色的完整回复
+     */
+    private static Success replyWithCalls(ToolCallBlock... blocks) {
+        return new Success(new Message(Message.Role.ASSISTANT, List.of(blocks), Optional.empty()));
+    }
+
+    /**
+     * 构造 read_file 调用块。
+     *
+     * @param providerId 供应商调用 ID
+     * @return 读取 notes.txt 的调用块
+     */
+    private static ToolCallBlock readCall(String providerId) {
+        return new ToolCallBlock(providerId, "read_file",
+                JsonNodeFactory.instance.objectNode().put("path", "notes.txt"));
+    }
+
+    /**
+     * 构造离线 shell 调用块。
+     *
+     * @param providerId 供应商调用 ID
+     * @return 清理命令的调用块
+     */
+    private static ToolCallBlock shellCall(String providerId) {
+        return new ToolCallBlock(providerId, "shell",
+                JsonNodeFactory.instance.objectNode().put("command", "rm -rf /tmp/scratch"));
+    }
+
+    /**
+     * 读取受理回执中的稳定回执部分。
+     *
+     * @param acceptance 受理结果
+     * @return 首次受理的稳定回执
+     */
+    private static MessageReceipt receipt(MessageAcceptance acceptance) {
+        return assertInstanceOf(MessageReceipt.class, acceptance);
+    }
+
+    /**
+     * 拼接模型输入中的全部文本与结果正文，供包含断言使用。
+     *
+     * @param input 待检查的模型输入
+     * @return 按顺序拼接的文本
+     */
+    private static String textOf(ModelInput input) {
+        StringBuilder text = new StringBuilder();
+        for (Message message : input.messages()) {
+            for (var block : message.content()) {
+                if (block instanceof TextBlock textBlock) {
+                    text.append(textBlock.text()).append('\n');
+                } else if (block instanceof ToolResultContent result) {
+                    text.append(result.content()).append('\n');
+                }
+            }
+        }
+        return text.toString();
+    }
+
+    /**
+     * 在限时内等待一个条件成立。
+     *
+     * @param condition 待成立的条件
+     */
+    private static void await(BooleanSupplier condition) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+        while (!condition.getAsBoolean()) {
+            if (System.nanoTime() > deadline) {
+                throw new AssertionError("等待条件超时");
+            }
+            try {
+                Thread.sleep(10);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError("等待被中断", interrupted);
+            }
+        }
+    }
+
+    /**
+     * 判断交付完成条件的固定替身：普通咨询 run 恒可提交完成，验收提交随 Verifier 模块接入。
+     */
+    private record ConstantCoordinator() implements VerificationCoordinator {
+
+        @Override
+        public CompletionDecision checkCompletion(String runId) {
+            return CompletionDecision.READY;
+        }
+
+        @Override
+        public SubmissionResult submit(Submission submission) {
+            throw new UnsupportedOperationException("SPEC 04 不覆盖验收提交");
+        }
+    }
+
+    /**
+     * 建立调度验收所需的存储、替身、循环与 Runtime。关闭时释放资源。
+     */
+    private final class RuntimeFixture implements AutoCloseable {
+
+        /** 测试使用的数据库文件。 */
+        private final Path file;
+
+        /** 测试使用的真实 SQLite 数据库。 */
+        private final SqliteDatabase database;
+
+        /** 执行存储。 */
+        private final SqliteExecutionStore store;
+
+        /** 可控 Sandbox 替身。 */
+        private final RecordingSandbox sandbox;
+
+        /** 立即重试的停止确认器。 */
+        private final EnvironmentStopper stopper;
+
+        /** 待验证的 Runtime。 */
+        private final StandardAgentRuntime runtime;
+
+        /** 造任务绑定使用的执行器是否需要随关闭释放。 */
+        private final ExecutorService ownedPool;
+
+        private RuntimeFixture(Map<String, List<AttemptResult>> script, int replyLimit) {
+            this(script, replyLimit, folder.resolve("store.db"), Runnable::run);
+        }
+
+        private RuntimeFixture(Map<String, List<AttemptResult>> script, int replyLimit, Executor executor) {
+            this(script, replyLimit, folder.resolve("store.db"), executor);
+        }
+
+        private RuntimeFixture(Map<String, List<AttemptResult>> script, int replyLimit, Path file,
+                Executor executor) {
+            this.file = file;
+            this.ownedPool = executor instanceof ExecutorService service ? service : null;
+            database = SqliteDatabase.open(file);
+            store = database.executionStore();
+            sandbox = new RecordingSandbox();
+            stopper = new EnvironmentStopper(sandbox, Duration.ofSeconds(5), List.of(Duration.ofMillis(1)),
+                    wait -> {
+                    });
+            StandardCodingTools tools = new StandardCodingTools();
+            AgentRuntimeSettings settings = new AgentRuntimeSettings(replyLimit, 2,
+                    new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
+                    "在当前 Workspace 内处理用户请求。", tools.definitions(),
+                    new com.jadecode.harness.context.ContextAssembler.Limits(100000, 80000, 4000), "test-image",
+                    List.of(), Duration.ofSeconds(30), Map.of());
+            StandardAgentLoop loop = new StandardAgentLoop(store, database.toolAuthorizationStore(),
+                    new ScriptedModelAdapter(script, new Success(new Message(Message.Role.ASSISTANT,
+                            List.of(new TextBlock("已完成。")), Optional.empty()))),
+                    new LinearContextAssembler(database.historyReader()), sandbox,
+                    new CodingToolAuthorizationPolicy(tools, Map.of()), tools, stopper, settings);
+            runtime = new StandardAgentRuntime(store, database.toolAuthorizationStore(), loop, stopper,
+                    new ConstantCoordinator(), settings, executor);
+        }
+
+        /**
+         * 创建使用指定工作目录的会话。
+         *
+         * @param workspaceName 工作目录名
+         * @return 已提交的会话
+         */
+        private Session createSession(String workspaceName) {
+            Path workspace = folder.resolve(workspaceName);
+            try {
+                Files.createDirectories(workspace);
+            } catch (IOException failure) {
+                throw new IllegalStateException("测试无法创建工作目录", failure);
+            }
+            return store.createSession(workspace);
+        }
+
+        /**
+         * 受理一条用户消息并返回创建或追加的 run ID。
+         *
+         * @param sessionId 会话 ID
+         * @param requestId 客户端请求 ID
+         * @param body 消息正文
+         * @return run ID
+         */
+        private String submit(String sessionId, String requestId, String body) {
+            return receipt(runtime().submitMessage(sessionId, requestId, body)).runId();
+        }
+
+        /**
+         * 读取 run 当前状态。
+         *
+         * @param runId run ID
+         * @return 当前运行状态
+         */
+        private Run.Status statusOf(String runId) {
+            return store.findRun(runId).orElseThrow().run().status();
+        }
+
+        /**
+         * 以直接 SQL 为会话绑定 Task，模拟 Task Maintainer 的首次绑定。
+         *
+         * @param sessionId 会话 ID
+         * @param taskId 待绑定的 Task ID
+         */
+        private void bindTask(String sessionId, String taskId) {
+            try (var connection = java.sql.DriverManager.getConnection("jdbc:sqlite:" + file);
+                    var statement = connection.createStatement()) {
+                statement.executeUpdate("UPDATE sessions SET task_id = '" + taskId + "' WHERE id = '"
+                        + sessionId + "'");
+            } catch (SQLException failure) {
+                throw new IllegalStateException("测试无法绑定 Task", failure);
+            }
+        }
+
+        private SqliteExecutionStore store() {
+            return store;
+        }
+
+        private RecordingSandbox sandbox() {
+            return sandbox;
+        }
+
+        private com.jadecode.harness.storage.SqliteToolAuthorizationStore authorizations() {
+            return database.toolAuthorizationStore();
+        }
+
+        private StandardAgentRuntime runtime() {
+            return runtime;
+        }
+
+        @Override
+        public void close() {
+            if (ownedPool != null) {
+                ownedPool.shutdownNow();
+            }
+            stopper.close();
+            database.close();
+        }
+    }
+}

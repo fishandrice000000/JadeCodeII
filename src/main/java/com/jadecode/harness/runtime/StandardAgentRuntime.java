@@ -1,0 +1,373 @@
+package com.jadecode.harness.runtime;
+
+import com.jadecode.harness.runtime.AgentLoop.Execution;
+import com.jadecode.harness.runtime.AgentLoop.ModelUpdate;
+import com.jadecode.harness.runtime.AgentLoop.StopReason;
+import com.jadecode.harness.runtime.ToolAuthorizationStore.Approval;
+import com.jadecode.harness.runtime.ToolAuthorizationStore.Decision;
+import com.jadecode.harness.session.Run;
+import com.jadecode.harness.session.Session;
+import com.jadecode.harness.storage.ExecutionStore;
+import com.jadecode.harness.storage.ExecutionStore.CompletionResult;
+import com.jadecode.harness.storage.ExecutionStore.MessageAcceptance;
+import com.jadecode.harness.storage.ExecutionStore.RunProgress;
+import com.jadecode.harness.storage.ExecutionStore.StartResult;
+import com.jadecode.harness.tool.Sandbox.Environment;
+import com.jadecode.harness.verifier.VerificationCoordinator;
+import java.util.NoSuchElementException;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executor;
+import java.util.function.Consumer;
+import java.util.logging.Level;
+import java.util.logging.Logger;
+
+/**
+ * 接收 Session 的执行请求并协调 run 的启动、中止与恢复。
+ * 受理在存储事务内去重并确定归属，空闲 Session 创建排队 run，未结束 run 接收追加消息。
+* 排队项由本类按受理顺序逐个尝试启动，存储在同一事务内复核全部执行资格。
+ * run 的推进任务在注入的执行器上运行，每个 run 同时至多一个任务；
+ * 等待授权、等待停止确认或中止终态时任务结束，由决定、恢复或新的受理事件重新调度。
+ * 中止意图先持久化，再中断在途任务或提交独立的收尾任务：确认环境停止后提交终态并推进队列。
+ * 重启恢复先完成已登记的中止，再续接进行中的 run，最后推进排队项。
+ */
+public final class StandardAgentRuntime implements AgentRuntime {
+
+    /** 记录推进任务中未预期异常的日志。 */
+    private static final Logger LOGGER = Logger.getLogger(StandardAgentRuntime.class.getName());
+
+    /** 提供受理、排队、中止和完成边界的执行存储。 */
+    private final ExecutionStore store;
+
+    /** 保存授权模式与逐次授权决定。 */
+    private final ToolAuthorizationStore authorizations;
+
+    /** 从断点推进单个 run 的执行循环。 */
+    private final AgentLoop loop;
+
+    /** 以有限退避确认环境停止。 */
+    private final EnvironmentStopper stopper;
+
+    /** 判断交付完成条件并受理验收提交。 */
+    private final VerificationCoordinator coordinator;
+
+    /** Runtime 使用的本地设置。 */
+    private final AgentRuntimeSettings settings;
+
+    /** 承载 run 推进任务的执行器。 */
+    private final Executor executor;
+
+    /** 当前有推进任务的 run，防止同一 run 重复调度。 */
+    private final Set<String> scheduledRuns = ConcurrentHashMap.newKeySet();
+
+    /** 每个有任务的 run 的执行线程，供中止时中断。 */
+    private final ConcurrentHashMap<String, Thread> taskThreads = new ConcurrentHashMap<>();
+
+    /** 接收实时模型片段的订阅方。 */
+    private final CopyOnWriteArrayList<Consumer<ModelUpdate>> updateListeners = new CopyOnWriteArrayList<>();
+
+    /**
+     * 创建协调 run 生命周期的 Runtime。
+     *
+     * @param store 提供受理、排队、中止和完成边界的执行存储
+     * @param authorizations 保存授权模式与逐次授权决定
+     * @param loop 从断点推进单个 run 的执行循环
+     * @param stopper 以有限退避确认环境停止
+     * @param coordinator 判断交付完成条件并受理验收提交
+     * @param settings Runtime 使用的本地设置
+     * @param executor 承载 run 推进任务的执行器
+     */
+    public StandardAgentRuntime(ExecutionStore store, ToolAuthorizationStore authorizations, AgentLoop loop,
+            EnvironmentStopper stopper, VerificationCoordinator coordinator, AgentRuntimeSettings settings,
+            Executor executor) {
+        this.store = Objects.requireNonNull(store, "store");
+        this.authorizations = Objects.requireNonNull(authorizations, "authorizations");
+        this.loop = Objects.requireNonNull(loop, "loop");
+        this.stopper = Objects.requireNonNull(stopper, "stopper");
+        this.coordinator = Objects.requireNonNull(coordinator, "coordinator");
+        this.settings = Objects.requireNonNull(settings, "settings");
+        this.executor = Objects.requireNonNull(executor, "executor");
+    }
+
+    /**
+     * 持久化用户消息后安排后续执行。空闲 Session 创建 run，已有未结束的 run 接收追加消息。
+     * 重复的请求 ID 和正文返回原回执，重复使用 ID 提交不同正文时返回冲突。
+     *
+     * @param sessionId 接收消息的 Session ID
+     * @param requestId 客户端请求 ID
+     * @param body 用户消息正文
+     * @return 已提交的受理回执或请求 ID 冲突
+     * @throws NoSuchElementException 指定的 Session 不存在
+     */
+    @Override
+    public MessageAcceptance submitMessage(String sessionId, String requestId, String body) {
+        Objects.requireNonNull(sessionId, "sessionId");
+        Objects.requireNonNull(requestId, "requestId");
+        Objects.requireNonNull(body, "body");
+        MessageAcceptance acceptance = store.acceptUserMessage(sessionId, requestId, body,
+                settings.defaultExecutorReplyLimit());
+        advanceQueue();
+        return acceptance;
+    }
+
+    /**
+     * 先持久化中止意图，再安排停止发起新调用并结束在途执行。
+     * 有推进任务时中断该任务，由任务确认环境停止后提交中止终态；
+     * 没有任务时提交独立的收尾任务。确认在途执行已结束后提交终态并推进队列，
+     * 未纳入模型请求的用户追加消息保留在原 run。
+     *
+     * @param runId 待中止的 run ID
+     * @param reason 需要持久保存的中止原因
+     * @return 中止意图已登记时为 true，run 已终结时为 false
+     * @throws NoSuchElementException 指定的 run 不存在
+     */
+    @Override
+    public boolean requestAbort(String runId, String reason) {
+        Objects.requireNonNull(runId, "runId");
+        Objects.requireNonNull(reason, "reason");
+        if (!store.recordAbortIntent(runId, reason)) {
+            return false;
+        }
+        Thread task = taskThreads.get(runId);
+        if (task != null) {
+            task.interrupt();
+        } else {
+            submitAbortCompletion(runId);
+        }
+        return true;
+    }
+
+    /**
+     * 保存用户对原 Tool Call 的批准或拒绝，并安排仍在等待的 run 继续推进。
+     * 批准后执行授权所指的原调用。拒绝后提交拒绝执行的工具结果，再推进同批下一项。
+     *
+     * @param toolCallId 等待决定的原 Tool Call ID
+     * @param decision 对已登记授权范围作出的决定
+     * @return 已持久化的请求和决定
+     * @throws NoSuchElementException 指定调用没有授权请求
+     * @throws IllegalStateException 已有不同决定，或者调用所属的 run 正在中止或已经终结
+     */
+    @Override
+    public Approval decideToolCall(String toolCallId, Decision decision) {
+        Objects.requireNonNull(toolCallId, "toolCallId");
+        Objects.requireNonNull(decision, "decision");
+        Approval approval = authorizations.saveDecision(toolCallId, decision);
+        submitRunTask(approval.runId());
+        return approval;
+    }
+
+    /**
+     * 依据已提交记录恢复服务启动时的执行。先处理已登记的中止意图，
+     * 再续接进行中的 run，并按资格与受理顺序启动可推进的排队项。
+     * 续接沿用原 run 及其资格，旧环境由执行循环在进入时确认停止。
+     */
+    @Override
+    public void recoverAfterRestart() {
+        for (RunProgress progress : store.listRecoverableRuns()) {
+            String runId = progress.run().id();
+            if (progress.abortIntentReason().isPresent()) {
+                submitAbortCompletion(runId);
+            } else if (progress.run().status() == Run.Status.RUNNING) {
+                submitRunTask(runId);
+            }
+        }
+        advanceQueue();
+    }
+
+    /**
+     * 登记接收实时模型片段的订阅方，供交互层转发。
+     *
+     * @param listener 接收片段的订阅方
+     */
+    public void addUpdateListener(Consumer<ModelUpdate> listener) {
+        updateListeners.add(Objects.requireNonNull(listener, "listener"));
+    }
+
+    /**
+     * 按受理顺序尝试启动排队 run。存储在同一事务内复核全部资格，
+     * 启动成功后调度推进任务，已登记中止意图的候选项交给收尾任务。
+     */
+    private void advanceQueue() {
+        for (Run candidate : store.listQueuedRuns()) {
+            StartResult result = store.tryStartRun(candidate.id());
+            switch (result) {
+                case STARTED -> submitRunTask(candidate.id());
+                case ABORT_REQUESTED -> submitAbortCompletion(candidate.id());
+                case RESOURCES_OCCUPIED, EARLIER_ELIGIBLE_TURN, NOT_QUEUED -> {
+                    // 保持排队或已被并发处理，等待后续事件重新推进
+                }
+            }
+        }
+    }
+
+    /**
+     * 调度一个 run 的推进任务，已有任务时保持原任务。
+     *
+     * @param runId 待推进的 run ID
+     */
+    private void submitRunTask(String runId) {
+        if (!scheduledRuns.add(runId)) {
+            return;
+        }
+        executor.execute(() -> {
+            taskThreads.put(runId, Thread.currentThread());
+            StopReason stop;
+            try {
+                stop = driveLoop(runId);
+            } catch (InterruptedException interrupted) {
+                try {
+                    stop = completeAbortIfIntended(runId);
+                } catch (InterruptedException again) {
+                    // 收尾期间再次被中断，保留中止意图等待重启完成
+                    Thread.currentThread().interrupt();
+                    stop = null;
+                }
+            } catch (RuntimeException failure) {
+                LOGGER.log(Level.WARNING, "run 推进任务失败: " + runId, failure);
+                stop = null;
+            } finally {
+                taskThreads.remove(runId);
+                scheduledRuns.remove(runId);
+            }
+            if (stop != null) {
+                handleStopReason(runId, stop);
+            }
+        });
+    }
+
+    /**
+     * 调度一个 run 的中止收尾任务，已有任务时由该任务自行完成。
+     *
+     * @param runId 正在中止的 run ID
+     */
+    private void submitAbortCompletion(String runId) {
+        if (!scheduledRuns.add(runId)) {
+            return;
+        }
+        executor.execute(() -> {
+            taskThreads.put(runId, Thread.currentThread());
+            try {
+                completeAbort(runId);
+            } catch (InterruptedException interrupted) {
+                LOGGER.log(Level.WARNING, "中止收尾被中断，保留断点: " + runId, interrupted);
+            } catch (RuntimeException failure) {
+                LOGGER.log(Level.WARNING, "中止收尾失败: " + runId, failure);
+            } finally {
+                taskThreads.remove(runId);
+                scheduledRuns.remove(runId);
+            }
+            advanceQueue();
+        });
+    }
+
+    /**
+     * 从已提交断点驱动一个 run 的执行循环。
+     *
+     * @param runId 待推进的 run ID
+     * @return 本次推进停止的原因
+     * @throws InterruptedException 模型、工具或环境操作中线程被中断
+     */
+    private StopReason driveLoop(String runId) throws InterruptedException {
+        RunProgress progress = store.findRun(runId)
+                .orElseThrow(() -> new NoSuchElementException("Run " + runId));
+        Session session = store.findSession(progress.run().sessionId())
+                .orElseThrow(() -> new NoSuchElementException("Session " + progress.run().sessionId()));
+        Execution execution = new Execution(session.id(), runId, Optional.empty(), session.workspace(),
+                progress.executorReplyLimit());
+        return loop.run(execution, this::broadcastUpdate);
+    }
+
+    /**
+     * 处理执行循环交回的停止原因，安排完成、续接、中止收尾或队列推进。
+     *
+     * @param runId 停止的 run ID
+     * @param stop 本次推进停止的原因
+     */
+    private void handleStopReason(String runId, StopReason stop) {
+        switch (stop) {
+            case FINAL_REPLY -> handleFinalReply(runId);
+            case ABORTED -> advanceQueue();
+            case WAITING_FOR_APPROVAL, WAITING_FOR_SANDBOX_STOP -> {
+                // 挂起等待用户决定或停止确认，由外部事件重新调度
+            }
+            case PHASE_CHANGED -> {
+                // 验收阶段切换随 Verifier 模块接入后处理
+            }
+        }
+    }
+
+    /**
+     * 处理 Executor 的最终答复：核对完成条件后尝试提交完成，
+     * 待处理的用户补充由原 run 继续处理，需要提交验收时提示 Executor。
+     *
+     * @param runId 给出最终答复的 run ID
+     */
+    private void handleFinalReply(String runId) {
+        switch (coordinator.checkCompletion(runId)) {
+            case READY -> {
+                switch (store.tryCompleteRun(runId)) {
+                    case COMPLETED -> advanceQueue();
+                    case USER_MESSAGES_PENDING -> submitRunTask(runId);
+                    case ABORT_REQUESTED -> submitAbortCompletion(runId);
+                    case NOT_RUNNING -> LOGGER.warning("完成提交遇到未启动的 run: " + runId);
+                }
+            }
+            case USER_MESSAGES_PENDING -> submitRunTask(runId);
+            case SUBMISSION_REQUIRED, VERIFICATION_IN_PROGRESS -> {
+                store.appendHarnessMessage(runId, "请单独提交当前交付的验收。");
+                submitRunTask(runId);
+            }
+        }
+    }
+
+    /**
+     * 任务被中断后按已登记的中止意图完成收尾。
+     *
+     * @param runId 被中断的 run ID
+     * @return 中止终态已提交时为 {@link StopReason#ABORTED}，等待环境停止时为
+     *         {@link StopReason#WAITING_FOR_SANDBOX_STOP}，没有中止意图时为空
+     * @throws InterruptedException 收尾停止环境时线程再次被中断
+     */
+    private StopReason completeAbortIfIntended(String runId) throws InterruptedException {
+        RunProgress progress = store.findRun(runId).orElse(null);
+        if (progress == null || progress.abortIntentReason().isEmpty()) {
+            return null;
+        }
+        return completeAbort(runId);
+    }
+
+    /**
+     * 完成已登记的中止流程：确认该 run 的全部已登记环境停止并清理，再提交中止终态。
+     * 环境停止无法确认时保留进行中状态和执行资格，重启后继续完成。
+     *
+     * @param runId 正在中止的 run ID
+     * @return 中止终态已提交时为 {@link StopReason#ABORTED}，等待环境停止时为
+     *         {@link StopReason#WAITING_FOR_SANDBOX_STOP}
+     * @throws InterruptedException 停止环境时线程被中断
+     */
+    private StopReason completeAbort(String runId) throws InterruptedException {
+        for (Environment environment : store.listSandboxEnvironments(runId)) {
+            if (!stopper.stopConfirmed(environment.registration())) {
+                store.recordWaitingReason(runId, Optional.of(
+                        "等待 Sandbox 停止确认: " + environment.registration().containerName()));
+                return StopReason.WAITING_FOR_SANDBOX_STOP;
+            }
+        }
+        store.commitAbortedRun(runId);
+        return StopReason.ABORTED;
+    }
+
+    /**
+     * 把执行循环传出的实时片段转发给全部订阅方。
+     *
+     * @param update 执行循环交出的模型片段
+     */
+    private void broadcastUpdate(ModelUpdate update) {
+        for (Consumer<ModelUpdate> listener : updateListeners) {
+            listener.accept(update);
+        }
+    }
+}
