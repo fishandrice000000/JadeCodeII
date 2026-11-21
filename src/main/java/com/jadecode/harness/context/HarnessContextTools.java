@@ -24,7 +24,7 @@ import java.util.Optional;
  * 支持按偏移和长度分次读取大结果；{@code compact_context} 只在工具回执中登记压缩请求，
  * 由 Runtime 在批次收尾后的下一次模型请求前执行压缩。工具在 Harness 进程内执行，
  * 不登记 Sandbox 启动记录，也不产生文件或网络副作用，因此可直接提交最终结果。
- * 压缩请求从已提交 History 中识别：紧邻的已完成批次内出现已提交的压缩调用即为待执行，
+ * 压缩请求从已提交 History 中识别：紧邻的已完成批次内出现已提交 SUCCESS 结果的压缩调用即为待执行，
  * 该批次的下一份模型请求保存后触发范围自然退出，摘要覆盖与保留数不参与该判断。
  */
 public final class HarnessContextTools {
@@ -115,8 +115,9 @@ public final class HarnessContextTools {
     /**
      * 判断紧邻的已完成批次是否包含已提交的压缩请求。
      * 只检查历史中最后一个模型 turn：该 turn 必须有完整回复与整批结果，
-     * 且至少一条 {@code compact_context} 调用已有最终结果。下一份模型请求保存后，
-     * 最后一个 turn 变为新请求，旧批次的触发自然退出。
+     * 且至少一条 {@code compact_context} 调用已提交 {@link ToolResult.Status#SUCCESS} 结果。
+     * 未执行或失败的压缩调用不触发。下一份模型请求保存后，最后一个 turn 变为新请求，
+     * 旧批次的触发自然退出。
      *
      * @param execution 本次推进使用的会话与角色历史
      * @return 紧邻批次要求在下一次新模型请求前压缩时为 true
@@ -145,9 +146,10 @@ public final class HarnessContextTools {
             if (!COMPACT_CONTEXT.equals(reply.resolveToolCall(call).name())) {
                 continue;
             }
-            boolean settled = latest.results().stream()
-                    .anyMatch(result -> result.value().toolCallId().equals(call.id()));
-            if (settled) {
+            boolean succeeded = latest.results().stream()
+                    .anyMatch(result -> result.value().toolCallId().equals(call.id())
+                            && result.value().status() == ToolResult.Status.SUCCESS);
+            if (succeeded) {
                 return true;
             }
         }

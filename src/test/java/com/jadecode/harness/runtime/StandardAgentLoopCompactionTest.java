@@ -90,6 +90,36 @@ class StandardAgentLoopCompactionTest {
     }
 
     /**
+     * 同批前序 Shell 超时后，后续压缩调用标记为未执行，不触发主动压缩；
+     * Executor 仍能读取整批结果并继续。
+     */
+    @Test
+    void notExecutedCompactionDoesNotTrigger() throws Exception {
+        ScriptedModelAdapter script = new ScriptedModelAdapter(Map.of(
+                "mr-run-1-t1", List.of(shellAndCompactionReply()),
+                "mr-run-1-t2", List.of(textReply("已读取批次结果。"))), textReply("默认回复"));
+        ModelAdapter counting = new CountingAdapter(script);
+        try (ContextExecutionFixture fixture = fixture(new Limits(100000, 90000, 40), 2, counting)) {
+            StartedRun run = fixture.startRun("运行构建并整理上下文。", 8);
+            fixture.sandbox().plan("call-run-1-t1-b0", ExecutionPlan.timeout());
+
+            assertEquals(StopReason.FINAL_REPLY, fixture.advance(run.execution()));
+            // 首条 Shell 超时按既有规则收尾为未知，后续压缩调用未执行
+            var progress = fixture.store().readToolProgress("reply-run-1-t1");
+            assertEquals(com.jadecode.harness.tool.ToolResult.Status.OUTCOME_UNKNOWN,
+                    progress.get(0).result().orElseThrow().status());
+            assertEquals(com.jadecode.harness.tool.ToolResult.Status.NOT_EXECUTED,
+                    progress.get(1).result().orElseThrow().status());
+            // 未执行的压缩调用不触发摘要请求，Executor 仍读取批次结果继续
+            assertEquals(0, ((CountingAdapter) counting).compactionRequests().size());
+            String input = latestInput(fixture, run.run().id()).messages().stream()
+                    .map(StandardAgentLoopCompactionTest::textOf).reduce("", String::concat);
+            assertTrue(input.contains("OUTCOME_UNKNOWN"));
+            assertTrue(input.contains("NOT_EXECUTED"));
+        }
+    }
+
+    /**
      * 主动请求只触发紧邻批次之后的一轮压缩，下一份请求保存后不再重复触发。
      */
     @Test
@@ -396,6 +426,18 @@ class StandardAgentLoopCompactionTest {
      */
     private static Success compactionReply() {
         return new Success(new Message(Message.Role.ASSISTANT, List.of(
+                new ToolCallBlock("provider-compact", "compact_context", args("{}"))), Optional.empty()));
+    }
+
+    /**
+     * 构造先执行 Shell 再请求压缩的两调用助手回复。
+     *
+     * @return 含 Shell 与压缩调用块的完整回复
+     */
+    private static Success shellAndCompactionReply() {
+        return new Success(new Message(Message.Role.ASSISTANT, List.of(
+                new ToolCallBlock("provider-shell", "shell",
+                        args("{\"command\":\"mvn clean verify\"}")),
                 new ToolCallBlock("provider-compact", "compact_context", args("{}"))), Optional.empty()));
     }
 
