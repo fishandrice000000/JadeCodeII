@@ -3,7 +3,6 @@ package com.jadecode.harness.context;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.jadecode.harness.context.ContextSummaryStore.ContextSummary;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
 import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.StoredModelReply;
@@ -25,7 +24,8 @@ import java.util.Optional;
  * 支持按偏移和长度分次读取大结果；{@code compact_context} 只在工具回执中登记压缩请求，
  * 由 Runtime 在批次收尾后的下一次模型请求前执行压缩。工具在 Harness 进程内执行，
  * 不登记 Sandbox 启动记录，也不产生文件或网络副作用，因此可直接提交最终结果。
- * 压缩请求从已提交 History 中识别：尚未被摘要覆盖的完整 turn 内出现已提交的压缩调用即为待执行。
+ * 压缩请求从已提交 History 中识别：紧邻的已完成批次内出现已提交的压缩调用即为待执行，
+ * 该批次的下一份模型请求保存后触发范围自然退出，摘要覆盖与保留数不参与该判断。
  */
 public final class HarnessContextTools {
 
@@ -55,18 +55,13 @@ public final class HarnessContextTools {
     /** 读取已提交会话 History 的读取器。 */
     private final HistoryReader history;
 
-    /** 读取当前已提交摘要，用于识别尚未覆盖的压缩请求。 */
-    private final ContextSummaryStore summaries;
-
     /**
      * 创建 Harness 侧的上下文工具集。
      *
      * @param history 读取已提交会话 History 的读取器
-     * @param summaries 读取最近已提交摘要的存储
      */
-    public HarnessContextTools(HistoryReader history, ContextSummaryStore summaries) {
+    public HarnessContextTools(HistoryReader history) {
         this.history = Objects.requireNonNull(history, "history");
-        this.summaries = Objects.requireNonNull(summaries, "summaries");
     }
 
     /**
@@ -118,57 +113,45 @@ public final class HarnessContextTools {
     }
 
     /**
-     * 查询当前 History 中是否有尚未被摘要覆盖的压缩请求。
-     * 识别从最近已提交摘要的覆盖端点之后开始，只统计已有最终结果的压缩调用，
-     * 因此重启后仍可按已提交记录继续执行请求的压缩。
+     * 判断紧邻的已完成批次是否包含已提交的压缩请求。
+     * 只检查历史中最后一个模型 turn：该 turn 必须有完整回复与整批结果，
+     * 且至少一条 {@code compact_context} 调用已有最终结果。下一份模型请求保存后，
+     * 最后一个 turn 变为新请求，旧批次的触发自然退出。
      *
      * @param execution 本次推进使用的会话与角色历史
-     * @return 存在待执行的压缩请求时为 true
+     * @return 紧邻批次要求在下一次新模型请求前压缩时为 true
      * @throws NoSuchElementException 会话不存在
      */
     public boolean compactionRequested(Execution execution) {
-        return pendingCompactionRequest(execution).isPresent();
-    }
-
-    /**
-     * 读取当前 History 中尚未被摘要覆盖的最后一个压缩请求所在 turn 的请求 ID。
-     * 该 ID 用作本轮压缩的最小覆盖端点，使请求的处理状态不再依赖保留数自然覆盖其 turn。
-     *
-     * @param execution 本次推进使用的会话与角色历史
-     * @return 待执行的压缩请求所在 turn 的请求 ID，没有待执行请求时为空
-     * @throws NoSuchElementException 会话不存在
-     */
-    public Optional<String> pendingCompactionRequest(Execution execution) {
         Objects.requireNonNull(execution, "execution");
         if (execution.verificationId().isPresent()) {
-            return Optional.empty();
+            return false;
         }
         SessionHistory committed = history.readHistory(execution.sessionId())
                 .orElseThrow(() -> new NoSuchElementException("Session " + execution.sessionId()));
-        Optional<ContextSummary> latest = summaries.findLatest(execution.sessionId(), Optional.empty());
-        boolean afterBoundary = latest.isEmpty();
-        Optional<String> pending = Optional.empty();
-        for (ModelTurn turn : committed.turns()) {
-            if (!afterBoundary) {
-                afterBoundary = turn.requestId().equals(latest.orElseThrow().coveredThroughRequestId());
+        if (committed.turns().isEmpty()) {
+            return false;
+        }
+        ModelTurn latest = committed.turns().getLast();
+        if (latest.reply().isEmpty()) {
+            return false;
+        }
+        StoredModelReply reply = latest.reply().orElseThrow().value();
+        if (latest.results().size() != reply.toolCalls().size()) {
+            // 批次尚未收尾，压缩在批次结束后才考虑
+            return false;
+        }
+        for (ToolCall call : reply.toolCalls()) {
+            if (!COMPACT_CONTEXT.equals(reply.resolveToolCall(call).name())) {
                 continue;
             }
-            if (turn.reply().isEmpty()) {
-                continue;
-            }
-            StoredModelReply reply = turn.reply().orElseThrow().value();
-            for (ToolCall call : reply.toolCalls()) {
-                if (!COMPACT_CONTEXT.equals(reply.resolveToolCall(call).name())) {
-                    continue;
-                }
-                boolean settled = turn.results().stream()
-                        .anyMatch(result -> result.value().toolCallId().equals(call.id()));
-                if (settled) {
-                    pending = Optional.of(turn.requestId());
-                }
+            boolean settled = latest.results().stream()
+                    .anyMatch(result -> result.value().toolCallId().equals(call.id()));
+            if (settled) {
+                return true;
             }
         }
-        return pending;
+        return false;
     }
 
     /**

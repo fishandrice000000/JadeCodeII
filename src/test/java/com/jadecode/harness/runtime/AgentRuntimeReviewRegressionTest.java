@@ -968,7 +968,7 @@ class AgentRuntimeReviewRegressionTest {
                     "test-image", List.of(), Duration.ofSeconds(30), preapproved);
             StandardAgentLoop standard = new StandardAgentLoop(store, authorizations, adapter,
                     new LinearContextAssembler(database.historyReader()), unusedCompactor(),
-                    new HarnessContextTools(database.historyReader(), database.contextSummaryStore()), sandbox,
+                    new HarnessContextTools(database.historyReader()), sandbox,
                     new CodingToolAuthorizationPolicy(tools, preapproved), tools, stopper, settings);
             loop = behavior == null ? standard : behavior::run;
             runtime = new StandardAgentRuntime(store, authorizations, loop, stopper, coordinator, settings, executor);
@@ -1067,7 +1067,7 @@ class AgentRuntimeReviewRegressionTest {
      * @return 被调用时直接失败的压缩器
      */
     private static ContextCompactor unusedCompactor() {
-        return (execution, maxAttempts, minimumCoveredRequestId) -> {
+        return (execution, maxAttempts) -> {
             throw new AssertionError("模型请求推进不应触发上下文压缩");
         };
     }

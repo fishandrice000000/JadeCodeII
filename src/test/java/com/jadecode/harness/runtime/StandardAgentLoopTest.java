@@ -191,8 +191,7 @@ class StandardAgentLoopTest {
             };
             StandardAgentLoop loop = new StandardAgentLoop(fixture.store(),
                     fixture.database().toolAuthorizationStore(), recording, fixture.assembler(), unusedCompactor(),
-                    new HarnessContextTools(fixture.database().historyReader(),
-                            fixture.database().contextSummaryStore()),
+                    new HarnessContextTools(fixture.database().historyReader()),
                     unusedSandbox,
                     (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(), fixture.tools(),
                     fixture.stopper(), fixture.settings());
@@ -439,7 +438,7 @@ class StandardAgentLoopTest {
                     });
             loop = new StandardAgentLoop(store, database.toolAuthorizationStore(), adapter, assembler,
                     unusedCompactor(),
-                    new HarnessContextTools(database.historyReader(), database.contextSummaryStore()), unusedSandbox,
+                    new HarnessContextTools(database.historyReader()), unusedSandbox,
                     (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(), tools, stopper, settings);
         }
 
@@ -514,7 +513,7 @@ class StandardAgentLoopTest {
      * @return 被调用时直接失败的压缩器
      */
     private static ContextCompactor unusedCompactor() {
-        return (execution, maxAttempts, minimumCoveredRequestId) -> {
+        return (execution, maxAttempts) -> {
             throw new AssertionError("模型请求推进不应触发上下文压缩");
         };
     }

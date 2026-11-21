@@ -464,7 +464,7 @@ class StandardAgentRuntimeTest {
                     new ScriptedModelAdapter(script, new Success(new Message(Message.Role.ASSISTANT,
                             List.of(new TextBlock("已完成。")), Optional.empty()))),
                     new LinearContextAssembler(database.historyReader()), unusedCompactor(),
-                    new HarnessContextTools(database.historyReader(), database.contextSummaryStore()), sandbox,
+                    new HarnessContextTools(database.historyReader()), sandbox,
                     new CodingToolAuthorizationPolicy(tools, Map.of()), tools, stopper, settings);
             runtime = new StandardAgentRuntime(store, database.toolAuthorizationStore(), loop, stopper,
                     new ConstantCoordinator(), settings, executor);
@@ -556,7 +556,7 @@ class StandardAgentRuntimeTest {
      * @return 被调用时直接失败的压缩器
      */
     private static ContextCompactor unusedCompactor() {
-        return (execution, maxAttempts, minimumCoveredRequestId) -> {
+        return (execution, maxAttempts) -> {
             throw new AssertionError("模型请求推进不应触发上下文压缩");
         };
     }

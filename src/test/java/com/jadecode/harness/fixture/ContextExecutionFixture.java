@@ -173,7 +173,7 @@ public final class ContextExecutionFixture implements AutoCloseable {
         assembler = new StandardContextAssembler(history, summaries);
         compactor = new StandardContextCompactor(history, summaries, adapter, SUMMARY_OPTIONS, SUMMARY_OUTPUT_TOKENS,
                 SUMMARY_INSTRUCTIONS, limits, retainedCompleteTurns);
-        harnessTools = new HarnessContextTools(history, summaries);
+        harnessTools = new HarnessContextTools(history);
         List<ModelInput.ToolDefinition> tools = new ArrayList<>(new StandardCodingTools().definitions());
         tools.addAll(harnessTools.definitions());
         settings = new AgentRuntimeSettings(8, 2, 2, SUMMARY_OPTIONS, "在当前 Workspace 内处理用户请求。",

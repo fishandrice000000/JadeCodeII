@@ -26,6 +26,7 @@ import com.jadecode.harness.model.ModelAdapter.Success;
 import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.model.ScriptedModelAdapter;
+import com.jadecode.harness.model.StoredModelReply;
 import com.jadecode.harness.runtime.AgentLoop.Execution;
 import com.jadecode.harness.runtime.AgentLoop.StopReason;
 import com.jadecode.harness.session.Run;
@@ -33,6 +34,7 @@ import com.jadecode.harness.storage.ExecutionStore.ModelProgress;
 import com.jadecode.harness.storage.SqliteDatabase;
 import com.jadecode.harness.tool.Sandbox.WorkerResult;
 import com.jadecode.harness.tool.Sandbox.WorkerStatus;
+import com.jadecode.harness.tool.ToolCall;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -88,29 +90,91 @@ class StandardAgentLoopCompactionTest {
     }
 
     /**
-     * 主动压缩请求与阈值共用同一条路径，批次收尾后在请求组装前执行一轮压缩。
+     * 主动请求只触发紧邻批次之后的一轮压缩，下一份请求保存后不再重复触发。
      */
     @Test
     void activeCompactionRequestTriggersSingleRound() throws Exception {
         ScriptedModelAdapter script = new ScriptedModelAdapter(Map.of(
-                "mr-run-1-t1", List.of(compactionReply()),
-                "compact-session-1-mr-run-1-t1", List.of(textReply("S2: 已整理早期要求。")),
-                "mr-run-1-t2", List.of(textReply("继续执行。"))), textReply("默认回复"));
+                "mr-run-1-t1", List.of(toolReply()),
+                "mr-run-1-t2", List.of(toolReply()),
+                "mr-run-1-t3", List.of(compactionReply()),
+                "compact-session-1-mr-run-1-t1", List.of(textReply("S1: 已整理早期要求。")),
+                "mr-run-1-t4", List.of(toolReply()),
+                "mr-run-1-t5", List.of(textReply("继续执行。"))), textReply("默认回复"));
         ModelAdapter counting = new CountingAdapter(script);
-        // 默认保留两个完整 turn 时，主动请求也必须一次处理完毕
+        // 默认保留两个完整 turn，主动请求仍只处理一轮
         try (ContextExecutionFixture fixture = fixture(new Limits(100000, 90000, 40), 2, counting)) {
             StartedRun run = fixture.startRun("先整理上下文。", 8);
+            fixture.sandbox().plan("call-run-1-t4-b1",
+                    new ExecutionPlan(() -> fixture.appendUserMessage("追加要求"),
+                            new WorkerOutcome(new WorkerResult(WorkerStatus.SUCCESS, "读取完成。"))));
             assertEquals(StopReason.FINAL_REPLY, fixture.advance(run.execution()));
             var summary = fixture.summaries().findLatest(fixture.session().id(), Optional.empty()).orElseThrow();
             assertEquals("mr-run-1-t1", summary.coveredThroughRequestId());
-            assertEquals("S2: 已整理早期要求。", summary.text());
-            // 压缩请求已被摘要覆盖，下一次组装不再重复触发
-            assertFalse(fixture.harnessTools().compactionRequested(run.execution()));
+            assertEquals("S1: 已整理早期要求。", summary.text());
+            // t4 的组装触发一次压缩，t5 的组装不再触发
             assertEquals(1, ((CountingAdapter) counting).compactionRequests().size());
-            // 主动请求所在的 turn 被摘要覆盖，端点因此越过默认保留的最近完整 turn
+            assertFalse(fixture.harnessTools().compactionRequested(run.execution()));
+            assertTrue(textOf(latestInput(fixture, run.run().id()).messages().getLast())
+                    .contains("追加要求"));
+        }
+    }
+
+    /**
+     * 摘要失败后同一主动请求不在后续 turn 重复触发。
+     */
+    @Test
+    void failedActiveCompactionDoesNotRetriggerOnLaterTurns() throws Exception {
+        ScriptedModelAdapter script = new ScriptedModelAdapter(Map.of(
+                "mr-run-1-t1", List.of(toolReply()),
+                "mr-run-1-t2", List.of(toolReply()),
+                "mr-run-1-t3", List.of(compactionReply()),
+                "compact-session-1-mr-run-1-t1", List.of(new Success(
+                        new Message(Message.Role.ASSISTANT, List.of(new TextBlock("半截摘要")), Optional.empty()),
+                        Optional.empty(), Optional.of("max_tokens"))),
+                "mr-run-1-t4", List.of(toolReply()),
+                "mr-run-1-t5", List.of(textReply("继续执行。"))), textReply("默认回复"));
+        ModelAdapter counting = new CountingAdapter(script);
+        try (ContextExecutionFixture fixture = fixture(new Limits(100000, 90000, 40), 2, counting)) {
+            StartedRun run = fixture.startRun("先整理上下文。", 8);
+            fixture.sandbox().plan("call-run-1-t4-b1",
+                    new ExecutionPlan(() -> fixture.appendUserMessage("追加要求"),
+                            new WorkerOutcome(new WorkerResult(WorkerStatus.SUCCESS, "读取完成。"))));
+            assertEquals(StopReason.FINAL_REPLY, fixture.advance(run.execution()));
+            // 截断摘要按失败回退，只尝试一次；t5 的组装不再触发
+            assertEquals(1, ((CountingAdapter) counting).compactionRequests().size());
+            assertTrue(fixture.summaries().findLatest(fixture.session().id(), Optional.empty()).isEmpty());
+            assertFalse(fixture.harnessTools().compactionRequested(run.execution()));
+        }
+    }
+
+    /**
+     * 主动请求下仍按窗口选择能放下的较短前缀，而不是被迫覆盖请求所在的 turn。
+     */
+    @Test
+    void activeCompactionShrinksPrefixWhenWindowRequiresIt() throws Exception {
+        ScriptedModelAdapter script = new ScriptedModelAdapter(Map.of(
+                "compact-session-1-mr-run-1-t1", List.of(textReply("S1: 早期要求。")),
+                "mr-run-1-t4", List.of(textReply("完成。"))), textReply("默认回复"));
+        ModelAdapter counting = new CountingAdapter(script);
+        try (ContextExecutionFixture fixture = fixture(new Limits(1000000, 1000000, 40), 2, counting)) {
+            StartedRun run = fixture.startRun("开始工作。", 8);
+            String runId = run.run().id();
+            // 先用空历史测出工具定义与系统指令占用的固定部分
+            int fixed = fixture.estimate(run.execution(), List.of(), new Limits(1000000, 1000000, 40))
+                    .estimatedInputTokens();
+            int window = fixed + 250;
+            seedTextTurn(fixture, runId, 1, "x".repeat(4 * (fixed + 150)), "回复 1");
+            seedTextTurn(fixture, runId, 2, "y".repeat(240), "回复 2");
+            seedCompactionTurn(fixture, runId, 3, "z".repeat(240));
+            fixture.appendUserMessage("w".repeat(100));
+            // 摘要只覆盖 t1 时能放进窗口；强制覆盖 t3 会放不下
+            fixture.applyLimits(new Limits(window, window, 40));
+
+            assertEquals(StopReason.FINAL_REPLY, fixture.advance(run.execution()));
+            var summary = fixture.summaries().findLatest(fixture.session().id(), Optional.empty()).orElseThrow();
             assertEquals("mr-run-1-t1", summary.coveredThroughRequestId());
-            assertTrue(textOf(latestInput(fixture, run.run().id()).messages().getFirst())
-                    .contains("S2: 已整理早期要求。"));
+            assertEquals(1, ((CountingAdapter) counting).compactionRequests().size());
         }
     }
 
@@ -201,6 +265,51 @@ class StandardAgentLoopCompactionTest {
                     resumedInput.messages().stream().map(StandardAgentLoopCompactionTest::textOf).toList());
             assertTrue(fixture.summaries().findLatest(fixture.session().id(), Optional.empty()).isPresent());
         }
+    }
+
+    /**
+     * 直接写入一个带用户要求与正文回复的模型 turn。
+     *
+     * @param fixture 测试设施
+     * @param runId 目标 run ID
+     * @param turn 请求序号
+     * @param body 该 turn 纳入的用户消息正文
+     * @param replyText 该 turn 的助手正文
+     */
+    private static void seedTextTurn(ContextExecutionFixture fixture, String runId, long turn, String body,
+            String replyText) {
+        String messageId = fixture.appendUserMessage(body);
+        String requestId = "mr-" + runId + "-t" + turn;
+        fixture.store().saveExecutorModelRequest(new ModelRequest(requestId, runId, Optional.empty(), turn,
+                new ModelInput(fixture.settings().modelOptions(), "固定输入", List.of(), List.of())),
+                List.of(messageId));
+        fixture.store().saveModelReply(new StoredModelReply("reply-" + runId + "-t" + turn, requestId,
+                new Message(Message.Role.ASSISTANT, List.of(new TextBlock(replyText)), Optional.empty()), List.of()));
+    }
+
+    /**
+     * 直接写入一个含已提交压缩回执的模型 turn。
+     *
+     * @param fixture 测试设施
+     * @param runId 目标 run ID
+     * @param turn 请求序号
+     * @param body 该 turn 纳入的用户消息正文
+     */
+    private static void seedCompactionTurn(ContextExecutionFixture fixture, String runId, long turn, String body) {
+        String messageId = fixture.appendUserMessage(body);
+        String requestId = "mr-" + runId + "-t" + turn;
+        fixture.store().saveExecutorModelRequest(new ModelRequest(requestId, runId, Optional.empty(), turn,
+                new ModelInput(fixture.settings().modelOptions(), "固定输入", List.of(), List.of())),
+                List.of(messageId));
+        String replyId = "reply-" + runId + "-t" + turn;
+        Message message = new Message(Message.Role.ASSISTANT, List.of(new ToolCallBlock("provider-compact",
+                "compact_context", args("{}"))), Optional.empty());
+        fixture.store().saveModelReply(new StoredModelReply(replyId, requestId, message,
+                List.of(new ToolCall("call-" + runId + "-t" + turn + "-b0", replyId, 0))));
+        fixture.store().saveToolResult(new com.jadecode.harness.tool.ToolResult(
+                "call-" + runId + "-t" + turn + "-b0", com.jadecode.harness.tool.ToolResult.Status.SUCCESS,
+                "压缩请求已收到；当前工具批次收尾后、下一次模型请求组装前执行一次上下文压缩。",
+                com.jadecode.harness.tool.ToolResult.Source.HARNESS, Optional.empty()));
     }
 
     /**

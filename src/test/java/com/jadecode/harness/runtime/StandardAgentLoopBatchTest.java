@@ -682,7 +682,7 @@ class StandardAgentLoopBatchTest {
                     List.of(), Duration.ofSeconds(30), preapproved);
             loop = new StandardAgentLoop(store, database.toolAuthorizationStore(), adapter,
                     new LinearContextAssembler(database.historyReader()), unusedCompactor(),
-                    new HarnessContextTools(database.historyReader(), database.contextSummaryStore()), sandbox,
+                    new HarnessContextTools(database.historyReader()), sandbox,
                     new CodingToolAuthorizationPolicy(tools, preapproved), tools, stopper, settings);
         }
 
@@ -770,7 +770,7 @@ class StandardAgentLoopBatchTest {
      * @return 被调用时直接失败的压缩器
      */
     private static ContextCompactor unusedCompactor() {
-        return (execution, maxAttempts, minimumCoveredRequestId) -> {
+        return (execution, maxAttempts) -> {
             throw new AssertionError("模型请求推进不应触发上下文压缩");
         };
     }
