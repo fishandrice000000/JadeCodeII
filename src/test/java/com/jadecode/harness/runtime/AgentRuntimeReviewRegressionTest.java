@@ -965,7 +965,7 @@ class AgentRuntimeReviewRegressionTest {
             AgentRuntimeSettings settings = new AgentRuntimeSettings(replyLimit, 2, 2,
                     new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
                     "在当前 Workspace 内处理用户请求。", tools.definitions(), new Limits(100000, 80000, 4000),
-                    "test-image", List.of(), Duration.ofSeconds(30), 600, preapproved);
+                    "test-image", List.of(), Duration.ofSeconds(30), preapproved);
             StandardAgentLoop standard = new StandardAgentLoop(store, authorizations, adapter,
                     new LinearContextAssembler(database.historyReader()), unusedCompactor(),
                     new HarnessContextTools(database.historyReader()), sandbox,

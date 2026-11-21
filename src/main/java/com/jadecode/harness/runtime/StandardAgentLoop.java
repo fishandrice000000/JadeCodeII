@@ -301,7 +301,8 @@ public final class StandardAgentLoop implements AgentLoop {
             }
             networkTargets = approval.networkTargets();
         }
-        return executeCall(execution, reply, call, block, networkTargets, true, onUpdate);
+        Duration timeout = timeoutPolicy.explicitTimeout(block).orElse(settings.toolTimeout());
+        return executeCall(execution, reply, call, block, networkTargets, true, timeout, onUpdate);
     }
 
     /**
@@ -345,7 +346,7 @@ public final class StandardAgentLoop implements AgentLoop {
 
     /**
      * 执行一条已获准的调用。联网调用为本次执行登记并创建绑定该调用的临时环境，
-     * 离线调用复用当前执行实例的默认环境。调用显式声明的时限优先于默认值，
+     * 离线调用复用当前执行实例的默认环境。调用方在登记本次尝试之前确定等待时限，
      * 每次尝试独立计时；启动记录提交后再交给 Worker，
      * Worker 回执映射为最终结果，联网临时环境在调用结束后确认停止并清理。
      *
@@ -355,12 +356,13 @@ public final class StandardAgentLoop implements AgentLoop {
      * @param block 根据持久引用读取的原始调用块
      * @param networkTargets 联网授权批准的目标，离线调用为空列表
      * @param allowSafeRetry 本次执行失败后是否允许安全调用自动重放一次
+     * @param timeout 本次尝试等待 Worker 回执的时限
      * @param onUpdate 接收当前执行角色的实时模型片段
      * @return 调用已结束且批次可继续时为空值，等待授权、确认停止或中止时为对应停止原因
      * @throws InterruptedException 工具或环境操作中线程被中断
      */
     private StopReason executeCall(Execution execution, StoredModelReply reply, ToolCall call, ToolCallBlock block,
-            List<String> networkTargets, boolean allowSafeRetry, Consumer<ModelUpdate> onUpdate)
+            List<String> networkTargets, boolean allowSafeRetry, Duration timeout, Consumer<ModelUpdate> onUpdate)
             throws InterruptedException {
         String runId = execution.runId();
         ActiveExecution active = executions.get(runId);
@@ -375,7 +377,6 @@ public final class StandardAgentLoop implements AgentLoop {
         int attemptNumber = callAttempts(reply, call).size() + 1;
         store.recordToolStart(
                 new ToolAttempt(call.id(), environment.registration().id(), attemptNumber, Instant.now()));
-        Duration timeout = timeoutPolicy.explicitTimeout(block).orElse(settings.toolTimeout());
         WorkerResult worker;
         try {
             worker = sandbox.execute(environment.registration(), call.id(), block, timeout);
@@ -450,7 +451,9 @@ public final class StandardAgentLoop implements AgentLoop {
             Consumer<ModelUpdate> onUpdate) throws InterruptedException {
         RetryPolicy retryPolicy = toolRecovery.retryPolicy(block);
         if (retryPolicy == RetryPolicy.SAFE_RETRY && allowSafeRetry) {
-            return executeCall(execution, reply, call, block, List.of(), false, onUpdate);
+            // 已有启动记录的调用在首次执行前已校验，重放直接沿用持久化限时
+            Duration timeout = timeoutPolicy.persistedTimeout(block).orElse(settings.toolTimeout());
+            return executeCall(execution, reply, call, block, List.of(), false, timeout, onUpdate);
         }
         if (retryPolicy == RetryPolicy.RECONCILE) {
             Optional<ToolResult> reconciled;

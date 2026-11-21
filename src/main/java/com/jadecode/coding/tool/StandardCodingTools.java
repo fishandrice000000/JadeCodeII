@@ -108,12 +108,11 @@ public final class StandardCodingTools implements CodingTools {
     }
 
     /**
-     * 读取 Shell 调用显式声明的执行时限。其他工具不支持显式时限，返回空值。
-     * 参数已在授权评估阶段校验；恢复重放沿用原调用块中的同一份声明。
+     * 读取 Shell 调用显式声明的执行时限，并按当前上限校验。其他工具不支持显式时限。
      *
      * @param block 根据持久调用引用从完整模型回复中读取的原始调用块
      * @return 显式声明的等待上限，未声明或工具不适用时为空
-     * @throws IllegalArgumentException Shell 参数不符合工具契约
+     * @throws IllegalArgumentException Shell 参数不符合工具契约，或超出当前配置的上限
      */
     @Override
     public Optional<Duration> explicitTimeout(ToolCallBlock block) {
@@ -122,6 +121,27 @@ public final class StandardCodingTools implements CodingTools {
             return Optional.empty();
         }
         return ((Shell) parseArguments(block)).timeout();
+    }
+
+    /**
+     * 读取已启动调用在参数中保存的显式时限，不再按当前上限校验。
+     * 该调用首次启动前已经过校验；重启后下调上限时仍按原值重放。
+     *
+     * @param block 根据持久调用引用从完整模型回复中读取的原始调用块
+     * @return 已持久化的等待上限，未声明、工具不适用或数值不合法时为空
+     */
+    @Override
+    public Optional<Duration> persistedTimeout(ToolCallBlock block) {
+        Objects.requireNonNull(block, "block");
+        if (!"shell".equals(block.name())) {
+            return Optional.empty();
+        }
+        JsonNode value = block.arguments().get("timeoutSeconds");
+        if (value == null || !value.isIntegralNumber() || !value.canConvertToLong()) {
+            return Optional.empty();
+        }
+        long seconds = value.asLong();
+        return seconds >= 1 ? Optional.of(Duration.ofSeconds(seconds)) : Optional.empty();
     }
 
     /**

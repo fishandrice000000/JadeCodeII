@@ -432,7 +432,7 @@ class StandardAgentLoopTest {
             settings = new AgentRuntimeSettings(8, 2, 2,
                     new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
                     "在当前 Workspace 内处理用户请求。", List.of(), new Limits(100000, 80000, 4000), "test-image",
-                    List.of(), Duration.ofSeconds(30), 600, Map.of());
+                    List.of(), Duration.ofSeconds(30), Map.of());
             stopper = new EnvironmentStopper(unusedSandbox, Duration.ofSeconds(5), List.of(Duration.ofMillis(1)),
                     wait -> {
                     });

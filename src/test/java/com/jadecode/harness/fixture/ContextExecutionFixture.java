@@ -182,7 +182,7 @@ public final class ContextExecutionFixture implements AutoCloseable {
         tools.addAll(harnessTools.definitions());
         settings = new AgentRuntimeSettings(8, 2, 2, SUMMARY_OPTIONS, "在当前 Workspace 内处理用户请求。",
                 List.copyOf(tools), limits, "test-image", List.of(), Duration.ofSeconds(30),
-                MAX_SHELL_TIMEOUT_SECONDS, Map.of());
+                Map.of());
         loop = new StandardAgentLoop(store, database.toolAuthorizationStore(), adapter, assembler, compactor,
                 harnessTools, sandbox, (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(),
                 codingTools, codingTools, stopper, settings);

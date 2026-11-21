@@ -160,71 +160,114 @@ class StandardAgentLoopToolTimeoutTest {
         try (TimeoutFixture fixture = new TimeoutFixture(script(Map.of(
                 "mr-run-1-t2", List.of(textReply("完成。")))), List.of("cat notes.txt"))) {
             StartedRun run = fixture.startRun("读取文件。");
-            String runId = run.runId();
-            String callId = "call-" + runId + "-t1-b0";
-            // 直接写入断点：请求、回复、环境登记与一次启动记录，结果缺失
-            List<SessionMessage> pending = fixture.store.readPendingExecutorMessages(runId);
-            fixture.store.saveExecutorModelRequest(new ModelRequest("mr-" + runId + "-t1", runId,
-                    Optional.empty(), 1, new ModelInput(fixture.settings.modelOptions(), "固定输入", List.of(),
-                            List.of())),
-                    pending.stream().map(SessionMessage::id).toList());
-            String replyId = "reply-" + runId + "-t1";
-            ObjectNode arguments = args("{\"command\":\"cat notes.txt\",\"timeoutSeconds\":120}");
-            fixture.store.saveModelReply(new StoredModelReply(replyId, "mr-" + runId + "-t1",
-                    new Message(Message.Role.ASSISTANT, List.of(
-                            new ToolCallBlock("provider-shell", "shell", arguments)), Optional.empty()),
-                    List.of(new ToolCall(callId, replyId, 0))));
-            Sandbox.Registration registration = new Sandbox.Registration("sandbox-1", runId, "execution-1",
-                    "container-1", "test-image", Optional.empty());
-            fixture.store.registerSandbox(new Sandbox.Environment(registration, fixture.workspace, List.of(),
-                    List.of()));
-            fixture.store.recordToolStart(new ToolAttempt(callId, "sandbox-1", 1, Instant.now()));
+            String callId = seedStartedShell(fixture, run, 120);
 
             assertEquals(StopReason.FINAL_REPLY, fixture.advance(run));
             assertEquals(List.of(Duration.ofSeconds(120)), fixture.sandbox.executionTimeouts(callId));
-            assertEquals(2, fixture.store.readToolProgress(replyId).getFirst().attempts().size());
+            assertEquals(2, fixture.store.readToolProgress("reply-" + run.runId() + "-t1").getFirst()
+                    .attempts().size());
+            assertTrue(fixture.store.readToolProgress("reply-" + run.runId() + "-t1").getFirst().result()
+                    .isPresent());
         }
+    }
+
+    /**
+     * 重启后下调 Shell 上限时，已启动过的安全调用仍按持久化原限时重放，不消耗额度失败。
+     */
+    @Test
+    void replayUsesPersistedTimeoutWhenCurrentLimitIsLowered() throws Exception {
+        try (TimeoutFixture fixture = new TimeoutFixture(script(Map.of(
+                "mr-run-1-t2", List.of(textReply("完成。")))), List.of("cat notes.txt"), 600)) {
+            StartedRun run = fixture.startRun("读取文件。");
+            String callId = seedStartedShell(fixture, run, 120);
+            fixture.reopen(60);
+
+            assertEquals(StopReason.FINAL_REPLY, fixture.advance(run));
+            assertEquals(List.of(Duration.ofSeconds(120)), fixture.sandbox.executionTimeouts(callId));
+            var progress = fixture.store.readToolProgress("reply-" + run.runId() + "-t1").getFirst();
+            assertEquals(2, progress.attempts().size());
+            assertEquals(ToolResult.Status.SUCCESS, progress.result().orElseThrow().status());
+        }
+    }
+
+    /**
+     * 写入一条已启动且缺少结果的 Shell 调用断点。
+     *
+     * @param fixture 测试设施
+     * @param run 目标 run
+     * @param timeoutSeconds 原调用显式声明的时限
+     * @return 该调用的持久 ID
+     */
+    private static String seedStartedShell(TimeoutFixture fixture, StartedRun run, int timeoutSeconds) {
+        String runId = run.runId();
+        String callId = "call-" + runId + "-t1-b0";
+        List<SessionMessage> pending = fixture.store.readPendingExecutorMessages(runId);
+        fixture.store.saveExecutorModelRequest(new ModelRequest("mr-" + runId + "-t1", runId, Optional.empty(), 1,
+                new ModelInput(fixture.settings.modelOptions(), "固定输入", List.of(), List.of())),
+                pending.stream().map(SessionMessage::id).toList());
+        String replyId = "reply-" + runId + "-t1";
+        ObjectNode arguments = args("{\"command\":\"cat notes.txt\",\"timeoutSeconds\":" + timeoutSeconds + "}");
+        fixture.store.saveModelReply(new StoredModelReply(replyId, "mr-" + runId + "-t1",
+                new Message(Message.Role.ASSISTANT, List.of(
+                        new ToolCallBlock("provider-shell", "shell", arguments)), Optional.empty()),
+                List.of(new ToolCall(callId, replyId, 0))));
+        Sandbox.Registration registration = new Sandbox.Registration("sandbox-1", runId, "execution-1",
+                "container-1", "test-image", Optional.empty());
+        fixture.store.registerSandbox(new Sandbox.Environment(registration, fixture.workspace, List.of(),
+                List.of()));
+        fixture.store.recordToolStart(new ToolAttempt(callId, "sandbox-1", 1, Instant.now()));
+        return callId;
     }
 
     // ------------------------------------------------------------------ fixture
 
     /**
      * 建立 Shell 限时验收所需的存储、替身与循环。每个实例使用独立的数据库和 Workspace。
+     * {@link #reopen(int)} 可在同一数据库上按新的 Shell 上限重建执行实例。
      */
     private final class TimeoutFixture implements AutoCloseable {
 
-        /** 测试使用的真实 SQLite 数据库。 */
-        private final SqliteDatabase database;
-
-        /** 执行存储。 */
-        private final SqliteExecutionStore store;
-
-        /** 逐次授权存储。 */
-        private final ToolAuthorizationStore authorizations;
-
-        /** 记录执行时限的可控 Sandbox。 */
-        private final RecordingSandbox sandbox;
-
-        /** Coding 工具集，同时提供参数解析、恢复策略与显式时限。 */
-        private final StandardCodingTools tools;
-
-        /** 循环使用的本地设置。 */
-        private final AgentRuntimeSettings settings;
-
-        /** 立即重试的停止确认器。 */
-        private final EnvironmentStopper stopper;
-
-        /** 待验证的执行循环。 */
-        private final StandardAgentLoop loop;
+        /** 测试使用的数据库文件。 */
+        private final Path databaseFile;
 
         /** 本设施使用的 Workspace。 */
         private final Path workspace;
+
+        /** 本设施使用的固定模型脚本。 */
+        private final Map<String, List<AttemptResult>> script;
+
+        /** 本 Workspace 预授权的离线 Shell 完整命令。 */
+        private final List<String> preapprovedCommands;
+
+        /** 当前数据库句柄。 */
+        private SqliteDatabase database;
+
+        /** 当前执行存储。 */
+        private SqliteExecutionStore store;
+
+        /** 当前逐次授权存储。 */
+        private ToolAuthorizationStore authorizations;
+
+        /** 当前记录执行时限的可控 Sandbox。 */
+        private RecordingSandbox sandbox;
+
+        /** 当前 Coding 工具集，同时提供参数解析、恢复策略与显式时限。 */
+        private StandardCodingTools tools;
+
+        /** 当前循环使用的本地设置。 */
+        private AgentRuntimeSettings settings;
+
+        /** 当前停止确认器。 */
+        private EnvironmentStopper stopper;
+
+        /** 当前执行循环。 */
+        private StandardAgentLoop loop;
 
         /** 已受理消息的请求 ID 序号。 */
         private int requestSequence;
 
         /**
-         * 创建测试设施。
+         * 使用默认 Shell 上限创建测试设施。
          *
          * @param script 按请求 ID 排列的固定模型结果
          * @param preapprovedCommands 本 Workspace 预授权的离线 Shell 完整命令
@@ -232,23 +275,59 @@ class StandardAgentLoopToolTimeoutTest {
          */
         private TimeoutFixture(Map<String, List<AttemptResult>> script, List<String> preapprovedCommands)
                 throws IOException {
+            this(script, preapprovedCommands, MAX_SHELL_TIMEOUT_SECONDS);
+        }
+
+        /**
+         * 创建测试设施。
+         *
+         * @param script 按请求 ID 排列的固定模型结果
+         * @param preapprovedCommands 本 Workspace 预授权的离线 Shell 完整命令
+         * @param maxShellTimeoutSeconds 本次工具集允许的 Shell 显式时限上限（秒）
+         * @throws IOException 无法创建工作目录
+         */
+        private TimeoutFixture(Map<String, List<AttemptResult>> script, List<String> preapprovedCommands,
+                int maxShellTimeoutSeconds) throws IOException {
             fixtureSequence += 1;
             workspace = folder.resolve("workspace-" + fixtureSequence);
             Files.createDirectories(workspace);
-            database = SqliteDatabase.open(folder.resolve("store-" + fixtureSequence + ".db"));
+            databaseFile = folder.resolve("store-" + fixtureSequence + ".db");
+            this.script = script;
+            this.preapprovedCommands = preapprovedCommands;
+            open(maxShellTimeoutSeconds);
+        }
+
+        /**
+         * 在当前数据库上按新的 Shell 上限重建执行实例，模拟服务重启与配置调整。
+         *
+         * @param maxShellTimeoutSeconds 重启后工具集允许的 Shell 显式时限上限（秒）
+         */
+        private void reopen(int maxShellTimeoutSeconds) {
+            stopper.close();
+            database.close();
+            open(maxShellTimeoutSeconds);
+        }
+
+        /**
+         * 打开数据库并装配工具集、设置与执行循环。
+         *
+         * @param maxShellTimeoutSeconds 本次工具集允许的 Shell 显式时限上限（秒）
+         */
+        private void open(int maxShellTimeoutSeconds) {
+            database = SqliteDatabase.open(databaseFile);
             store = database.executionStore();
             authorizations = database.toolAuthorizationStore();
             sandbox = new RecordingSandbox();
             stopper = new EnvironmentStopper(sandbox, Duration.ofSeconds(5), List.of(Duration.ofMillis(1)),
                     wait -> {
                     });
-            tools = new StandardCodingTools(MAX_SHELL_TIMEOUT_SECONDS);
+            tools = new StandardCodingTools(maxShellTimeoutSeconds);
             Map<Path, List<String>> preapproved = preapprovedCommands.isEmpty() ? Map.of()
                     : Map.of(workspace, preapprovedCommands);
             settings = new AgentRuntimeSettings(8, 2, 2,
                     new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
                     "在当前 Workspace 内处理用户请求。", tools.definitions(), new Limits(100000, 80000, 4000),
-                    "test-image", List.of(), DEFAULT_TIMEOUT, MAX_SHELL_TIMEOUT_SECONDS, preapproved);
+                    "test-image", List.of(), DEFAULT_TIMEOUT, preapproved);
             ScriptedModelAdapter adapter = new ScriptedModelAdapter(script, textReply("默认回复"));
             loop = new StandardAgentLoop(store, authorizations, adapter,
                     new LinearContextAssembler(database.historyReader()), unusedCompactor(),
