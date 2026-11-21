@@ -5,6 +5,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
@@ -13,10 +14,12 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // Request 表示一次工具调用的输入包络，由 Java 服务随标准输入传入。
@@ -46,8 +49,25 @@ const readFileLimit = 2 << 20
 // searchMatchLimit 限制单次搜索返回的匹配行数。
 const searchMatchLimit = 200
 
-// main 读取标准输入的请求包络，执行对应工具并写出一条回执。
+// main 按首参数分派运行模式：无参数时按次执行工具调用，-proxy 常驻白名单转发代理，
+// -serve 常驻受控测试目标。
 func main() {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "-proxy":
+			if err := runProxy(os.Args[2:]); err != nil {
+				fmt.Fprintln(os.Stderr, "代理模式启动失败: "+err.Error())
+				os.Exit(4)
+			}
+			return
+		case "-serve":
+			if err := runServe(os.Args[2:]); err != nil {
+				fmt.Fprintln(os.Stderr, "受控目标模式启动失败: "+err.Error())
+				os.Exit(4)
+			}
+			return
+		}
+	}
 	data, err := io.ReadAll(os.Stdin)
 	if err != nil {
 		os.Exit(3)
@@ -58,6 +78,219 @@ func main() {
 		return
 	}
 	emit(dispatch(request))
+}
+
+// runProxy 以白名单转发代理模式常驻运行，只放行 -allow 登记的 CONNECT 隧道与
+// 绝对 URI 请求，其余一律拒绝。临时联网沙箱只能经本代理访问获准目标。
+func runProxy(args []string) error {
+	allows := parseAllowList(args)
+	if len(allows) == 0 {
+		return errors.New("代理至少需要一个 -allow 目标")
+	}
+	listener, err := net.Listen("tcp", ":8080")
+	if err != nil {
+		return err
+	}
+	for {
+		client, err := listener.Accept()
+		if err != nil {
+			return err
+		}
+		go handleProxy(client, allows)
+	}
+}
+
+// runServe 以受控测试目标模式常驻运行，对任意请求返回登记的固定正文。
+// 只供联网范围验收使用，不提供其他能力。
+func runServe(args []string) error {
+	if len(args) == 0 {
+		return errors.New("-serve 需要一个正文参数")
+	}
+	marker := args[0]
+	listener, err := net.Listen("tcp", ":8080")
+	if err != nil {
+		return err
+	}
+	for {
+		client, err := listener.Accept()
+		if err != nil {
+			return err
+		}
+		go serveMarker(client, marker)
+	}
+}
+
+// handleProxy 解析一个代理请求并按白名单转发或拒绝。
+func handleProxy(client net.Conn, allows []string) {
+	defer client.Close()
+	reader := bufio.NewReader(client)
+	requestLine, err := reader.ReadString('\n')
+	if err != nil {
+		return
+	}
+	requestLine = strings.TrimRight(requestLine, "\r\n")
+	parts := strings.SplitN(requestLine, " ", 3)
+	if len(parts) < 3 {
+		writeStatus(client, "400 Bad Request")
+		return
+	}
+	var headers []string
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			return
+		}
+		if strings.TrimRight(line, "\r\n") == "" {
+			break
+		}
+		headers = append(headers, strings.TrimRight(line, "\r\n"))
+		if len(headers) > 200 {
+			writeStatus(client, "400 Bad Request")
+			return
+		}
+	}
+	if parts[0] == "CONNECT" {
+		if !allowedTarget(parts[1], allows) {
+			writeStatus(client, "403 Forbidden")
+			return
+		}
+		relayConnect(client, reader, parts[1])
+	} else if strings.HasPrefix(parts[1], "http://") {
+		target := authorityOf(parts[1])
+		if !allowedTarget(target, allows) {
+			writeStatus(client, "403 Forbidden")
+			return
+		}
+		relayPlainRequest(client, reader, requestLine, headers, parts[1])
+	} else {
+		writeStatus(client, "400 Bad Request")
+	}
+}
+
+// relayConnect 处理 CONNECT 隧道：核对目标后建立上游连接并双向转发。
+func relayConnect(client net.Conn, reader *bufio.Reader, target string) {
+	host, port := splitTarget(target, 443)
+	upstream, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), 15*time.Second)
+	if err != nil {
+		writeStatus(client, "502 Bad Gateway")
+		return
+	}
+	if _, err := client.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n")); err != nil {
+		upstream.Close()
+		return
+	}
+	splice(client, reader, upstream)
+}
+
+// relayPlainRequest 处理绝对 URI 形式的普通请求：把请求行改写为源形式转发并双向转发剩余流量。
+func relayPlainRequest(client net.Conn, reader *bufio.Reader, requestLine string, headers []string,
+	absoluteUri string) {
+	target := authorityOf(absoluteUri)
+	host, port := splitTarget(target, 80)
+	upstream, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), 15*time.Second)
+	if err != nil {
+		writeStatus(client, "502 Bad Gateway")
+		return
+	}
+	parts := strings.SplitN(requestLine, " ", 3)
+	var request bytes.Buffer
+	request.WriteString(parts[0] + " " + pathOf(absoluteUri) + " HTTP/1.1\r\n")
+	for _, header := range headers {
+		request.WriteString(header + "\r\n")
+	}
+	request.WriteString("\r\n")
+	if _, err := upstream.Write(request.Bytes()); err != nil {
+		upstream.Close()
+		return
+	}
+	splice(client, reader, upstream)
+}
+
+// splice 双向转发两个连接的剩余流量，任一方向结束时关闭两侧。
+func splice(client net.Conn, reader *bufio.Reader, upstream net.Conn) {
+	finished := make(chan struct{}, 2)
+	go func() {
+		io.Copy(upstream, reader)
+		finished <- struct{}{}
+	}()
+	go func() {
+		io.Copy(client, upstream)
+		finished <- struct{}{}
+	}()
+	<-finished
+	client.Close()
+	upstream.Close()
+}
+
+// serveMarker 读取并丢弃请求头后返回固定正文。
+func serveMarker(client net.Conn, marker string) {
+	defer client.Close()
+	reader := bufio.NewReader(client)
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			return
+		}
+		if strings.TrimRight(line, "\r\n") == "" {
+			break
+		}
+	}
+	body := append([]byte(marker), '\n')
+	fmt.Fprintf(client, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", len(body))
+	client.Write(body)
+}
+
+// parseAllowList 从代理模式参数中取出全部 -allow 登记的目标。
+func parseAllowList(args []string) []string {
+	var allows []string
+	for index := 0; index+1 < len(args); index++ {
+		if args[index] == "-allow" {
+			allows = append(allows, args[index+1])
+		}
+	}
+	return allows
+}
+
+// allowedTarget 判断请求目标是否在白名单内，登记支持「主机」与「主机:端口」两种形式。
+func allowedTarget(target string, allows []string) bool {
+	host, _ := splitTarget(target, 0)
+	for _, allow := range allows {
+		if allow == target || allow == host {
+			return true
+		}
+	}
+	return false
+}
+
+// splitTarget 把目标拆成主机与端口，缺失端口时使用默认值。
+func splitTarget(target string, fallback int) (string, string) {
+	if host, port, err := net.SplitHostPort(target); err == nil {
+		return host, port
+	}
+	return target, fmt.Sprintf("%d", fallback)
+}
+
+// authorityOf 从绝对 URI 中取出授权部分。
+func authorityOf(absoluteUri string) string {
+	rest := strings.TrimPrefix(absoluteUri, "http://")
+	if slash := strings.Index(rest, "/"); slash >= 0 {
+		return rest[:slash]
+	}
+	return rest
+}
+
+// pathOf 从绝对 URI 中取出源形式的路径部分。
+func pathOf(absoluteUri string) string {
+	rest := strings.TrimPrefix(absoluteUri, "http://")
+	if slash := strings.Index(rest, "/"); slash >= 0 {
+		return rest[slash:]
+	}
+	return "/"
+}
+
+// writeStatus 向客户端写出一个无正文的状态响应并结束连接。
+func writeStatus(client net.Conn, status string) {
+	fmt.Fprintf(client, "HTTP/1.1 %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", status)
 }
 
 // dispatch 按工具名把请求路由到对应执行函数。
