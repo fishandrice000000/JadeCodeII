@@ -231,6 +231,15 @@ public final class RecordingSandbox implements Sandbox {
     }
 
     /**
+     * 读取当前仍在执行的停止操作数。
+     *
+     * @return 尚未退出的停止操作数量
+     */
+    public int stopOperationsInFlight() {
+        return stopInFlight.get();
+    }
+
+    /**
      * 读取观察到的停止操作最大并发数。
      *
      * @return 同时执行的停止操作最大数量

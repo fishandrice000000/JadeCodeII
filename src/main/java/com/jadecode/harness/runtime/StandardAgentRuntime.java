@@ -224,28 +224,59 @@ public final class StandardAgentRuntime implements AgentRuntime {
         }
         executor.execute(() -> {
             taskThreads.put(runId, Thread.currentThread());
-            StopReason stop;
             try {
-                stop = driveLoop(runId);
-            } catch (InterruptedException interrupted) {
-                try {
-                    stop = completeAbortIfIntended(runId);
-                } catch (InterruptedException again) {
-                    // 收尾期间再次被中断，保留中止意图等待重启完成
-                    Thread.currentThread().interrupt();
-                    stop = null;
+                StopReason stop = driveLoopFromCheckpoint(runId);
+                if (stop != null) {
+                    handleStopReason(runId, stop);
                 }
             } catch (RuntimeException failure) {
-                LOGGER.log(Level.WARNING, "run 推进任务失败: " + runId, failure);
-                stop = null;
+                LOGGER.log(Level.WARNING, "run 收尾处理失败: " + runId, failure);
             } finally {
+                // 完成条件检查、结果处理或队列推进抛出异常时同样释放调度槽
                 taskThreads.remove(runId);
+                releaseRunSlot(runId);
+                // 任务被中断但未在可中断调用中抛出时，中止意图仍需在这里交给收尾任务
+                drainPendingAbort(runId);
             }
-            if (stop != null) {
-                handleStopReason(runId, stop);
-            }
-            releaseRunSlot(runId);
         });
+    }
+
+    /**
+     * 驱动执行循环，并把中断或未预期异常转换为本次任务的结论。
+     * 被中断且有中止意图时完成中止收尾；其余情况记录日志后交回控制权。
+     *
+     * @param runId 待推进的 run ID
+     * @return 本次推进的停止原因，没有可交回的结论时为空
+     */
+    private StopReason driveLoopFromCheckpoint(String runId) {
+        try {
+            return driveLoop(runId);
+        } catch (InterruptedException interrupted) {
+            try {
+                return completeAbort(runId);
+            } catch (InterruptedException again) {
+                // 收尾期间再次被中断，保留中止意图等待重启完成
+                Thread.currentThread().interrupt();
+                return null;
+            }
+        } catch (RuntimeException failure) {
+            LOGGER.log(Level.WARNING, "run 推进任务失败: " + runId, failure);
+            return null;
+        }
+    }
+
+    /**
+     * 任务退出后检查是否仍有待处理的中止意图：进行中的 run 交给收尾任务，
+     * 避免取消请求在任务未于可中断调用中止步时无人消费。
+     *
+     * @param runId 刚结束任务的 run ID
+     */
+    private void drainPendingAbort(String runId) {
+        RunProgress progress = store.findRun(runId).orElse(null);
+        if (progress != null && progress.run().status() == Run.Status.RUNNING
+                && progress.abortIntentReason().isPresent()) {
+            submitAbortCompletion(runId);
+        }
     }
 
     /**
@@ -280,19 +311,21 @@ public final class StandardAgentRuntime implements AgentRuntime {
         executor.execute(() -> {
             taskThreads.put(runId, Thread.currentThread());
             try {
-                RunProgress progress = store.findRun(runId).orElse(null);
-                if (progress != null && progress.run().status() == Run.Status.RUNNING) {
-                    completeAbort(runId);
-                }
+                completeAbort(runId);
             } catch (InterruptedException interrupted) {
                 LOGGER.log(Level.WARNING, "中止收尾被中断，保留断点: " + runId, interrupted);
             } catch (RuntimeException failure) {
                 LOGGER.log(Level.WARNING, "中止收尾失败: " + runId, failure);
             } finally {
-                taskThreads.remove(runId);
+                try {
+                    advanceQueue();
+                } catch (RuntimeException failure) {
+                    LOGGER.log(Level.WARNING, "队列推进失败: " + runId, failure);
+                } finally {
+                    taskThreads.remove(runId);
+                    releaseRunSlot(runId);
+                }
             }
-            advanceQueue();
-            releaseRunSlot(runId);
         });
     }
 
@@ -363,38 +396,32 @@ public final class StandardAgentRuntime implements AgentRuntime {
     }
 
     /**
-     * 任务被中断后按已登记的中止意图完成收尾。
+     * 完成已登记的中止流程。排队项尚未取得任何环境，直接提交中止终态；
+     * 进行中的 run 先确认全部已登记环境停止并清理，再提交中止终态。
+     * 环境停止无法确认时保留进行中状态和执行资格，等外部事件或重启后继续完成。
      *
-     * @param runId 被中断的 run ID
+     * @param runId 已登记中止意图的 run ID
      * @return 中止终态已提交时为 {@link StopReason#ABORTED}，等待环境停止时为
-     *         {@link StopReason#WAITING_FOR_SANDBOX_STOP}，没有中止意图时为空
-     * @throws InterruptedException 收尾停止环境时线程再次被中断
+     *         {@link StopReason#WAITING_FOR_SANDBOX_STOP}，没有待处理中止意图或 run 已终结时为空
+     * @throws InterruptedException 停止环境时线程被中断
      */
-    private StopReason completeAbortIfIntended(String runId) throws InterruptedException {
+    private StopReason completeAbort(String runId) throws InterruptedException {
         RunProgress progress = store.findRun(runId).orElse(null);
         if (progress == null || progress.abortIntentReason().isEmpty()) {
             return null;
         }
-        return completeAbort(runId);
-    }
-
-    /**
-     * 完成已登记的中止流程：确认该 run 的全部已登记环境停止并清理，再提交中止终态。
-     * 环境停止无法确认时保留进行中状态和执行资格，重启后继续完成。
-     *
-     * @param runId 正在中止的 run ID
-     * @return 中止终态已提交时为 {@link StopReason#ABORTED}，等待环境停止时为
-     *         {@link StopReason#WAITING_FOR_SANDBOX_STOP}
-     * @throws InterruptedException 停止环境时线程被中断
-     */
-    private StopReason completeAbort(String runId) throws InterruptedException {
-        for (Environment environment : store.listSandboxEnvironments(runId)) {
-            EnvironmentStopper.Confirmation confirmation = stopper.stopConfirmed(environment.registration());
-            if (!confirmation.confirmed()) {
-                store.recordWaitingReason(runId, Optional.of("等待 Sandbox 停止确认: "
-                        + environment.registration().containerName() + "（" + confirmation.detail() + "）"));
-                return StopReason.WAITING_FOR_SANDBOX_STOP;
+        if (progress.run().status() == Run.Status.RUNNING) {
+            for (Environment environment : store.listSandboxEnvironments(runId)) {
+                EnvironmentStopper.Confirmation confirmation = stopper.stopConfirmed(environment.registration());
+                if (!confirmation.confirmed()) {
+                    store.recordWaitingReason(runId, Optional.of("等待 Sandbox 停止确认: "
+                            + environment.registration().containerName() + "（" + confirmation.detail() + "）"));
+                    return StopReason.WAITING_FOR_SANDBOX_STOP;
+                }
             }
+        } else if (progress.run().status() != Run.Status.QUEUED) {
+            // 已终结的 run 没有可收尾的工作
+            return null;
         }
         store.commitAbortedRun(runId);
         return StopReason.ABORTED;

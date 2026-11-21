@@ -1,7 +1,9 @@
 package com.jadecode.harness.runtime;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
@@ -359,6 +361,214 @@ class AgentRuntimeReviewRegressionTest {
     }
 
     /**
+     * 排队中的 run 可以取消：直接提交中止终态，同一 Session 的下一条消息创建新 run。
+     */
+    @Test
+    void queuedRunAbortsDirectlyAndNextMessageStartsNewRun() throws Exception {
+        try (Fixture fixture = new Fixture(Map.of(
+                "mr-run-2-t1", List.of(textReply("新 run 已处理。"))), 8, Runnable::run)) {
+            Session holder = fixture.createSession("workspace");
+            MessageReceipt holding = receipt(fixture.store.acceptUserMessage(holder.id(), "request-a",
+                    "删除临时目录。", 8));
+            // 占用方停在授权等待，保持 Workspace 写入资格
+            assertEquals(StartResult.STARTED, fixture.store.tryStartRun(holding.runId()));
+            fixture.commitSingleCallReply(holding.runId(), "mr-run-1-t1", "reply-run-1-t1", "call-run-1-t1-b0",
+                    shellCall("provider-shell"), List.of(holding.messageId()));
+            fixture.authorizations.requestApproval("call-run-1-t1-b0", List.of());
+            assertEquals(StopReason.WAITING_FOR_APPROVAL, fixture.loop.run(new Execution(holder.id(),
+                    holding.runId(), Optional.empty(), folder.resolve("workspace"), 8), update -> {
+                    }));
+            // 同一 Workspace 的候选保持排队，取消后直接进入中止终态
+            Session newcomer = fixture.createSession("workspace");
+            String queued = receipt(fixture.store.acceptUserMessage(newcomer.id(), "request-b", "接着处理。", 8))
+                    .runId();
+            assertEquals(Run.Status.QUEUED, fixture.statusOf(queued));
+            assertTrue(fixture.runtime.requestAbort(queued, "用户取消"));
+            assertEquals(Run.Status.ABORTED, fixture.statusOf(queued));
+            assertEquals(Optional.of("用户取消"), fixture.store.findRun(queued).orElseThrow().run().reason());
+            // 下一条消息创建新 run，不与已中止的排队项合并
+            String next = receipt(fixture.runtime.submitMessage(newcomer.id(), "request-c", "重新开始。")).runId();
+            assertNotEquals(queued, next);
+            assertEquals(Run.Status.QUEUED, fixture.statusOf(next));
+        }
+    }
+
+    /**
+     * 重启时已登记中止意图的排队 run 由恢复流程直接收尾，下一条消息创建新 run 并正常完成。
+     */
+    @Test
+    void restartCompletesQueuedAbortIntent() throws Exception {
+        Path file = folder.resolve("store.db");
+        String sessionId;
+        String queuedRunId;
+        try (SqliteDatabase database = SqliteDatabase.open(file)) {
+            SqliteExecutionStore store = database.executionStore();
+            Session newcomer = store.createSession(folder.resolve("workspace"));
+            sessionId = newcomer.id();
+            MessageReceipt queued = receipt(store.acceptUserMessage(newcomer.id(), "request-b", "接着处理。", 8));
+            queuedRunId = queued.runId();
+            assertTrue(store.recordAbortIntent(queuedRunId, "重启前的取消"));
+            assertEquals(Run.Status.QUEUED, store.findRun(queuedRunId).orElseThrow().run().status());
+        }
+        try (Fixture fixture = new Fixture(Map.of("mr-run-2-t1", List.of(textReply("新 run 已处理。"))), 8,
+                Runnable::run, file)) {
+            fixture.runtime.recoverAfterRestart();
+            assertEquals(Run.Status.ABORTED, fixture.statusOf(queuedRunId));
+            String next = receipt(fixture.runtime.submitMessage(sessionId, "request-c", "重新开始。")).runId();
+            assertNotEquals(queuedRunId, next);
+            assertEquals(Run.Status.COMPLETED, fixture.statusOf(next));
+        }
+    }
+
+    /**
+     * 同一 Sandbox 同时只允许一次停止操作：上一次超时后仍未退出时，再次进入不发起新的停止。
+     */
+    @Test
+    void repeatedStopConfirmationKeepsSingleOperation() throws Exception {
+        try (Fixture fixture = new Fixture(Map.of(), 8, Runnable::run)) {
+            Sandbox.Registration registration = new Sandbox.Registration("sb-hang", "run-x", "exec-x",
+                    "jadecodeii-sb-hang", "test-image", Optional.empty());
+            fixture.sandbox.hangStops();
+            EnvironmentStopper stopper = new EnvironmentStopper(fixture.sandbox, Duration.ofMillis(200),
+                    List.of(Duration.ofMillis(10)), wait -> {
+                    });
+            try {
+                // 第一次：超时后请求中断，操作仍挂起，本轮无法确认
+                EnvironmentStopper.Confirmation first = stopper.stopConfirmed(registration);
+                assertFalse(first.confirmed());
+                assertTrue(first.detail().contains("超时且未退出"), first.detail());
+                // 第二次：原操作仍在运行，不得再发起一次停止
+                EnvironmentStopper.Confirmation second = stopper.stopConfirmed(registration);
+                assertFalse(second.confirmed());
+                assertTrue(second.detail().contains("仍在运行"), second.detail());
+                assertEquals(1, fixture.sandbox.stopCount("jadecodeii-sb-hang"));
+                assertEquals(1, fixture.sandbox.maxStopConcurrency());
+                // 原操作退出后再次进入即确认成功，沿用其成功结果
+                fixture.sandbox.releaseHangingStops();
+                await(() -> fixture.sandbox.stopOperationsInFlight() == 0);
+                EnvironmentStopper.Confirmation third = stopper.stopConfirmed(registration);
+                assertTrue(third.confirmed(), third.detail());
+                assertEquals(1, fixture.sandbox.stopCount("jadecodeii-sb-hang"));
+            } finally {
+                fixture.sandbox.releaseHangingStops();
+                stopper.close();
+            }
+        }
+    }
+
+    /**
+     * 完成条件检查抛出异常时仍释放调度槽，随后的取消请求能够调度收尾任务并提交中止终态。
+     */
+    @Test
+    void completionCheckFailureStillReleasesSchedulingSlot() throws Exception {
+        ExecutorService pool = Executors.newCachedThreadPool();
+        try {
+            CountDownLatch checked = new CountDownLatch(1);
+            java.util.concurrent.atomic.AtomicInteger checks = new java.util.concurrent.atomic.AtomicInteger();
+            VerificationCoordinator failingOnce = new VerificationCoordinator() {
+
+                @Override
+                public CompletionDecision checkCompletion(String runId) {
+                    checks.incrementAndGet();
+                    checked.countDown();
+                    throw new IllegalStateException("完成条件检查失败");
+                }
+
+                @Override
+                public SubmissionResult submit(Submission submission) {
+                    throw new UnsupportedOperationException("本轮回归不覆盖验收提交");
+                }
+            };
+            try (Fixture fixture = new Fixture(Map.of("mr-run-1-t1", List.of(textReply("已完成。"))), 8, pool,
+                    failingOnce)) {
+                Session session = fixture.createSession("workspace");
+                String runId = receipt(fixture.runtime.submitMessage(session.id(), "request-1", "处理文件。"))
+                        .runId();
+                assertTrue(checked.await(10, TimeUnit.SECONDS));
+                // 任务因检查异常交回控制权，调度槽已释放：取消请求能够调度收尾任务
+                assertTrue(fixture.runtime.requestAbort(runId, "用户取消"));
+                await(() -> fixture.statusOf(runId) == Run.Status.ABORTED);
+                assertEquals(1, checks.get());
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    /**
+     * 首次登记后容器尚未创建就崩溃时，重建仍按该登记的定义使用原镜像。
+     */
+    @Test
+    void registeredDefinitionDrivesRebuildEvenWithoutContainer() throws Exception {
+        Path file = folder.resolve("store.db");
+        String sessionId;
+        String runId;
+        try (SqliteDatabase database = SqliteDatabase.open(file)) {
+            SqliteExecutionStore store = database.executionStore();
+            Session session = store.createSession(folder.resolve("workspace"));
+            sessionId = session.id();
+            MessageReceipt first = receipt(store.acceptUserMessage(session.id(), "request-1", "读取文件。", 8));
+            runId = first.runId();
+            assertEquals(StartResult.STARTED, store.tryStartRun(runId));
+            store.saveExecutorModelRequest(new ModelRequest("mr-run-1-t1", runId, Optional.empty(), 1,
+                    fixtureInput()), List.of(first.messageId()));
+            store.saveModelReply(new StoredModelReply("reply-run-1-t1", "mr-run-1-t1",
+                    textMessageWith(readCall("p-read")),
+                    List.of(new ToolCall("call-run-1-t1-b0", "reply-run-1-t1", 0))));
+            // 登记已提交、容器尚未创建，随后进程崩溃
+            store.registerSandbox(new Sandbox.Environment(new Registration("sb-registered", runId, "execution-old",
+                    "jadecodeii-sb-registered", "old-image", Optional.empty()), folder.resolve("workspace"),
+                    List.of(), List.of()));
+        }
+        try (Fixture fixture = new Fixture(Map.of("mr-run-1-t2", List.of(textReply("已读取。"))), 8,
+                Runnable::run, file)) {
+            Execution execution = new Execution(sessionId, runId, Optional.empty(), folder.resolve("workspace"),
+                    8);
+            assertEquals(StopReason.FINAL_REPLY, fixture.loop.run(execution, update -> {
+            }));
+            assertTrue(fixture.sandbox.events().stream().anyMatch(event -> event.endsWith(":old-image")),
+                    fixture.sandbox.events().toString());
+            assertTrue(fixture.sandbox.events().stream().noneMatch(event -> event.endsWith(":test-image")));
+        }
+    }
+
+    /**
+     * 原登记镜像在本地缺失时，中止原因显示实际尝试使用的原镜像标识。
+     */
+    @Test
+    void missingOriginalImageIsReportedInAbortReason() throws Exception {
+        Path file = folder.resolve("store.db");
+        String sessionId;
+        String runId;
+        try (SqliteDatabase database = SqliteDatabase.open(file)) {
+            SqliteExecutionStore store = database.executionStore();
+            Session session = store.createSession(folder.resolve("workspace"));
+            sessionId = session.id();
+            MessageReceipt first = receipt(store.acceptUserMessage(session.id(), "request-1", "读取文件。", 8));
+            runId = first.runId();
+            assertEquals(StartResult.STARTED, store.tryStartRun(runId));
+            store.saveExecutorModelRequest(new ModelRequest("mr-run-1-t1", runId, Optional.empty(), 1,
+                    fixtureInput()), List.of(first.messageId()));
+            store.saveModelReply(new StoredModelReply("reply-run-1-t1", "mr-run-1-t1",
+                    textMessageWith(readCall("p-read")),
+                    List.of(new ToolCall("call-run-1-t1-b0", "reply-run-1-t1", 0))));
+            store.registerSandbox(new Sandbox.Environment(new Registration("sb-registered", runId, "execution-old",
+                    "jadecodeii-sb-registered", "old-image", Optional.empty()), folder.resolve("workspace"),
+                    List.of(), List.of()));
+        }
+        try (Fixture fixture = new Fixture(Map.of(), 8, Runnable::run, file)) {
+            fixture.sandbox.reportImageMissing();
+            Execution execution = new Execution(sessionId, runId, Optional.empty(), folder.resolve("workspace"),
+                    8);
+            assertEquals(StopReason.ABORTED, fixture.loop.run(execution, update -> {
+            }));
+            String reason = fixture.store.findRun(runId).orElseThrow().run().reason().orElseThrow();
+            assertTrue(reason.contains("缺少 Sandbox 镜像: old-image"), reason);
+            assertTrue(!reason.contains("test-image"), reason);
+        }
+    }
+
+    /**
      * 构造一条带调用块的完整回复。
      *
      * @param blocks 按内容块顺序排列的调用块
@@ -628,6 +838,18 @@ class AgentRuntimeReviewRegressionTest {
 
         private Fixture(Map<String, List<AttemptResult>> script, int replyLimit, java.util.concurrent.Executor executor,
                 Path file, ModelAdapter adapter, LoopBehavior behavior, Map<Path, List<String>> preapproved) {
+            this(script, replyLimit, executor, file, adapter, behavior, preapproved, new ConstantCoordinator());
+        }
+
+        private Fixture(Map<String, List<AttemptResult>> script, int replyLimit, java.util.concurrent.Executor executor,
+                VerificationCoordinator coordinator) {
+            this(script, replyLimit, executor, folder.resolve("store.db"), new RecordingAdapter(script), null, Map.of(),
+                    coordinator);
+        }
+
+        private Fixture(Map<String, List<AttemptResult>> script, int replyLimit, java.util.concurrent.Executor executor,
+                Path file, ModelAdapter adapter, LoopBehavior behavior, Map<Path, List<String>> preapproved,
+                VerificationCoordinator coordinator) {
             this.file = file;
             this.adapter = adapter instanceof RecordingAdapter recording ? recording : new RecordingAdapter(Map.of());
             database = SqliteDatabase.open(file);
@@ -646,8 +868,7 @@ class AgentRuntimeReviewRegressionTest {
                     new LinearContextAssembler(database.historyReader()), sandbox,
                     new CodingToolAuthorizationPolicy(tools, preapproved), tools, stopper, settings);
             loop = behavior == null ? standard : behavior::run;
-            runtime = new StandardAgentRuntime(store, authorizations, loop, stopper, new ConstantCoordinator(),
-                    settings, executor);
+            runtime = new StandardAgentRuntime(store, authorizations, loop, stopper, coordinator, settings, executor);
         }
 
         /**

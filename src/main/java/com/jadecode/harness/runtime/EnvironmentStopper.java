@@ -11,8 +11,9 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * 以有限次数的指数退避确认一个 Sandbox 环境已经停止并清理。
  * 首次尝试立即执行，失败后按配置的等待序列自动重试，单次尝试设有超时。
- * 每次尝试在独立线程上执行；超时后先请求中断，并等待该操作实际退出后才开始下一次尝试，
- * 因此同一登记的两次停止操作不会重叠。等待实际退出同样有时限，超期视为无法确认并结束本轮尝试。
+ * 每次尝试在独立线程上执行；超时后先请求中断，并等待该操作实际退出后才开始下一次尝试。
+ * 同一登记同时只允许一次停止操作：超时后仍未退出的操作保留在案，再次进入时若该操作仍在运行，
+ * 直接返回尚未确认，等它实际退出后才允许发起下一次。等待实际退出同样有时限，超期视为无法确认。
  * 已经确认停止并清理的登记在本进程内不再重复核对。
  * 重试计数保存在当前进程内，耗尽后由调用方保留 run 状态并记录最后的失败原因。
  * 同一个 run 的停止确认由其执行线程串行发起，天然满足一次只允许一个确认流程。
@@ -40,6 +41,9 @@ public final class EnvironmentStopper {
 
     /** 本进程内已确认停止并清理的 Sandbox 登记 ID。 */
     private final Set<String> confirmedRegistrations = ConcurrentHashMap.newKeySet();
+
+    /** 每个登记当前已发起且尚未退出的停止操作，用于保证同一登记不会出现重叠的停止操作。 */
+    private final java.util.Map<String, InFlightStop> inFlightStops = new java.util.concurrent.ConcurrentHashMap<>();
 
     /**
      * 以默认退避参数创建停止确认器。
@@ -88,6 +92,10 @@ public final class EnvironmentStopper {
         if (confirmedRegistrations.contains(registration.id())) {
             return new Confirmation(true, "此前已确认停止并清理");
         }
+        Confirmation settled = settlePreviousOperation(registration);
+        if (settled != null) {
+            return settled;
+        }
         String detail = "尚未尝试";
         for (int attempt = 0; attempt <= retryWaits.size(); attempt++) {
             if (attempt > 0) {
@@ -106,6 +114,30 @@ public final class EnvironmentStopper {
             detail = "第 " + (attempt + 1) + " 次尝试失败: " + result.stopError();
         }
         return new Confirmation(false, detail);
+    }
+
+    /**
+     * 处理该登记上一次仍未退出的停止操作。操作仍在运行时返回尚未确认，
+     * 已经退出时按记录的结果确认成功或移除句柄以允许下一次尝试。
+     *
+     * @param registration 待确认的环境登记
+     * @return 需要直接返回的结论，可以发起新的停止尝试时为空
+     */
+    private Confirmation settlePreviousOperation(Registration registration) {
+        InFlightStop previous = inFlightStops.get(registration.id());
+        if (previous == null) {
+            return null;
+        }
+        if (previous.operation().isAlive()) {
+            return new Confirmation(false, "上一次停止操作仍在运行，尚未确认退出");
+        }
+        inFlightStops.remove(registration.id(), previous);
+        if (previous.failureReason() == null) {
+            // 上次超时后操作自行成功退出，沿用其成功结果
+            confirmedRegistrations.add(registration.id());
+            return new Confirmation(true, "上一次停止操作已在超时后完成");
+        }
+        return null;
     }
 
     /**
@@ -132,19 +164,24 @@ public final class EnvironmentStopper {
                 failure[0] = unexpected.toString();
             }
         }, "sandbox-stop-attempt");
+        InFlightStop inFlight = new InFlightStop(operation, failure);
+        inFlightStops.put(registration.id(), inFlight);
         operation.setDaemon(true);
         operation.start();
         operation.join(attemptTimeout.toMillis());
         if (!operation.isAlive()) {
+            inFlightStops.remove(registration.id(), inFlight);
             return new AttemptResult(failure[0], false);
         }
         // 只发中断请求不足以结束操作，必须等到它真正退出
         operation.interrupt();
         operation.join(attemptTimeout.toMillis());
-        if (operation.isAlive()) {
-            return new AttemptResult(failure[0] == null ? "停止操作未在时限内退出" : failure[0], true);
+        if (!operation.isAlive()) {
+            inFlightStops.remove(registration.id(), inFlight);
+            return new AttemptResult(failure[0] == null ? "停止操作被中断" : failure[0], false);
         }
-        return new AttemptResult(failure[0] == null ? "停止操作被中断" : failure[0], false);
+        // 操作仍未退出，保留句柄，下一次进入时据此拒绝发起新的停止
+        return new AttemptResult(failure[0] == null ? "停止操作未在时限内退出" : failure[0], true);
     }
 
     /**
@@ -170,6 +207,24 @@ public final class EnvironmentStopper {
          */
         public Confirmation {
             Objects.requireNonNull(detail, "detail");
+        }
+    }
+
+    /**
+     * 保存一次已发起且尚未退出的停止操作。
+     *
+     * @param operation 执行停止与清理的线程
+     * @param failure 长度为一的失败原因容器，成功时保持空值
+     */
+    private record InFlightStop(Thread operation, String[] failure) {
+
+        /**
+         * 读取该操作记录的失败原因。
+         *
+         * @return 失败原因，成功时为空
+         */
+        private String failureReason() {
+            return failure[0];
         }
     }
 

@@ -332,11 +332,14 @@ public final class StandardAgentLoop implements AgentLoop {
             throws InterruptedException {
         String runId = execution.runId();
         ActiveExecution active = executions.get(runId);
-        Environment environment = networkTargets.isEmpty() ? ensureDefaultEnvironment(execution, active)
+        PreparedEnvironment prepared = networkTargets.isEmpty()
+                ? ensureDefaultEnvironment(execution, active)
                 : createNetworkedEnvironment(execution, call, networkTargets, active);
-        if (environment == null) {
-            return abortRun(runId, "缺少 Sandbox 镜像: " + settings.sandboxImageIdentity());
+        if (prepared.environment() == null) {
+            // 恢复时实际尝试的可能是原登记的旧镜像，中止原因显示该标识
+            return abortRun(runId, "缺少 Sandbox 镜像: " + prepared.imageIdentity());
         }
+        Environment environment = prepared.environment();
         int attemptNumber = callAttempts(reply, call).size() + 1;
         store.recordToolStart(
                 new ToolAttempt(call.id(), environment.registration().id(), attemptNumber, Instant.now()));
@@ -459,14 +462,15 @@ public final class StandardAgentLoop implements AgentLoop {
      *
      * @param execution 本次推进使用的会话、角色历史、工作目录和回复额度
      * @param active 当前 run 的执行实例状态
-     * @return 可用的默认环境，缺少本地镜像时为空值
+     * @return 可用的默认环境；缺少本地镜像时环境为空且带上实际尝试使用的镜像标识
      * @throws InterruptedException 创建环境时线程被中断
      */
-    private Environment ensureDefaultEnvironment(Execution execution, ActiveExecution active)
+    private PreparedEnvironment ensureDefaultEnvironment(Execution execution, ActiveExecution active)
             throws InterruptedException {
         Optional<Environment> existing = active.defaultEnvironment();
         if (existing.isPresent()) {
-            return existing.orElseThrow();
+            return new PreparedEnvironment(existing.orElseThrow(),
+                    existing.orElseThrow().registration().imageIdentity());
         }
         Environment definition = registeredDefaultDefinition(execution.runId())
                 .orElse(new Environment(
@@ -481,13 +485,13 @@ public final class StandardAgentLoop implements AgentLoop {
         store.registerSandbox(environment);
         try {
             if (sandbox.create(environment) != CreationResult.CREATED) {
-                return null;
+                return new PreparedEnvironment(null, registration.imageIdentity());
             }
         } catch (IOException failure) {
             throw new IllegalStateException("Sandbox 创建失败: " + failure.getMessage(), failure);
         }
         active.replaceDefaultEnvironment(environment);
-        return environment;
+        return new PreparedEnvironment(environment, registration.imageIdentity());
     }
 
     /**
@@ -498,11 +502,11 @@ public final class StandardAgentLoop implements AgentLoop {
      * @param call 使用临时环境的调用引用
      * @param networkTargets 该调用获准访问的目标
      * @param active 当前 run 的执行实例状态
-     * @return 可用的临时联网环境，缺少本地镜像时为空值
+     * @return 可用的临时联网环境；缺少本地镜像时环境为空且带上实际尝试使用的镜像标识
      * @throws InterruptedException 创建环境时线程被中断
      */
-    private Environment createNetworkedEnvironment(Execution execution, ToolCall call, List<String> networkTargets,
-            ActiveExecution active) throws InterruptedException {
+    private PreparedEnvironment createNetworkedEnvironment(Execution execution, ToolCall call,
+            List<String> networkTargets, ActiveExecution active) throws InterruptedException {
         String sandboxId = "sb-" + active.executionId() + "-net-" + call.id();
         Registration registration = new Registration(sandboxId, execution.runId(), active.executionId(),
                 "jadecodeii-" + sandboxId, settings.sandboxImageIdentity(), Optional.of(call.id()));
@@ -511,12 +515,31 @@ public final class StandardAgentLoop implements AgentLoop {
         store.registerSandbox(environment);
         try {
             if (sandbox.create(environment) != CreationResult.CREATED) {
-                return null;
+                return new PreparedEnvironment(null, registration.imageIdentity());
             }
         } catch (IOException failure) {
             throw new IllegalStateException("Sandbox 创建失败: " + failure.getMessage(), failure);
         }
-        return environment;
+        return new PreparedEnvironment(environment, registration.imageIdentity());
+    }
+
+    /**
+     * 保存一次环境准备的结果。环境为空表示本地缺少该次尝试实际使用的镜像标识。
+     *
+     * @param environment 可用的环境，缺少本地镜像时为空
+     * @param imageIdentity 本次实际尝试使用的镜像标识
+     */
+    private record PreparedEnvironment(Environment environment, String imageIdentity) {
+
+        /**
+         * 保存环境准备结果。
+         *
+         * @param environment 可用的环境，缺少本地镜像时为空
+         * @param imageIdentity 本次实际尝试使用的镜像标识
+         */
+        private PreparedEnvironment {
+            Objects.requireNonNull(imageIdentity, "imageIdentity");
+        }
     }
 
     /**
@@ -607,18 +630,18 @@ public final class StandardAgentLoop implements AgentLoop {
     }
 
     /**
-     * 读取该 run 已登记的非联网默认环境定义，供重启恢复沿用原镜像与挂载。
-     * 同一 run 的默认环境定义由首次创建确定，后续重建沿用同一份镜像与挂载。
+     * 读取该 run 首次登记的非联网默认环境定义，供重启恢复沿用原镜像与挂载。
+     * 边界取首次登记：登记写入后容器尚未创建就崩溃时，重建仍按这份定义进行。
+     * 后续重建的登记沿用同一份镜像与挂载，因此该 run 的默认环境定义始终不变。
      *
      * @param runId 待读取的 run ID
-     * @return 已登记的默认环境定义，该 run 从未登记默认环境时为空
+     * @return 首次登记的默认环境定义，该 run 从未登记默认环境时为空
      */
     private Optional<Environment> registeredDefaultDefinition(String runId) {
-        List<Environment> defaults = store.listSandboxEnvironments(runId).stream()
+        return store.listSandboxEnvironments(runId).stream()
                 .filter(environment -> environment.registration().networkToolCallId().isEmpty())
                 .filter(environment -> environment.networkTargets().isEmpty())
-                .toList();
-        return defaults.isEmpty() ? Optional.empty() : Optional.of(defaults.getLast());
+                .findFirst();
     }
 
     /**
