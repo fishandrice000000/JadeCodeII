@@ -11,6 +11,7 @@ import com.jadecode.coding.tool.StandardCodingTools;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.jadecode.harness.context.HarnessContextTools;
 import com.jadecode.harness.fixture.LinearContextAssembler;
 import com.jadecode.harness.fixture.RecordingSandbox;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
@@ -679,7 +680,8 @@ class StandardAgentLoopBatchTest {
                     new com.jadecode.harness.context.ContextAssembler.Limits(100000, 80000, 4000), "test-image",
                     List.of(), Duration.ofSeconds(30), preapproved);
             loop = new StandardAgentLoop(store, database.toolAuthorizationStore(), adapter,
-                    new LinearContextAssembler(database.historyReader()), sandbox,
+                    new LinearContextAssembler(database.historyReader()),
+                    new HarnessContextTools(database.historyReader()), sandbox,
                     new CodingToolAuthorizationPolicy(tools, preapproved), tools, stopper, settings);
         }
 

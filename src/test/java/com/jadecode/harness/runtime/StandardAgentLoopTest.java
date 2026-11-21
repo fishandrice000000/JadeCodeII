@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.jadecode.harness.context.ContextAssembler.Limits;
 import com.jadecode.coding.tool.StandardCodingTools;
+import com.jadecode.harness.context.HarnessContextTools;
 import com.jadecode.harness.fixture.LinearContextAssembler;
 import com.jadecode.harness.model.ContentBlock.TextBlock;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
@@ -188,7 +189,8 @@ class StandardAgentLoopTest {
                 return textReply("不应到达");
             };
             StandardAgentLoop loop = new StandardAgentLoop(fixture.store(),
-                    fixture.database().toolAuthorizationStore(), recording, fixture.assembler(), unusedSandbox,
+                    fixture.database().toolAuthorizationStore(), recording, fixture.assembler(),
+                    new HarnessContextTools(fixture.database().historyReader()), unusedSandbox,
                     (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(), fixture.tools(),
                     fixture.stopper(), fixture.settings());
             assertEquals(StopReason.ABORTED, loop.run(started.execution(), update -> {
@@ -433,8 +435,8 @@ class StandardAgentLoopTest {
                     wait -> {
                     });
             loop = new StandardAgentLoop(store, database.toolAuthorizationStore(), adapter, assembler,
-                    unusedSandbox, (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(), tools,
-                    stopper, settings);
+                    new HarnessContextTools(database.historyReader()), unusedSandbox,
+                    (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(), tools, stopper, settings);
         }
 
         @Override

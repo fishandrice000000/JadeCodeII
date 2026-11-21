@@ -8,6 +8,7 @@ import com.jadecode.coding.tool.CodingToolAuthorizationPolicy;
 import com.jadecode.coding.tool.StandardCodingTools;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.jadecode.harness.context.HarnessContextTools;
 import com.jadecode.harness.fixture.LinearContextAssembler;
 import com.jadecode.harness.fixture.RecordingSandbox;
 import com.jadecode.harness.model.ContentBlock.TextBlock;
@@ -461,7 +462,8 @@ class StandardAgentRuntimeTest {
             StandardAgentLoop loop = new StandardAgentLoop(store, database.toolAuthorizationStore(),
                     new ScriptedModelAdapter(script, new Success(new Message(Message.Role.ASSISTANT,
                             List.of(new TextBlock("已完成。")), Optional.empty()))),
-                    new LinearContextAssembler(database.historyReader()), sandbox,
+                    new LinearContextAssembler(database.historyReader()),
+                    new HarnessContextTools(database.historyReader()), sandbox,
                     new CodingToolAuthorizationPolicy(tools, Map.of()), tools, stopper, settings);
             runtime = new StandardAgentRuntime(store, database.toolAuthorizationStore(), loop, stopper,
                     new ConstantCoordinator(), settings, executor);

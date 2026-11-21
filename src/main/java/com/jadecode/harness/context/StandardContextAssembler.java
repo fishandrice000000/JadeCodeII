@@ -1,0 +1,263 @@
+package com.jadecode.harness.context;
+
+import com.jadecode.harness.context.ContextSummaryStore.ContextSummary;
+import com.jadecode.harness.model.ContentBlock.TextBlock;
+import com.jadecode.harness.model.ContentBlock.ToolResultContent;
+import com.jadecode.harness.model.Message;
+import com.jadecode.harness.model.ModelInput;
+import com.jadecode.harness.session.Run;
+import com.jadecode.harness.session.SessionMessage;
+import com.jadecode.harness.storage.HistoryReader;
+import com.jadecode.harness.storage.HistoryReader.ModelTurn;
+import com.jadecode.harness.storage.HistoryReader.SessionHistory;
+import com.jadecode.harness.tool.ToolCall;
+import com.jadecode.harness.tool.ToolResult;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.NoSuchElementException;
+import java.util.Objects;
+import java.util.Optional;
+
+/**
+ * 基于已提交 History 和最近已提交 Context Summary 组装模型请求。
+ * 消息按首次进入模型请求的位置排列：先放摘要，再放摘要覆盖边界之后各 turn 实际纳入的用户与 Harness 消息，
+ * 随后是该 turn 的助手回复和按原调用顺序配对好的工具结果，最后追加本次纳入的待处理消息。
+ * 摘要覆盖范围内的消息不再重复出现，按 Q130 从中止 run 带入的消息只在实际纳入的位置出现。
+ * 工具结果正文过大时提供有限片段和持久 Tool Call ID，完整结果仍可通过 History 读取。
+ * 请求的输入按字符估算 token 占用，供 Runtime 触发压缩或中止。
+ */
+public final class StandardContextAssembler implements ContextAssembler {
+
+    /** 读取已提交会话历史的读取器。 */
+    private final HistoryReader history;
+
+    /** 读取每个历史作用域最近已提交的摘要。 */
+    private final ContextSummaryStore summaries;
+
+    /**
+     * 创建基于已提交记录组装上下文的组装器。
+     *
+     * @param history 读取已提交会话历史的读取器
+     * @param summaries 读取最近已提交摘要的存储
+     */
+    public StandardContextAssembler(HistoryReader history, ContextSummaryStore summaries) {
+        this.history = Objects.requireNonNull(history, "history");
+        this.summaries = Objects.requireNonNull(summaries, "summaries");
+    }
+
+    /**
+     * 组装 Executor 的下一个模型请求。Verifier 的独立 History 读取随 SPEC 06 接入。
+     *
+     * @param request 当前角色、模型配置及 Executor 本次可纳入的待处理消息
+     * @return 组装后的输入、纳入的消息 ID、估算的输入 token 数和窗口状态
+     * @throws UnsupportedOperationException 请求属于 Verifier 验收历史
+     * @throws IllegalArgumentException 窗口与片段限制不合法
+     * @throws NoSuchElementException 会话不存在，或摘要边界不属于该历史
+     */
+    @Override
+    public Assembly assemble(Request request) {
+        Objects.requireNonNull(request, "request");
+        if (request.execution().verificationId().isPresent()) {
+            throw new UnsupportedOperationException("Verifier 的独立 History 组装随 SPEC 06 接入");
+        }
+        Limits limits = request.limits();
+        validateLimits(limits);
+        String sessionId = request.execution().sessionId();
+        SessionHistory committed = history.readHistory(sessionId)
+                .orElseThrow(() -> new NoSuchElementException("Session " + sessionId));
+        Optional<ContextSummary> summary = summaries.findLatest(sessionId, Optional.empty());
+        List<Message> messages = new ArrayList<>();
+        summary.ifPresent(value -> messages.add(summaryMessage(value.text())));
+        Map<String, List<SessionMessage>> includedByRequest = includedMessages(committed);
+        Map<String, Run> runsById = runsById(committed);
+        int firstTurn = firstTurnAfter(committed.turns(), summary);
+        for (int index = firstTurn; index < committed.turns().size(); index++) {
+            appendTurn(messages, committed.turns().get(index), includedByRequest, runsById,
+                    limits.toolResultExcerptChars());
+        }
+        for (SessionMessage pending : request.pendingMessages()) {
+            messages.add(new Message(Message.Role.USER, List.of(new TextBlock(pending.body())),
+                    Optional.of(pending.source())));
+        }
+        ModelInput input = new ModelInput(request.options(), systemInstructions(request), List.copyOf(messages),
+                request.tools());
+        int estimated = ContextTokenEstimator.estimateInput(input);
+        return new Assembly(input, request.pendingMessages().stream().map(SessionMessage::id).toList(), estimated,
+                windowStatus(estimated, limits));
+    }
+
+    /**
+     * 校验窗口与片段限制的取值关系。
+     *
+     * @param limits 本次组装使用的限制
+     * @throws IllegalArgumentException 输入窗口或片段上限小于一，或压缩阈值不在输入窗口内
+     */
+    private static void validateLimits(Limits limits) {
+        if (limits.inputWindowTokens() < 1) {
+            throw new IllegalArgumentException("输入窗口必须为正数");
+        }
+        if (limits.compactionThresholdTokens() < 1
+                || limits.compactionThresholdTokens() > limits.inputWindowTokens()) {
+            throw new IllegalArgumentException("压缩阈值须为正数且不超过输入窗口");
+        }
+        if (limits.toolResultExcerptChars() < 1) {
+            throw new IllegalArgumentException("工具结果片段上限必须为正数");
+        }
+    }
+
+    /**
+     * 生成摘要对应的 Harness 输入消息。
+     *
+     * @param summary 已提交的摘要正文
+     * @return 保留 Harness 来源的摘要消息
+     */
+    private static Message summaryMessage(String summary) {
+        return new Message(Message.Role.USER, List.of(new TextBlock("上下文摘要:\n" + summary)),
+                Optional.of(SessionMessage.Source.HARNESS));
+    }
+
+    /**
+     * 按实际纳入的模型请求 ID 归集会话消息，保持会话消息序号顺序。
+     *
+     * @param committed 已提交的会话历史
+     * @return 每个模型请求实际纳入的消息
+     */
+    private static Map<String, List<SessionMessage>> includedMessages(SessionHistory committed) {
+        Map<String, List<SessionMessage>> byRequest = new LinkedHashMap<>();
+        for (HistoryReader.Evidence<SessionMessage> evidence : committed.messages()) {
+            SessionMessage message = evidence.value();
+            message.includedModelRequestId().ifPresent(requestId -> byRequest
+                    .computeIfAbsent(requestId, ignored -> new ArrayList<>()).add(message));
+        }
+        return byRequest;
+    }
+
+    /**
+     * 按 run ID 归集已提交的 run 状态，用于说明中止事实。
+     *
+     * @param committed 已提交的会话历史
+     * @return 每个 run 的状态
+     */
+    private static Map<String, Run> runsById(SessionHistory committed) {
+        Map<String, Run> byId = new LinkedHashMap<>();
+        for (Run run : committed.runs()) {
+            byId.put(run.id(), run);
+        }
+        return byId;
+    }
+
+    /**
+     * 定位摘要覆盖边界之后的首个模型 turn。尚无摘要时从历史起点开始。
+     *
+     * @param turns 已提交的 Executor 模型 turn
+     * @param summary 最近已提交的摘要
+     * @return 首个需要按原文进入输入的 turn 下标
+     * @throws NoSuchElementException 摘要的覆盖端点不在该历史中
+     */
+    private static int firstTurnAfter(List<ModelTurn> turns, Optional<ContextSummary> summary) {
+        if (summary.isEmpty()) {
+            return 0;
+        }
+        String boundary = summary.orElseThrow().coveredThroughRequestId();
+        for (int index = 0; index < turns.size(); index++) {
+            if (turns.get(index).requestId().equals(boundary)) {
+                return index + 1;
+            }
+        }
+        throw new NoSuchElementException("摘要覆盖端点不属于该历史: " + boundary);
+    }
+
+    /**
+     * 把一个模型 turn 追加为纳入的消息、助手回复和配对的工具结果。
+     * 回复缺失时写入 Harness 说明，已中止 run 的请求由此保留当时已纳入的要求和中止事实。
+     *
+     * @param messages 组装中的有序消息
+     * @param turn 该次模型请求的已提交回复与工具结果
+     * @param includedByRequest 每个模型请求实际纳入的会话消息
+     * @param runsById 每个 run 的已提交状态
+     * @param excerptChars 单条工具结果的片段字符上限
+     */
+    private static void appendTurn(List<Message> messages, ModelTurn turn,
+            Map<String, List<SessionMessage>> includedByRequest, Map<String, Run> runsById, int excerptChars) {
+        for (SessionMessage included : includedByRequest.getOrDefault(turn.requestId(), List.of())) {
+            messages.add(new Message(Message.Role.USER, List.of(new TextBlock(included.body())),
+                    Optional.of(included.source())));
+        }
+        if (turn.reply().isEmpty()) {
+            Optional<String> abortedReason = Optional.ofNullable(runsById.get(turn.runId()))
+                    .filter(run -> run.status() == Run.Status.ABORTED)
+                    .map(run -> run.reason().orElse("未记录原因"));
+            messages.add(new Message(Message.Role.USER,
+                    List.of(new TextBlock(ContextTexts.unfinishedTurnNote(turn, abortedReason))),
+                    Optional.of(SessionMessage.Source.HARNESS)));
+            return;
+        }
+        messages.add(turn.reply().orElseThrow().value().message());
+        List<ToolCall> calls = turn.reply().orElseThrow().value().toolCalls();
+        if (calls.isEmpty()) {
+            return;
+        }
+        List<ToolResult> results = turn.results().stream().map(HistoryReader.Evidence::value).toList();
+        List<com.jadecode.harness.model.ContentBlock> blocks = new ArrayList<>();
+        for (ToolCall call : calls) {
+            String content = resultOf(call, results)
+                    .map(result -> ContextTexts.toolResultForModel(result, excerptChars))
+                    .orElseGet(() -> ContextTexts.missingToolResult(call));
+            blocks.add(new ToolResultContent(callProviderId(turn, call), content));
+        }
+        messages.add(new Message(Message.Role.USER, List.copyOf(blocks), Optional.empty()));
+    }
+
+    /**
+     * 按持久调用 ID 查找该 turn 的已提交结果。
+     *
+     * @param call 待查找的调用引用
+     * @param results 该 turn 已提交的工具结果
+     * @return 对应的最终结果，尚未提交时为空
+     */
+    private static Optional<ToolResult> resultOf(ToolCall call, List<ToolResult> results) {
+        return results.stream().filter(result -> result.toolCallId().equals(call.id())).findFirst();
+    }
+
+    /**
+     * 读取调用块在供应商协议中使用的配对标识。
+     *
+     * @param turn 调用所属的模型 turn
+     * @param call 待读取的调用引用
+     * @return 原回复块携带的供应商调用 ID
+     */
+    private static String callProviderId(ModelTurn turn, ToolCall call) {
+        return turn.reply().orElseThrow().value().resolveToolCall(call).providerCallId();
+    }
+
+    /**
+     * 组装本次请求的系统指令，已发布的 Task 记忆置于指令之前。
+     *
+     * @param request 当前组装请求
+     * @return 本次输入使用的系统指令
+     */
+    private static String systemInstructions(Request request) {
+        return request.taskMemory()
+                .map(memory -> "Task 记忆:\n" + memory + "\n\n" + request.systemInstructions())
+                .orElseGet(request::systemInstructions);
+    }
+
+    /**
+     * 按估算占用判定窗口状态。
+     *
+     * @param estimated 估算的输入 token 数
+     * @param limits 本次组装使用的限制
+     * @return 未达阈值、达到压缩阈值或超过输入窗口
+     */
+    private static WindowStatus windowStatus(int estimated, Limits limits) {
+        if (estimated > limits.inputWindowTokens()) {
+            return WindowStatus.OVER_LIMIT;
+        }
+        if (estimated >= limits.compactionThresholdTokens()) {
+            return WindowStatus.COMPACTION_RECOMMENDED;
+        }
+        return WindowStatus.WITHIN_THRESHOLD;
+    }
+}

@@ -3,6 +3,7 @@ package com.jadecode.harness.runtime;
 import com.jadecode.harness.context.ContextAssembler;
 import com.jadecode.harness.context.ContextAssembler.Assembly;
 import com.jadecode.harness.context.ContextAssembler.WindowStatus;
+import com.jadecode.harness.context.HarnessContextTools;
 import com.jadecode.harness.model.ContentBlock;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
 import com.jadecode.harness.model.ModelAdapter;
@@ -48,7 +49,8 @@ import java.util.function.Consumer;
  * 重试复用首次发送前保存的输入快照，尝试次数经存储跨重启累计，可重试错误在上限内重发，
  * 耗尽或不可重试时记录原因并完成中止流程。回复额度用尽后仅在需要新模型请求时中止。
  * 工具按回复中的调用顺序串行处理：先评估授权，等待期间保留进行中状态与执行资格；
- * 获准后登记启动记录再交给 Worker，结果提交后才推进下一条。执行超时或环境异常时先确认整个
+ * Harness 直接执行的上下文工具不经过 Sandbox，其余调用获准后登记启动记录再交给 Worker，
+ * 结果提交后才推进下一条。执行超时或环境异常时先确认整个
  * 环境停止，安全调用自动重放一次，结构化写入按声明内容核对，无法确认的结果与同批尾部
  * 未执行项原子提交。联网调用使用绑定该调用的临时环境，结束后确认停止并清理。
  */
@@ -68,6 +70,9 @@ public final class StandardAgentLoop implements AgentLoop {
 
     /** 为新模型请求组装上下文并报告窗口占用。 */
     private final ContextAssembler assembler;
+
+    /** 由 Harness 直接执行的上下文工具，例如按 ID 回读完整工具结果。 */
+    private final HarnessContextTools harnessTools;
 
     /** 执行、停止和清理工具环境。 */
     private final Sandbox sandbox;
@@ -94,6 +99,7 @@ public final class StandardAgentLoop implements AgentLoop {
      * @param authorizations 保存授权模式与逐次授权
      * @param adapter 发送固定输入并交付完整回复或错误的模型适配器
      * @param assembler 为新模型请求组装上下文
+     * @param harnessTools 由 Harness 直接执行的上下文工具
      * @param sandbox 执行、停止和清理工具环境
      * @param policy 按当前授权模式评估工具调用
      * @param toolRecovery 提供工具调用的恢复策略与副作用核对
@@ -101,12 +107,14 @@ public final class StandardAgentLoop implements AgentLoop {
      * @param settings 循环使用的本地设置
      */
     public StandardAgentLoop(ExecutionStore store, ToolAuthorizationStore authorizations, ModelAdapter adapter,
-            ContextAssembler assembler, Sandbox sandbox, ToolAuthorizationPolicy policy, ToolRecovery toolRecovery,
-            EnvironmentStopper stopper, AgentRuntimeSettings settings) {
+            ContextAssembler assembler, HarnessContextTools harnessTools, Sandbox sandbox,
+            ToolAuthorizationPolicy policy, ToolRecovery toolRecovery, EnvironmentStopper stopper,
+            AgentRuntimeSettings settings) {
         this.store = Objects.requireNonNull(store, "store");
         this.authorizations = Objects.requireNonNull(authorizations, "authorizations");
         this.adapter = Objects.requireNonNull(adapter, "adapter");
         this.assembler = Objects.requireNonNull(assembler, "assembler");
+        this.harnessTools = Objects.requireNonNull(harnessTools, "harnessTools");
         this.sandbox = Objects.requireNonNull(sandbox, "sandbox");
         this.policy = Objects.requireNonNull(policy, "policy");
         this.toolRecovery = Objects.requireNonNull(toolRecovery, "toolRecovery");
@@ -246,6 +254,11 @@ public final class StandardAgentLoop implements AgentLoop {
         String runId = execution.runId();
         ToolCall call = callProgress.call();
         ToolCallBlock block = reply.resolveToolCall(call);
+        if (harnessTools.handles(block.name())) {
+            // Harness 工具在进程内执行，不登记 Sandbox 启动记录；中断后按同一调用重做并行幂等
+            store.saveToolResult(harnessTools.execute(call.id(), block, execution));
+            return null;
+        }
         if (!callProgress.attempts().isEmpty()) {
             return resumeInterruptedCall(execution, reply, call, block, active, onUpdate);
         }

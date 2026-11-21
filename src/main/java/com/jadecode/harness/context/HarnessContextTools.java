@@ -1,0 +1,231 @@
+package com.jadecode.harness.context;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
+import com.jadecode.harness.model.ModelInput;
+import com.jadecode.harness.runtime.AgentLoop.Execution;
+import com.jadecode.harness.storage.HistoryReader;
+import com.jadecode.harness.storage.HistoryReader.Evidence;
+import com.jadecode.harness.storage.HistoryReader.SessionHistory;
+import com.jadecode.harness.tool.ToolResult;
+import java.util.List;
+import java.util.NoSuchElementException;
+import java.util.Objects;
+import java.util.Optional;
+
+/**
+ * 提供由 Harness 直接执行的上下文工具。
+ * {@code read_tool_result} 按持久 Tool Call ID 从当前 History 读取完整工具结果，
+ * 支持按偏移和长度分次读取大结果。工具在 Harness 进程内执行，
+ * 不登记 Sandbox 启动记录，也不产生文件或网络副作用，因此可直接提交最终结果。
+ */
+public final class HarnessContextTools {
+
+    /** 读取完整工具结果的工具名。 */
+    public static final String READ_TOOL_RESULT = "read_tool_result";
+
+    /** 未指定长度时单次读取的字符数。 */
+    public static final int DEFAULT_READ_LENGTH = 4000;
+
+    /** 构造工具定义使用的节点工厂。 */
+    private static final JsonNodeFactory NODES = JsonNodeFactory.instance;
+
+    /** Harness 直接执行的工具定义，随模型请求一起声明。 */
+    private static final List<ModelInput.ToolDefinition> DEFINITIONS = List.of(
+            new ModelInput.ToolDefinition(READ_TOOL_RESULT,
+                    "按持久 Tool Call ID 读取当前 History 中一条工具结果的完整正文。"
+                            + "大结果可先用 offset 与 length 分次读取，offset 从零开始",
+                    readResultSchema()));
+
+    /** 读取已提交会话 History 的读取器。 */
+    private final HistoryReader history;
+
+    /**
+     * 创建 Harness 侧的上下文工具集。
+     *
+     * @param history 读取已提交会话 History 的读取器
+     */
+    public HarnessContextTools(HistoryReader history) {
+        this.history = Objects.requireNonNull(history, "history");
+    }
+
+    /**
+     * 返回随模型请求声明的 Harness 工具定义。
+     *
+     * @return 工具名、用途和参数 Schema
+     */
+    public List<ModelInput.ToolDefinition> definitions() {
+        return DEFINITIONS;
+    }
+
+    /**
+     * 判断工具名是否由 Harness 直接执行。
+     *
+     * @param toolName 模型回复中的工具名
+     * @return 属于本工具集时为 true
+     */
+    public boolean handles(String toolName) {
+        return READ_TOOL_RESULT.equals(toolName);
+    }
+
+    /**
+     * 执行一条 Harness 工具调用并返回可提交的最终结果。
+     * 参数错误、结果不属于当前 History 或偏移越界时返回失败结果，不抛出异常。
+     *
+     * @param toolCallId 该调用的持久 ID
+     * @param block 根据持久引用读取的原始调用块
+     * @param execution 本次执行使用的会话与角色历史
+     * @return 成功读取的片段或说明失败原因的结果
+     * @throws IllegalArgumentException 工具名不由本工具集执行
+     * @throws NoSuchElementException 会话不存在
+     */
+    public ToolResult execute(String toolCallId, ToolCallBlock block, Execution execution) {
+        Objects.requireNonNull(toolCallId, "toolCallId");
+        Objects.requireNonNull(block, "block");
+        Objects.requireNonNull(execution, "execution");
+        if (!handles(block.name())) {
+            throw new IllegalArgumentException("未知的 Harness 工具: " + block.name());
+        }
+        return readToolResult(toolCallId, block, execution);
+    }
+
+    /**
+     * 从当前 History 中读取一条工具结果的指定片段。
+     * 先核对结果属于该会话的 Executor History，再从持久结果中按偏移和长度截取正文。
+     *
+     * @param toolCallId 该读取调用的持久 ID
+     * @param block 原始调用块，携带目标结果 ID 与可选的偏移和长度
+     * @param execution 本次执行使用的会话与角色历史
+     * @return 结果片段或说明失败原因的结果
+     * @throws NoSuchElementException 会话不存在
+     */
+    private ToolResult readToolResult(String toolCallId, ToolCallBlock block, Execution execution) {
+        if (execution.verificationId().isPresent()) {
+            return failure(toolCallId, "验收 History 的结果回读随 SPEC 06 接入");
+        }
+        ObjectNode arguments = block.arguments();
+        String resultId;
+        int offset;
+        int length;
+        try {
+            resultId = requireText(arguments, "toolCallId");
+            offset = optionalInt(arguments, "offset", 0);
+            length = optionalInt(arguments, "length", DEFAULT_READ_LENGTH);
+        } catch (IllegalArgumentException invalid) {
+            return failure(toolCallId, "参数错误: " + invalid.getMessage());
+        }
+        if (offset < 0) {
+            return failure(toolCallId, "offset 不能为负数: " + offset);
+        }
+        if (length < 1) {
+            return failure(toolCallId, "length 必须为正数: " + length);
+        }
+        SessionHistory committed = history.readHistory(execution.sessionId())
+                .orElseThrow(() -> new NoSuchElementException("Session " + execution.sessionId()));
+        if (!belongsToHistory(committed, resultId)) {
+            return failure(toolCallId, "Tool Call ID 不属于当前 History: " + resultId);
+        }
+        ToolResult result = history.readToolResult(resultId)
+                .orElseThrow(() -> new IllegalStateException("结果缺失: " + resultId));
+        String output = result.output();
+        if (offset > output.length()) {
+            return failure(toolCallId, "offset 超出结果长度 " + output.length() + ": " + offset);
+        }
+        int end = (int) Math.min((long) output.length(), (long) offset + length);
+        String text = "工具结果 " + resultId + "（状态 " + result.status() + "，来源 " + result.source() + "，共 "
+                + output.length() + " 字符）第 " + offset + " 至 " + end + " 字符:\n" + output.substring(offset, end);
+        return new ToolResult(toolCallId, ToolResult.Status.SUCCESS, text, ToolResult.Source.HARNESS, Optional.empty());
+    }
+
+    /**
+     * 核对目标结果是否属于已提交的当前 History。
+     *
+     * @param committed 已提交的会话历史
+     * @param resultId 目标 Tool Call ID
+     * @return 该历史中存在此调用的已提交结果时为 true
+     */
+    private static boolean belongsToHistory(SessionHistory committed, String resultId) {
+        for (HistoryReader.ModelTurn turn : committed.turns()) {
+            for (Evidence<ToolResult> evidence : turn.results()) {
+                if (evidence.value().toolCallId().equals(resultId)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 生成一条失败的工具结果。
+     *
+     * @param toolCallId 当前读取调用的持久 ID
+     * @param message 失败原因
+     * @return 由 Harness 记录的失败结果
+     */
+    private static ToolResult failure(String toolCallId, String message) {
+        return new ToolResult(toolCallId, ToolResult.Status.FAILURE, message, ToolResult.Source.HARNESS,
+                Optional.empty());
+    }
+
+    /**
+     * 读取必填的非空文本参数。
+     *
+     * @param arguments 工具参数对象
+     * @param name 参数名
+     * @return 参数文本
+     * @throws IllegalArgumentException 参数缺失、不是文本或为空白
+     */
+    private static String requireText(ObjectNode arguments, String name) {
+        JsonNode value = arguments.get(name);
+        if (value == null || !value.isTextual() || value.asText().isBlank()) {
+            throw new IllegalArgumentException("缺少文本参数 " + name);
+        }
+        return value.asText();
+    }
+
+    /**
+     * 读取可选的整数参数。
+     *
+     * @param arguments 工具参数对象
+     * @param name 参数名
+     * @param fallback 参数缺失时使用的默认值
+     * @return 参数值或默认值
+     * @throws IllegalArgumentException 参数不是整数
+     */
+    private static int optionalInt(ObjectNode arguments, String name, int fallback) {
+        JsonNode value = arguments.get(name);
+        if (value == null || value.isNull()) {
+            return fallback;
+        }
+        if (!value.isIntegralNumber() || !value.canConvertToInt()) {
+            throw new IllegalArgumentException("参数 " + name + " 必须是整数");
+        }
+        return value.asInt();
+    }
+
+    /**
+     * 构造 {@code read_tool_result} 的参数 Schema。
+     *
+     * @return 参数对象 Schema
+     */
+    private static ObjectNode readResultSchema() {
+        ObjectNode schema = NODES.objectNode();
+        schema.put("type", "object");
+        ObjectNode properties = schema.putObject("properties");
+        ObjectNode resultId = properties.putObject("toolCallId");
+        resultId.put("type", "string");
+        resultId.put("description", "工具结果对应的持久 Tool Call ID，例如 call-run-1-t2-b0");
+        ObjectNode offset = properties.putObject("offset");
+        offset.put("type", "integer");
+        offset.put("minimum", 0);
+        offset.put("description", "读取起点，从零开始，缺省为 0");
+        ObjectNode length = properties.putObject("length");
+        length.put("type", "integer");
+        length.put("minimum", 1);
+        length.put("description", "本次读取的最大字符数，缺省为 " + DEFAULT_READ_LENGTH);
+        schema.putArray("required").add("toolCallId");
+        return schema;
+    }
+}
