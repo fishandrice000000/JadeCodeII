@@ -55,7 +55,7 @@ public final class StandardContextCompactor implements ContextCompactor {
     /** 生成摘要使用的模型适配器。 */
     private final ModelAdapter adapter;
 
-    /** 摘要请求使用的供应商、模型、会话标识和独立输出上限。 */
+    /** 摘要请求使用的模型路由，沿用当前角色的供应商、模型与会话标识，并使用独立输出上限。 */
     private final ModelInput.Options options;
 
     /** 摘要请求使用的专用系统指令。 */
@@ -73,27 +73,34 @@ public final class StandardContextCompactor implements ContextCompactor {
      * @param history 读取已提交 History 的读取器
      * @param summaries 读取与发布摘要的存储
      * @param adapter 生成摘要使用的模型适配器
-     * @param options 摘要请求使用的供应商、模型、会话标识和输出上限
+     * @param roleOptions 当前角色的请求配置，摘要沿用其中的供应商、模型与 Provider 会话标识
+     * @param summaryOutputTokens 摘要请求独立使用的输出 token 上限
      * @param instructions 摘要请求使用的专用系统指令
      * @param limits 摘要输入窗口与工具结果片段限制
      * @param retainedCompleteTurns 保留在摘要之外的最近完整 turn 数，零表示全部压缩
-     * @throws IllegalArgumentException 保留数小于零，或输入窗口与片段上限不为正数
+     * @throws IllegalArgumentException 输出上限、保留数或窗口限制不合要求
      */
     public StandardContextCompactor(HistoryReader history, ContextSummaryStore summaries, ModelAdapter adapter,
-            ModelInput.Options options, String instructions, ContextAssembler.Limits limits,
-            int retainedCompleteTurns) {
+            ModelInput.Options roleOptions, int summaryOutputTokens, String instructions,
+            ContextAssembler.Limits limits, int retainedCompleteTurns) {
         this.history = Objects.requireNonNull(history, "history");
         this.summaries = Objects.requireNonNull(summaries, "summaries");
         this.adapter = Objects.requireNonNull(adapter, "adapter");
-        this.options = Objects.requireNonNull(options, "options");
         this.instructions = Objects.requireNonNull(instructions, "instructions");
         this.limits = Objects.requireNonNull(limits, "limits");
+        ModelInput.Options current = Objects.requireNonNull(roleOptions, "roleOptions");
+        if (summaryOutputTokens < 1) {
+            throw new IllegalArgumentException("摘要输出上限必须为正数");
+        }
         if (retainedCompleteTurns < 0) {
             throw new IllegalArgumentException("保留的完整 turn 数不能为负数");
         }
         if (limits.inputWindowTokens() < 1 || limits.toolResultExcerptChars() < 1) {
             throw new IllegalArgumentException("输入窗口与片段上限必须为正数");
         }
+        // 摘要沿用当前角色路由，只替换输出上限，保证 Provider 会话标识稳定
+        this.options = new ModelInput.Options(current.provider(), current.model(), current.providerSessionId(),
+                summaryOutputTokens);
         this.retainedCompleteTurns = retainedCompleteTurns;
     }
 

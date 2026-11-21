@@ -80,6 +80,10 @@ class StandardContextCompactorTest {
             ModelRequest request = adapter.requests().getFirst();
             assertEquals("compact-session-1-mr-run-1-t4", request.id());
             assertEquals(fixture.settings().modelOptions().provider(), request.input().options().provider());
+            assertEquals(fixture.settings().modelOptions().model(), request.input().options().model());
+            assertEquals(fixture.settings().modelOptions().providerSessionId(),
+                    request.input().options().providerSessionId());
+            assertEquals(ContextExecutionFixture.SUMMARY_OUTPUT_TOKENS, request.input().options().maxOutputTokens());
             assertTrue(request.input().tools().isEmpty());
             String body = textOf(request.input().messages().getFirst());
             assertTrue(body.contains("S2: 前两轮摘要。"));
@@ -291,7 +295,8 @@ class StandardContextCompactorTest {
             assertThrows(UnsupportedOperationException.class, () -> compactor.compact(verifier, 1));
             assertThrows(IllegalArgumentException.class,
                     () -> new StandardContextCompactor(fixture.history(), fixture.summaries(), adapter,
-                            fixture.settings().modelOptions(), "压缩", LIMITS, -1));
+                            fixture.settings().modelOptions(), ContextExecutionFixture.SUMMARY_OUTPUT_TOKENS,
+                            "压缩", LIMITS, -1));
         }
     }
 
@@ -321,8 +326,8 @@ class StandardContextCompactorTest {
     private static StandardContextCompactor compactor(ContextExecutionFixture fixture, ModelAdapter adapter,
             Limits limits, int retainedCompleteTurns) {
         return new StandardContextCompactor(fixture.history(), fixture.summaries(), adapter,
-                ContextExecutionFixture.SUMMARY_OPTIONS, ContextExecutionFixture.SUMMARY_INSTRUCTIONS, limits,
-                retainedCompleteTurns);
+                ContextExecutionFixture.SUMMARY_OPTIONS, ContextExecutionFixture.SUMMARY_OUTPUT_TOKENS,
+                ContextExecutionFixture.SUMMARY_INSTRUCTIONS, limits, retainedCompleteTurns);
     }
 
     /**

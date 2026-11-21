@@ -15,6 +15,7 @@ import com.jadecode.harness.runtime.EnvironmentStopper;
 import com.jadecode.harness.runtime.StandardAgentLoop;
 import com.jadecode.harness.runtime.ToolAuthorizationPolicy;
 import com.jadecode.harness.session.Run;
+import com.jadecode.harness.session.SessionMessage;
 import com.jadecode.harness.session.Session;
 import com.jadecode.harness.storage.ExecutionStore;
 import com.jadecode.harness.storage.ExecutionStore.MessageAcceptance;
@@ -47,6 +48,9 @@ public final class ContextExecutionFixture implements AutoCloseable {
 
     /** 压缩摘要使用的固定系统指令。 */
     public static final String SUMMARY_INSTRUCTIONS = "压缩下列会话历史。";
+
+    /** 摘要请求使用的独立输出 token 上限。 */
+    public static final int SUMMARY_OUTPUT_TOKENS = 256;
 
     /** 记录一次已启动 run 及其推进描述。 */
     public record StartedRun(Session session, Run run, Execution execution) {
@@ -167,8 +171,8 @@ public final class ContextExecutionFixture implements AutoCloseable {
      */
     private void buildRuntime() {
         assembler = new StandardContextAssembler(history, summaries);
-        compactor = new StandardContextCompactor(history, summaries, adapter, SUMMARY_OPTIONS, SUMMARY_INSTRUCTIONS,
-                limits, retainedCompleteTurns);
+        compactor = new StandardContextCompactor(history, summaries, adapter, SUMMARY_OPTIONS, SUMMARY_OUTPUT_TOKENS,
+                SUMMARY_INSTRUCTIONS, limits, retainedCompleteTurns);
         harnessTools = new HarnessContextTools(history, summaries);
         List<ModelInput.ToolDefinition> tools = new ArrayList<>(new StandardCodingTools().definitions());
         tools.addAll(harnessTools.definitions());
