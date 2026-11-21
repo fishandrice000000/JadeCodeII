@@ -10,16 +10,18 @@ import java.util.Optional;
 public interface ContextAssembler {
 
     /**
-     * 按执行角色组装系统指令、可选的 Task 记忆、最近已提交的摘要、摘要之后的 History 和本次纳入的消息。
-     * 根据消息关联的模型请求定位其使用位置，保留用户和 Harness 文本各自的来源及助手回复的原始块顺序。
+     * Executor 组装系统指令、可选的 Task 记忆、最近已提交的摘要、摘要之后的会话 History 及本次纳入的消息。
+     * Verifier 依据验收 ID 读取正式验收记录，组装系统指令、提交时固定的交付目标和需求来源、该次验收的摘要与 History。
+     * 消息按实际使用位置组装，保留用户和 Harness 文本各自的来源及助手回复的原始块顺序。
      *
      * <p>按原调用顺序组装模型可见的工具结果块，使用原调用块的供应商 ID 配对。结果正文说明执行失败、结果未知或未执行。
      * 过大的结果携带有限片段和持久 Tool Call ID，Agent 可以按该 ID 从 History 读取完整结果。
      * Runtime 根据窗口占用触发压缩，随后重新组装并检查。请求提交时一起保存展开的输入和实际纳入的消息关联。
      * 重启后的新请求沿用同样的组装过程，重试中的请求直接使用原持久化快照。</p>
      *
-     * @param request 当前角色、模型配置和准备纳入的新消息
-     * @return 待保存的输入、已纳入的消息和窗口检查结果
+     * @param request 当前角色、模型配置及 Executor 本次可纳入的待处理消息
+     * @return 待保存的输入、Executor 实际纳入的新消息 ID 和窗口检查结果
+     * @throws IllegalArgumentException Verifier 请求携带待处理会话消息
      */
     Assembly assemble(Request request);
 
@@ -30,7 +32,7 @@ public interface ContextAssembler {
      * @param options 本次选定的模型供应商、模型与请求配置
      * @param systemInstructions 当前角色使用的指令
      * @param tools 本次请求可使用的工具定义
-     * @param pendingMessages 按会话顺序选择的待处理消息，验收使用独立输入
+     * @param pendingMessages Executor 按会话顺序选择的待处理消息，Verifier 使用空列表
      * @param taskMemory 当前适用的已发布 Task 记忆，独立会话可以为空
      * @param limits 窗口与工具结果片段的配置
      */
@@ -53,7 +55,7 @@ public interface ContextAssembler {
      * 一次上下文组装的结果。Runtime 发送前须确认输入符合窗口限制。
      *
      * @param input 组装后的模型输入
-     * @param includedMessageIds 已纳入本次输入的 Session 消息 ID，按受理顺序排列
+     * @param includedMessageIds Executor 已纳入本次输入的待处理 Session 消息 ID，按受理顺序排列，Verifier 使用空列表
      * @param estimatedInputTokens 按所用模型估算的输入 token 数
      * @param windowStatus 输入与配置限制的关系
      */

@@ -10,6 +10,7 @@ import java.util.Optional;
 
 /**
  * 读取已提交的 Session History、原始证据及供交互端补读的提交位置。
+ * 会话快照、区间读取和回放中的模型 turn 均来自 Executor。Verifier 的内部 turn 归属对应的验收 History。
  * 每次读取使用一致的已提交视图。证据序号用于跨 Session 比较原始证据的先后，
  * 回放游标用于定位同一 Session 的已提交更新。读取失败时抛出 {@link IllegalStateException}。
  */

@@ -203,14 +203,14 @@ public final class SqliteExecutionStore implements ExecutionStore {
     }
 
     /**
-     * 按会话消息序号读取下一次新模型请求可纳入的消息。
+     * 按会话消息序号读取 Executor 下一次新模型请求可纳入的消息。
      *
-     * @param runId 正在组装新模型请求的 run ID
+     * @param runId Executor 正在组装新模型请求的 run ID
      * @return 仍待纳入的消息，保留各自的原始归属
      * @throws NoSuchElementException run 不存在
      */
     @Override
-    public List<SessionMessage> readPendingMessages(String runId) {
+    public List<SessionMessage> readPendingExecutorMessages(String runId) {
         Objects.requireNonNull(runId, "runId");
         return database.read(db -> {
             Connection jdbc = db.jdbc();
@@ -226,7 +226,7 @@ public final class SqliteExecutionStore implements ExecutionStore {
                     }
                 }
             }
-            if (countRequests(jdbc, runId) == 0) {
+            if (countExecutorRequests(jdbc, runId) == 0) {
                 try (PreparedStatement carried = jdbc.prepareStatement(
                         "SELECT m.* FROM session_messages m JOIN runs r ON m.original_run_id = r.id "
                                 + "WHERE m.session_id = ? AND m.source = 'USER' "
@@ -479,29 +479,25 @@ public final class SqliteExecutionStore implements ExecutionStore {
     }
 
     /**
-     * 在首次发送前一并保存展开后的完整输入和按会话顺序纳入的消息关联。
+     * 保存 Executor 展开后的完整输入、消息纳入关系和 Session 回放记录。
      *
-     * @param request 带有输入快照及稳定位置的模型请求
+     * @param request 带有输入快照及稳定位置的 Executor 请求，验收 ID 为空
      * @param includedMessageIds 本次纳入的待处理会话消息 ID，按会话消息序号排列
      * @throws NoSuchElementException 请求归属的 run 或指定消息不存在
-     * @throws IllegalArgumentException 消息不满足当前请求的纳入条件、重复出现或顺序不符
+     * @throws IllegalArgumentException 请求带有验收 ID，或消息不满足纳入条件、重复出现或顺序不符
      * @throws IllegalStateException run 未处于进行中、已登记中止意图、请求身份或位置已登记，或指定消息已纳入
      */
     @Override
-    public void saveModelRequest(ModelRequest request, List<String> includedMessageIds) {
+    public void saveExecutorModelRequest(ModelRequest request, List<String> includedMessageIds) {
         Objects.requireNonNull(request, "request");
         Objects.requireNonNull(includedMessageIds, "includedMessageIds");
+        if (request.verificationId().isPresent()) {
+            throw new IllegalArgumentException("Executor 请求的验收 ID 必须为空");
+        }
         database.write(db -> {
             Connection jdbc = db.jdbc();
-            RunRow row = db.requireRunRow(jdbc, request.runId());
-            requireRunningWithoutAbort(row, "保存模型请求");
-            if (db.findModelRequest(jdbc, request.id()).isPresent()) {
-                throw new IllegalStateException("模型请求身份已登记: " + request.id());
-            }
-            if (requestPositionTaken(jdbc, request)) {
-                throw new IllegalStateException("模型请求位置已登记: " + request.id());
-            }
-            boolean firstRequest = countRequests(jdbc, request.runId()) == 0;
+            RunRow row = requireWritableRequest(db, jdbc, request);
+            boolean firstRequest = countExecutorRequests(jdbc, request.runId()) == 0;
             List<MessageRow> included = new ArrayList<>();
             Set<String> seen = new HashSet<>();
             long previousNumber = 0;
@@ -531,16 +527,7 @@ public final class SqliteExecutionStore implements ExecutionStore {
                 previousNumber = message.number();
                 included.add(messageRow);
             }
-            try (PreparedStatement insert = jdbc.prepareStatement(
-                    "INSERT INTO model_requests(id, run_id, verification_id, turn_no, attempt_count, "
-                            + "input_snapshot) VALUES(?, ?, ?, ?, 0, ?)")) {
-                insert.setString(1, request.id());
-                insert.setString(2, request.runId());
-                insert.setString(3, request.verificationId().orElse(null));
-                insert.setLong(4, request.turnNumber());
-                insert.setString(5, ModelJson.writeInput(request.input()));
-                insert.executeUpdate();
-            }
+            insertModelRequest(jdbc, request);
             for (MessageRow messageRow : included) {
                 SessionMessage message = messageRow.message();
                 try (PreparedStatement update = jdbc.prepareStatement(
@@ -563,6 +550,28 @@ public final class SqliteExecutionStore implements ExecutionStore {
             db.logCommitEntry(jdbc, sessionId, position, CommitLogJson.MODEL_TURN_KIND, request.id(),
                     CommitLogJson.writeRequestTurnView(request.runId(), row.run().number(), request.id(),
                             request.turnNumber()));
+            return null;
+        });
+    }
+
+    /**
+     * 保存正式验收使用的完整输入和请求位置，供当前验收重试与恢复。
+     *
+     * @param request 带有验收 ID、稳定位置和输入快照的 Verifier 请求
+     * @throws NoSuchElementException 原 run 不存在
+     * @throws IllegalArgumentException 请求缺少验收 ID
+     * @throws IllegalStateException 原 run 未处于进行中、已登记中止意图，或请求身份或位置已登记
+     */
+    @Override
+    public void saveVerifierModelRequest(ModelRequest request) {
+        Objects.requireNonNull(request, "request");
+        if (request.verificationId().isEmpty()) {
+            throw new IllegalArgumentException("Verifier 请求必须携带验收 ID");
+        }
+        database.write(db -> {
+            Connection jdbc = db.jdbc();
+            requireWritableRequest(db, jdbc, request);
+            insertModelRequest(jdbc, request);
             return null;
         });
     }
@@ -743,12 +752,14 @@ public final class SqliteExecutionStore implements ExecutionStore {
                     insert.executeUpdate();
                 }
             }
-            RunRow row = db.requireRunRow(jdbc, request.runId());
-            String sessionId = row.run().sessionId();
-            long position = db.nextCommitPosition(jdbc, sessionId);
-            db.logCommitEntry(jdbc, sessionId, position, CommitLogJson.MODEL_TURN_KIND, request.id(),
-                    CommitLogJson.writeReplyTurnView(request.runId(), row.run().number(), request.id(),
-                            request.turnNumber(), new Evidence<>(evidenceSequence, reply)));
+            if (request.verificationId().isEmpty()) {
+                RunRow row = db.requireRunRow(jdbc, request.runId());
+                String sessionId = row.run().sessionId();
+                long position = db.nextCommitPosition(jdbc, sessionId);
+                db.logCommitEntry(jdbc, sessionId, position, CommitLogJson.MODEL_TURN_KIND, request.id(),
+                        CommitLogJson.writeReplyTurnView(request.runId(), row.run().number(), request.id(),
+                                request.turnNumber(), new Evidence<>(evidenceSequence, reply)));
+            }
             return null;
         });
     }
@@ -1108,7 +1119,7 @@ public final class SqliteExecutionStore implements ExecutionStore {
     }
 
     /**
-     * 把一次提交保存的工具结果登记到所属模型 turn 的回放视图。
+     * 把一次提交保存的 Executor 工具结果登记到 Session 回放视图。Verifier 结果由独立验收读取。
      *
      * @param db 提供共享设施的数据句柄
      * @param jdbc 事务使用的连接
@@ -1119,6 +1130,9 @@ public final class SqliteExecutionStore implements ExecutionStore {
     private void logResultTurnView(SqliteDatabase db, Connection jdbc, String toolCallId,
             List<Evidence<ToolResult>> results) throws SQLException {
         ToolCallSite site = requireToolCallSite(jdbc, toolCallId);
+        if (site.verificationId().isPresent()) {
+            return;
+        }
         RunRow row = db.requireRunRow(jdbc, site.runId());
         String sessionId = row.run().sessionId();
         long position = db.nextCommitPosition(jdbc, sessionId);
@@ -1249,21 +1263,65 @@ public final class SqliteExecutionStore implements ExecutionStore {
     }
 
     /**
-     * 统计 run 内已登记的模型请求数。
+     * 统计 run 内已登记的 Executor 请求数，用于判断首条 Executor 请求是否尚未保存。
      *
      * @param jdbc 读取使用的连接
      * @param runId run ID
-     * @return 该 run 已保存的模型请求数
+     * @return 该 run 已保存的 Executor 请求数
      * @throws SQLException 统计失败
      */
-    private long countRequests(Connection jdbc, String runId) throws SQLException {
+    private long countExecutorRequests(Connection jdbc, String runId) throws SQLException {
         try (PreparedStatement count = jdbc
-                .prepareStatement("SELECT COUNT(*) FROM model_requests WHERE run_id = ?")) {
+                .prepareStatement("SELECT COUNT(*) FROM model_requests WHERE run_id = ? AND verification_id IS NULL")) {
             count.setString(1, runId);
             try (ResultSet rows = count.executeQuery()) {
                 rows.next();
                 return rows.getLong(1);
             }
+        }
+    }
+
+    /**
+     * 检查模型请求的原 run、持久 ID 和角色内位置是否允许登记。
+     *
+     * @param db 提供共享查询设施的数据句柄
+     * @param jdbc 写事务使用的连接
+     * @param request 待登记位置与快照的模型请求
+     * @return 未收到中止意图的进行中 run 记录
+     * @throws NoSuchElementException 原 run 不存在
+     * @throws IllegalStateException run 未处于进行中、已登记中止意图，或请求 ID 或位置已登记
+     * @throws SQLException 无法读取请求或 run 的持久状态
+     */
+    private RunRow requireWritableRequest(SqliteDatabase db, Connection jdbc, ModelRequest request)
+            throws SQLException {
+        RunRow row = db.requireRunRow(jdbc, request.runId());
+        requireRunningWithoutAbort(row, "保存模型请求");
+        if (db.findModelRequest(jdbc, request.id()).isPresent()) {
+            throw new IllegalStateException("模型请求身份已登记: " + request.id());
+        }
+        if (requestPositionTaken(jdbc, request)) {
+            throw new IllegalStateException("模型请求位置已登记: " + request.id());
+        }
+        return row;
+    }
+
+    /**
+     * 在当前事务保存模型请求位置和展开后的完整输入，尝试次数从零开始。
+     *
+     * @param jdbc 写事务使用的连接
+     * @param request 已校验的请求位置及完整输入
+     * @throws SQLException 请求无法写入
+     */
+    private void insertModelRequest(Connection jdbc, ModelRequest request) throws SQLException {
+        try (PreparedStatement insert = jdbc.prepareStatement(
+                "INSERT INTO model_requests(id, run_id, verification_id, turn_no, attempt_count, "
+                        + "input_snapshot) VALUES(?, ?, ?, ?, 0, ?)")) {
+            insert.setString(1, request.id());
+            insert.setString(2, request.runId());
+            insert.setString(3, request.verificationId().orElse(null));
+            insert.setLong(4, request.turnNumber());
+            insert.setString(5, ModelJson.writeInput(request.input()));
+            insert.executeUpdate();
         }
     }
 
@@ -1337,7 +1395,7 @@ public final class SqliteExecutionStore implements ExecutionStore {
         try (PreparedStatement find = jdbc.prepareStatement(
                 "SELECT c.id AS call_id, c.block_index AS call_block, v.id AS reply_id, "
                         + "v.model_request_id AS request_id, r.id AS run_id, r.run_no AS run_number, "
-                        + "q.turn_no AS turn_number FROM tool_calls c "
+                        + "q.turn_no AS turn_number, q.verification_id FROM tool_calls c "
                         + "JOIN model_responses v ON c.model_response_id = v.id "
                         + "JOIN model_requests q ON v.model_request_id = q.id "
                         + "JOIN runs r ON q.run_id = r.id WHERE c.id = ?")) {
@@ -1348,7 +1406,8 @@ public final class SqliteExecutionStore implements ExecutionStore {
                 }
                 return new ToolCallSite(rows.getString("call_id"), rows.getInt("call_block"),
                         rows.getString("reply_id"), rows.getString("request_id"), rows.getString("run_id"),
-                        rows.getLong("run_number"), rows.getLong("turn_number"));
+                        rows.getLong("run_number"), rows.getLong("turn_number"),
+                        Optional.ofNullable(rows.getString("verification_id")));
             }
         }
     }
@@ -1470,8 +1529,9 @@ public final class SqliteExecutionStore implements ExecutionStore {
      * @param runId 请求归属的 run ID
      * @param runNumber 该 run 在会话内的序号
      * @param turnNumber 模型请求在该 run 内的位置
+     * @param verificationId 工具请求所属的验收 ID，Executor 请求为空
      */
     private record ToolCallSite(String toolCallId, int blockIndex, String replyId, String requestId, String runId,
-            long runNumber, long turnNumber) {
+            long runNumber, long turnNumber, Optional<String> verificationId) {
     }
 }

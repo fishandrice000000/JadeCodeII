@@ -83,15 +83,15 @@ public interface ExecutionStore {
     Optional<SessionMessage> appendHarnessMessage(String runId, String body);
 
     /**
-     * 按会话消息序号读取下一次新模型请求可纳入的消息。
-     * 结果包含当前 run 待处理的消息。首个请求还带入同一 Session 较早中止的 run 遗留的未处理用户追加消息。
-     * 此操作返回候选记录。纳入关系由 {@link #saveModelRequest} 随输入快照提交。
+     * 按会话消息序号读取 Executor 下一次新模型请求可纳入的消息。
+     * 结果包含当前 run 待处理的消息。首个 Executor 请求还带入同一 Session 较早中止的 run 遗留的未处理用户追加消息。
+     * 此操作返回候选记录。纳入关系由 {@link #saveExecutorModelRequest} 随输入快照提交。
      *
-     * @param runId 正在组装新模型请求的 run ID
+     * @param runId Executor 正在组装新模型请求的 run ID
      * @return 仍待纳入的消息，保留各自的原始归属
      * @throws NoSuchElementException run 不存在
      */
-    List<SessionMessage> readPendingMessages(String runId);
+    List<SessionMessage> readPendingExecutorMessages(String runId);
 
     /**
      * 按跨 Session 的受理顺序读取待启动候选。已有中止意图的候选由恢复流程处理。
@@ -165,19 +165,31 @@ public interface ExecutionStore {
     List<RunProgress> listRecoverableRuns();
 
     /**
-     * 在首次发送前一并保存展开后的完整输入和按会话顺序纳入的消息关联。
+     * 在首次发送 Executor 请求前一并保存展开后的完整输入和按会话顺序纳入的消息关联。
      * 每个逻辑请求保存一份输入，包含本次请求选定的配置和上下文内容。
      * 提交时复核请求在所属历史中的位置以及每条消息的待纳入状态。消息保留受理时的 run 归属，
-     * 包括按 {@link #readPendingMessages(String)} 从中止 run 带入的追加消息。
+     * 包括按 {@link #readPendingExecutorMessages(String)} 从中止 run 带入的追加消息。
      * 验收期间待处理的用户追加消息由 Executor 后续纳入。重试复用已保存的输入和关联。
      *
-     * @param request 带有输入快照及稳定位置的模型请求
+     * @param request 带有输入快照及稳定位置的 Executor 请求，验收 ID 为空
      * @param includedMessageIds 本次纳入的待处理会话消息 ID，按会话消息序号排列
      * @throws NoSuchElementException 请求归属的 run 或指定消息不存在
-     * @throws IllegalArgumentException 消息不满足当前请求的纳入条件、重复出现或顺序不符
+     * @throws IllegalArgumentException 请求带有验收 ID，或消息不满足纳入条件、重复出现或顺序不符
      * @throws IllegalStateException run 未处于进行中、已登记中止意图、请求身份或位置已登记，或指定消息已纳入
      */
-    void saveModelRequest(ModelRequest request, List<String> includedMessageIds);
+    void saveExecutorModelRequest(ModelRequest request, List<String> includedMessageIds);
+
+    /**
+     * 在首次发送 Verifier 请求前保存展开后的完整输入和验收内的请求位置。
+     * Runtime 依据正式验收记录组装输入。该请求的提交归入独立验收，Session 中的待处理消息仍由 Executor 纳入。
+     * 重试沿用已提交的输入快照。
+     *
+     * @param request 带有输入快照及稳定位置的 Verifier 请求，验收 ID 来自该次正式受理
+     * @throws NoSuchElementException 原 run 不存在
+     * @throws IllegalArgumentException 请求缺少验收 ID
+     * @throws IllegalStateException 原 run 未处于进行中、已登记中止意图，或请求身份或位置已登记
+     */
+    void saveVerifierModelRequest(ModelRequest request);
 
     /**
      * 在向模型发起一次尝试前递增该逻辑请求的持久尝试次数。

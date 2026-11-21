@@ -232,7 +232,7 @@ public final class SqliteHistoryReader implements HistoryReader {
     }
 
     /**
-     * 读取在证据区间内拥有记录的 run，按 run 序号排列。
+     * 读取在区间内拥有会话消息或 Executor 执行证据的 run，按 run 序号排列。
      *
      * @param jdbc 读取使用的连接
      * @param sessionId 会话 ID
@@ -248,12 +248,14 @@ public final class SqliteHistoryReader implements HistoryReader {
                 + "WHERE m.session_id = ? AND m.evidence_sequence > ? AND m.evidence_sequence <= ? "
                 + "UNION SELECT q.run_id FROM model_responses v "
                 + "JOIN model_requests q ON v.model_request_id = q.id JOIN runs rq ON q.run_id = rq.id "
-                + "WHERE rq.session_id = ? AND v.evidence_sequence > ? AND v.evidence_sequence <= ? "
+                + "WHERE rq.session_id = ? AND q.verification_id IS NULL "
+                + "AND v.evidence_sequence > ? AND v.evidence_sequence <= ? "
                 + "UNION SELECT q.run_id FROM tool_results t "
                 + "JOIN tool_calls c ON t.tool_call_id = c.id "
                 + "JOIN model_responses v ON c.model_response_id = v.id "
                 + "JOIN model_requests q ON v.model_request_id = q.id JOIN runs rr ON q.run_id = rr.id "
-                + "WHERE rr.session_id = ? AND t.evidence_sequence > ? AND t.evidence_sequence <= ?) "
+                + "WHERE rr.session_id = ? AND q.verification_id IS NULL "
+                + "AND t.evidence_sequence > ? AND t.evidence_sequence <= ?) "
                 + "ORDER BY r.run_no";
         try (PreparedStatement list = jdbc.prepareStatement(query)) {
             list.setString(1, sessionId);

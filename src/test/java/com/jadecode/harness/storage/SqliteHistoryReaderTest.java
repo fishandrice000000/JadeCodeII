@@ -207,6 +207,57 @@ class SqliteHistoryReaderTest {
     }
 
     /**
+     * 核对 Verifier 的断点能够恢复，同时该次验收的内部 turn 不进入会话回放和证据区间。
+     */
+    @Test
+    void keepsVerifierTurnsOutOfSessionHistoryAndReplay() {
+        try (SqliteDatabase database = SqliteDatabase.open(folder.resolve("store.db"))) {
+            SqliteExecutionStore store = database.executionStore();
+            SqliteHistoryReader reader = database.historyReader();
+            Session session = store.createSession(folder.resolve("workspace"));
+            MessageReceipt first = receipt(store.acceptUserMessage(session.id(), "request-1", "实现并验收。", 8));
+            String runId = first.runId();
+            assertEquals(StartResult.STARTED, store.tryStartRun(runId));
+            ModelRequest executor = StorageStory.request("executor-request", runId, scenario);
+            store.saveExecutorModelRequest(executor, List.of(first.messageId()));
+            Message submitted = new Message(Message.Role.ASSISTANT, List.of(new TextBlock("提交交付。")),
+                    Optional.empty());
+            store.saveModelReply(new StoredModelReply("executor-reply", executor.id(), submitted, List.of()));
+            HistorySnapshot beforeVerification = reader.readSnapshot(session.id()).orElseThrow();
+            long lastExecutorEvidence = beforeVerification.history().turns().getLast().reply().orElseThrow()
+                    .sequence();
+
+            ModelRequest verifier = new ModelRequest("verifier-request", runId, Optional.of("verification-1"), 1,
+                    executor.input());
+            store.saveVerifierModelRequest(verifier);
+            assertEquals(1, store.recordModelAttempt(verifier.id()));
+            StoredModelReply reply = StorageStory.reply("verifier-reply", verifier.id(), scenario);
+            store.saveModelReply(reply);
+            store.registerSandbox(StorageStory.environment("verifier-sandbox", runId, folder.resolve("copy")));
+            String firstCallId = reply.toolCalls().getFirst().id();
+            store.recordToolStart(
+                    new ToolAttempt(firstCallId, "verifier-sandbox", 1, Instant.parse("2026-01-01T00:00:00Z")));
+            ToolResult success = new ToolResult(firstCallId, ToolResult.Status.SUCCESS, "已验证。",
+                    ToolResult.Source.WORKER, Optional.empty());
+            store.saveToolResult(success);
+            String lastCallId = reply.toolCalls().getLast().id();
+            store.recordToolStart(
+                    new ToolAttempt(lastCallId, "verifier-sandbox", 1, Instant.parse("2026-01-01T00:00:01Z")));
+            ToolResult unknown = new ToolResult(lastCallId, ToolResult.Status.OUTCOME_UNKNOWN, "结果待核对。",
+                    ToolResult.Source.HARNESS, Optional.empty());
+            store.saveUnknownToolBatch(unknown, List.of());
+
+            assertEquals(Optional.of(reply), store.readModelProgress(verifier.id()).orElseThrow().reply());
+            assertEquals(Optional.of(success), store.readToolProgress(reply.id()).getFirst().result());
+            assertEquals(Optional.of(unknown), store.readToolProgress(reply.id()).getLast().result());
+            assertEquals(beforeVerification, reader.readSnapshot(session.id()).orElseThrow());
+            assertTrue(reader.readUpdatesAfter(beforeVerification.cursor()).isEmpty());
+            assertEquals(new SessionHistory(List.of(), List.of(), List.of()),
+                    reader.readHistoryRange(session.id(), lastExecutorEvidence, Long.MAX_VALUE).orElseThrow());
+        }
+    }
+
+    /**
      * 在两个会话上写出完整执行故事：A 完成 run，B 在同一 Workspace 上中止。
      *
      * @param workspace 两个会话共用的 Workspace 目录
@@ -223,7 +274,7 @@ class SqliteHistoryReaderTest {
                 scenario.active().firstMessage().body(), 16));
         String runA = first.runId();
         assertEquals(StartResult.STARTED, store.tryStartRun(runA));
-        store.saveModelRequest(StorageStory.request("model-request-1", runA, scenario),
+        store.saveExecutorModelRequest(StorageStory.request("model-request-1", runA, scenario),
                 List.of(first.messageId()));
         store.recordModelAttempt("model-request-1");
         store.saveModelReply(StorageStory.reply("model-reply-1", "model-request-1", scenario));
@@ -240,7 +291,7 @@ class SqliteHistoryReaderTest {
                         Optional.empty()));
         MessageReceipt appended = receipt(store.acceptUserMessage(sessionA.id(), "request-2",
                 scenario.appendedMessage().body(), 16));
-        store.saveModelRequest(
+        store.saveExecutorModelRequest(
                 new ModelRequest("model-request-2", runA, Optional.empty(), 2,
                         scenario.modelProgress().request().input()),
                 List.of(appended.messageId()));
