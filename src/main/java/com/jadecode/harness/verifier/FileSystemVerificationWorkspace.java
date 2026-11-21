@@ -15,6 +15,7 @@ import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -28,7 +29,7 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class FileSystemVerificationWorkspace implements VerificationWorkspace {
 
     /** 副本目录内的归属标记文件名。 */
-    private static final String MARKER = ".jadecode-verification-copy";
+    static final String MARKER = ".jadecode-verification-copy";
 
     /** 副本根目录。 */
     private final Path root;
@@ -87,9 +88,9 @@ public final class FileSystemVerificationWorkspace implements VerificationWorksp
             }
             Path staging = root.resolve("." + copyId + ".tmp-" + stagingPrefix + "-" + UUID.randomUUID());
             try {
+                Files.createDirectories(staging);
+                writeMarker(staging, copyId, source);
                 copyTree(source, staging);
-                Files.writeString(staging.resolve(MARKER),
-                        copyId + "\n" + source + "\n", StandardCharsets.UTF_8);
                 moveIntoPlace(staging, target);
             } catch (IOException | RuntimeException failure) {
                 deleteRecursively(staging);
@@ -140,19 +141,61 @@ public final class FileSystemVerificationWorkspace implements VerificationWorksp
         }
         try (var children = Files.list(root)) {
             for (Path child : children.toList()) {
+                if (!Files.isDirectory(child, LinkOption.NOFOLLOW_LINKS)) {
+                    continue;
+                }
                 String name = child.getFileName().toString();
-                if (name.startsWith(".") && name.contains(".tmp-")) {
-                    deleteRecursively(child);
+                boolean staging = name.startsWith(".") && name.contains(".tmp-");
+                Optional<String> owner = markerOwner(child);
+                if (owner.isEmpty()) {
+                    continue;
+                }
+                if (staging) {
+                    // 暂存目录以 .<copyId>.tmp- 命名，只有标记内容与名称归属一致时才清理
+                    if (name.startsWith("." + owner.orElseThrow() + ".tmp-")) {
+                        removeOwnedCopy(child, owner.orElseThrow());
+                    }
                     continue;
                 }
                 if (retainedCopyIds.contains(name)) {
                     continue;
                 }
-                if (Files.isDirectory(child, LinkOption.NOFOLLOW_LINKS)
-                        && Files.isRegularFile(child.resolve(MARKER), LinkOption.NOFOLLOW_LINKS)) {
-                    deleteRecursively(child);
+                // 正式副本复用既有归属校验，标记内容必须与目录名对应的副本 ID 一致
+                if (name.equals(owner.orElseThrow())) {
+                    removeOwnedCopy(child, name);
                 }
             }
+        }
+    }
+
+    /**
+     * 把归属标记写入副本或暂存目录。
+     *
+     * @param directory 目标目录
+     * @param copyId 副本 ID
+     * @param source 原 Workspace
+     * @throws IOException 无法写入标记
+     */
+    private static void writeMarker(Path directory, String copyId, Path source) throws IOException {
+        Files.writeString(directory.resolve(MARKER), copyId + "\n" + source + "\n", StandardCharsets.UTF_8);
+    }
+
+    /**
+     * 读取目录归属标记的第一行。标记缺失或无法读取时返回空值，由清扫跳过该目录。
+     *
+     * @param directory 待检查目录
+     * @return 标记中的副本 ID，无法确认时为空
+     */
+    private static Optional<String> markerOwner(Path directory) {
+        Path marker = directory.resolve(MARKER);
+        if (!Files.isRegularFile(marker, LinkOption.NOFOLLOW_LINKS)) {
+            return Optional.empty();
+        }
+        try {
+            return Files.readString(marker, StandardCharsets.UTF_8).lines().findFirst()
+                    .filter(owner -> !owner.isBlank());
+        } catch (IOException unreadable) {
+            return Optional.empty();
         }
     }
 
