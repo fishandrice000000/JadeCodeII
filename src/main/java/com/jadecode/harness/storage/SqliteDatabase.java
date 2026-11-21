@@ -37,7 +37,7 @@ import java.util.concurrent.locks.ReentrantLock;
 /**
  * 持有本地 SQLite 数据库的单一连接，提供表结构、短事务、计数器和回放提交日志等共享设施。
  * 表结构以 SPEC 01 附录的九张基础表为起点，按已声明接口补充受理顺序、中止意图、受理时授权模式、
- * Task 归属、跨会话证据序号、每会话提交位置和绑定 Tool Call 的逐次授权等列与辅助表。
+ * Task 归属、跨会话证据序号、每会话提交位置、绑定 Tool Call 的逐次授权和上下文摘要等列与辅助表。
  * 全部数据库访问在同一个互斥锁内按获取顺序串行执行，写事务使用 {@code BEGIN IMMEDIATE} 短事务，
  * 模型、Docker 和文件操作一律留在事务之外。数据库读写无法完成时抛出 {@link IllegalStateException}，
  * 失败的写入事务整体回滚。
@@ -128,6 +128,12 @@ public final class SqliteDatabase implements AutoCloseable {
                     + "tool_call_id TEXT PRIMARY KEY REFERENCES tool_calls(id), "
                     + "network_targets TEXT NOT NULL, "
                     + "decision TEXT)",
+            "CREATE TABLE IF NOT EXISTS context_summaries ("
+                    + "session_id TEXT NOT NULL REFERENCES sessions(id), "
+                    + "scope TEXT NOT NULL, "
+                    + "covered_through_request_id TEXT NOT NULL REFERENCES model_requests(id), "
+                    + "summary_text TEXT NOT NULL, "
+                    + "PRIMARY KEY(session_id, scope))",
             "CREATE TABLE IF NOT EXISTS session_commit_log ("
                     + "session_id TEXT NOT NULL, "
                     + "commit_position INTEGER NOT NULL, "
@@ -221,6 +227,15 @@ public final class SqliteDatabase implements AutoCloseable {
      */
     public SqliteToolAuthorizationStore toolAuthorizationStore() {
         return new SqliteToolAuthorizationStore(this);
+    }
+
+    /**
+     * 创建包裹本数据库的上下文摘要存储。
+     *
+     * @return 供上下文压缩发布摘要与覆盖边界的存储
+     */
+    public SqliteContextSummaryStore contextSummaryStore() {
+        return new SqliteContextSummaryStore(this);
     }
 
     /**
