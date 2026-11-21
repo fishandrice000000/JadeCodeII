@@ -249,26 +249,21 @@ class StandardContextCompactorTest {
     }
 
     /**
-     * 主动压缩请求在批次收尾后随已提交记录识别，摘要覆盖该 turn 后清除。
+     * 主动压缩请求随已提交记录识别，摘要覆盖该 turn 后清除，重启后沿用同一判断。
      */
     @Test
     void detectsActiveCompactionRequestUntilCovered() throws Exception {
-        ScriptedModelAdapter script = new ScriptedModelAdapter(Map.of(
-                "mr-run-1-t1", List.of(new Success(new Message(Message.Role.ASSISTANT, List.of(
-                        new ToolCallBlock("provider-compact", "compact_context",
-                                JsonNodeFactory.instance.objectNode())),
-                        Optional.empty()))),
-                "mr-run-1-t2", List.of(textReply("压缩后继续。"))), textReply("默认回复"));
+        ScriptedModelAdapter script = new ScriptedModelAdapter(Map.of(), textReply("默认回复"));
         fixtureSequence += 1;
         try (ContextExecutionFixture fixture = new ContextExecutionFixture(folder.resolve("case-request"),
                 LIMITS, 0, SqliteDatabase::contextSummaryStore, script)) {
             StartedRun run = fixture.startRun("先压缩上下文。", 8);
+            String runId = run.run().id();
             assertFalse(fixture.harnessTools().compactionRequested(run.execution()));
             assertEquals(2, fixture.harnessTools().definitions().size());
             assertTrue(fixture.harnessTools().handles(HarnessContextTools.COMPACT_CONTEXT));
-            assertEquals(com.jadecode.harness.runtime.AgentLoop.StopReason.FINAL_REPLY,
-                    fixture.advance(run.execution()));
-            // 压缩调用只保存回执，批次收尾后请求处于待执行状态
+            seedCompactionTurn(fixture, runId);
+            // 已提交回执的压缩调用使请求进入待执行状态
             assertTrue(fixture.history().readToolResult("call-run-1-t1-b0").orElseThrow().output()
                     .contains("压缩请求已收到"));
             assertTrue(fixture.harnessTools().compactionRequested(run.execution()));
@@ -365,6 +360,27 @@ class StandardContextCompactorTest {
                 "read_file", JsonNodeFactory.instance.objectNode().put("path", "notes.txt"))), Optional.empty());
         fixture.store().saveModelReply(new StoredModelReply(replyId, requestId, message,
                 List.of(new ToolCall("call-" + runId + "-t" + turn + "-b0", replyId, 0))));
+    }
+
+    /**
+     * 直接写入一个含已提交压缩回执的模型 turn。
+     *
+     * @param fixture 测试设施
+     * @param runId 目标 run ID
+     */
+    private static void seedCompactionTurn(ContextExecutionFixture fixture, String runId) {
+        String messageId = fixture.appendUserMessage("先压缩上下文。");
+        String requestId = "mr-" + runId + "-t1";
+        fixture.store().saveExecutorModelRequest(new ModelRequest(requestId, runId, Optional.empty(), 1,
+                emptyInput()), List.of(messageId));
+        String replyId = "reply-" + runId + "-t1";
+        Message message = new Message(Message.Role.ASSISTANT, List.of(new ToolCallBlock("provider-compact",
+                "compact_context", JsonNodeFactory.instance.objectNode())), Optional.empty());
+        fixture.store().saveModelReply(new StoredModelReply(replyId, requestId, message,
+                List.of(new ToolCall("call-" + runId + "-t1-b0", replyId, 0))));
+        fixture.store().saveToolResult(new com.jadecode.harness.tool.ToolResult("call-" + runId + "-t1-b0",
+                com.jadecode.harness.tool.ToolResult.Status.SUCCESS, "压缩请求已收到。",
+                com.jadecode.harness.tool.ToolResult.Source.HARNESS, Optional.empty()));
     }
 
     /**

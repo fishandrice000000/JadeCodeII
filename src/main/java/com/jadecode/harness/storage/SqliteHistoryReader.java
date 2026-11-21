@@ -83,6 +83,37 @@ public final class SqliteHistoryReader implements HistoryReader {
     }
 
     /**
+     * 读取一次模型请求的输入快照与已保存的实测输入量。
+     *
+     * @param requestId 模型请求 ID
+     * @return 输入快照与可用的实测用量，请求不存在时为空
+     */
+    @Override
+    public Optional<MeasuredInput> readMeasuredInput(String requestId) {
+        Objects.requireNonNull(requestId, "requestId");
+        return database.read(db -> {
+            try (PreparedStatement find = db.jdbc().prepareStatement(
+                    "SELECT q.input_snapshot AS input_snapshot, v.input_tokens AS input_tokens "
+                            + "FROM model_requests q LEFT JOIN model_responses v ON v.model_request_id = q.id "
+                            + "WHERE q.id = ?")) {
+                find.setString(1, requestId);
+                try (ResultSet rows = find.executeQuery()) {
+                    if (!rows.next()) {
+                        return Optional.empty();
+                    }
+                    Optional<Integer> inputTokens = Optional.empty();
+                    int tokens = rows.getInt("input_tokens");
+                    if (!rows.wasNull()) {
+                        inputTokens = Optional.of(tokens);
+                    }
+                    return Optional.of(new MeasuredInput(ModelJson.readInput(rows.getString("input_snapshot")),
+                            inputTokens));
+                }
+            }
+        });
+    }
+
+    /**
      * 根据原 Tool Call 的持久 ID 读取已经保存的完整结果。
      *
      * @param toolCallId Harness 分配的持久 Tool Call ID

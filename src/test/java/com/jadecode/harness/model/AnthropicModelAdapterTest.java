@@ -70,6 +70,8 @@ class AnthropicModelAdapterTest {
         AttemptResult result = adapter
                 .complete(executorRequest("deepseek-official", "deepseek-flash", Optional.empty()), 1, updates::add);
         Success success = assertInstanceOf(Success.class, result);
+        // 供应商报告的输入 token 总量随完整回复保存，包含 message_start 中的用量
+        assertEquals(Optional.of(12), success.inputTokens());
         List<ContentBlock> blocks = success.reply().content();
         assertEquals(3, blocks.size());
         assertEquals(new TextBlock("写入完成。"), blocks.get(0));

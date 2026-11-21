@@ -1,6 +1,7 @@
 package com.jadecode.harness.model;
 
 import java.util.Objects;
+import java.util.Optional;
 import java.util.function.Consumer;
 
 /**
@@ -58,20 +59,35 @@ public interface ModelAdapter {
      * 表示适配器已成功组装完整回复。
      *
      * @param reply 包含原始有序内容块的助手回复
+     * @param inputTokens 供应商报告的本次输入 token 总量（含缓存命中的输入），未提供时为空
      */
-    record Success(Message reply) implements AttemptResult {
+    record Success(Message reply, Optional<Integer> inputTokens) implements AttemptResult {
 
         /**
-         * 保存可以整体提交的完整回复。
+         * 保存可以整体提交的完整回复及其供应商实测输入量。
          *
          * @param reply 包含原始有序内容块的助手回复
-         * @throws IllegalArgumentException 消息角色不是助手
+         * @param inputTokens 供应商报告的本次输入 token 总量，未提供时为空
+         * @throws IllegalArgumentException 消息角色不是助手，或输入 token 数为负
          */
         public Success {
             Objects.requireNonNull(reply, "reply");
+            Objects.requireNonNull(inputTokens, "inputTokens");
             if (reply.role() != Message.Role.ASSISTANT) {
                 throw new IllegalArgumentException("Model replies require the assistant role");
             }
+            if (inputTokens.isPresent() && inputTokens.orElseThrow() < 0) {
+                throw new IllegalArgumentException("Input token count cannot be negative");
+            }
+        }
+
+        /**
+         * 保存未报告实测输入量的完整回复。
+         *
+         * @param reply 包含原始有序内容块的助手回复
+         */
+        public Success(Message reply) {
+            this(reply, Optional.empty());
         }
     }
 

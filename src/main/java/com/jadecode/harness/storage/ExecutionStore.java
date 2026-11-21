@@ -244,13 +244,26 @@ public interface ExecutionStore {
     /**
      * 原子保存完整回复及有序工具调用引用。名称和参数以回复的原始内容块为准。
      * 每个模型请求最多保存一条完整回复，回复提交后计入所属执行角色的额度。
-     * Runtime 在提交成功后才启动首条调用。
+     * Runtime 在提交成功后才启动首条调用。适配器提供实测输入量时，同一事务一并保存。
+     *
+     * @param reply 含有完整有序消息、持久调用 ID 与调用块下标的回复
+     * @param inputTokens 供应商报告的本次输入 token 总量，未提供时为空
+     * @throws NoSuchElementException 对应的模型请求不存在
+     * @throws IllegalArgumentException 实测输入量为负
+     * @throws IllegalStateException 已有已提交的回复，或回复及调用的持久身份与已保存记录冲突
+     */
+    void saveModelReply(StoredModelReply reply, Optional<Integer> inputTokens);
+
+    /**
+     * 保存未报告实测输入量的完整回复。
      *
      * @param reply 含有完整有序消息、持久调用 ID 与调用块下标的回复
      * @throws NoSuchElementException 对应的模型请求不存在
      * @throws IllegalStateException 已有已提交的回复，或回复及调用的持久身份与已保存记录冲突
      */
-    void saveModelReply(StoredModelReply reply);
+    default void saveModelReply(StoredModelReply reply) {
+        saveModelReply(reply, Optional.empty());
+    }
 
     /**
      * 在同一事务保存 Sandbox 登记及本次使用的环境定义，提交成功后可创建 Sandbox。

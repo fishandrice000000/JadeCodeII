@@ -154,7 +154,9 @@ class StandardContextAssemblerTest {
             assertTrue(texts.get(2).contains("状态: 未确定"));
             assertTrue(texts.get(2).contains("call-run-1-t1-b1"));
             assertTrue(texts.get(2).contains("call-run-1-t1-b3"));
-            assertEquals("继续。", texts.get(3));
+            // 残缺批次随后说明所属 run 的中止事实
+            assertEquals("所属 run 已中止：用户取消。缺失的工具结果保持未知。", texts.get(3));
+            assertEquals("继续。", texts.get(4));
         }
     }
 
@@ -273,6 +275,54 @@ class StandardContextAssemblerTest {
         return fixture.assembler().assemble(new Request(execution, fixture.settings().modelOptions(),
                 fixture.settings().executorSystemInstructions(), fixture.settings().tools(), pending,
                 Optional.empty(), limits));
+    }
+
+    /**
+     * 上一份输入原样保留在开头时使用实测输入量加新增内容估算，配置变化或摘要替换前缀时重新估算整份输入。
+     */
+    @Test
+    void estimatesFromMeasuredUsageWhenPrefixIsPreserved() {
+        try (ContextExecutionFixture fixture = fixture(Map.of(), textReply("默认回复"))) {
+            StartedRun run = fixture.startRun("读取文件。", 8);
+            String runId = run.run().id();
+            String messageId = fixture.store().readPendingExecutorMessages(runId).getFirst().id();
+            SessionMessage message = fixture.store().readPendingExecutorMessages(runId).getFirst();
+            String requestId = "mr-" + runId + "-t1";
+            ModelInput seededInput = new ModelInput(fixture.settings().modelOptions(),
+                    fixture.settings().executorSystemInstructions(),
+                    List.of(new Message(Message.Role.USER, List.of(new TextBlock(message.body())),
+                            Optional.of(SessionMessage.Source.USER))),
+                    fixture.settings().tools());
+            fixture.store().saveExecutorModelRequest(
+                    new ModelRequest(requestId, runId, Optional.empty(), 1, seededInput), List.of(messageId));
+            String replyId = "reply-" + runId + "-t1";
+            Message reply = new Message(Message.Role.ASSISTANT, List.of(new ToolCallBlock("provider-call",
+                    "read_file", args("{\"path\":\"notes.txt\"}"))), Optional.empty());
+            fixture.store().saveModelReply(new StoredModelReply(replyId, requestId, reply,
+                    List.of(new ToolCall("call-" + runId + "-t1-b0", replyId, 0))), Optional.of(1000));
+            fixture.store().saveToolResult(new ToolResult("call-" + runId + "-t1-b0", ToolResult.Status.SUCCESS,
+                    "读取完成。", ToolResult.Source.WORKER, Optional.empty()));
+
+            Limits wide = new Limits(100000, 90000, EXCERPT_CHARS);
+            Assembly assembly = assemble(fixture, run.execution(), List.of(), wide);
+            List<Message> previous = fixture.history().readMeasuredInput(requestId).orElseThrow().input().messages();
+            assertEquals(Optional.of(1000), fixture.history().readMeasuredInput(requestId).orElseThrow()
+                    .inputTokens());
+            int added = ContextTokenEstimator.estimateMessages(
+                    assembly.input().messages().subList(previous.size(), assembly.input().messages().size()));
+            assertEquals(1000 + added, assembly.estimatedInputTokens());
+
+            // 系统指令变化时对整份新输入重新估算
+            Assembly changed = fixture.assembler().assemble(new Request(run.execution(),
+                    fixture.settings().modelOptions(), "另一套指令", fixture.settings().tools(), List.of(),
+                    Optional.empty(), wide));
+            assertEquals(ContextTokenEstimator.estimateInput(changed.input()), changed.estimatedInputTokens());
+            // 摘要替换历史前缀后同样重新估算整份输入
+            assertTrue(fixture.summaries().publish(new ContextSummary(fixture.session().id(), Optional.empty(),
+                    requestId, "S"), Optional.empty()));
+            Assembly compacted = assemble(fixture, run.execution(), List.of(), wide);
+            assertEquals(ContextTokenEstimator.estimateInput(compacted.input()), compacted.estimatedInputTokens());
+        }
     }
 
     /**

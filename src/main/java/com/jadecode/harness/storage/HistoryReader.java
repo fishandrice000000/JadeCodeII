@@ -1,11 +1,13 @@
 package com.jadecode.harness.storage;
 
+import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.StoredModelReply;
 import com.jadecode.harness.session.SessionMessage;
 import com.jadecode.harness.session.Run;
 import com.jadecode.harness.tool.ToolResult;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.Objects;
 import java.util.Optional;
 
 /**
@@ -39,6 +41,15 @@ public interface HistoryReader {
      */
     Optional<SessionHistory> readHistoryRange(String sessionId, long afterEvidenceSequence,
             long throughEvidenceSequence);
+
+    /**
+     * 读取一次模型请求首次发送前保存的输入及供应商报告的实测输入量。
+     * 组装器据此在输入原样扩展时以实测输入量加新增内容估算，配置或前缀改变时重新估算整份输入。
+     *
+     * @param requestId 模型请求 ID
+     * @return 已提交的输入快照与可用的实测输入 token 总量，请求不存在时为空
+     */
+    Optional<MeasuredInput> readMeasuredInput(String requestId);
 
     /**
      * 根据原 Tool Call 的持久 ID 读取已经保存的完整结果。
@@ -92,6 +103,26 @@ public interface HistoryReader {
      */
     record ModelTurn(String runId, String requestId, long turnNumber, Optional<Evidence<StoredModelReply>> reply,
             List<Evidence<ToolResult>> results) {
+    }
+
+    /**
+     * 保存一次模型请求的输入快照与供应商报告的实测输入量。
+     *
+     * @param input 首次发送前固定的完整模型输入
+     * @param inputTokens 供应商报告的输入 token 总量（含缓存命中的输入），未提供时为空
+     */
+    record MeasuredInput(ModelInput input, Optional<Integer> inputTokens) {
+
+        /**
+         * 固定输入快照与实测用量。
+         *
+         * @param input 首次发送前固定的完整模型输入
+         * @param inputTokens 供应商报告的输入 token 总量，未提供时为空
+         */
+        public MeasuredInput {
+            Objects.requireNonNull(input, "input");
+            Objects.requireNonNull(inputTokens, "inputTokens");
+        }
     }
 
     /**

@@ -11,6 +11,7 @@ import com.jadecode.coding.tool.StandardCodingTools;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.jadecode.harness.context.ContextCompactor;
 import com.jadecode.harness.context.HarnessContextTools;
 import com.jadecode.harness.fixture.LinearContextAssembler;
 import com.jadecode.harness.fixture.RecordingSandbox;
@@ -674,13 +675,13 @@ class StandardAgentLoopBatchTest {
                     });
             preapproved = preapprovedCommands;
             StandardCodingTools tools = new StandardCodingTools();
-            AgentRuntimeSettings settings = new AgentRuntimeSettings(8, 2,
+            AgentRuntimeSettings settings = new AgentRuntimeSettings(8, 2, 2,
                     new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
                     "在当前 Workspace 内处理用户请求。", tools.definitions(),
                     new com.jadecode.harness.context.ContextAssembler.Limits(100000, 80000, 4000), "test-image",
                     List.of(), Duration.ofSeconds(30), preapproved);
             loop = new StandardAgentLoop(store, database.toolAuthorizationStore(), adapter,
-                    new LinearContextAssembler(database.historyReader()),
+                    new LinearContextAssembler(database.historyReader()), unusedCompactor(),
                     new HarnessContextTools(database.historyReader(), database.contextSummaryStore()), sandbox,
                     new CodingToolAuthorizationPolicy(tools, preapproved), tools, stopper, settings);
         }
@@ -761,5 +762,16 @@ class StandardAgentLoopBatchTest {
             stopper.close();
             database.close();
         }
+    }
+
+    /**
+     * 提供不应被触发的压缩器，模型请求推进的既有验收不涉及压缩。
+     *
+     * @return 被调用时直接失败的压缩器
+     */
+    private static ContextCompactor unusedCompactor() {
+        return (execution, maxAttempts) -> {
+            throw new AssertionError("模型请求推进不应触发上下文压缩");
+        };
     }
 }

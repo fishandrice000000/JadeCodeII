@@ -747,8 +747,12 @@ public final class SqliteExecutionStore implements ExecutionStore {
      * @throws IllegalStateException 已有已提交的回复，或回复及调用的持久身份与已保存记录冲突
      */
     @Override
-    public void saveModelReply(StoredModelReply reply) {
+    public void saveModelReply(StoredModelReply reply, Optional<Integer> inputTokens) {
         Objects.requireNonNull(reply, "reply");
+        Objects.requireNonNull(inputTokens, "inputTokens");
+        if (inputTokens.isPresent() && inputTokens.orElseThrow() < 0) {
+            throw new IllegalArgumentException("实测输入量不能为负数");
+        }
         database.write(db -> {
             Connection jdbc = db.jdbc();
             ModelRequest request = db.requireModelRequest(jdbc, reply.requestId());
@@ -772,12 +776,17 @@ public final class SqliteExecutionStore implements ExecutionStore {
             }
             long evidenceSequence = db.nextCounter(jdbc, "evidence-sequence");
             try (PreparedStatement insert = jdbc.prepareStatement(
-                    "INSERT INTO model_responses(id, model_request_id, payload, evidence_sequence) "
-                            + "VALUES(?, ?, ?, ?)")) {
+                    "INSERT INTO model_responses(id, model_request_id, payload, evidence_sequence, input_tokens) "
+                            + "VALUES(?, ?, ?, ?, ?)")) {
                 insert.setString(1, reply.id());
                 insert.setString(2, reply.requestId());
                 insert.setString(3, ModelJson.writeMessage(reply.message()));
                 insert.setLong(4, evidenceSequence);
+                if (inputTokens.isPresent()) {
+                    insert.setInt(5, inputTokens.orElseThrow());
+                } else {
+                    insert.setNull(5, java.sql.Types.INTEGER);
+                }
                 insert.executeUpdate();
             }
             for (ToolCall call : reply.toolCalls()) {

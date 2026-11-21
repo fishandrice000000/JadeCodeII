@@ -11,6 +11,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.jadecode.coding.tool.CodingToolAuthorizationPolicy;
 import com.jadecode.coding.tool.StandardCodingTools;
 import com.jadecode.harness.context.ContextAssembler.Limits;
+import com.jadecode.harness.context.ContextCompactor;
 import com.jadecode.harness.context.HarnessContextTools;
 import com.jadecode.harness.fixture.LinearContextAssembler;
 import com.jadecode.harness.fixture.RecordingSandbox;
@@ -961,12 +962,12 @@ class AgentRuntimeReviewRegressionTest {
                     java.util.Collections.nCopies(stopRetryWaits, Duration.ofMillis(1)), wait -> {
                     });
             StandardCodingTools tools = new StandardCodingTools();
-            AgentRuntimeSettings settings = new AgentRuntimeSettings(replyLimit, 2,
+            AgentRuntimeSettings settings = new AgentRuntimeSettings(replyLimit, 2, 2,
                     new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
                     "在当前 Workspace 内处理用户请求。", tools.definitions(), new Limits(100000, 80000, 4000),
                     "test-image", List.of(), Duration.ofSeconds(30), preapproved);
             StandardAgentLoop standard = new StandardAgentLoop(store, authorizations, adapter,
-                    new LinearContextAssembler(database.historyReader()),
+                    new LinearContextAssembler(database.historyReader()), unusedCompactor(),
                     new HarnessContextTools(database.historyReader(), database.contextSummaryStore()), sandbox,
                     new CodingToolAuthorizationPolicy(tools, preapproved), tools, stopper, settings);
             loop = behavior == null ? standard : behavior::run;
@@ -1058,5 +1059,16 @@ class AgentRuntimeReviewRegressionTest {
             stopper.close();
             database.close();
         }
+    }
+
+    /**
+     * 提供不应被触发的压缩器，模型请求推进的既有验收不涉及压缩。
+     *
+     * @return 被调用时直接失败的压缩器
+     */
+    private static ContextCompactor unusedCompactor() {
+        return (execution, maxAttempts) -> {
+            throw new AssertionError("模型请求推进不应触发上下文压缩");
+        };
     }
 }

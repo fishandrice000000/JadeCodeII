@@ -180,7 +180,8 @@ public final class AnthropicModelAdapter implements ModelAdapter {
             if (!messageStop) {
                 return new Failure(FailureKind.MISSING_COMPLETION, true, "模型回复缺少结束标记");
             }
-            return new Success(toInternalMessage(accumulator.message(), tools));
+            return new Success(toInternalMessage(accumulator.message(), tools),
+                    inputTokens(accumulator.message()));
         } catch (AnthropicServiceException failure) {
             int status = failure.statusCode();
             return new Failure(FailureKind.REQUEST_FAILED, status == 429 || status >= 500,
@@ -411,6 +412,24 @@ public final class AnthropicModelAdapter implements ModelAdapter {
             }
         }
         return new Message(Message.Role.ASSISTANT, blocks, Optional.empty());
+    }
+
+    /**
+     * 读取供应商报告的本次输入 token 总量，包含缓存创建和缓存命中的输入。
+     * 用量缺失时返回空值，不因此丢弃已经组装完成的回复。
+     *
+     * @param message 组装完成的 SDK 消息
+     * @return 输入 token 总量，供应商未提供用量时为空
+     */
+    private static Optional<Integer> inputTokens(com.anthropic.models.messages.Message message) {
+        try {
+            var usage = message.usage();
+            long total = usage.inputTokens() + usage.cacheCreationInputTokens().orElse(0L)
+                    + usage.cacheReadInputTokens().orElse(0L);
+            return Optional.of((int) Math.min(Integer.MAX_VALUE, Math.max(0L, total)));
+        } catch (RuntimeException missing) {
+            return Optional.empty();
+        }
     }
 
     /**

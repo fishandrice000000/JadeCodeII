@@ -70,6 +70,18 @@ final class ContextTexts {
     }
 
     /**
+     * 生成一次残缺工具批次的 Harness 说明，保留所属 run 的持久中止原因。
+     *
+     * @param abortedRunReason 所属 run 已中止时的原因，未中止时为空
+     * @return 说明中止事实与缺失结果状态的文本，未中止时为空字符串
+     */
+    static String abortedBatchNote(Optional<String> abortedRunReason) {
+        return abortedRunReason
+                .map(reason -> "所属 run 已中止：" + reason + "。缺失的工具结果保持未知。")
+                .orElse("");
+    }
+
+    /**
      * 判断一个模型 turn 是否已经形成完整的工具批次边界。
      * 完整边界要求完整回复已提交，且回复中的每条调用都有最终结果。
      *

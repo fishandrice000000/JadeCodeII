@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.jadecode.harness.context.ContextAssembler.Limits;
 import com.jadecode.coding.tool.StandardCodingTools;
+import com.jadecode.harness.context.ContextCompactor;
 import com.jadecode.harness.context.HarnessContextTools;
 import com.jadecode.harness.fixture.LinearContextAssembler;
 import com.jadecode.harness.model.ContentBlock.TextBlock;
@@ -189,7 +190,7 @@ class StandardAgentLoopTest {
                 return textReply("不应到达");
             };
             StandardAgentLoop loop = new StandardAgentLoop(fixture.store(),
-                    fixture.database().toolAuthorizationStore(), recording, fixture.assembler(),
+                    fixture.database().toolAuthorizationStore(), recording, fixture.assembler(), unusedCompactor(),
                     new HarnessContextTools(fixture.database().historyReader(),
                             fixture.database().contextSummaryStore()),
                     unusedSandbox,
@@ -429,7 +430,7 @@ class StandardAgentLoopTest {
             database = SqliteDatabase.open(folder.resolve("store.db"));
             store = database.executionStore();
             assembler = new LinearContextAssembler(database.historyReader());
-            settings = new AgentRuntimeSettings(8, 2,
+            settings = new AgentRuntimeSettings(8, 2, 2,
                     new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
                     "在当前 Workspace 内处理用户请求。", List.of(), new Limits(100000, 80000, 4000), "test-image",
                     List.of(), Duration.ofSeconds(30), Map.of());
@@ -437,6 +438,7 @@ class StandardAgentLoopTest {
                     wait -> {
                     });
             loop = new StandardAgentLoop(store, database.toolAuthorizationStore(), adapter, assembler,
+                    unusedCompactor(),
                     new HarnessContextTools(database.historyReader(), database.contextSummaryStore()), unusedSandbox,
                     (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(), tools, stopper, settings);
         }
@@ -504,5 +506,16 @@ class StandardAgentLoopTest {
      */
     private record StartedRun(String sessionId, String runId, String messageId, Path workspace,
             Execution execution) {
+    }
+
+    /**
+     * 提供不应被触发的压缩器，模型请求推进的既有验收不涉及压缩。
+     *
+     * @return 被调用时直接失败的压缩器
+     */
+    private static ContextCompactor unusedCompactor() {
+        return (execution, maxAttempts) -> {
+            throw new AssertionError("模型请求推进不应触发上下文压缩");
+        };
     }
 }

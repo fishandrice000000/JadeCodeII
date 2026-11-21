@@ -95,7 +95,8 @@ public final class SqliteDatabase implements AutoCloseable {
                     + "id TEXT PRIMARY KEY, "
                     + "model_request_id TEXT NOT NULL UNIQUE REFERENCES model_requests(id), "
                     + "payload TEXT NOT NULL, "
-                    + "evidence_sequence INTEGER NOT NULL)",
+                    + "evidence_sequence INTEGER NOT NULL, "
+                    + "input_tokens INTEGER)",
             "CREATE TABLE IF NOT EXISTS tool_calls ("
                     + "id TEXT PRIMARY KEY, "
                     + "model_response_id TEXT NOT NULL REFERENCES model_responses(id), "

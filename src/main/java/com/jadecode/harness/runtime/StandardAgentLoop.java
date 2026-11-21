@@ -3,6 +3,7 @@ package com.jadecode.harness.runtime;
 import com.jadecode.harness.context.ContextAssembler;
 import com.jadecode.harness.context.ContextAssembler.Assembly;
 import com.jadecode.harness.context.ContextAssembler.WindowStatus;
+import com.jadecode.harness.context.ContextCompactor;
 import com.jadecode.harness.context.HarnessContextTools;
 import com.jadecode.harness.model.ContentBlock;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
@@ -53,6 +54,8 @@ import java.util.function.Consumer;
  * 结果提交后才推进下一条。执行超时或环境异常时先确认整个
  * 环境停止，安全调用自动重放一次，结构化写入按声明内容核对，无法确认的结果与同批尾部
  * 未执行项原子提交。联网调用使用绑定该调用的临时环境，结束后确认停止并清理。
+ * 新请求组装前按窗口阈值或已提交的主动压缩请求执行一轮压缩，失败时回退到上一份已提交摘要；
+ * 重新组装仍超出窗口时按 run 约定中止，环境停止无法确认时保留进行中状态与执行资格。
  */
 public final class StandardAgentLoop implements AgentLoop {
 
@@ -70,6 +73,9 @@ public final class StandardAgentLoop implements AgentLoop {
 
     /** 为新模型请求组装上下文并报告窗口占用。 */
     private final ContextAssembler assembler;
+
+    /** 在请求边界按阈值或主动请求压缩已提交历史。 */
+    private final ContextCompactor compactor;
 
     /** 由 Harness 直接执行的上下文工具，例如按 ID 回读完整工具结果。 */
     private final HarnessContextTools harnessTools;
@@ -99,6 +105,7 @@ public final class StandardAgentLoop implements AgentLoop {
      * @param authorizations 保存授权模式与逐次授权
      * @param adapter 发送固定输入并交付完整回复或错误的模型适配器
      * @param assembler 为新模型请求组装上下文
+     * @param compactor 在请求边界按阈值或主动请求压缩已提交历史
      * @param harnessTools 由 Harness 直接执行的上下文工具
      * @param sandbox 执行、停止和清理工具环境
      * @param policy 按当前授权模式评估工具调用
@@ -107,13 +114,14 @@ public final class StandardAgentLoop implements AgentLoop {
      * @param settings 循环使用的本地设置
      */
     public StandardAgentLoop(ExecutionStore store, ToolAuthorizationStore authorizations, ModelAdapter adapter,
-            ContextAssembler assembler, HarnessContextTools harnessTools, Sandbox sandbox,
-            ToolAuthorizationPolicy policy, ToolRecovery toolRecovery, EnvironmentStopper stopper,
-            AgentRuntimeSettings settings) {
+            ContextAssembler assembler, ContextCompactor compactor, HarnessContextTools harnessTools,
+            Sandbox sandbox, ToolAuthorizationPolicy policy, ToolRecovery toolRecovery,
+            EnvironmentStopper stopper, AgentRuntimeSettings settings) {
         this.store = Objects.requireNonNull(store, "store");
         this.authorizations = Objects.requireNonNull(authorizations, "authorizations");
         this.adapter = Objects.requireNonNull(adapter, "adapter");
         this.assembler = Objects.requireNonNull(assembler, "assembler");
+        this.compactor = Objects.requireNonNull(compactor, "compactor");
         this.harnessTools = Objects.requireNonNull(harnessTools, "harnessTools");
         this.sandbox = Objects.requireNonNull(sandbox, "sandbox");
         this.policy = Objects.requireNonNull(policy, "policy");
@@ -183,8 +191,9 @@ public final class StandardAgentLoop implements AgentLoop {
                 if (store.countCommittedExecutorReplies(runId) >= execution.replyLimit()) {
                     return abortRun(runId, "回复额度已用尽");
                 }
-                if (!prepareNewRequest(execution)) {
-                    return StopReason.ABORTED;
+                Optional<StopReason> rejected = prepareNewRequest(execution);
+                if (rejected.isPresent()) {
+                    return rejected.orElseThrow();
                 }
             }
             current = store.readLatestExecutorModelProgress(runId).orElseThrow();
@@ -660,29 +669,47 @@ public final class StandardAgentLoop implements AgentLoop {
 
     /**
      * 组装并保存下一个模型请求的输入快照和消息关联。
-     * 组装结果超过模型窗口时记录原因并完成中止，其余窗口状态按当前内容继续提交。
+     * 输入达到压缩阈值或存在主动压缩请求时，先执行一轮压缩再重新组装；同一次组装最多触发一轮压缩。
+     * 重新组装后仍超出模型窗口时记录原因并完成中止流程，把中止流程的实际结论交回调用方。
      *
      * @param execution 本次推进使用的会话、角色历史、工作目录和回复额度
-     * @return 请求已保存时为 true，因窗口超限中止时为 false
-     * @throws InterruptedException 中止流程停止环境时线程被中断
+     * @return 请求已保存时为空值，中止或等待环境停止时为对应的停止原因
+     * @throws InterruptedException 压缩、中止或停止环境时线程被中断
      */
-    private boolean prepareNewRequest(Execution execution) throws InterruptedException {
+    private Optional<StopReason> prepareNewRequest(Execution execution) throws InterruptedException {
         String runId = execution.runId();
         long nextTurn = store.readLatestExecutorModelProgress(runId).map(progress -> progress.request().turnNumber())
                 .orElse(0L) + 1;
         List<SessionMessage> pending = store.readPendingExecutorMessages(runId);
-        Assembly assembly = assembler.assemble(new ContextAssembler.Request(execution, settings.modelOptions(),
-                settings.executorSystemInstructions(), settings.tools(), pending, Optional.empty(),
-                settings.contextLimits()));
+        Assembly assembly = assemble(execution, pending);
+        if (harnessTools.compactionRequested(execution)
+                || assembly.windowStatus() != WindowStatus.WITHIN_THRESHOLD) {
+            compactor.compact(execution, settings.compactionAttemptLimit());
+            assembly = assemble(execution, pending);
+        }
         if (assembly.windowStatus() == WindowStatus.OVER_LIMIT) {
-            abortRun(runId, "上下文超过模型窗口限制");
-            return false;
+            return Optional.of(abortRun(runId, "上下文超过模型窗口限制: 估算 "
+                    + assembly.estimatedInputTokens() + " tokens，窗口 "
+                    + settings.contextLimits().inputWindowTokens() + " tokens"));
         }
         String requestId = requestId(runId, nextTurn);
         store.saveExecutorModelRequest(
                 new ModelRequest(requestId, runId, execution.verificationId(), nextTurn, assembly.input()),
                 assembly.includedMessageIds());
-        return true;
+        return Optional.empty();
+    }
+
+    /**
+     * 用当前设置组装一次新请求的输入。
+     *
+     * @param execution 本次推进使用的会话、角色历史、工作目录和回复额度
+     * @param pending 本次可纳入的待处理消息
+     * @return 组装结果与窗口状态
+     */
+    private Assembly assemble(Execution execution, List<SessionMessage> pending) {
+        return assembler.assemble(new ContextAssembler.Request(execution, settings.modelOptions(),
+                settings.executorSystemInstructions(), settings.tools(), pending, Optional.empty(),
+                settings.contextLimits()));
     }
 
     /**
@@ -716,7 +743,7 @@ public final class StandardAgentLoop implements AgentLoop {
                     update -> onUpdate.accept(
                             new ModelUpdate(runId, execution.verificationId(), request.id(), attempt, update)));
             if (result instanceof Success success) {
-                store.saveModelReply(storedReply(runId, request, success));
+                store.saveModelReply(storedReply(runId, request, success), success.inputTokens());
                 return store.readModelProgress(request.id());
             }
             Failure failure = (Failure) result;

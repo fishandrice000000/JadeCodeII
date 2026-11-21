@@ -83,9 +83,62 @@ public final class StandardContextAssembler implements ContextAssembler {
         }
         ModelInput input = new ModelInput(request.options(), systemInstructions(request), List.copyOf(messages),
                 request.tools());
-        int estimated = ContextTokenEstimator.estimateInput(input);
+        int estimated = estimate(input, committed);
         return new Assembly(input, request.pendingMessages().stream().map(SessionMessage::id).toList(), estimated,
                 windowStatus(estimated, limits));
+    }
+
+    /**
+     * 估算本次输入占用的 token 数。
+     * 当上一份已提交请求的供应商、模型、系统指令和工具定义与本次一致，且它的消息序列原样保留在
+     * 本次输入开头时，以上次实测输入量加上新增消息的估算作为结果；否则对整份输入重新估算。
+     * 压缩替换历史前缀、请求配置变化或实测用量缺失时都会回到整份估算。
+     *
+     * @param input 本次组装完成的输入
+     * @param committed 已提交的会话历史
+     * @return 估算的输入 token 数
+     */
+    private int estimate(ModelInput input, SessionHistory committed) {
+        Optional<ModelTurn> lastCompleted = lastCompletedTurn(committed.turns());
+        if (lastCompleted.isEmpty()) {
+            return ContextTokenEstimator.estimateInput(input);
+        }
+        Optional<HistoryReader.MeasuredInput> measured = history.readMeasuredInput(
+                lastCompleted.orElseThrow().requestId());
+        if (measured.isEmpty() || measured.orElseThrow().inputTokens().isEmpty()) {
+            return ContextTokenEstimator.estimateInput(input);
+        }
+        ModelInput previous = measured.orElseThrow().input();
+        if (!previous.options().provider().equals(input.options().provider())
+                || !previous.options().model().equals(input.options().model())
+                || !previous.systemInstructions().equals(input.systemInstructions())
+                || !previous.tools().equals(input.tools())) {
+            return ContextTokenEstimator.estimateInput(input);
+        }
+        List<Message> previousMessages = previous.messages();
+        if (previousMessages.size() > input.messages().size()
+                || !previousMessages.equals(input.messages().subList(0, previousMessages.size()))) {
+            return ContextTokenEstimator.estimateInput(input);
+        }
+        long added = ContextTokenEstimator.estimateMessages(
+                input.messages().subList(previousMessages.size(), input.messages().size()));
+        long total = measured.orElseThrow().inputTokens().orElseThrow() + added;
+        return (int) Math.min(Integer.MAX_VALUE, total);
+    }
+
+    /**
+     * 查找历史中最后一个已提交完整回复的模型 turn。
+     *
+     * @param turns 已提交的 Executor 模型 turn
+     * @return 最后一个有回复的 turn，尚无完整回复时为空
+     */
+    private static Optional<ModelTurn> lastCompletedTurn(List<ModelTurn> turns) {
+        for (int index = turns.size() - 1; index >= 0; index--) {
+            if (turns.get(index).reply().isPresent()) {
+                return Optional.of(turns.get(index));
+            }
+        }
+        return Optional.empty();
     }
 
     /**
@@ -186,9 +239,7 @@ public final class StandardContextAssembler implements ContextAssembler {
                     Optional.of(included.source())));
         }
         if (turn.reply().isEmpty()) {
-            Optional<String> abortedReason = Optional.ofNullable(runsById.get(turn.runId()))
-                    .filter(run -> run.status() == Run.Status.ABORTED)
-                    .map(run -> run.reason().orElse("未记录原因"));
+            Optional<String> abortedReason = abortedRunReason(turn.runId(), runsById);
             messages.add(new Message(Message.Role.USER,
                     List.of(new TextBlock(ContextTexts.unfinishedTurnNote(turn, abortedReason))),
                     Optional.of(SessionMessage.Source.HARNESS)));
@@ -208,6 +259,28 @@ public final class StandardContextAssembler implements ContextAssembler {
             blocks.add(new ToolResultContent(callProviderId(turn, call), content));
         }
         messages.add(new Message(Message.Role.USER, List.copyOf(blocks), Optional.empty()));
+        if (results.size() != calls.size()) {
+            // 残缺批次说明所属 run 的中止事实，缺失结果保持未知
+            Optional<String> abortedReason = abortedRunReason(turn.runId(), runsById);
+            if (abortedReason.isPresent()) {
+                messages.add(new Message(Message.Role.USER,
+                        List.of(new TextBlock(ContextTexts.abortedBatchNote(abortedReason))),
+                        Optional.of(SessionMessage.Source.HARNESS)));
+            }
+        }
+    }
+
+    /**
+     * 读取所属 run 已中止时的持久原因。
+     *
+     * @param runId 待读取的 run ID
+     * @param runsById 每个 run 的已提交状态
+     * @return 中止原因，run 未中止或缺省时为空
+     */
+    private static Optional<String> abortedRunReason(String runId, Map<String, Run> runsById) {
+        return Optional.ofNullable(runsById.get(runId))
+                .filter(run -> run.status() == Run.Status.ABORTED)
+                .map(run -> run.reason().orElse("未记录原因"));
     }
 
     /**

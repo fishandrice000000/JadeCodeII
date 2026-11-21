@@ -4,6 +4,7 @@ import com.jadecode.harness.context.ContextAssembler;
 import com.jadecode.harness.context.ContextSummaryStore;
 import com.jadecode.harness.context.HarnessContextTools;
 import com.jadecode.harness.context.StandardContextAssembler;
+import com.jadecode.harness.context.StandardContextCompactor;
 import com.jadecode.coding.tool.StandardCodingTools;
 import com.jadecode.harness.model.ModelAdapter;
 import com.jadecode.harness.model.ModelInput;
@@ -57,8 +58,8 @@ public final class ContextExecutionFixture implements AutoCloseable {
     /** 测试使用的 Workspace 目录。 */
     private final Path workspace;
 
-    /** 上下文组装的窗口与片段限制。 */
-    private final ContextAssembler.Limits limits;
+    /** 上下文组装的窗口与片段限制，可由测试在中途替换后重建执行实例。 */
+    private ContextAssembler.Limits limits;
 
     /** 压缩保留的完整 turn 数。 */
     private final int retainedCompleteTurns;
@@ -89,6 +90,9 @@ public final class ContextExecutionFixture implements AutoCloseable {
 
     /** 由真实组装器组装的上下文。 */
     private StandardContextAssembler assembler;
+
+    /** 在请求边界压缩已提交历史的压缩器。 */
+    private StandardContextCompactor compactor;
 
     /** Harness 侧上下文工具。 */
     private HarnessContextTools harnessTools;
@@ -155,15 +159,49 @@ public final class ContextExecutionFixture implements AutoCloseable {
         sandbox = new RecordingSandbox();
         stopper = new EnvironmentStopper(sandbox, Duration.ofSeconds(5), List.of(Duration.ofMillis(1)), wait -> {
         });
+        buildRuntime();
+    }
+
+    /**
+     * 按当前限制与适配器装配组装器、压缩器、工具、设置和执行循环。
+     */
+    private void buildRuntime() {
         assembler = new StandardContextAssembler(history, summaries);
+        compactor = new StandardContextCompactor(history, summaries, adapter, SUMMARY_OPTIONS, SUMMARY_INSTRUCTIONS,
+                limits, retainedCompleteTurns);
         harnessTools = new HarnessContextTools(history, summaries);
         List<ModelInput.ToolDefinition> tools = new ArrayList<>(new StandardCodingTools().definitions());
         tools.addAll(harnessTools.definitions());
-        settings = new AgentRuntimeSettings(8, 2, SUMMARY_OPTIONS, "在当前 Workspace 内处理用户请求。",
+        settings = new AgentRuntimeSettings(8, 2, 2, SUMMARY_OPTIONS, "在当前 Workspace 内处理用户请求。",
                 List.copyOf(tools), limits, "test-image", List.of(), Duration.ofSeconds(30), Map.of());
-        loop = new StandardAgentLoop(store, database.toolAuthorizationStore(), adapter, assembler, harnessTools,
-                sandbox, (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(), new StandardCodingTools(),
-                stopper, settings);
+        loop = new StandardAgentLoop(store, database.toolAuthorizationStore(), adapter, assembler, compactor,
+                harnessTools, sandbox, (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(),
+                new StandardCodingTools(), stopper, settings);
+    }
+
+    /**
+     * 替换上下文限制并重建执行实例，用于按探针估算配置窗口后继续推进同一 run。
+     *
+     * @param newLimits 新的窗口与片段限制
+     */
+    public void applyLimits(ContextAssembler.Limits newLimits) {
+        this.limits = Objects.requireNonNull(newLimits, "newLimits");
+        buildRuntime();
+    }
+
+    /**
+     * 用指定的限制组装一次请求，供测试在保存快照前观察估算占用。
+     *
+     * @param execution 本次使用的执行描述
+     * @param pending 本次可纳入的待处理消息
+     * @param probeLimits 本次组装使用的限制
+     * @return 组装结果与窗口状态
+     */
+    public ContextAssembler.Assembly estimate(Execution execution,
+            List<com.jadecode.harness.session.SessionMessage> pending,
+            ContextAssembler.Limits probeLimits) {
+        return assembler.assemble(new ContextAssembler.Request(execution, settings.modelOptions(),
+                settings.executorSystemInstructions(), settings.tools(), pending, Optional.empty(), probeLimits));
     }
 
     /**
@@ -358,6 +396,15 @@ public final class ContextExecutionFixture implements AutoCloseable {
      */
     public StandardContextAssembler assembler() {
         return assembler;
+    }
+
+    /**
+     * 读取上下文压缩器。
+     *
+     * @return 当前使用的压缩器
+     */
+    public StandardContextCompactor compactor() {
+        return compactor;
     }
 
     /**

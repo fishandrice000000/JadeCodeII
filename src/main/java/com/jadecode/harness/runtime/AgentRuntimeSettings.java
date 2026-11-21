@@ -17,6 +17,7 @@ import java.util.Objects;
  *
  * @param defaultExecutorReplyLimit 新建 run 时使用的 Executor 完整回复额度
  * @param modelRetryLimit 同一个逻辑模型请求允许的最大尝试次数，跨重启累计
+ * @param compactionAttemptLimit 一次自动或主动压缩允许的摘要生成尝试次数
  * @param modelOptions 新模型请求选用的供应商、模型与输出上限
  * @param executorSystemInstructions Executor 组装输入时使用的系统指令
  * @param tools 模型请求可使用的工具定义
@@ -26,7 +27,7 @@ import java.util.Objects;
  * @param toolTimeout 等待单次工具执行回执的时限
  * @param preapprovedShellCommands 每个 Workspace 预授权的离线 Shell 完整命令清单
  */
-public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetryLimit,
+public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetryLimit, int compactionAttemptLimit,
         ModelInput.Options modelOptions, String executorSystemInstructions, List<ModelInput.ToolDefinition> tools,
         ContextAssembler.Limits contextLimits, String sandboxImageIdentity,
         List<Sandbox.CacheMount> sandboxCacheMounts, Duration toolTimeout,
@@ -37,6 +38,7 @@ public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetry
      *
      * @param defaultExecutorReplyLimit 新建 run 时使用的 Executor 完整回复额度
      * @param modelRetryLimit 同一个逻辑模型请求允许的最大尝试次数，跨重启累计
+     * @param compactionAttemptLimit 一次自动或主动压缩允许的摘要生成尝试次数
      * @param modelOptions 新模型请求选用的供应商、模型与输出上限
      * @param executorSystemInstructions Executor 组装输入时使用的系统指令
      * @param tools 模型请求可使用的工具定义
@@ -45,7 +47,7 @@ public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetry
      * @param sandboxCacheMounts 项目显式声明的依赖缓存挂载
      * @param toolTimeout 等待单次工具执行回执的时限
      * @param preapprovedShellCommands 每个 Workspace 预授权的离线 Shell 完整命令清单
-     * @throws IllegalArgumentException 任一额度或时限小于一，或工具超时非正数
+     * @throws IllegalArgumentException 任一额度、尝试次数或时限小于一，或工具超时非正数
      */
     public AgentRuntimeSettings {
         Objects.requireNonNull(modelOptions, "modelOptions");
@@ -57,8 +59,8 @@ public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetry
         tools = List.copyOf(tools);
         sandboxCacheMounts = List.copyOf(sandboxCacheMounts);
         preapprovedShellCommands = Map.copyOf(preapprovedShellCommands);
-        if (defaultExecutorReplyLimit < 1 || modelRetryLimit < 1) {
-            throw new IllegalArgumentException("Reply and retry limits must be positive");
+        if (defaultExecutorReplyLimit < 1 || modelRetryLimit < 1 || compactionAttemptLimit < 1) {
+            throw new IllegalArgumentException("Reply, retry and compaction limits must be positive");
         }
         if (toolTimeout.isZero() || toolTimeout.isNegative()) {
             throw new IllegalArgumentException("Tool timeout must be positive");
