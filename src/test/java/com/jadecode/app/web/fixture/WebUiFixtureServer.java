@@ -321,7 +321,7 @@ public final class WebUiFixtureServer {
             if (sessionRuns == null || sessionRuns.isEmpty()) {
                 return;
             }
-            Run last = sessionRuns.get(sessionRuns.size() - 1);
+            Run last = sessionRuns.getLast();
             SessionMessage gap = new SessionMessage("message-gap-" + nextEvidence, sessionId, last.id(),
                     nextMessageNumber.merge(sessionId, 1L, Long::sum), SessionMessage.Source.USER,
                     "快照之后补发的提交", Optional.of("request-gap"), Optional.empty());
@@ -506,7 +506,7 @@ public final class WebUiFixtureServer {
             List<Run> sessionRuns = runs.get(sessionId);
             Optional<Run> latest = sessionRuns.isEmpty()
                     ? Optional.empty()
-                    : Optional.of(sessionRuns.get(sessionRuns.size() - 1));
+                    : Optional.of(sessionRuns.getLast());
             return Optional.of(new HistorySnapshot(history(sessionId), latest,
                     new ReplayCursor(sessionId, updates.cursor(sessionId))));
         }
@@ -675,9 +675,6 @@ public final class WebUiFixtureServer {
         /** 需要模拟快照与订阅之间提交的 Session。 */
         private final Set<String> gapSessions = new LinkedHashSet<>();
 
-        /** 是否已经关闭。 */
-        private volatile boolean closed;
-
         /**
          * 配置存在性判断和补发模拟器。
          *
@@ -765,7 +762,6 @@ public final class WebUiFixtureServer {
 
         @Override
         public synchronized void close() {
-            closed = true;
             closeAllConnections();
         }
 
@@ -820,7 +816,7 @@ public final class WebUiFixtureServer {
                 synchronized (this) {
                     cancelled = true;
                     queue.clear();
-                    connections.getOrDefault(sessionId, Set.of()).remove(this);
+                    removeConnection();
                 }
             }
 
@@ -849,9 +845,19 @@ public final class WebUiFixtureServer {
                     }
                     cancelled = true;
                     queue.clear();
-                    connections.getOrDefault(sessionId, Set.of()).remove(this);
+                    removeConnection();
                 }
                 subscriber.onComplete();
+            }
+
+            /**
+             * 从当前 Session 的连接集合中移除本连接。
+             */
+            private void removeConnection() {
+                Set<Connection> sessionConnections = connections.get(sessionId);
+                if (sessionConnections != null) {
+                    sessionConnections.remove(this);
+                }
             }
 
             /**

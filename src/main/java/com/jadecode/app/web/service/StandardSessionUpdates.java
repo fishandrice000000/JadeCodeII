@@ -3,7 +3,6 @@ package com.jadecode.app.web.service;
 import com.jadecode.app.web.ModelPreviewSource;
 import com.jadecode.app.web.SessionUpdates;
 import com.jadecode.harness.runtime.AgentLoop.ModelUpdate;
-import com.jadecode.harness.session.Run;
 import com.jadecode.harness.storage.ExecutionStore;
 import com.jadecode.harness.storage.ExecutionStore.RunProgress;
 import com.jadecode.harness.storage.HistoryReader;
@@ -11,7 +10,6 @@ import com.jadecode.harness.storage.HistoryReader.CommittedUpdate;
 import com.jadecode.harness.storage.HistoryReader.ReplayCursor;
 import java.time.Duration;
 import java.util.ArrayDeque;
-import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
 import java.util.NoSuchElementException;
@@ -49,9 +47,6 @@ public final class StandardSessionUpdates implements SessionUpdates, AutoCloseab
 
     /** 读取 run 与 Session 的归属，用于过滤模型片段。 */
     private final ExecutionStore store;
-
-    /** 接收 Runtime 预览。 */
-    private final ModelPreviewSource previews;
 
     /** 提交补读间隔。 */
     private final Duration pollInterval;
@@ -96,7 +91,7 @@ public final class StandardSessionUpdates implements SessionUpdates, AutoCloseab
             Duration pollInterval, int previewQueueLimit) {
         this.history = Objects.requireNonNull(history, "history");
         this.store = Objects.requireNonNull(store, "store");
-        this.previews = Objects.requireNonNull(previews, "previews");
+        ModelPreviewSource source = Objects.requireNonNull(previews, "previews");
         Objects.requireNonNull(pollInterval, "pollInterval");
         if (pollInterval.isZero() || pollInterval.isNegative()) {
             throw new IllegalArgumentException("补读间隔必须为正数");
@@ -111,7 +106,7 @@ public final class StandardSessionUpdates implements SessionUpdates, AutoCloseab
             thread.setDaemon(true);
             return thread;
         });
-        previews.addListener(this::onModelUpdate);
+        source.addListener(this::onModelUpdate);
     }
 
     /**
@@ -132,7 +127,7 @@ public final class StandardSessionUpdates implements SessionUpdates, AutoCloseab
         }
         List<CommittedUpdate> initial = history.readUpdatesAfter(after);
         long cursor = initial.isEmpty() ? after.commitPosition()
-                : initial.get(initial.size() - 1).cursor().commitPosition();
+                : initial.getLast().cursor().commitPosition();
         return subscriber -> {
             Objects.requireNonNull(subscriber, "subscriber");
             Connection connection = new Connection(subscriber, after.sessionId(), cursor, initial);

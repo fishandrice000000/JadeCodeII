@@ -473,11 +473,6 @@ public final class SqliteExecutionStore implements ExecutionStore {
     }
 
     /**
-     * 读取进程重启后需要处理的进行中 run 及已登记中止意图的排队 run。
-     *
-     * @return 可恢复的 run、原 Executor 回复额度及中止意图
-     */
-    /**
      * 记录或清除进行中 run 的等待原因，并在同一事务登记回放视图。
      * 授权等待的原因由授权存储维护，本方法只处理执行循环的其他等待状态。
      *
@@ -512,6 +507,13 @@ public final class SqliteExecutionStore implements ExecutionStore {
         });
     }
 
+    /**
+     * 读取进程重启后需要处理的进行中 run 及已登记中止意图的排队 run。
+     * 先返回尚待完成中止的 run，再返回其余进行中 run，各组按受理顺序排列。
+     * 进行中 run 沿用原有执行资格。
+     *
+     * @return 可恢复的 run、原 Executor 回复额度及中止意图
+     */
     @Override
     public List<RunProgress> listRecoverableRuns() {
         return database.read(db -> {
