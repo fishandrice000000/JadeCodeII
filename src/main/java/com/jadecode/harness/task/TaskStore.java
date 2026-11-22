@@ -23,6 +23,14 @@ public interface TaskStore {
     Session createSession(Path workspace, BindingTarget target);
 
     /**
+     * 按 Task 创建顺序列出当前已发布版本的摘要，供创建 Session 时选择已有 Task。
+     * 摘要只包含身份、共享目标和当前版本，完整定义、记忆和覆盖范围按 Task ID 单独读取。
+     *
+     * @return 按创建顺序排列的 Task 摘要，没有 Task 时返回空列表
+     */
+    List<TaskSummary> listSummaries();
+
+    /**
      * 在同一事务发布用户明确设定的新目标和约束及对应版本。
      * 已发布的语义记忆和覆盖范围沿用原有内容，用户变更在提交后立即可查询。
      * 定义与当前版本相同时不创建新版本。
@@ -228,6 +236,32 @@ public interface TaskStore {
                 if (constraint == null || constraint.isBlank()) {
                     throw new IllegalArgumentException("Task constraints cannot contain blank entries");
                 }
+            }
+        }
+    }
+
+    /**
+     * 保存创建 Session 时选择已有 Task 所需的摘要。
+     *
+     * @param taskId Task 的持久 ID
+     * @param goal 当前版本的共享目标
+     * @param version 当前已发布版本号
+     */
+    record TaskSummary(String taskId, String goal, long version) {
+
+        /**
+         * 保存 Task 摘要并校验版本。
+         *
+         * @param taskId Task 的持久 ID
+         * @param goal 当前版本的共享目标
+         * @param version 当前已发布版本号
+         * @throws IllegalArgumentException Task ID 或目标为空白，或版本号小于一
+         */
+        public TaskSummary {
+            Objects.requireNonNull(taskId, "taskId");
+            Objects.requireNonNull(goal, "goal");
+            if (taskId.isBlank() || goal.isBlank() || version < 1) {
+                throw new IllegalArgumentException("Task summary requires identity, goal and version");
             }
         }
     }

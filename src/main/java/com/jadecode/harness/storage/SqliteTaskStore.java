@@ -18,6 +18,7 @@ import com.jadecode.harness.task.TaskStore.RolloutSummary;
 import com.jadecode.harness.task.TaskStore.Scope;
 import com.jadecode.harness.task.TaskStore.TaskDefinition;
 import com.jadecode.harness.task.TaskStore.TaskSnapshot;
+import com.jadecode.harness.task.TaskStore.TaskSummary;
 import com.jadecode.harness.task.TaskStore.VersionChange;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -124,6 +125,32 @@ public final class SqliteTaskStore implements TaskStore {
                     "用户更新共享目标与约束", List.of(), true, true, order);
             advanceCurrentVersion(jdbc, taskId, base.version(), version);
             return snapshot(requireVersion(jdbc, taskId, version));
+        });
+    }
+
+    /**
+     * 按 Task 创建顺序读取当前版本摘要。
+     * 查询只读取身份、共享目标和当前版本，不加载记忆与覆盖范围。
+     *
+     * @return 按创建顺序排列的 Task 摘要，没有 Task 时返回空列表
+     */
+    @Override
+    public List<TaskSummary> listSummaries() {
+        return database.read(db -> {
+            List<TaskSummary> summaries = new ArrayList<>();
+            try (PreparedStatement list = db.jdbc().prepareStatement(
+                    "SELECT t.id AS task_id, v.goal AS goal, v.version AS version "
+                            + "FROM tasks t JOIN task_versions v "
+                            + "ON v.task_id = t.id AND v.version = t.current_version "
+                            + "ORDER BY t.created_order")) {
+                try (ResultSet rows = list.executeQuery()) {
+                    while (rows.next()) {
+                        summaries.add(new TaskSummary(rows.getString("task_id"), rows.getString("goal"),
+                                rows.getLong("version")));
+                    }
+                }
+            }
+            return summaries;
         });
     }
 

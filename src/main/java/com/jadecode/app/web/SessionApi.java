@@ -1,6 +1,6 @@
 package com.jadecode.app.web;
 
-import com.jadecode.harness.runtime.ToolAuthorizationStore.Approval;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.jadecode.harness.runtime.ToolAuthorizationStore.Decision;
 import com.jadecode.harness.runtime.ToolAuthorizationStore.Mode;
 import com.jadecode.harness.session.Run;
@@ -12,10 +12,13 @@ import com.jadecode.harness.storage.HistoryReader.SessionHistory;
 import com.jadecode.harness.task.TaskStore.BindingTarget;
 import com.jadecode.harness.task.TaskStore.TaskDefinition;
 import com.jadecode.harness.task.TaskStore.TaskSnapshot;
+import com.jadecode.harness.task.TaskStore.TaskSummary;
+import com.jadecode.harness.task.TaskStore.VersionChange;
 import com.jadecode.harness.verifier.VerificationStore.VerificationReport;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.Objects;
 import java.util.Optional;
 
 /**
@@ -42,6 +45,13 @@ public interface SessionApi {
      * @return 已提交的 Session 列表，没有会话时返回空列表
      */
     List<Session> listSessions();
+
+    /**
+     * 按创建顺序列出当前 Task 摘要，供创建 Session 时选择已有 Task。
+     *
+     * @return 当前 Task 的摘要，没有 Task 时返回空列表
+     */
+    List<TaskSummary> listTasks();
 
     /**
      * 查询打开既有会话时需要的 Workspace、Task 绑定和当前授权模式。
@@ -110,12 +120,14 @@ public interface SessionApi {
 
     /**
      * 查询 run 当前等待用户处理的持久授权请求，供重新打开页面或状态变化时加载。
+     * 返回投影包含原调用的工具名、完整参数、联网目标及可选的验收身份，页面据此展示待审批范围。
      *
      * @param runId 正在推进的原 run ID
-     * @return 原 Tool Call ID 和授权目标，当前无待处理请求时为空
+     * @return 原 Tool Call ID、工具名、参数和授权目标，当前无待处理请求时为空
      * @throws NoSuchElementException run 不存在
+     * @throws IllegalStateException 授权请求已提交但无法还原原调用
      */
-    Optional<Approval> findPendingApproval(String runId);
+    Optional<PendingApproval> findPendingApproval(String runId);
 
     /**
      * 持久化用户对原调用的授权决定。批准或拒绝后由 Runtime 安排该调用的后续处理。
@@ -123,11 +135,11 @@ public interface SessionApi {
      *
      * @param toolCallId 已登记授权请求的原 Tool Call ID
      * @param decision 用户对原申请范围作出的批准或拒绝
-     * @return 已保存的授权记录及决定
+     * @return 已保存的授权决定及原调用的展示信息
      * @throws NoSuchElementException 原调用没有授权请求
      * @throws IllegalStateException 已有不同决定，或所属 run 正在中止或已经终结
      */
-    Approval decideToolCall(String toolCallId, Decision decision);
+    DecisionResult decideToolCall(String toolCallId, Decision decision);
 
     /**
      * 发布用户明确设定的 Task 共享目标和约束。
@@ -139,6 +151,33 @@ public interface SessionApi {
      * @throws NoSuchElementException Task 不存在
      */
     TaskSnapshot updateTaskDefinition(String taskId, TaskDefinition definition);
+
+    /**
+     * 读取 Task 最新已发布的完整快照。
+     *
+     * @param taskId 要读取的 Task ID
+     * @return 最新版本的定义、记忆和覆盖范围，Task 不存在时为空
+     */
+    Optional<TaskSnapshot> findTask(String taskId);
+
+    /**
+     * 按版本号读取 Task 发布时冻结的完整快照。
+     *
+     * @param taskId 要读取的 Task ID
+     * @param version 要读取的版本号
+     * @return 指定版本的快照，Task 或版本不存在时为空
+     * @throws IllegalArgumentException 版本号小于一
+     */
+    Optional<TaskSnapshot> findTaskVersion(String taskId, long version);
+
+    /**
+     * 按版本顺序读取 Task 的变更记录。
+     *
+     * @param taskId 要读取的 Task ID
+     * @return 已提交的各版本变更
+     * @throws NoSuchElementException Task 不存在
+     */
+    List<VersionChange> readTaskChanges(String taskId);
 
     /**
      * 在会话空闲时切换 Shell 授权模式。下一次受理新 run 时使用提交后的模式。
@@ -158,5 +197,99 @@ public interface SessionApi {
      * @param mode 已保存的会话授权模式
      */
     record SessionDetails(Session session, Mode mode) {
+    }
+
+    /**
+     * 保存待审批原调用的展示投影。
+     *
+     * @param toolCallId 原 Tool Call 的持久 ID
+     * @param runId 原调用所属的 run ID
+     * @param verificationId Verifier 调用所属的正式验收 ID，Executor 调用为空
+     * @param toolName 模型选择的工具名
+     * @param arguments 原调用块的完整参数对象
+     * @param networkTargets 本次授权申请覆盖的联网目标，离线调用为空列表
+     */
+    record PendingApproval(String toolCallId, String runId, Optional<String> verificationId, String toolName,
+            ObjectNode arguments, List<String> networkTargets) {
+
+        /**
+         * 保存待审批投影并固定参数副本。
+         *
+         * @param toolCallId 原 Tool Call 的持久 ID
+         * @param runId 原调用所属的 run ID
+         * @param verificationId Verifier 调用所属的正式验收 ID，Executor 调用为空
+         * @param toolName 模型选择的工具名
+         * @param arguments 原调用块的完整参数对象
+         * @param networkTargets 本次授权申请覆盖的联网目标，离线调用为空列表
+         * @throws IllegalArgumentException 工具名为空白或联网目标含空白项
+         */
+        public PendingApproval {
+            Objects.requireNonNull(toolCallId, "toolCallId");
+            Objects.requireNonNull(runId, "runId");
+            Objects.requireNonNull(verificationId, "verificationId");
+            Objects.requireNonNull(toolName, "toolName");
+            arguments = Objects.requireNonNull(arguments, "arguments").deepCopy();
+            networkTargets = List.copyOf(networkTargets);
+            if (toolName.isBlank()) {
+                throw new IllegalArgumentException("Tool name cannot be blank");
+            }
+            for (String target : networkTargets) {
+                if (target == null || target.isBlank()) {
+                    throw new IllegalArgumentException("Network targets cannot contain blank entries");
+                }
+            }
+        }
+
+        /**
+         * 返回参数对象的独立副本。
+         *
+         * @return 原调用块的完整参数对象
+         */
+        @Override
+        public ObjectNode arguments() {
+            return arguments.deepCopy();
+        }
+    }
+
+    /**
+     * 保存已经提交的审批决定及原调用展示信息。
+     *
+     * @param toolCallId 原 Tool Call 的持久 ID
+     * @param runId 原调用所属的 run ID
+     * @param verificationId Verifier 调用所属的正式验收 ID，Executor 调用为空
+     * @param toolName 模型选择的工具名
+     * @param networkTargets 本次授权决定覆盖的联网目标，离线调用为空列表
+     * @param decision 已保存的批准或拒绝决定
+     */
+    record DecisionResult(String toolCallId, String runId, Optional<String> verificationId, String toolName,
+            List<String> networkTargets, Decision decision) {
+
+        /**
+         * 保存审批决定并校验展示字段。
+         *
+         * @param toolCallId 原 Tool Call 的持久 ID
+         * @param runId 原调用所属的 run ID
+         * @param verificationId Verifier 调用所属的正式验收 ID，Executor 调用为空
+         * @param toolName 模型选择的工具名
+         * @param networkTargets 本次授权决定覆盖的联网目标，离线调用为空列表
+         * @param decision 已保存的批准或拒绝决定
+         * @throws IllegalArgumentException 工具名为空白或联网目标含空白项
+         */
+        public DecisionResult {
+            Objects.requireNonNull(toolCallId, "toolCallId");
+            Objects.requireNonNull(runId, "runId");
+            Objects.requireNonNull(verificationId, "verificationId");
+            Objects.requireNonNull(toolName, "toolName");
+            Objects.requireNonNull(decision, "decision");
+            networkTargets = List.copyOf(networkTargets);
+            if (toolName.isBlank()) {
+                throw new IllegalArgumentException("Tool name cannot be blank");
+            }
+            for (String target : networkTargets) {
+                if (target == null || target.isBlank()) {
+                    throw new IllegalArgumentException("Network targets cannot contain blank entries");
+                }
+            }
+        }
     }
 }

@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>JadeCode II</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="app" id="app">
+    <aside class="sidebar" id="sidebar">
+      <header class="sidebar-header">
+        <div>
+          <div class="brand">JadeCode II</div>
+          <div class="brand-subtitle">本地执行工作台</div>
+        </div>
+        <button type="button" class="icon-button" id="refresh-sessions" title="刷新会话列表" data-testid="refresh-sessions">↻</button>
+      </header>
+      <button type="button" class="primary-button new-session" id="new-session-button" data-testid="new-session">新建 Session</button>
+      <div class="session-list" id="session-list" data-testid="session-list"></div>
+      <footer class="sidebar-footer">
+        <span id="connection-state" class="connection-state" data-testid="connection-state">未连接</span>
+      </footer>
+    </aside>
+
+    <main class="workspace">
+      <header class="session-header" id="session-header">
+        <div class="header-left">
+          <button type="button" class="icon-button mobile-only" id="toggle-sidebar" title="切换会话列表">☰</button>
+          <div class="session-heading">
+            <h1 id="session-title" data-testid="session-title">选择或新建 Session</h1>
+            <div id="session-meta" class="meta" data-testid="session-meta"></div>
+          </div>
+        </div>
+        <div class="header-actions" id="header-actions"></div>
+      </header>
+
+      <section class="history" id="history" data-testid="history" aria-live="polite"></section>
+      <section class="live-previews hidden" id="live-previews" data-testid="live-previews"></section>
+
+      <form class="composer" id="composer-form">
+        <textarea id="composer-input" data-testid="composer-input" rows="3"
+          placeholder="输入消息。Ctrl/⌘ + Enter 发送。" autocomplete="off"></textarea>
+        <div class="composer-actions">
+          <span id="composer-hint" class="muted"></span>
+          <button type="submit" class="primary-button" id="send-message" data-testid="send-message">发送</button>
+        </div>
+      </form>
+    </main>
+
+    <aside class="inspector" id="inspector">
+      <header class="inspector-header">
+        <h2>执行状态</h2>
+        <button type="button" class="icon-button" id="close-inspector" title="切换详情面板">×</button>
+      </header>
+      <section id="run-panel" data-testid="run-panel"></section>
+      <section id="task-panel" data-testid="task-panel"></section>
+    </aside>
+  </div>
+
+  <dialog id="session-dialog" class="dialog">
+    <form id="session-form">
+      <h2>新建 Session</h2>
+      <label class="field">
+        <span>Workspace（绝对路径）</span>
+        <input id="workspace-input" data-testid="workspace-input" autocomplete="off" placeholder="/work/project">
+      </label>
+      <fieldset class="source-group">
+        <legend>Task 来源</legend>
+        <label class="radio-line">
+          <input type="radio" name="task-source" value="existing" id="task-source-existing" data-testid="task-source-existing" checked>
+          选择已有 Task
+        </label>
+        <select id="existing-task-select" data-testid="existing-task-select"></select>
+        <label class="radio-line">
+          <input type="radio" name="task-source" value="new" id="task-source-new" data-testid="task-source-new">
+          新建 Task
+        </label>
+        <div id="new-task-fields" class="new-task-fields">
+          <input id="new-task-goal" data-testid="new-task-goal" placeholder="共享目标">
+          <textarea id="new-task-constraints" data-testid="new-task-constraints" rows="3"
+            placeholder="共享约束，一行一条"></textarea>
+        </div>
+      </fieldset>
+      <p id="session-form-error" class="form-error" role="alert"></p>
+      <menu class="dialog-actions">
+        <button type="button" id="cancel-session">取消</button>
+        <button type="submit" class="primary-button" id="create-session" data-testid="create-session">创建</button>
+      </menu>
+    </form>
+  </dialog>
+
+  <dialog id="task-edit-dialog" class="dialog">
+    <form id="task-edit-form">
+      <h2>编辑 Task</h2>
+      <p class="muted">编辑会立即发布新版本；已发布的记忆和覆盖范围保持不变。</p>
+      <label class="field">
+        <span>共享目标</span>
+        <textarea id="task-goal-input" data-testid="task-goal-input" rows="3"></textarea>
+      </label>
+      <label class="field">
+        <span>共享约束（一行一条）</span>
+        <textarea id="task-constraints-input" data-testid="task-constraints-input" rows="5"></textarea>
+      </label>
+      <p id="task-edit-error" class="form-error" role="alert"></p>
+      <menu class="dialog-actions">
+        <button type="button" id="cancel-task-edit">取消</button>
+        <button type="submit" class="primary-button" id="save-task-edit" data-testid="save-task-edit">保存</button>
+      </menu>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast hidden" role="status" data-testid="toast"></div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
