@@ -10,7 +10,6 @@ import com.jadecode.harness.runtime.AgentLoop.Execution;
 import com.jadecode.harness.storage.HistoryReader;
 import com.jadecode.harness.storage.HistoryReader.Evidence;
 import com.jadecode.harness.storage.HistoryReader.ModelTurn;
-import com.jadecode.harness.storage.HistoryReader.SessionHistory;
 import com.jadecode.harness.tool.ToolCall;
 import com.jadecode.harness.tool.ToolResult;
 import java.util.List;
@@ -219,7 +218,7 @@ public final class HarnessContextTools {
     /**
      * 核对目标结果是否属于已提交的当前 History。
      *
-     * @param committed 已提交的会话历史
+     * @param turns 已提交的模型 turn
      * @param resultId 目标 Tool Call ID
      * @return 该历史中存在此调用的已提交结果时为 true
      */

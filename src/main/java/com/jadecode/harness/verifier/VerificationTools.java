@@ -100,7 +100,7 @@ public final class VerificationTools {
         if (goal == null || !goal.isTextual() || goal.asText().isBlank()) {
             throw new IllegalArgumentException("submit_verification 需要非空 goal");
         }
-        List<String> criteria = stringList(arguments, "acceptanceCriteria", true);
+        List<String> criteria = stringList(arguments, "acceptanceCriteria");
         return new Delivery(goal.asText(), criteria);
     }
 
@@ -127,7 +127,7 @@ public final class VerificationTools {
         if (summary == null || !summary.isTextual() || summary.asText().isBlank()) {
             throw new IllegalArgumentException("submit_verification_report 需要非空 summary");
         }
-        List<String> evidence = stringList(arguments, "evidence", true);
+        List<String> evidence = stringList(arguments, "evidence");
         return new VerificationReport(verificationId, passed.asBoolean(), summary.asText(), evidence);
     }
 
@@ -136,11 +136,10 @@ public final class VerificationTools {
      *
      * @param arguments 调用参数
      * @param field 字段名
-     * @param required 是否要求非空数组
-     * @return 去重后保持原顺序的字符串列表
-     * @throws IllegalArgumentException 字段缺失、不是数组、含非字符串或要求非空时为空
+     * @return 保持原顺序的字符串列表，允许重复项
+     * @throws IllegalArgumentException 字段缺失、不是数组、含非字符串或空白项，或数组为空
      */
-    private static List<String> stringList(ObjectNode arguments, String field, boolean required) {
+    private static List<String> stringList(ObjectNode arguments, String field) {
         JsonNode node = arguments.get(field);
         if (node == null || !node.isArray()) {
             throw new IllegalArgumentException("submit 动作需要 string 数组类型的 " + field);
@@ -152,7 +151,7 @@ public final class VerificationTools {
             }
             values.add(item.asText());
         }
-        if (required && values.isEmpty()) {
+        if (values.isEmpty()) {
             throw new IllegalArgumentException(field + " 不能为空");
         }
         return List.copyOf(values);
