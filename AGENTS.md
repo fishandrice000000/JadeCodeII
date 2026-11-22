@@ -15,6 +15,16 @@
 - 新建、修改或删除文档时，同步维护该文档所在目录的 `README.md`。缺少 README 时创建。
 - README 说明所在目录的用途，提供与实际文件对应的文档索引。新增文档子目录时，同步维护父目录 README 的目录入口。缺少父目录 README 时创建。
 
+## IDEA MCP Server（只读语义分析）
+
+- 本项目接入了 IDEA headless MCP Server（`intellij-jadecodeii`）。需要符号搜索、
+  调用层级、代码检查等语义能力时优先使用它，调用时必传
+  `projectPath=/home/fishandrice/Backend/JadeCodeII`；纯文本查找仍用 `rg/grep`。
+- 索引有陈旧性：写盘修改不会被自动感知。resync 仅在 git 提交前做——先
+  `~/chores/IDEA-mcp-server/bin/jadecodeii.sh status`，陈旧度 ⚠ 才 `resync`
+  （约 15-40 秒），✓ 跳过；用户明确要求即时分析时可例外执行一次。
+- 完整用法与约束见 `~/chores/IDEA-mcp-server/AGENT-GUIDE.md`。
+
 ## Java 代码格式
 
 - 项目统一采用根目录 `java-formatter.xml` 中的 Eclipse Formatter 配置。命令行脚本和 VS Code 的 `JadeCodeII.code-workspace` 共用该配置。脚本调用本机已安装的 VS Code Java 扩展内置的 Eclipse JDT Formatter。
