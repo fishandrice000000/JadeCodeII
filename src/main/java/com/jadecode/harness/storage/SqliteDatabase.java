@@ -231,36 +231,9 @@ public final class SqliteDatabase implements AutoCloseable {
                 ddl.execute(statement);
             }
         }
-        // 旧数据库沿用原表，只补充新增列；新数据库已由建表语句包含这些列
-        ensureColumn("runs", "delivery_required", "INTEGER NOT NULL DEFAULT 0");
-        ensureColumn("runs", "delivery_generation", "INTEGER NOT NULL DEFAULT 0");
-        ensureColumn("sandbox_instances", "verification_id", "TEXT");
         try (Statement ddl = connection.createStatement()) {
             ddl.execute("CREATE INDEX IF NOT EXISTS sandbox_instances_verification"
                     + " ON sandbox_instances(run_id, verification_id)");
-        }
-    }
-
-    /**
-     * 在旧数据库中补充缺失列。建表语句只对新建数据库生效，已有数据库需要逐列核对。
-     *
-     * @param table 需要检查的表名
-     * @param column 需要补充的列名
-     * @param definition 列定义
-     * @throws SQLException 查询列或补充列失败
-     */
-    private void ensureColumn(String table, String column, String definition) throws SQLException {
-        try (PreparedStatement info = connection.prepareStatement("PRAGMA table_info(" + table + ")")) {
-            try (ResultSet rows = info.executeQuery()) {
-                while (rows.next()) {
-                    if (column.equals(rows.getString("name"))) {
-                        return;
-                    }
-                }
-            }
-        }
-        try (Statement ddl = connection.createStatement()) {
-            ddl.execute("ALTER TABLE " + table + " ADD COLUMN " + column + " " + definition);
         }
     }
 
