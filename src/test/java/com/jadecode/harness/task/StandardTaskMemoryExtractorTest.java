@@ -1,8 +1,10 @@
 package com.jadecode.harness.task;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -35,6 +37,7 @@ import com.jadecode.harness.tool.ToolResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
@@ -92,6 +95,25 @@ class StandardTaskMemoryExtractorTest {
                 assertTrue(summary.isPresent());
                 assertTrue(summary.orElseThrow().items().isEmpty());
             }
+        }
+    }
+
+    /**
+     * 结构化工具 Schema 要求每条事实至少引用一个证据序号，外层空数组仍合法。
+     *
+     * @throws Exception 创建目录或写入数据失败
+     */
+    @Test
+    void recordSchemaRequiresEvidencePerItem() throws Exception {
+        try (Fixture fixture = new Fixture(folder)) {
+            ObjectNode schema = TaskRolloutPrompts.prepare(fixture.contextA(), fixture.settings()).input()
+                    .tools().getFirst().inputSchema();
+            JsonNode item = schema.path("properties").path("items").path("items");
+            List<String> required = new ArrayList<>();
+            item.path("required").forEach(node -> required.add(node.asText()));
+            assertTrue(required.contains("evidenceSequences"));
+            assertEquals(1, item.path("properties").path("evidenceSequences").path("minItems").asInt());
+            assertFalse(schema.path("properties").path("items").has("minItems"));
         }
     }
 

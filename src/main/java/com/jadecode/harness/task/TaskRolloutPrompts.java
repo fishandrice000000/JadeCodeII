@@ -535,8 +535,9 @@ final class TaskRolloutPrompts {
         ObjectNode sequence = evidence.putObject("items");
         sequence.put("type", "integer");
         sequence.put("minimum", 1);
+        evidence.put("minItems", 1);
         evidence.put("description", "支持该结论的原始证据序号");
-        item.putArray("required").add("topic").add("scope").add("text");
+        item.putArray("required").add("topic").add("scope").add("text").add("evidenceSequences");
         schema.putArray("required").add("items");
         return schema;
     }
