@@ -64,10 +64,10 @@ class TaskCurationValidatorTest {
     }
 
     /**
-     * 由两个 Workspace 证据共同支持的共享改动可以提交。
+     * 两个 Workspace 的局部证据不能仅因数量而支持共享结论。
      */
     @Test
-    void acceptsSharedEditBackedByTwoWorkspaces() {
+    void rejectsSharedEditBackedByTwoWorkspaces() {
         CurationContext context = context();
         String first = TaskMaterialIds.rollout("rollout-a");
         String second = TaskMaterialIds.rollout("rollout-b");
@@ -75,9 +75,31 @@ class TaskCurationValidatorTest {
                 List.of(MemoryEdit.add("共同结论", Scope.shared(), "两个 Workspace 一致", List.of(2L, 4L),
                         List.of(first, second))),
                 List.of(first, second));
-        CurationPlan plan = TaskCurationValidator.validate(context, submission, Set.of(first, second), 0);
-        assertEquals(1, plan.memory().size());
-        assertEquals(List.of("rollout-a", "rollout-b"), plan.completedRolloutIds());
+        assertThrows(IllegalArgumentException.class,
+                () -> TaskCurationValidator.validate(context, submission, Set.of(first, second), 0));
+    }
+
+    /**
+     * 未读取、未引用的共享材料不能借用其作用域支持共享改动。
+     */
+    @Test
+    void rejectsSharedEditBackedByUnreferencedSharedMaterial() {
+        Path workspace = workspaceA();
+        MemoryItem backend = new MemoryItem("后端状态", Scope.of(workspace), "后端需要固定发件人", List.of(2L));
+        TaskSnapshot base = new TaskSnapshot("task-1", 1, 1, new TaskDefinition("测试目标", List.of()),
+                List.of(backend), List.of());
+        RolloutRequest request = new RolloutRequest("rollout-a", "task-1",
+                new HistoryRange("session-a", 0, 2), false);
+        RolloutSummary summary = new RolloutSummary("rollout-a",
+                List.of(new MemoryItem("共享配置", Scope.shared(), "整个 Task 使用固定发件人", List.of(2L))));
+        CurationContext context = new CurationContext(base,
+                List.of(new SummaryMaterial(request, workspace, summary)), List.of());
+        CurationSubmission submission = new CurationSubmission(1,
+                List.of(MemoryEdit.add("共享配置", Scope.shared(), "整个 Task 使用固定发件人", List.of(2L),
+                        List.of())),
+                List.of());
+        assertThrows(IllegalArgumentException.class,
+                () -> TaskCurationValidator.validate(context, submission, Set.of(), 0));
     }
 
     /**
@@ -120,7 +142,7 @@ class TaskCurationValidatorTest {
         CurationSubmission submission = new CurationSubmission(1, List.of(), List.of(material));
         IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
                 () -> TaskCurationValidator.validate(context, submission, Set.of(), 0));
-        assertTrue(failure.getMessage().contains("尚未呈现"));
+        assertTrue(failure.getMessage().contains("呈现"));
     }
 
     /**

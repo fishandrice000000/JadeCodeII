@@ -66,8 +66,11 @@ final class TaskCuratorTools {
     /** 已实际呈现正文的材料条目标记。 */
     private final Map<String, Set<Integer>> readItems = new HashMap<>();
 
-    /** 已完整呈现正文的材料标识。 */
+    /** 工具已完整返回正文、但尚未随模型请求呈现的材料标识。 */
     private final Set<String> completedMaterials = new LinkedHashSet<>();
+
+    /** 已随模型请求呈现给 Curator 的材料标识。 */
+    private final Set<String> presentedMaterials = new LinkedHashSet<>();
 
     /** 已接受的提交。 */
     private Optional<CurationSubmission> submission = Optional.empty();
@@ -124,12 +127,20 @@ final class TaskCuratorTools {
     }
 
     /**
-     * 返回已实际呈现正文的材料标识。
+     * 把已经完整返回正文的材料提升为已随模型请求呈现。
+     * 在执行读取工具的同一条回复内调用提交前，这些材料仍不能作为已审阅依据。
+     */
+    void promotePendingReads() {
+        presentedMaterials.addAll(completedMaterials);
+    }
+
+    /**
+     * 返回已随模型请求呈现给 Curator 的材料标识。
      *
      * @return 已呈现材料标识
      */
-    Set<String> readMaterials() {
-        return Set.copyOf(completedMaterials);
+    Set<String> presentedMaterials() {
+        return Set.copyOf(presentedMaterials);
     }
 
     /**
@@ -345,7 +356,7 @@ final class TaskCuratorTools {
         }
         CurationSubmission candidateSubmission = new CurationSubmission(baselineVersion, edits, reviewed);
         TaskCurationValidator.CurationPlan plan = TaskCurationValidator.validate(context, candidateSubmission,
-                readMaterials(), settings.maxEdits());
+                presentedMaterials(), settings.maxEdits());
         submission = Optional.of(candidateSubmission);
         return success(callId, "提交已接受：改动 " + plan.edits().size() + " 条，审阅材料 "
                 + candidateSubmission.reviewedMaterials().size() + " 份。");

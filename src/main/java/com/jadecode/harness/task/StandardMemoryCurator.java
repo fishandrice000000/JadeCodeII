@@ -76,6 +76,8 @@ public final class StandardMemoryCurator implements MemoryCurator {
         int toolCalls = 0;
         int turn = 1;
         while (calls < settings.modelCallLimit()) {
+            // 只有已经随上一次模型请求送入正文的材料，才能在本轮提交中作为已审阅依据
+            tools.promotePendingReads();
             ModelInput input = new ModelInput(options, TaskCurationPrompts.systemInstructions(settings),
                     List.copyOf(messages), definitions);
             ModelRequest request = new ModelRequest("curation-" + taskId + "-" + roundId + "-t" + turn,
