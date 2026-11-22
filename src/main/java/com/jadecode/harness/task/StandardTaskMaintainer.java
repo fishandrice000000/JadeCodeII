@@ -380,7 +380,8 @@ public final class StandardTaskMaintainer implements TaskMaintainer {
     }
 
     /**
-     * 合并一条事实。同一主题、同一适用范围按证据序号取新旧，迟到旧证据追加为补充。
+     * 合并一条事实。同一主题、同一适用范围只保留证据较新的结论；较旧条目直接跳过。
+     * 独立事实应使用不同主题，并保留各自正文和证据。
      *
      * @param merged 当前记忆列表
      * @param incoming 待合并事实
@@ -392,51 +393,16 @@ public final class StandardTaskMaintainer implements TaskMaintainer {
             if (!existing.topic().equals(incoming.topic()) || !existing.scope().equals(incoming.scope())) {
                 continue;
             }
-            List<Long> evidence = union(existing.evidenceSequences(), incoming.evidenceSequences());
-            long existingMax = maxEvidence(existing);
-            long incomingMax = maxEvidence(incoming);
-            String text;
-            if (incomingMax > existingMax) {
-                text = incoming.text();
-            } else if (incomingMax < existingMax) {
-                text = supplement(existing.text(), incoming.text(), incomingMax);
-            } else if (existing.text().equals(incoming.text())) {
-                text = existing.text();
-            } else {
-                text = supplement(existing.text(), incoming.text(), incomingMax);
+            if (maxEvidence(incoming) <= maxEvidence(existing)) {
+                return false;
             }
-            MemoryItem updated = new MemoryItem(existing.topic(), existing.scope(), text, evidence);
+            MemoryItem updated = new MemoryItem(existing.topic(), existing.scope(), incoming.text(),
+                    incoming.evidenceSequences());
             merged.set(index, updated);
             return !updated.equals(existing);
         }
         merged.add(incoming);
         return true;
-    }
-
-    /**
-     * 把迟到旧证据追加到当前结论后，避免覆盖较新的结论。
-     *
-     * @param current 当前正文
-     * @param supplement 较早正文
-     * @param sequence 较早证据序号
-     * @return 追加后的正文，已包含相同补充时保持原正文
-     */
-    private static String supplement(String current, String supplement, long sequence) {
-        if (supplement.isBlank() || current.contains(supplement)) {
-            return current;
-        }
-        return current + "\n补充（较早证据 #" + sequence + "）：" + supplement;
-    }
-
-    /**
-     * 合并证据序号。
-     *
-     * @param left 已有证据
-     * @param right 新增证据
-     * @return 升序去重后的证据
-     */
-    private static List<Long> union(List<Long> left, List<Long> right) {
-        return java.util.stream.Stream.concat(left.stream(), right.stream()).distinct().sorted().toList();
     }
 
     /**

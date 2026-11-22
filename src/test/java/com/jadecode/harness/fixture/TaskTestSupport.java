@@ -18,7 +18,7 @@ public final class TaskTestSupport {
 
     /** 测试默认提炼配置。 */
     public static final TaskMaintenanceSettings DEFAULT_SETTINGS = new TaskMaintenanceSettings(Duration.ZERO, 2,
-            60000, 4000, 512, 20, "提炼 Task 记忆。",
+            60000, 4000, 512, 200, 20, "提炼 Task 记忆。",
             new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 512));
 
     /** 不读取 Task 的维护器。 */

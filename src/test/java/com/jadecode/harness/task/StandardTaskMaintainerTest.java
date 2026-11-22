@@ -3,10 +3,17 @@ package com.jadecode.harness.task;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.jadecode.harness.model.ContentBlock.TextBlock;
+import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
 import com.jadecode.harness.model.Message;
+import com.jadecode.harness.model.ModelAdapter.AttemptResult;
+import com.jadecode.harness.model.ModelAdapter.Success;
 import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.ModelRequest;
+import com.jadecode.harness.model.ScriptedModelAdapter;
 import com.jadecode.harness.model.StoredModelReply;
 import com.jadecode.harness.session.Session;
 import com.jadecode.harness.session.SessionMessage;
@@ -31,6 +38,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -106,32 +114,39 @@ class StandardTaskMaintainerTest {
     }
 
     /**
-     * 较旧摘要晚到时保留较新结论，并把旧事实作为补充记录。
+     * 较旧摘要晚到时跳过同主题旧状态，独立事实按自己的主题和证据保存。
      */
     @Test
-    void lateOlderSummaryKeepsNewerConclusionAndAddsSupplement() throws Exception {
+    void lateOlderSummaryKeepsNewerConclusionAndIndependentFinding() throws Exception {
         try (Fixture fixture = new Fixture(folder)) {
             Seed older = fixture.seedSession("session-older", 1, "旧 ");
             RolloutRequest olderRequest = fixture.store().registerRolloutGroups(older.session().id(),
                     List.of(new HistoryRange(older.session().id(), 0, 2))).getFirst();
             Seed newer = fixture.seedSession("session-newer", older.session().taskId(), 1, "新 ");
             RolloutRequest newerRequest = fixture.store().registerRolloutGroups(newer.session().id(),
-                    List.of(new HistoryRange(newer.session().id(), 0, 2))).getFirst();
+                    List.of(new HistoryRange(newer.session().id(), 0, 4))).getFirst();
             long newerEvidence = newer.latestEvidence();
             fixture.store().publish(new Publication(older.session().taskId(), 1,
                     List.of(new MemoryItem("状态", Scope.shared(), "完成", List.of(newerEvidence))),
                     List.of(newerRequest.id()), List.of(), "发布较新结论")).orElseThrow();
             FakeExtractor extractor = new FakeExtractor(request -> Optional.of(new RolloutSummary(request.id(),
-                    List.of(new MemoryItem("状态", Scope.shared(), "进行中",
-                            List.of(request.range().throughEvidenceSequence()))))));
+                    List.of(new MemoryItem("状态", Scope.shared(), "发送失败",
+                            List.of(request.range().throughEvidenceSequence())),
+                            new MemoryItem("排查", Scope.shared(), "测试环境必须固定发件人地址",
+                                    List.of(request.range().throughEvidenceSequence()))))));
             StandardTaskMaintainer maintainer = fixture.maintainer(fixture.settings(100000), extractor,
                     Runnable::run);
             TaskSnapshot snapshot = maintainer.maintain(older.session().taskId()).toCompletableFuture().get();
-            MemoryItem item = snapshot.memory().getFirst();
-            assertTrue(item.text().startsWith("完成"));
-            assertTrue(item.text().contains("补充（较早证据 #"));
-            assertTrue(item.text().contains("进行中"));
-            assertTrue(snapshot.memory().size() == 1);
+            MemoryItem status = snapshot.memory().stream()
+                    .filter(item -> item.topic().equals("状态")).findFirst().orElseThrow();
+            assertEquals("完成", status.text());
+            assertEquals(List.of(newerEvidence), status.evidenceSequences());
+            MemoryItem finding = snapshot.memory().stream()
+                    .filter(item -> item.topic().equals("排查")).findFirst().orElseThrow();
+            assertEquals("测试环境必须固定发件人地址", finding.text());
+            assertEquals(List.of(older.latestEvidence()), finding.evidenceSequences());
+            assertTrue(snapshot.memory().stream().noneMatch(item -> item.text().contains("发送失败")));
+            assertTrue(snapshot.memory().stream().noneMatch(item -> item.text().contains("补充（较早证据")));
             assertTrue(fixture.store().readRolloutRequests(older.session().taskId()).stream()
                     .anyMatch(request -> request.id().equals(olderRequest.id()) && request.completed()));
         }
@@ -271,6 +286,49 @@ class StandardTaskMaintainerTest {
             assertTrue(topics.contains("进展-" + first.session().id()));
             assertTrue(topics.contains("进展-" + second.session().id()));
             assertEquals(snapshot, maintainer.readForSession(second.session().id()));
+        }
+    }
+
+    /**
+     * 已发布主题增长后，已登记组仍按固定主题预算提炼并发布。
+     */
+    @Test
+    void existingTopicBudgetKeepsRegisteredGroupExtractable() throws Exception {
+        try (Fixture fixture = new Fixture(folder)) {
+            Seed seed = fixture.seedSession("session-a", 1, "第 ");
+            TaskMaintenanceSettings settings = new TaskMaintenanceSettings(Duration.ofSeconds(2), 1, 500, 4000,
+                    512, 30, 20, "提炼 Task 记忆。", options());
+            FakeExtractor failing = new FakeExtractor(ignored -> Optional.empty());
+            fixture.maintainer(settings, failing, Runnable::run).maintain(seed.session().taskId())
+                    .toCompletableFuture().get();
+            List<RolloutRequest> pending = fixture.store().readPendingMaintenance(seed.session().taskId())
+                    .requests();
+            assertEquals(1, pending.size());
+            String requestId = pending.getFirst().id();
+            TaskSnapshot base = fixture.store().findLatest(seed.session().taskId()).orElseThrow();
+            List<MemoryItem> topics = java.util.stream.IntStream.range(0, 50)
+                    .mapToObj(index -> new MemoryItem("主题" + index, Scope.shared(), "内容" + index,
+                            List.of(1L)))
+                    .toList();
+            fixture.store().publish(new Publication(seed.session().taskId(), base.version(), topics, List.of(),
+                    List.of(), "发布大量主题")).orElseThrow();
+            ObjectNode root = JsonNodeFactory.instance.objectNode();
+            ArrayNode items = root.putArray("items");
+            ObjectNode item = items.addObject();
+            item.put("topic", "新事实");
+            item.put("scope", "shared");
+            item.put("text", "完成");
+            item.putArray("evidenceSequences").add(2);
+            ToolCallBlock call = new ToolCallBlock("provider-record", TaskRolloutPrompts.RECORD_TOOL, root);
+            Success reply = new Success(new Message(Message.Role.ASSISTANT, List.of(call), Optional.empty()),
+                    Optional.empty(), Optional.empty());
+            StandardTaskMemoryExtractor extractor = new StandardTaskMemoryExtractor(
+                    new ScriptedModelAdapter(Map.of("task-" + requestId, List.of(reply)), textReply()), settings);
+            TaskSnapshot snapshot = fixture.maintainer(settings, extractor, Runnable::run)
+                    .maintain(seed.session().taskId()).toCompletableFuture().get();
+            assertTrue(snapshot.memory().stream().anyMatch(entry -> entry.topic().equals("新事实")));
+            assertTrue(fixture.store().readPendingMaintenance(seed.session().taskId()).requests().isEmpty());
+            assertEquals(List.of(new HistoryRange(seed.session().id(), 0, 2)), snapshot.coveredHistory());
         }
     }
 
@@ -435,7 +493,7 @@ class StandardTaskMaintainerTest {
          * @return 配置
          */
         private TaskMaintenanceSettings settings(int window) {
-            return new TaskMaintenanceSettings(Duration.ofSeconds(2), 1, window, 4000, 512, 20,
+            return new TaskMaintenanceSettings(Duration.ofSeconds(2), 1, window, 4000, 512, 200, 20,
                     "提炼 Task 记忆。", options());
         }
 
@@ -509,6 +567,16 @@ class StandardTaskMaintainerTest {
         private List<RolloutRequest> requests() {
             return List.copyOf(requests);
         }
+    }
+
+    /**
+     * 构造默认文本回复。
+     *
+     * @return 成功结果
+     */
+    private static Success textReply() {
+        return new Success(new Message(Message.Role.ASSISTANT, List.of(new TextBlock("默认回复")),
+                Optional.empty()), Optional.empty(), Optional.empty());
     }
 
     /**

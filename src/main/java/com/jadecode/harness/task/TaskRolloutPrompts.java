@@ -26,9 +26,12 @@ import com.jadecode.harness.verifier.VerificationStore.VerificationReport;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * 生成 Task rollout 提炼的固定输入、历史说明和内部结构化工具定义。
@@ -45,6 +48,12 @@ final class TaskRolloutPrompts {
     /** 每段文本折算 token 时使用的字符数。 */
     private static final int CHARS_PER_TOKEN = 4;
 
+    /** 已有主题为空时的占位文本。 */
+    private static final String NO_TOPICS = "（无）\n";
+
+    /** 已有主题超出预算时的省略说明。 */
+    private static final String OMITTED_TOPICS = "（其余主题已按提炼预算省略，可用 read_task_memory 查看完整内容）\n";
+
     /** 内部结构化输出工具定义。 */
     private static final ModelInput.ToolDefinition RECORD_DEFINITION = new ModelInput.ToolDefinition(RECORD_TOOL,
             "记录从本段历史中提炼出的 Task 事实。每项事实给出稳定主题、适用范围、正文和支持它的原始证据序号。"
@@ -56,21 +65,23 @@ final class TaskRolloutPrompts {
     }
 
     /**
-     * 生成提炼请求的完整模型输入。
+     * 生成提炼请求输入，并记录说明文本中实际呈现的证据序号。
      *
      * @param context 提炼材料
      * @param settings 提炼配置
-     * @return 固定的模型输入
+     * @return 固定模型输入和可引用的证据序号
      */
-    static ModelInput input(RolloutContext context, TaskMaintenanceSettings settings) {
-        String transcript = transcript(context, settings.toolResultExcerptChars());
+    static Prompt prepare(RolloutContext context, TaskMaintenanceSettings settings) {
+        Set<Long> evidence = new LinkedHashSet<>();
+        String transcript = transcript(context, settings, evidence);
         Message message = new Message(Message.Role.USER, List.of(new TextBlock(transcript)),
                 Optional.of(SessionMessage.Source.HARNESS));
         ModelInput.Options options = new ModelInput.Options(settings.modelOptions().provider(),
                 settings.modelOptions().model(), Optional.of("task-" + context.base().taskId()),
                 settings.extractionOutputTokens());
-        return new ModelInput(options, settings.extractionInstructions(), List.of(message),
+        ModelInput input = new ModelInput(options, settings.extractionInstructions(), List.of(message),
                 List.of(RECORD_DEFINITION));
+        return new Prompt(input, evidence.stream().sorted().toList());
     }
 
     /**
@@ -117,7 +128,9 @@ final class TaskRolloutPrompts {
         return estimateText(settings.extractionInstructions())
                 + estimateText(RECORD_DEFINITION.name() + RECORD_DEFINITION.description()
                         + RECORD_DEFINITION.inputSchema())
-                + estimateText(header(context));
+                + estimateText(headerPrefix(context))
+                + Math.max(settings.existingTopicBudgetTokens(), estimateText(NO_TOPICS))
+                + estimateText(headerSuffix());
     }
 
     /**
@@ -134,37 +147,58 @@ final class TaskRolloutPrompts {
     }
 
     /**
-     * 生成完整历史说明。
+     * 生成完整历史说明并收集实际呈现的证据序号。
      *
      * @param context 提炼材料
-     * @param excerptChars 工具结果片段上限
+     * @param settings 提炼配置
+     * @param evidence 接收实际呈现的证据序号
      * @return 含 Task 定义、已有主题、历史块和报告块的说明
      */
-    static String transcript(RolloutContext context, int excerptChars) {
+    static String transcript(RolloutContext context, TaskMaintenanceSettings settings, Set<Long> evidence) {
         SessionHistory history = context.history();
         Map<String, List<Evidence<SessionMessage>>> included = includedEvidence(history);
         Map<String, Run> runs = runsById(history);
-        StringBuilder text = new StringBuilder(header(context));
+        StringBuilder text = new StringBuilder(header(context, settings));
         List<ModelTurn> turns = history.turns();
         for (ModelTurn turn : turns) {
-            text.append(turnBlock(turn, included.getOrDefault(turn.requestId(), List.of()), runs, excerptChars));
+            text.append(turnBlock(turn, included.getOrDefault(turn.requestId(), List.of()), runs,
+                    settings.toolResultExcerptChars(), evidence));
         }
         for (Evidence<SessionMessage> message : orphanMessages(history)) {
-            text.append(messageBlock(message));
+            String block = messageBlock(message);
+            text.append(block);
+            if (!block.isEmpty()) {
+                evidence.add(message.sequence());
+            }
         }
         for (Evidence<VerificationReport> report : context.reports()) {
             text.append(reportBlock(report));
+            evidence.add(report.sequence());
         }
         return text.toString();
     }
 
     /**
-     * 生成任务固定标题和已有主题。
+     * 生成任务固定标题和受预算限制的已有主题。
      *
      * @param context 提炼材料
+     * @param settings 提炼配置
      * @return 标题文本
      */
-    static String header(RolloutContext context) {
+    static String header(RolloutContext context, TaskMaintenanceSettings settings) {
+        StringBuilder text = new StringBuilder(headerPrefix(context));
+        appendTopics(text, context.base().memory(), settings.existingTopicBudgetTokens());
+        text.append(headerSuffix());
+        return text.toString();
+    }
+
+    /**
+     * 生成标题中目标、约束、Workspace 和主题段起始。
+     *
+     * @param context 提炼材料
+     * @return 固定前缀
+     */
+    private static String headerPrefix(RolloutContext context) {
         TaskSnapshot base = context.base();
         StringBuilder text = new StringBuilder();
         text.append("Task ").append(base.taskId()).append(" 版本 ").append(base.version()).append('\n')
@@ -179,16 +213,51 @@ final class TaskRolloutPrompts {
         }
         text.append("来源 Workspace: ").append(context.workspace()).append('\n')
                 .append("已有主题:\n");
-        if (base.memory().isEmpty()) {
-            text.append("（无）\n");
-        } else {
-            for (MemoryItem item : base.memory()) {
-                text.append("- ").append(item.topic()).append("（").append(scopeLabel(item.scope())).append("）\n");
-            }
-        }
-        text.append("请只根据下面的原始历史与验收报告提炼事实。每项事实保留支持它的证据序号；"
-                + "没有新增事实时返回空数组。\n新增历史:\n");
         return text.toString();
+    }
+
+    /**
+     * 生成标题中的提炼指令和新增历史标题。
+     *
+     * @return 固定后缀
+     */
+    private static String headerSuffix() {
+        return "请只根据下面的原始历史与验收报告提炼事实。每项事实保留支持它的证据序号；"
+                + "没有新增事实时返回空数组。\n新增历史:\n";
+    }
+
+    /**
+     * 按固定 token 预算追加已有主题，必要时省略其余主题。
+     *
+     * @param text 输出
+     * @param memory 已发布记忆
+     * @param budget 主题段预算
+     */
+    private static void appendTopics(StringBuilder text, List<MemoryItem> memory, int budget) {
+        if (memory.isEmpty()) {
+            text.append(NO_TOPICS);
+            return;
+        }
+        int markerTokens = estimateText(OMITTED_TOPICS);
+        int available = Math.max(0, budget - markerTokens);
+        int used = 0;
+        boolean omitted = false;
+        for (MemoryItem item : memory) {
+            String line = "- " + item.topic() + "（" + scopeLabel(item.scope()) + "）\n";
+            int tokens = estimateText(line);
+            if (used + tokens > available) {
+                omitted = true;
+                continue;
+            }
+            text.append(line);
+            used += tokens;
+        }
+        if (used == 0 && !omitted) {
+            text.append(NO_TOPICS);
+        }
+        if (omitted && used + markerTokens <= budget) {
+            text.append(OMITTED_TOPICS);
+        }
     }
 
     /**
@@ -202,10 +271,29 @@ final class TaskRolloutPrompts {
      */
     static String turnBlock(ModelTurn turn, List<Evidence<SessionMessage>> included, Map<String, Run> runsById,
             int excerptChars) {
+        return turnBlock(turn, included, runsById, excerptChars, new LinkedHashSet<>());
+    }
+
+    /**
+     * 生成一个模型 turn 的说明，并记录说明中实际呈现的证据序号。
+     *
+     * @param turn 模型 turn
+     * @param included 实际纳入该请求的会话消息
+     * @param runsById 每个 run 的状态
+     * @param excerptChars 工具结果片段上限
+     * @param presented 接收实际呈现的证据序号
+     * @return 该 turn 的说明
+     */
+    static String turnBlock(ModelTurn turn, List<Evidence<SessionMessage>> included, Map<String, Run> runsById,
+            int excerptChars, Set<Long> presented) {
         StringBuilder text = new StringBuilder();
         long turnSequence = turn.reply().map(Evidence::sequence).orElse(0L);
         for (Evidence<SessionMessage> message : included) {
-            text.append(messageBlock(message));
+            String block = messageBlock(message);
+            text.append(block);
+            if (!block.isEmpty()) {
+                presented.add(message.sequence());
+            }
         }
         if (turn.reply().isEmpty()) {
             Optional<String> aborted = abortedReason(turn.runId(), runsById);
@@ -215,17 +303,24 @@ final class TaskRolloutPrompts {
             return text.toString();
         }
         StoredModelReply reply = turn.reply().orElseThrow().value();
+        boolean replyPresented = false;
         for (ContentBlock block : reply.message().content()) {
             if (block instanceof TextBlock value) {
                 text.append("[#").append(turnSequence).append("] 助手: ").append(value.text()).append('\n');
+                replyPresented = true;
             } else if (block instanceof ThinkingBlock value) {
                 text.append("[#").append(turnSequence).append("] 思考: ").append(value.payload()).append('\n');
+                replyPresented = true;
             } else if (block instanceof ToolCallBlock value) {
                 if (!TaskToolNames.INTERNAL_TOOL_NAMES.contains(value.name())) {
                     text.append("[#").append(turnSequence).append("] 调用 ").append(value.name())
                             .append(" 参数 ").append(value.arguments()).append('\n');
+                    replyPresented = true;
                 }
             }
+        }
+        if (replyPresented) {
+            presented.add(turnSequence);
         }
         Map<String, ToolResult> results = new LinkedHashMap<>();
         for (Evidence<ToolResult> evidence : turn.results()) {
@@ -246,6 +341,7 @@ final class TaskRolloutPrompts {
                     .filter(value -> value.value().toolCallId().equals(call.id())).findFirst().orElseThrow();
             text.append("[#").append(evidence.sequence()).append("] 结果 ").append(block.name()).append(' ')
                     .append(toolResultText(result, excerptChars)).append('\n');
+            presented.add(evidence.sequence());
         }
         return text.toString();
     }
@@ -386,6 +482,26 @@ final class TaskRolloutPrompts {
      */
     private static String scopeLabel(Scope scope) {
         return scope.workspace().map(Path::toString).orElse("共享");
+    }
+
+    /**
+     * 保存提炼提示的固定输入和实际呈现的证据序号。
+     *
+     * @param input 固定模型输入
+     * @param evidenceSequences 说明文本中实际出现的证据序号
+     */
+    record Prompt(ModelInput input, List<Long> evidenceSequences) {
+
+        /**
+         * 保存提示材料。
+         *
+         * @param input 固定模型输入
+         * @param evidenceSequences 说明文本中实际出现的证据序号
+         */
+        Prompt {
+            Objects.requireNonNull(input, "input");
+            evidenceSequences = List.copyOf(evidenceSequences);
+        }
     }
 
     /**

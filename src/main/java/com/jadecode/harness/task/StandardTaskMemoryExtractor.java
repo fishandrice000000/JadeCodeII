@@ -9,30 +9,29 @@ import com.jadecode.harness.model.ModelAdapter.Failure;
 import com.jadecode.harness.model.ModelAdapter.Success;
 import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.ModelRequest;
-import com.jadecode.harness.storage.HistoryReader.Evidence;
-import com.jadecode.harness.storage.HistoryReader.ModelTurn;
-import com.jadecode.harness.storage.HistoryReader.SessionHistory;
-import com.jadecode.harness.session.SessionMessage;
 import com.jadecode.harness.task.TaskMemoryExtractor.RolloutContext;
 import com.jadecode.harness.task.TaskMemoryExtractor.RolloutSummary;
 import com.jadecode.harness.task.TaskStore.MemoryItem;
 import com.jadecode.harness.task.TaskStore.RolloutRequest;
 import com.jadecode.harness.task.TaskStore.Scope;
-import com.jadecode.harness.tool.ToolResult;
-import com.jadecode.harness.verifier.VerificationStore.VerificationReport;
 import java.util.ArrayList;
-import java.util.LinkedHashSet;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.logging.Logger;
 
 /**
  * 用固定结构化工具从 rollout 区间提炼 Task 事实。
  * 模型调用不写入 Session History，也不占 Executor 或 Verifier 的回复额度。
- * 输出必须包含 {@code record_task_memory} 工具调用；无效输出按有限次数重试，耗尽后请求保持待处理。
+ * 输出必须包含 {@code record_task_memory} 工具调用；每条事实必须引用提炼输入中实际呈现的证据序号。
+ * 缺失或无效引用按提炼失败处理，按有限次数重试，耗尽后请求保持待处理。
  */
 public final class StandardTaskMemoryExtractor implements TaskMemoryExtractor {
+
+    /** 记录输入超窗等提炼失败的日志。 */
+    private static final Logger LOGGER = Logger.getLogger(StandardTaskMemoryExtractor.class.getName());
 
     /** 表示供应商截断输出、不可作为完整摘要的结束原因。 */
     private static final Set<String> TRUNCATED_STOP_REASONS = Set.of("max_tokens",
@@ -68,13 +67,17 @@ public final class StandardTaskMemoryExtractor implements TaskMemoryExtractor {
             throws InterruptedException {
         Objects.requireNonNull(request, "request");
         Objects.requireNonNull(context, "context");
-        ModelInput input = TaskRolloutPrompts.input(context, settings);
-        if (TaskRolloutPrompts.estimateInput(input) > settings.extractionInputWindowTokens()) {
+        TaskRolloutPrompts.Prompt prompt = TaskRolloutPrompts.prepare(context, settings);
+        int estimated = TaskRolloutPrompts.estimateInput(prompt.input());
+        if (estimated > settings.extractionInputWindowTokens()) {
             // 分组规划已尽量保证单组可放入窗口；单 turn 过大时保持请求待处理
+            LOGGER.warning("rollout 提炼输入超过窗口: request=" + request.id() + " 估算=" + estimated
+                    + " 窗口=" + settings.extractionInputWindowTokens());
             return Optional.empty();
         }
         ModelRequest modelRequest = new ModelRequest("task-" + request.id(), "task-" + request.taskId(),
-                Optional.empty(), 1, input);
+                Optional.empty(), 1, prompt.input());
+        Set<Long> presentedEvidence = new HashSet<>(prompt.evidenceSequences());
         for (int attempt = 1; attempt <= settings.extractionAttemptLimit(); attempt++) {
             AttemptResult result = adapter.complete(modelRequest, attempt, update -> {
             });
@@ -83,7 +86,7 @@ public final class StandardTaskMemoryExtractor implements TaskMemoryExtractor {
                     // 截断输出会丢失已提供证据，重试同一输入仍不可靠
                     return Optional.empty();
                 }
-                Optional<List<MemoryItem>> items = parse(success, request, context);
+                Optional<List<MemoryItem>> items = parse(success, context, presentedEvidence);
                 if (items.isPresent()) {
                     return Optional.of(new RolloutSummary(request.id(), items.orElseThrow()));
                 }
@@ -98,14 +101,15 @@ public final class StandardTaskMemoryExtractor implements TaskMemoryExtractor {
     }
 
     /**
-     * 解析结构化输出并校验适用范围、证据序号和条目上限。
+     * 解析结构化输出并校验适用范围、证据引用和条目上限。
+     * 任一事实缺少有效证据时整次提炼失败；空数组仍是合法的无新增事实结果。
      *
      * @param success 完整模型回复
-     * @param request 当前 rollout 请求
      * @param context 提炼材料
-     * @return 有效条目列表，输出结构无效时为空
+     * @param presentedEvidence 提炼输入中实际呈现的证据序号
+     * @return 有效条目列表，输出结构或证据引用无效时为空
      */
-    private Optional<List<MemoryItem>> parse(Success success, RolloutRequest request, RolloutContext context) {
+    private Optional<List<MemoryItem>> parse(Success success, RolloutContext context, Set<Long> presentedEvidence) {
         for (com.jadecode.harness.model.ContentBlock block : success.reply().content()) {
             if (!(block instanceof ToolCallBlock call) || !TaskRolloutPrompts.RECORD_TOOL.equals(call.name())) {
                 continue;
@@ -115,21 +119,15 @@ public final class StandardTaskMemoryExtractor implements TaskMemoryExtractor {
             if (itemsNode == null || !itemsNode.isArray()) {
                 return Optional.empty();
             }
-            List<Long> rangeEvidence = evidenceInRange(context);
             List<MemoryItem> items = new ArrayList<>();
-            boolean invalid = false;
             for (JsonNode element : itemsNode) {
-                Optional<MemoryItem> item = parseItem(element, context, request, rangeEvidence);
+                Optional<MemoryItem> item = parseItem(element, context, presentedEvidence);
                 if (item.isEmpty()) {
-                    invalid = true;
-                    continue;
+                    return Optional.empty();
                 }
                 if (items.size() < settings.maxSummaryItems()) {
                     items.add(item.orElseThrow());
                 }
-            }
-            if (invalid && items.isEmpty() && !itemsNode.isEmpty()) {
-                return Optional.empty();
             }
             return Optional.of(List.copyOf(items));
         }
@@ -137,16 +135,14 @@ public final class StandardTaskMemoryExtractor implements TaskMemoryExtractor {
     }
 
     /**
-     * 解析一条事实。
+     * 解析一条事实，要求至少一个且全部证据都出现在提炼输入中。
      *
      * @param element 事实对象
      * @param context 提炼材料
-     * @param request 当前请求
-     * @param rangeEvidence 区间内的全部证据序号
-     * @return 有效事实，结构非法时为空
+     * @param presentedEvidence 提炼输入中实际呈现的证据序号
+     * @return 有效事实，结构或证据无效时为空
      */
-    private Optional<MemoryItem> parseItem(JsonNode element, RolloutContext context, RolloutRequest request,
-            List<Long> rangeEvidence) {
+    private Optional<MemoryItem> parseItem(JsonNode element, RolloutContext context, Set<Long> presentedEvidence) {
         if (!element.isObject()) {
             return Optional.empty();
         }
@@ -165,51 +161,25 @@ public final class StandardTaskMemoryExtractor implements TaskMemoryExtractor {
         } else {
             return Optional.empty();
         }
-        List<Long> evidence = new ArrayList<>();
         JsonNode evidenceNode = element.get("evidenceSequences");
-        if (evidenceNode != null && evidenceNode.isArray()) {
-            for (JsonNode sequence : evidenceNode) {
-                if (sequence.isIntegralNumber() && sequence.canConvertToLong()) {
-                    long value = sequence.asLong();
-                    if (value > request.range().afterEvidenceSequence()
-                            && value <= request.range().throughEvidenceSequence()) {
-                        evidence.add(value);
-                    }
-                }
-            }
+        if (evidenceNode == null || !evidenceNode.isArray() || evidenceNode.isEmpty()) {
+            return Optional.empty();
         }
-        if (evidence.isEmpty()) {
-            // 模型未给出可用序号时，使用区间内全部证据，保留可追溯来源
-            evidence.addAll(rangeEvidence);
+        List<Long> evidence = new ArrayList<>();
+        for (JsonNode sequence : evidenceNode) {
+            if (!sequence.isIntegralNumber() || !sequence.canConvertToLong()) {
+                return Optional.empty();
+            }
+            long value = sequence.asLong();
+            if (!presentedEvidence.contains(value)) {
+                return Optional.empty();
+            }
+            evidence.add(value);
         }
         try {
             return Optional.of(new MemoryItem(topicNode.asText(), scope, textNode.asText(), evidence));
         } catch (IllegalArgumentException invalid) {
             return Optional.empty();
         }
-    }
-
-    /**
-     * 收集当前提炼上下文中的全部证据序号。
-     *
-     * @param context 提炼材料
-     * @return 按升序排列的证据序号
-     */
-    private static List<Long> evidenceInRange(RolloutContext context) {
-        Set<Long> sequences = new LinkedHashSet<>();
-        SessionHistory history = context.history();
-        for (Evidence<SessionMessage> message : history.messages()) {
-            sequences.add(message.sequence());
-        }
-        for (ModelTurn turn : history.turns()) {
-            turn.reply().ifPresent(reply -> sequences.add(reply.sequence()));
-            for (Evidence<ToolResult> result : turn.results()) {
-                sequences.add(result.sequence());
-            }
-        }
-        for (Evidence<VerificationReport> report : context.reports()) {
-            sequences.add(report.sequence());
-        }
-        return sequences.stream().sorted().toList();
     }
 }

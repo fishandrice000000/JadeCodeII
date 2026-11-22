@@ -3,6 +3,7 @@ package com.jadecode.harness.runtime;
 import com.jadecode.harness.fixture.TaskTestSupport;
 import com.jadecode.harness.fixture.TaskSessions;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -22,6 +23,8 @@ import com.jadecode.harness.model.ContentBlock.ToolResultContent;
 import com.jadecode.harness.model.Message;
 import com.jadecode.harness.model.ModelAdapter;
 import com.jadecode.harness.model.ModelAdapter.AttemptResult;
+import com.jadecode.harness.model.ModelAdapter.Failure;
+import com.jadecode.harness.model.ModelAdapter.FailureKind;
 import com.jadecode.harness.model.ModelAdapter.Success;
 import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.ModelRequest;
@@ -36,6 +39,10 @@ import com.jadecode.harness.storage.ExecutionStore.MessageReceipt;
 import com.jadecode.harness.storage.ExecutionStore.StartResult;
 import com.jadecode.harness.storage.SqliteDatabase;
 import com.jadecode.harness.storage.SqliteExecutionStore;
+import com.jadecode.harness.task.TaskMaintainer;
+import com.jadecode.harness.task.TaskStore.TaskDefinition;
+import com.jadecode.harness.task.TaskStore.TaskSnapshot;
+import com.jadecode.harness.task.TaskTools;
 import com.jadecode.harness.tool.Sandbox.Registration;
 import com.jadecode.harness.tool.ToolAttempt;
 import com.jadecode.harness.tool.ToolCall;
@@ -49,12 +56,15 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
@@ -314,6 +324,27 @@ class StandardAgentRuntimeTest {
     }
 
     /**
+     * Loop 自动中止 run 并提交终态后触发 Task 整理，不等待新的用户操作。
+     */
+    @Test
+    void automaticAbortTriggersTaskMaintenanceAfterTerminalCommit() throws Exception {
+        RecordingMaintainer maintainer = new RecordingMaintainer();
+        Map<String, List<AttemptResult>> script = Map.of(
+                "mr-run-1-t1", List.of(replyWithCalls(readCall("provider-read"))),
+                "mr-run-1-t2", List.of(new Failure(FailureKind.REQUEST_FAILED, true, "重试"),
+                        new Failure(FailureKind.REQUEST_FAILED, true, "重试")));
+        try (RuntimeFixture fixture = new RuntimeFixture(script, 8, Runnable::run, maintainer)) {
+            Session session = fixture.createSession("workspace");
+            String runId = fixture.submit(session.id(), "request-1", "先读取再继续。");
+            await(() -> fixture.statusOf(runId) == Run.Status.ABORTED);
+            assertTrue(maintainer.await());
+            assertEquals(session.taskId(), maintainer.taskId());
+            assertEquals(Run.Status.ABORTED, fixture.statusOf(runId));
+            assertFalse(fixture.store().readToolProgress("reply-run-1-t1").isEmpty());
+        }
+    }
+
+    /**
      * 构造一条带调用块的完整回复。
      *
      * @param blocks 按内容块顺序排列的调用块
@@ -354,6 +385,72 @@ class StandardAgentRuntimeTest {
      */
     private static MessageReceipt receipt(MessageAcceptance acceptance) {
         return assertInstanceOf(MessageReceipt.class, acceptance);
+    }
+
+    /** 记录 maintain 调用和 Task ID 的维护器。 */
+    private static final class RecordingMaintainer implements TaskMaintainer {
+
+        /** 首次维护调用通知。 */
+        private final CountDownLatch maintained = new CountDownLatch(1);
+
+        /** 被触发的 Task ID。 */
+        private final AtomicReference<String> taskId = new AtomicReference<>();
+
+        /**
+         * 记录并完成维护。
+         *
+         * @param taskId Task ID
+         * @return 占位快照
+         */
+        @Override
+        public CompletionStage<TaskSnapshot> maintain(String taskId) {
+            this.taskId.set(taskId);
+            maintained.countDown();
+            return CompletableFuture.completedFuture(new TaskSnapshot(taskId, 1,
+                    new TaskDefinition("测试任务", List.of()), List.of(), List.of()));
+        }
+
+        /**
+         * 测试不提供上下文记忆。
+         *
+         * @param sessionId Session ID
+         * @param maxWait 最长等待时间
+         * @return 空值
+         */
+        @Override
+        public Optional<TaskSnapshot> refreshForContext(String sessionId, Duration maxWait) {
+            return Optional.empty();
+        }
+
+        /**
+         * 测试不提供上下文记忆。
+         *
+         * @param sessionId Session ID
+         * @return 空值
+         */
+        @Override
+        public Optional<TaskSnapshot> readForSession(String sessionId) {
+            return Optional.empty();
+        }
+
+        /**
+         * 等待维护触发。
+         *
+         * @return 五秒内触发时为 true
+         * @throws InterruptedException 等待被中断
+         */
+        private boolean await() throws InterruptedException {
+            return maintained.await(5, TimeUnit.SECONDS);
+        }
+
+        /**
+         * 返回被触发的 Task ID。
+         *
+         * @return Task ID，尚未触发时为空
+         */
+        private String taskId() {
+            return taskId.get();
+        }
     }
 
     /**
@@ -449,15 +546,25 @@ class StandardAgentRuntimeTest {
         private final ExecutorService ownedPool;
 
         private RuntimeFixture(Map<String, List<AttemptResult>> script, int replyLimit) {
-            this(script, replyLimit, folder.resolve("store.db"), Runnable::run);
+            this(script, replyLimit, folder.resolve("store.db"), Runnable::run, TaskTestSupport.maintainer());
         }
 
         private RuntimeFixture(Map<String, List<AttemptResult>> script, int replyLimit, Executor executor) {
-            this(script, replyLimit, folder.resolve("store.db"), executor);
+            this(script, replyLimit, folder.resolve("store.db"), executor, TaskTestSupport.maintainer());
+        }
+
+        private RuntimeFixture(Map<String, List<AttemptResult>> script, int replyLimit, Executor executor,
+                TaskMaintainer maintainer) {
+            this(script, replyLimit, folder.resolve("store.db"), executor, maintainer);
         }
 
         private RuntimeFixture(Map<String, List<AttemptResult>> script, int replyLimit, Path file,
                 Executor executor) {
+            this(script, replyLimit, file, executor, TaskTestSupport.maintainer());
+        }
+
+        private RuntimeFixture(Map<String, List<AttemptResult>> script, int replyLimit, Path file, Executor executor,
+                TaskMaintainer taskMaintainer) {
             this.file = file;
             this.ownedPool = executor instanceof ExecutorService service ? service : null;
             database = SqliteDatabase.open(file);
@@ -482,10 +589,10 @@ class StandardAgentRuntimeTest {
                     new HarnessContextTools(database.historyReader()), sandbox,
                     new CodingToolAuthorizationPolicy(tools, Map.of()), tools, tools, stopper, settings,
                     database.historyReader(), database.verificationStore(), new ConstantCoordinator(),
-                    TaskTestSupport.maintainer(), TaskTestSupport.tools(database), TaskTestSupport.DEFAULT_SETTINGS);
+                    taskMaintainer, new TaskTools(database.taskStore(), taskMaintainer),
+                    TaskTestSupport.DEFAULT_SETTINGS);
             runtime = new StandardAgentRuntime(store, database.toolAuthorizationStore(), loop, stopper,
-                    new ConstantCoordinator(), database.verificationStore(), settings, TaskTestSupport.maintainer(),
-                    executor);
+                    new ConstantCoordinator(), database.verificationStore(), settings, taskMaintainer, executor);
         }
 
         /**

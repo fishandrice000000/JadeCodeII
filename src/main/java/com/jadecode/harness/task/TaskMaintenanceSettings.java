@@ -13,13 +13,15 @@ import java.util.Objects;
  * @param extractionInputWindowTokens 提炼请求的输入 token 上限
  * @param toolResultExcerptChars 单条工具结果进入提炼输入的字符上限
  * @param extractionOutputTokens 提炼请求的输出 token 上限
+ * @param existingTopicBudgetTokens 提炼输入中已有主题的固定 token 预算
  * @param maxSummaryItems 单次提炼最多接受的事实条数
  * @param extractionInstructions 提炼请求使用的系统指令
  * @param modelOptions 提炼请求沿用的供应商、模型与基础请求配置
  */
 public record TaskMaintenanceSettings(Duration contextWait, int extractionAttemptLimit,
-        int extractionInputWindowTokens, int toolResultExcerptChars, int extractionOutputTokens, int maxSummaryItems,
-        String extractionInstructions, ModelInput.Options modelOptions) {
+        int extractionInputWindowTokens, int toolResultExcerptChars, int extractionOutputTokens,
+        int existingTopicBudgetTokens, int maxSummaryItems, String extractionInstructions,
+        ModelInput.Options modelOptions) {
 
     /** 上下文重组时等待 Task 维护的默认上限。 */
     public static final Duration DEFAULT_CONTEXT_WAIT = Duration.ofSeconds(3);
@@ -32,6 +34,7 @@ public record TaskMaintenanceSettings(Duration contextWait, int extractionAttemp
      * @param extractionInputWindowTokens 提炼请求输入上限
      * @param toolResultExcerptChars 工具结果片段上限
      * @param extractionOutputTokens 提炼请求输出上限
+     * @param existingTopicBudgetTokens 已有主题的固定 token 预算
      * @param maxSummaryItems 单次提炼最多接受的事实条数
      * @param extractionInstructions 提炼系统指令
      * @param modelOptions 提炼请求沿用的模型配置
@@ -45,7 +48,7 @@ public record TaskMaintenanceSettings(Duration contextWait, int extractionAttemp
             throw new IllegalArgumentException("Task context wait cannot be negative");
         }
         if (extractionAttemptLimit < 1 || extractionInputWindowTokens < 1 || toolResultExcerptChars < 1
-                || extractionOutputTokens < 1 || maxSummaryItems < 1) {
+                || extractionOutputTokens < 1 || existingTopicBudgetTokens < 1 || maxSummaryItems < 1) {
             throw new IllegalArgumentException("Task maintenance limits must be positive");
         }
         if (extractionInstructions.isBlank()) {

@@ -346,6 +346,7 @@ public final class StandardAgentRuntime implements AgentRuntime {
             taskThreads.put(runId, Thread.currentThread());
             try {
                 completeAbort(runId);
+                triggerTaskMaintenanceIfAborted(runId);
             } catch (InterruptedException interrupted) {
                 LOGGER.log(Level.WARNING, "中止收尾被中断，保留断点: " + runId, interrupted);
             } catch (RuntimeException failure) {
@@ -400,6 +401,7 @@ public final class StandardAgentRuntime implements AgentRuntime {
             case FINAL_REPLY -> handleFinalReply(runId);
             case ABORTED -> {
                 cleanupEnded(runId);
+                triggerTaskMaintenanceIfAborted(runId);
                 advanceQueue();
             }
             case WAITING_FOR_APPROVAL, WAITING_FOR_SANDBOX_STOP -> {
@@ -474,19 +476,40 @@ public final class StandardAgentRuntime implements AgentRuntime {
      * @param runId 刚进入终态的 run ID
      */
     private void triggerTaskMaintenance(String runId) {
-        RunProgress progress = store.findRun(runId).orElse(null);
-        if (progress == null) {
-            return;
-        }
-        Session session = store.findSession(progress.run().sessionId()).orElse(null);
-        if (session == null) {
-            return;
-        }
-        taskMaintainer.maintain(session.taskId()).whenComplete((snapshot, failure) -> {
-            if (failure != null) {
-                LOGGER.log(Level.WARNING, "Task 整理触发失败: " + session.taskId(), failure);
+        try {
+            RunProgress progress = store.findRun(runId).orElse(null);
+            if (progress == null) {
+                return;
             }
-        });
+            Session session = store.findSession(progress.run().sessionId()).orElse(null);
+            if (session == null) {
+                return;
+            }
+            taskMaintainer.maintain(session.taskId()).whenComplete((snapshot, failure) -> {
+                if (failure != null) {
+                    LOGGER.log(Level.WARNING, "Task 整理触发失败: " + session.taskId(), failure);
+                }
+            });
+        } catch (RuntimeException failure) {
+            LOGGER.log(Level.WARNING, "Task 整理触发失败: " + runId, failure);
+        }
+    }
+
+    /**
+     * 在确认 run 已提交为中止终态后触发 Task 整理。
+     * 仍等待 Sandbox 停止确认的 run 继续走原确认流程，不提前触发。
+     *
+     * @param runId 可能已中止的 run ID
+     */
+    private void triggerTaskMaintenanceIfAborted(String runId) {
+        try {
+            RunProgress progress = store.findRun(runId).orElse(null);
+            if (progress != null && progress.run().status() == Run.Status.ABORTED) {
+                triggerTaskMaintenance(runId);
+            }
+        } catch (RuntimeException failure) {
+            LOGGER.log(Level.WARNING, "无法确认中止终态，跳过 Task 整理触发: " + runId, failure);
+        }
     }
 
     /**
@@ -519,7 +542,6 @@ public final class StandardAgentRuntime implements AgentRuntime {
         }
         cleanupEnded(runId);
         store.commitAbortedRun(runId);
-        triggerTaskMaintenance(runId);
         return StopReason.ABORTED;
     }
 
