@@ -15,13 +15,13 @@
 - 新建、修改或删除文档时，同步维护该文档所在目录的 `README.md`。缺少 README 时创建。
 - README 说明所在目录的用途，提供与实际文件对应的文档索引。新增文档子目录时，同步维护父目录 README 的目录入口。缺少父目录 README 时创建。
 
-## IDEA MCP Server（只读语义分析）
+## IDEA MCP Server 语义检查工具
 
 - 本项目接入了 IDEA headless MCP Server（`intellij-jadecodeii`）。需要符号搜索、
   调用层级、代码检查等语义能力时优先使用它，调用时必传
   `projectPath=/home/fishandrice/Backend/JadeCodeII`；纯文本查找仍用 `rg/grep`。
-- 索引有陈旧性：写盘修改不会被自动感知。resync 仅在 git 提交前做——先
-  `~/chores/IDEA-mcp-server/bin/jadecodeii.sh status`，陈旧度 ⚠ 才 `resync`
+- git 提交前 resync：由于写盘修改不会被 MCP Server 自动感知，因此索引可能陈旧。你需当且仅当每次 git 提交前, 你需要做一次 resync ——先
+  `~/chores/IDEA-mcp-server/bin/jadecodeii.sh status`，陈旧度 ⚠ 才执行 `~/chores/IDEA-mcp-server/bin/jadecodeii.sh resync`
   （约 15-40 秒），✓ 跳过；用户明确要求即时分析时可例外执行一次。
 - 完整用法与约束见 `~/chores/IDEA-mcp-server/AGENT-GUIDE.md`。
 
