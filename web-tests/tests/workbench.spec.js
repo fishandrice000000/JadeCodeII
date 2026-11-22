@@ -1,0 +1,154 @@
+import { expect, test } from "@playwright/test";
+
+test.describe.configure({ mode: "serial" });
+
+const control = "http://127.0.0.1:34568";
+
+test("工作台按快照、补发和固定数据展示状态", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.locator('[data-testid="session-title"]')).toHaveText("session-1");
+  await expect(page.locator('[data-testid="connection-state"]')).toHaveText("已连接");
+
+  const headers = page.locator('[data-testid="run-header"]');
+  await expect(headers).toHaveCount(3);
+  await expect(headers.nth(0)).toContainText("run 1");
+  await expect(headers.nth(0)).toContainText("完成");
+  await expect(headers.nth(1)).toContainText("run 2");
+  await expect(headers.nth(1)).toContainText("中止");
+  await expect(headers.nth(2)).toContainText("run 3");
+  await expect(headers.nth(2)).toContainText("进行中");
+  await expect(headers.nth(2)).toContainText("等待授权决定");
+
+  await expect(page.locator('[data-testid="message"][data-unprocessed="true"]')
+    .filter({ hasText: "再补一个测试" })).toBeVisible();
+  await expect(page.locator('[data-testid="history"]')).toContainText("快照之后补发的提交");
+
+  const approval = page.locator('[data-testid="approval-card"]');
+  await expect(approval).toBeVisible();
+  await expect(approval).toContainText("shell");
+  await expect(page.locator('[data-testid="approval-command"]')).toHaveText("make test");
+
+  const reports = page.locator('[data-testid="report"]');
+  await expect(reports).toHaveCount(1);
+  await expect(reports.first()).toContainText("未通过");
+  await expect(reports.first()).toContainText("测试失败");
+
+  const task = page.locator('[data-testid="task-panel"]');
+  await expect(task).toContainText("接入支付");
+  await expect(task).toContainText("不修改支付网关协议");
+  await expect(task).toContainText("接口约定");
+  await expect(task).toContainText("v2");
+});
+
+test("SSE 断开后重新读取快照且不重复补发", async ({ page, request }) => {
+  await page.goto("/");
+  await expect(page.locator('[data-testid="session-title"]')).toHaveText("session-1");
+  await expect(page.locator('[data-testid="history"]')).toContainText("快照之后补发的提交");
+  await expect(page.locator('[data-testid="connection-state"]')).toHaveText("已连接");
+
+  await request.post(`${control}/close-sse`);
+  await expect(page.locator('[data-testid="connection-state"]')).toHaveText("重连中", {
+    timeout: 5_000,
+  });
+  await expect(page.locator('[data-testid="connection-state"]')).toHaveText("已连接", {
+    timeout: 15_000,
+  });
+  await expect(page.locator('[data-testid="history"]')).toContainText("快照之后补发的提交");
+  await expect(page.getByText("快照之后补发的提交")).toHaveCount(1);
+});
+
+test("空闲 Session 切换 YOLO，Task 历史版本和编辑立即生效", async ({ page }) => {
+  await page.goto("/");
+  await page.locator('[data-session-id="session-2"]').click();
+  await expect(page.locator('[data-testid="mode-toggle"]')).toHaveText("模式：普通");
+  await page.locator('[data-testid="mode-toggle"]').click();
+  await expect(page.locator('[data-testid="mode-toggle"]')).toHaveText("模式：YOLO");
+
+  await page.locator('[data-session-id="session-1"]').click();
+  await expect(page.locator('[data-testid="task-panel"]')).toContainText("接入支付");
+  const versionSelect = page.locator('[data-testid="task-version-select"]');
+  await versionSelect.selectOption("1");
+  await expect(page.locator('[data-testid="task-panel"]')).toContainText("历史版本");
+  await versionSelect.selectOption("2");
+  await expect(page.locator('[data-testid="task-panel"]')).not.toContainText("历史版本");
+
+  await page.locator('[data-testid="task-edit"]').click();
+  await page.locator('[data-testid="task-goal-input"]').fill("接入支付（更新）");
+  await page.locator('[data-testid="task-constraints-input"]').fill("不修改支付网关协议\n补充回归测试");
+  await page.locator('[data-testid="save-task-edit"]').click();
+  await expect(page.locator('[data-testid="task-panel"]')).toContainText("接入支付（更新）");
+  await expect(page.locator('[data-testid="task-panel"]')).toContainText("补充回归测试");
+  await expect(page.locator('[data-testid="task-panel"]')).toContainText("v3");
+  await expect(page.locator('[data-testid="task-changes"]')).toContainText("用户更新共享目标与约束");
+});
+
+test("发送消息时预览被新尝试替换并接替为正式回复", async ({ page }) => {
+  await page.goto("/");
+  await page.locator('[data-session-id="session-2"]').click();
+  await expect(page.locator('[data-testid="mode-toggle"]')).toHaveText("模式：YOLO");
+  await page.locator('[data-testid="composer-input"]').fill("执行测试");
+  await page.locator('[data-testid="send-message"]').click();
+
+  await expect(page.locator('[data-testid="preview"]')).toContainText("第二次尝试", {
+    timeout: 5_000,
+  });
+  await expect(page.locator('[data-testid="history"]')).toContainText("第二次尝试完成", {
+    timeout: 8_000,
+  });
+  await expect(page.locator('[data-testid="history"]')).toContainText("read_file", {
+    timeout: 8_000,
+  });
+  await expect(page.locator('[data-testid="history"]')).toContainText("README.md 内容", {
+    timeout: 8_000,
+  });
+  await expect(page.locator('[data-testid="history"]')).toContainText("第二次尝试完成");
+  await expect(page.locator('[data-testid="preview"]')).toHaveCount(0);
+  await expect(page.locator('[data-testid="run-status"]')).toContainText("完成");
+});
+
+test("批准原调用并取消进行中的 run", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.locator('[data-testid="session-title"]')).toHaveText("session-1");
+  await page.locator('[data-testid="approve-tool"]').click();
+  await expect(page.locator('[data-testid="approval-card"]')).toHaveCount(0);
+
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.locator('[data-testid="abort-run"]').click();
+  await expect(page.locator('[data-testid="run-status"]')).toContainText("中止", {
+    timeout: 8_000,
+  });
+  await expect(page.locator('[data-testid="run-reason"]')).toContainText("用户取消");
+});
+
+test("创建 Session 时选择已有 Task 或新建 Task", async ({ page }) => {
+  await page.goto("/");
+  await page.locator('[data-testid="new-session"]').click();
+  await page.locator('[data-testid="workspace-input"]').fill("/work/new-existing");
+  await page.locator('[data-testid="existing-task-select"]').selectOption("task-1");
+  await page.locator('[data-testid="create-session"]').click();
+  await expect(page.locator('[data-testid="session-title"]')).toHaveText("session-4", {
+    timeout: 8_000,
+  });
+
+  await page.locator('[data-testid="new-session"]').click();
+  await page.locator('[data-testid="task-source-new"]').check();
+  await page.locator('[data-testid="workspace-input"]').fill("/work/new-task");
+  await page.locator('[data-testid="new-task-goal"]').fill("新的共享目标");
+  await page.locator('[data-testid="new-task-constraints"]').fill("约束一");
+  await page.locator('[data-testid="create-session"]').click();
+  await expect(page.locator('[data-testid="session-title"]')).toHaveText("session-5", {
+    timeout: 8_000,
+  });
+});
+
+test("排队状态和忙碌 Session 的模式切换限制", async ({ page }) => {
+  await page.goto("/");
+  await page.locator('[data-session-id="session-3"]').click();
+  await expect(page.locator('[data-testid="run-status"]')).toContainText("排队");
+  await expect(page.locator('[data-testid="run-reason"]')).toContainText("等待 Workspace");
+  await expect(page.locator('[data-testid="mode-toggle"]')).toBeDisabled();
+
+  await page.locator('[data-session-id="session-2"]').click();
+  await expect(page.locator('[data-testid="mode-toggle"]')).toBeEnabled();
+  await expect(page.locator('[data-testid="mode-toggle"]')).toHaveText("模式：YOLO");
+});
