@@ -2,7 +2,6 @@ package com.jadecode.harness.task;
 
 import com.jadecode.harness.storage.HistoryReader.Evidence;
 import com.jadecode.harness.storage.HistoryReader.SessionHistory;
-import com.jadecode.harness.task.TaskStore.MemoryItem;
 import com.jadecode.harness.task.TaskStore.RolloutRequest;
 import com.jadecode.harness.task.TaskStore.RolloutSummary;
 import com.jadecode.harness.task.TaskStore.TaskSnapshot;
