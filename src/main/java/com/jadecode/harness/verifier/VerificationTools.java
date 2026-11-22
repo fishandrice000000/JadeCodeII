@@ -9,10 +9,8 @@ import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.verifier.VerificationStore.Delivery;
 import com.jadecode.harness.verifier.VerificationStore.VerificationReport;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
-import java.util.Set;
 
 /**
  * 定义并解析 Executor 提交验收和 Verifier 提交报告的 Harness 工具。
@@ -131,45 +129,6 @@ public final class VerificationTools {
         }
         List<String> evidence = stringList(arguments, "evidence", true);
         return new VerificationReport(verificationId, passed.asBoolean(), summary.asText(), evidence);
-    }
-
-    /**
-     * 生成 Verifier 使用的工具列表。移除结构化写入工具，避免 Verifier 直接修改业务代码，
-     * 再补充结构化报告动作。
-     *
-     * @param tools 角色配置中声明的工具定义
-     * @return 不含结构化写入并包含报告动作的工具定义
-     */
-    public static List<ModelInput.ToolDefinition> verifierTools(List<ModelInput.ToolDefinition> tools) {
-        Objects.requireNonNull(tools, "tools");
-        List<ModelInput.ToolDefinition> filtered = tools.stream()
-                .filter(tool -> !"write_file".equals(tool.name()))
-                .toList();
-        return withAction(filtered, REPORT_DEFINITION);
-    }
-
-    /**
-     * 在工具列表中补充一个 Harness 动作定义，同名定义只保留一次。
-     *
-     * @param tools 角色原有的工具定义
-     * @param action 需要补充的 Harness 动作
-     * @return 保持原顺序并追加动作的工具定义
-     */
-    public static List<ModelInput.ToolDefinition> withAction(List<ModelInput.ToolDefinition> tools,
-            ModelInput.ToolDefinition action) {
-        Objects.requireNonNull(tools, "tools");
-        Objects.requireNonNull(action, "action");
-        List<ModelInput.ToolDefinition> combined = new ArrayList<>();
-        Set<String> names = new HashSet<>();
-        for (ModelInput.ToolDefinition tool : tools) {
-            if (names.add(tool.name())) {
-                combined.add(tool);
-            }
-        }
-        if (names.add(action.name())) {
-            combined.add(action);
-        }
-        return List.copyOf(combined);
     }
 
     /**

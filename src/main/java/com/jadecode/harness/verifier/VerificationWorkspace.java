@@ -38,9 +38,7 @@ public interface VerificationWorkspace {
      * @throws IOException 无法确认副本根或删除已确认归属的残留目录
      * @throws InterruptedException 清理期间执行线程被中断
      */
-    default void removeOrphans(Set<String> retainedCopyIds) throws IOException, InterruptedException {
-        // 不支持清扫的替身实现保持无操作，真实实现覆盖此方法
-    }
+    void removeOrphans(Set<String> retainedCopyIds) throws IOException, InterruptedException;
 
     /**
      * 标识验收工具应使用的独立工作目录。

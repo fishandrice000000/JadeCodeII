@@ -74,16 +74,6 @@ public final class HarnessContextTools {
     }
 
     /**
-     * 判断工具名是否由 Harness 直接执行。
-     *
-     * @param toolName 模型回复中的工具名
-     * @return 属于本工具集时为 true
-     */
-    public boolean handles(String toolName) {
-        return READ_TOOL_RESULT.equals(toolName) || COMPACT_CONTEXT.equals(toolName);
-    }
-
-    /**
      * 执行一条 Harness 工具调用并返回可提交的最终结果。
      * 参数错误、结果不属于当前 History 或偏移越界时返回失败结果，不抛出异常。
      * 回读分页按调用方给出的片段额度裁剪，使整条回执进入下一次模型输入时不因组装截断而丢失正文。

@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Optional;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -132,6 +133,11 @@ class SqliteVerificationStoreTest {
                 @Override
                 public void remove(Copy copy) throws java.io.IOException {
                     throw new java.io.IOException("模拟删除失败");
+                }
+
+                @Override
+                public void removeOrphans(Set<String> retainedCopyIds) {
+                    // 本用例只验证删除失败后的待清理记录，不执行启动清扫
                 }
             };
             StandardVerificationCoordinator coordinator = new StandardVerificationCoordinator(fixture.store(),

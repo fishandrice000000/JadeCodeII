@@ -291,7 +291,8 @@ class StandardContextCompactorTest {
             String runId = run.run().id();
             assertFalse(fixture.harnessTools().compactionRequested(run.execution()));
             assertEquals(2, fixture.harnessTools().definitions().size());
-            assertTrue(fixture.harnessTools().handles(HarnessContextTools.COMPACT_CONTEXT));
+            assertTrue(fixture.harnessTools().definitions().stream()
+                    .anyMatch(tool -> HarnessContextTools.COMPACT_CONTEXT.equals(tool.name())));
             seedCompactionTurn(fixture, runId);
             // 已提交回执的压缩调用使请求进入待执行状态
             assertTrue(fixture.history().readToolResult("call-run-1-t1-b0").orElseThrow().output()
