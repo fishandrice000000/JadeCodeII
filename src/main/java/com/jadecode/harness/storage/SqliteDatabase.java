@@ -566,23 +566,6 @@ public final class SqliteDatabase implements AutoCloseable {
     }
 
     /**
-     * 按持久 ID 查询会话消息。
-     *
-     * @param jdbc 读取使用的连接
-     * @param messageId 消息 ID
-     * @return 已提交的消息，找不到该 ID 时为空
-     * @throws SQLException 查询失败
-     */
-    Optional<SessionMessage> findMessage(Connection jdbc, String messageId) throws SQLException {
-        try (PreparedStatement find = jdbc.prepareStatement("SELECT * FROM session_messages WHERE id = ?")) {
-            find.setString(1, messageId);
-            try (ResultSet rows = find.executeQuery()) {
-                return rows.next() ? Optional.of(mapMessage(rows)) : Optional.empty();
-            }
-        }
-    }
-
-    /**
      * 按持久 ID 查询会话消息及其原始证据序号。
      *
      * @param jdbc 读取使用的连接

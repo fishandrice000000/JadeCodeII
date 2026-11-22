@@ -115,17 +115,6 @@ public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetry
     }
 
     /**
-     * 判断角色是否配置了工具目录。
-     *
-     * @param role Agent 角色
-     * @return 已配置时为 true
-     */
-    public boolean hasToolCatalog(AgentRole role) {
-        Objects.requireNonNull(role, "role");
-        return toolCatalogs.containsKey(role);
-    }
-
-    /**
      * 判断当前配置是否启用交付验收。
      * 提交动作和报告动作由目录一致性校验保证同时存在。
      *

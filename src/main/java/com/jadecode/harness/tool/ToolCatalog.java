@@ -4,7 +4,6 @@ import com.jadecode.harness.model.ModelInput;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
-import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -75,17 +74,6 @@ public final class ToolCatalog {
     public boolean hasRoute(ToolRoute route) {
         Objects.requireNonNull(route, "route");
         return entries.stream().anyMatch(entry -> entry.route() == route);
-    }
-
-    /**
-     * 按名称读取目录项，目录没有该工具时抛出异常。
-     *
-     * @param toolName 工具名
-     * @return 对应目录项
-     * @throws NoSuchElementException 目录没有该工具
-     */
-    public Entry require(String toolName) {
-        return find(toolName).orElseThrow(() -> new NoSuchElementException("工具目录没有: " + toolName));
     }
 
     /**

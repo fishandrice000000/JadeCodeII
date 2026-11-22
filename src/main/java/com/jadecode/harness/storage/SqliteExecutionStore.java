@@ -1496,25 +1496,6 @@ public final class SqliteExecutionStore implements ExecutionStore {
     }
 
     /**
-     * 统计 run 内已登记的 Executor 请求数，用于判断首条 Executor 请求是否尚未保存。
-     *
-     * @param jdbc 读取使用的连接
-     * @param runId run ID
-     * @return 该 run 已保存的 Executor 请求数
-     * @throws SQLException 统计失败
-     */
-    private long countExecutorRequests(Connection jdbc, String runId) throws SQLException {
-        try (PreparedStatement count = jdbc
-                .prepareStatement("SELECT COUNT(*) FROM model_requests WHERE run_id = ? AND verification_id IS NULL")) {
-            count.setString(1, runId);
-            try (ResultSet rows = count.executeQuery()) {
-                rows.next();
-                return rows.getLong(1);
-            }
-        }
-    }
-
-    /**
      * 读取 run 当前在途的正式验收 ID。
      *
      * @param jdbc 读取使用的连接
