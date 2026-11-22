@@ -103,6 +103,7 @@ class SqliteTaskStoreTest {
         assertEquals(List.of(new HistoryRange(seed.session().id(), 0, 6)),
                 completed.orElseThrow().coveredHistory());
         assertTrue(store.readPendingMaintenance(seed.session().taskId()).requests().isEmpty());
+        seed.database().close();
     }
 
     /**
@@ -133,6 +134,7 @@ class SqliteTaskStoreTest {
                 List.of(request.id()), List.of(), "发布"));
         assertTrue(published.isPresent());
         assertEquals(2, store.readChanges(seed.session().taskId()).size());
+        seed.database().close();
     }
 
     /**
@@ -156,6 +158,7 @@ class SqliteTaskStoreTest {
         assertEquals(published.memory(), edited.memory());
         assertEquals(published.coveredHistory(), edited.coveredHistory());
         assertEquals(3, store.readChanges(seed.session().taskId()).size());
+        seed.database().close();
     }
 
     /**
@@ -178,6 +181,7 @@ class SqliteTaskStoreTest {
         assertEquals(1, store.readPendingMaintenance(seed.session().taskId()).notes().size());
         store.markNotesReviewed(seed.session().taskId(), List.of(seed.noteCallId()));
         assertTrue(store.readPendingMaintenance(seed.session().taskId()).notes().isEmpty());
+        seed.database().close();
     }
 
     /**
@@ -197,6 +201,7 @@ class SqliteTaskStoreTest {
         assertTrue(store.readPendingMaintenance(seed.session().taskId()).notes().isEmpty());
         assertEquals(List.of(note.toolCallId()),
                 store.readChanges(seed.session().taskId()).getLast().noteToolCallIds());
+        seed.database().close();
     }
 
     /**
