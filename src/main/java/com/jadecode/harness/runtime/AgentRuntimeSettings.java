@@ -31,7 +31,7 @@ import java.util.Objects;
  * @param preapprovedShellCommands 每个 Workspace 预授权的离线 Shell 完整命令清单
  * @param verifierReplyLimitMinimum 单次 Verifier 完整回复额度的配置下限
  * @param verifierSystemInstructions Verifier 组装输入时使用的系统指令
- * @param toolCatalogs 每个启用角色的完整工具目录
+ * @param toolCatalogs Executor 与 Verifier 的完整工具目录
  */
 public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetryLimit, int compactionAttemptLimit,
         ModelInput.Options modelOptions, String executorSystemInstructions,
@@ -41,7 +41,7 @@ public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetry
         String verifierSystemInstructions, Map<AgentRole, ToolCatalog> toolCatalogs) {
 
     /**
-     * 固定 Runtime 与执行循环使用的本地设置，并校验角色工具目录的启用关系。
+     * 固定 Runtime 与执行循环使用的本地设置，并校验角色目录与验收动作的归属。
      *
      * @param defaultExecutorReplyLimit 新建 run 时使用的 Executor 完整回复额度
      * @param modelRetryLimit 同一个逻辑模型请求允许的最大尝试次数
@@ -55,9 +55,9 @@ public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetry
      * @param preapprovedShellCommands 每个 Workspace 预授权的离线 Shell 完整命令清单
      * @param verifierReplyLimitMinimum 单次 Verifier 完整回复额度的配置下限
      * @param verifierSystemInstructions Verifier 组装输入时使用的系统指令
-     * @param toolCatalogs 每个启用角色的完整工具目录
-     * @throws IllegalArgumentException 任一额度、尝试次数或时限小于一，缺少 Executor 目录，
-     *         提交动作与报告动作只启用一边，或角色目录登记了另一角色的验收动作
+     * @param toolCatalogs Executor 与 Verifier 的完整工具目录
+     * @throws IllegalArgumentException 任一额度、尝试次数或时限小于一，缺少 Executor 或 Verifier 目录，
+     *         Executor 未登记提交动作，Verifier 未登记报告动作，或角色目录登记了另一角色的验收动作
      */
     public AgentRuntimeSettings {
         Objects.requireNonNull(modelOptions, "modelOptions");
@@ -85,15 +85,19 @@ public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetry
             throw new IllegalArgumentException("必须提供 Executor 工具目录");
         }
         ToolCatalog verifier = toolCatalogs.get(AgentRole.VERIFIER);
-        boolean submission = executor.hasRoute(ToolRoute.SUBMIT_VERIFICATION);
-        boolean report = verifier != null && verifier.hasRoute(ToolRoute.SUBMIT_VERIFICATION_REPORT);
-        if (submission != report) {
-            throw new IllegalArgumentException("提交验收动作与验收报告动作必须同时启用或同时关闭");
+        if (verifier == null) {
+            throw new IllegalArgumentException("必须提供 Verifier 工具目录");
+        }
+        if (!executor.hasRoute(ToolRoute.SUBMIT_VERIFICATION)) {
+            throw new IllegalArgumentException("Executor 工具目录必须登记提交验收动作");
+        }
+        if (!verifier.hasRoute(ToolRoute.SUBMIT_VERIFICATION_REPORT)) {
+            throw new IllegalArgumentException("Verifier 工具目录必须登记验收报告动作");
         }
         if (executor.hasRoute(ToolRoute.SUBMIT_VERIFICATION_REPORT)) {
             throw new IllegalArgumentException("Executor 工具目录不能登记验收报告动作");
         }
-        if (verifier != null && verifier.hasRoute(ToolRoute.SUBMIT_VERIFICATION)) {
+        if (verifier.hasRoute(ToolRoute.SUBMIT_VERIFICATION)) {
             throw new IllegalArgumentException("Verifier 工具目录不能登记提交验收动作");
         }
     }
@@ -112,16 +116,6 @@ public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetry
             throw new NoSuchElementException("角色没有工具目录: " + role);
         }
         return catalog;
-    }
-
-    /**
-     * 判断当前配置是否启用交付验收。
-     * 提交动作和报告动作由目录一致性校验保证同时存在。
-     *
-     * @return Executor 目录登记提交动作时为 true
-     */
-    public boolean deliveryEnabled() {
-        return toolCatalogs.get(AgentRole.EXECUTOR).hasRoute(ToolRoute.SUBMIT_VERIFICATION);
     }
 
     /**

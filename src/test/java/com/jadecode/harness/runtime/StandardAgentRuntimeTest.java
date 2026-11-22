@@ -10,6 +10,7 @@ import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.jadecode.harness.context.ContextCompactor;
 import com.jadecode.harness.context.HarnessContextTools;
+import com.jadecode.harness.fixture.DeliveryDecisionAdapter;
 import com.jadecode.harness.fixture.LinearContextAssembler;
 import com.jadecode.harness.fixture.RecordingSandbox;
 import com.jadecode.harness.fixture.TestCatalogs;
@@ -472,10 +473,12 @@ class StandardAgentRuntimeTest {
                     "在当前 Workspace 内处理用户请求。",
                     new com.jadecode.harness.context.ContextAssembler.Limits(100000, 80000, 4000), "test-image",
                     List.of(), Duration.ofSeconds(30), Map.of(), 10, "独立 Verifier。",
-                    Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(tools.definitions(), false)));
+                    Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(tools.definitions()), AgentRole.VERIFIER,
+                            TestCatalogs.verifier(tools.definitions())));
             StandardAgentLoop loop = new StandardAgentLoop(store, database.toolAuthorizationStore(),
-                    new ScriptedModelAdapter(script, new Success(new Message(Message.Role.ASSISTANT,
-                            List.of(new TextBlock("已完成。")), Optional.empty()), Optional.empty(), Optional.empty())),
+                    new DeliveryDecisionAdapter(new ScriptedModelAdapter(script, new Success(
+                            new Message(Message.Role.ASSISTANT, List.of(new TextBlock("已完成。")), Optional.empty()),
+                            Optional.empty(), Optional.empty()))),
                     new LinearContextAssembler(database.historyReader()), unusedCompactor(),
                     new HarnessContextTools(database.historyReader()), sandbox,
                     new CodingToolAuthorizationPolicy(tools, Map.of()), tools, tools, stopper, settings,

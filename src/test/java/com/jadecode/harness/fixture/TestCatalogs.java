@@ -19,15 +19,11 @@ public final class TestCatalogs {
      * 创建 Executor 目录。
      *
      * @param tools 普通工具定义
-     * @param includeSubmission 是否登记提交验收动作
-     * @return Executor 目录
+     * @return 含提交验收动作的 Executor 目录
      */
-    public static ToolCatalog executor(List<ModelInput.ToolDefinition> tools, boolean includeSubmission) {
+    public static ToolCatalog executor(List<ModelInput.ToolDefinition> tools) {
         List<ToolCatalog.Entry> entries = ordinary(tools, false);
-        if (includeSubmission) {
-            entries.add(new ToolCatalog.Entry(VerificationTools.submissionDefinition(),
-                    ToolRoute.SUBMIT_VERIFICATION));
-        }
+        entries.add(new ToolCatalog.Entry(VerificationTools.submissionDefinition(), ToolRoute.SUBMIT_VERIFICATION));
         return new ToolCatalog(entries);
     }
 

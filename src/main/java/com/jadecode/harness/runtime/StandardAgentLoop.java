@@ -928,9 +928,8 @@ public final class StandardAgentLoop implements AgentLoop {
                 ? List.of()
                 : store.readPendingExecutorMessages(runId);
         Optional<DeliveryJudgement> judgement = execution.verificationId().isPresent()
-                || !execution.toolCatalog().hasRoute(ToolRoute.SUBMIT_VERIFICATION)
-                        ? Optional.empty()
-                        : deliveryJudge.judge(execution, nextTurn, pending);
+                ? Optional.empty()
+                : deliveryJudge.judge(execution, nextTurn, pending);
         Assembly assembly = assemble(execution, pending, verification);
         if (harnessTools.compactionRequested(execution)
                 || assembly.windowStatus() != WindowStatus.WITHIN_THRESHOLD) {

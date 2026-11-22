@@ -7,14 +7,19 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.jadecode.harness.fixture.RecordingSandbox.ExecutionPlan;
 import com.jadecode.harness.fixture.RecordingSandbox.WorkerOutcome;
 import com.jadecode.harness.model.ModelAdapter.AttemptResult;
+import com.jadecode.harness.model.ModelAdapter.Failure;
+import com.jadecode.harness.model.ModelAdapter.FailureKind;
 import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.session.Run;
 import com.jadecode.harness.session.Session;
+import com.jadecode.harness.storage.ExecutionStore.MessageReceipt;
+import com.jadecode.harness.storage.ExecutionStore.StartResult;
 import com.jadecode.harness.storage.ExecutionStore.DeliveryJudgement;
 import com.jadecode.harness.storage.HistoryReader.Evidence;
 import com.jadecode.harness.storage.HistoryReader.ModelTurn;
 import com.jadecode.harness.tool.Sandbox;
 import com.jadecode.harness.tool.Sandbox.WorkerResult;
+import com.jadecode.harness.tool.ToolResult;
 import com.jadecode.harness.tool.Sandbox.WorkerStatus;
 import com.jadecode.harness.verifier.VerificationStore.VerificationReport;
 import com.jadecode.harness.verifier.VerificationStore.VerificationRun;
@@ -52,6 +57,62 @@ class VerificationFlowTest {
                     fixture.store().readDeliveryJudgement("mr-run-1-t1").map(DeliveryJudgement::required));
             assertTrue(fixture.verifications().listActive().isEmpty());
             assertTrue(fixture.verifications().readReports(runId).isEmpty());
+        } catch (Exception failure) {
+            throw new AssertionError(failure);
+        }
+    }
+
+    /**
+     * 同一逻辑模型请求重试沿用已提交的交付判定，不重新发起判定请求。
+     */
+    @Test
+    void retryReusesCommittedDeliveryJudgement() {
+        Map<String, List<AttemptResult>> script = Map.of(
+                "delivery-run-1-t1", List.of(VerificationFixture.decision(false)),
+                "mr-run-1-t1", List.of(new Failure(FailureKind.REQUEST_FAILED, true, "临时失败"),
+                        VerificationFixture.text("已完成。")));
+        try (VerificationFixture fixture = new VerificationFixture(folder, script)) {
+            Session session = fixture.createSession();
+            String runId = fixture.submit(session, "request-1", "介绍一下这个项目。");
+            fixture.awaitStatus(runId, Run.Status.COMPLETED);
+            DeliveryJudgement judgement = fixture.store().readDeliveryJudgement("mr-run-1-t1").orElseThrow();
+            assertFalse(judgement.required());
+            assertEquals(1, judgement.attemptCount());
+            assertEquals(2, fixture.store().readModelProgress("mr-run-1-t1").orElseThrow().attemptCount());
+            assertTrue(fixture.verifications().readReports(runId).isEmpty());
+        } catch (Exception failure) {
+            throw new AssertionError(failure);
+        }
+    }
+
+    /**
+     * 咨询判定不要求交付，但 Executor 主动提交且报告失败时，完成门槛继续生效。
+     */
+    @Test
+    void consultationWithFailedVoluntarySubmissionKeepsCompletionGate() {
+        try (VerificationFixture fixture = new VerificationFixture(folder, Map.of())) {
+            Session session = fixture.createSession();
+            MessageReceipt receipt = (MessageReceipt) fixture.store()
+                    .acceptUserMessage(session.id(), "request-1", "介绍一下这个项目。", 20);
+            String runId = receipt.runId();
+            assertEquals(StartResult.STARTED, fixture.store().tryStartRun(runId));
+            fixture.seedConsultationSubmission(runId, List.of(receipt.messageId()), 1, "call-run-1-t1-b0",
+                    "咨询交付");
+            VerificationRun verification = fixture.coordinator().submit(new VerificationCoordinator.Submission(
+                    runId, "reply-run-1-t1", "call-run-1-t1-b0",
+                    new VerificationStore.Delivery("咨询交付", List.of("测试通过"))))
+                    .verification().orElseThrow();
+            String reportCall = "vcall-" + verification.id() + "-t1-b0";
+            fixture.seedVerifierReport(runId, verification.id(), 1, reportCall, false);
+            VerificationReport report = new VerificationReport(verification.id(), false, "未通过",
+                    List.of("测试失败"));
+            ToolResult reportResult = new ToolResult(reportCall, ToolResult.Status.SUCCESS, "报告已提交",
+                    ToolResult.Source.HARNESS, Optional.empty());
+            fixture.verifications().commitReport(report, reportResult);
+            assertFalse(fixture.store().readDeliveryState(runId).required());
+            assertEquals(VerificationCoordinator.CompletionDecision.SUBMISSION_REQUIRED,
+                    fixture.coordinator().checkCompletion(runId));
+            assertEquals(Run.Status.RUNNING, fixture.store().findRun(runId).orElseThrow().run().status());
         } catch (Exception failure) {
             throw new AssertionError(failure);
         }
@@ -581,36 +642,6 @@ class VerificationFlowTest {
             assertTrue(input.tools().stream()
                     .anyMatch(tool -> tool.name().equals(VerificationTools.SUBMIT_VERIFICATION_REPORT)));
             assertTrue(input.tools().stream().noneMatch(tool -> tool.name().equals("write_file")));
-            assertTrue(input.tools().stream()
-                    .noneMatch(tool -> tool.name().equals(VerificationTools.SUBMIT_VERIFICATION)));
-        } catch (Exception failure) {
-            throw new AssertionError(failure);
-        }
-    }
-
-    /**
-     * 关闭交付验收时，提交动作同时从模型定义和分派中移除；误发时按目录缺项失败并继续。
-     */
-    @Test
-    void deliveryDisabledRemovesSubmissionDefinitionAndDispatch() {
-        var wrongSubmit = new com.jadecode.harness.model.ContentBlock.ToolCallBlock("provider-submit",
-                VerificationTools.SUBMIT_VERIFICATION, VerificationFixture.deliveryArguments("交付功能"));
-        Map<String, List<AttemptResult>> script = Map.of(
-                "mr-run-1-t1", List.of(VerificationFixture.calls(wrongSubmit)),
-                "mr-run-1-t2", List.of(VerificationFixture.text("已完成。")));
-        try (VerificationFixture fixture = new VerificationFixture(folder, script, List.of(), false)) {
-            Session session = fixture.createSession();
-            String runId = fixture.submit(session, "request-1", "实现功能。");
-            fixture.awaitStatus(runId, Run.Status.COMPLETED);
-            var progress = fixture.store().readToolProgress("reply-run-1-t1").getFirst();
-            assertEquals(com.jadecode.harness.tool.ToolResult.Status.FAILURE,
-                    progress.result().orElseThrow().status());
-            assertTrue(progress.result().orElseThrow().output()
-                    .contains("当前工具目录没有 `" + VerificationTools.SUBMIT_VERIFICATION + "`"));
-            assertTrue(fixture.store().readModelProgress("mr-run-1-t2").isPresent());
-            assertTrue(fixture.store().readDeliveryJudgement("mr-run-1-t1").isEmpty());
-            assertTrue(fixture.verifications().readReports(runId).isEmpty());
-            ModelInput input = fixture.store().readModelProgress("mr-run-1-t1").orElseThrow().request().input();
             assertTrue(input.tools().stream()
                     .noneMatch(tool -> tool.name().equals(VerificationTools.SUBMIT_VERIFICATION)));
         } catch (Exception failure) {

@@ -95,9 +95,6 @@ public final class StandardVerificationCoordinator implements VerificationCoordi
                 .anyMatch(message -> message.source() == SessionMessage.Source.USER)) {
             return CompletionDecision.USER_MESSAGES_PENDING;
         }
-        if (!settings.deliveryEnabled()) {
-            return CompletionDecision.READY;
-        }
         DeliveryState delivery = store.readDeliveryState(runId);
         Optional<VerificationRun> latest = verifications.findLatest(runId);
         if (latest.isEmpty()) {

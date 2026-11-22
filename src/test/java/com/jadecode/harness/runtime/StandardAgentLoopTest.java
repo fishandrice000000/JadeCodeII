@@ -10,6 +10,7 @@ import com.jadecode.harness.context.ContextAssembler.Limits;
 import com.jadecode.coding.tool.StandardCodingTools;
 import com.jadecode.harness.context.ContextCompactor;
 import com.jadecode.harness.context.HarnessContextTools;
+import com.jadecode.harness.fixture.DeliveryDecisionAdapter;
 import com.jadecode.harness.fixture.LinearContextAssembler;
 import com.jadecode.harness.fixture.NoVerificationCoordinator;
 import com.jadecode.harness.fixture.TestCatalogs;
@@ -438,12 +439,13 @@ class StandardAgentLoopTest {
                     new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
                     "在当前 Workspace 内处理用户请求。", new Limits(100000, 80000, 4000), "test-image",
                     List.of(), Duration.ofSeconds(30), Map.of(), 10, "独立 Verifier。",
-                    Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(List.of(), false)));
+                    Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(List.of()), AgentRole.VERIFIER,
+                            TestCatalogs.verifier(List.of())));
             stopper = new EnvironmentStopper(unusedSandbox, Duration.ofSeconds(5), List.of(Duration.ofMillis(1)),
                     wait -> {
                     });
-            loop = new StandardAgentLoop(store, database.toolAuthorizationStore(), adapter, assembler,
-                    unusedCompactor(),
+            loop = new StandardAgentLoop(store, database.toolAuthorizationStore(),
+                    new DeliveryDecisionAdapter(adapter), assembler, unusedCompactor(),
                     new HarnessContextTools(database.historyReader()), unusedSandbox,
                     (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(), tools, tools, stopper,
                     settings, database.historyReader(), database.verificationStore(),

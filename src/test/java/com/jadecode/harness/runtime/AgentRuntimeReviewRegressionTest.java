@@ -13,6 +13,7 @@ import com.jadecode.coding.tool.StandardCodingTools;
 import com.jadecode.harness.context.ContextAssembler.Limits;
 import com.jadecode.harness.context.ContextCompactor;
 import com.jadecode.harness.context.HarnessContextTools;
+import com.jadecode.harness.fixture.DeliveryDecisionAdapter;
 import com.jadecode.harness.fixture.LinearContextAssembler;
 import com.jadecode.harness.fixture.RecordingSandbox;
 import com.jadecode.harness.fixture.TestCatalogs;
@@ -999,8 +1000,10 @@ class AgentRuntimeReviewRegressionTest {
                     new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
                     "在当前 Workspace 内处理用户请求。", new Limits(100000, 80000, 4000),
                     "test-image", List.of(), Duration.ofSeconds(30), preapproved, 10, "独立 Verifier。",
-                    Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(tools.definitions(), false)));
-            StandardAgentLoop standard = new StandardAgentLoop(store, authorizations, adapter,
+                    Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(tools.definitions()), AgentRole.VERIFIER,
+                            TestCatalogs.verifier(tools.definitions())));
+            StandardAgentLoop standard = new StandardAgentLoop(store, authorizations,
+                    new DeliveryDecisionAdapter(adapter),
                     new LinearContextAssembler(database.historyReader()), unusedCompactor(),
                     new HarnessContextTools(database.historyReader()), sandbox,
                     new CodingToolAuthorizationPolicy(tools, preapproved), tools, tools, stopper, settings,

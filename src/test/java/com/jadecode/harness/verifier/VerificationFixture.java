@@ -119,7 +119,7 @@ final class VerificationFixture implements AutoCloseable {
      * @param script 按请求 ID 键控的固定模型回复
      */
     VerificationFixture(Path folder, Map<String, List<AttemptResult>> script) {
-        this(folder, script, List.of(), true);
+        this(folder, script, List.of());
     }
 
     /**
@@ -130,19 +130,6 @@ final class VerificationFixture implements AutoCloseable {
      * @param preapprovedCommands 原 Workspace 预授权的完整 Shell 命令
      */
     VerificationFixture(Path folder, Map<String, List<AttemptResult>> script, List<String> preapprovedCommands) {
-        this(folder, script, preapprovedCommands, true);
-    }
-
-    /**
-     * 打开测试设施，并按配置决定是否启用交付验收目录。
-     *
-     * @param folder 测试临时根目录
-     * @param script 按请求 ID 键控的固定模型回复
-     * @param preapprovedCommands 原 Workspace 预授权的完整 Shell 命令
-     * @param deliveryEnabled 是否同时登记提交动作和报告动作
-     */
-    VerificationFixture(Path folder, Map<String, List<AttemptResult>> script, List<String> preapprovedCommands,
-            boolean deliveryEnabled) {
         this.folder = folder;
         this.databaseFile = folder.resolve("store.db");
         this.workspace = folder.resolve("workspace");
@@ -172,11 +159,9 @@ final class VerificationFixture implements AutoCloseable {
         Map<Path, List<String>> preapproved = preapprovedCommands.isEmpty()
                 ? Map.of()
                 : Map.of(workspace, List.copyOf(preapprovedCommands));
-        ToolCatalog executorCatalog = TestCatalogs.executor(executorTools, deliveryEnabled);
-        Map<AgentRole, ToolCatalog> catalogs = deliveryEnabled
-                ? Map.of(AgentRole.EXECUTOR, executorCatalog, AgentRole.VERIFIER,
-                        TestCatalogs.verifier(verifierTools))
-                : Map.of(AgentRole.EXECUTOR, executorCatalog);
+        ToolCatalog executorCatalog = TestCatalogs.executor(executorTools);
+        Map<AgentRole, ToolCatalog> catalogs = Map.of(AgentRole.EXECUTOR, executorCatalog, AgentRole.VERIFIER,
+                TestCatalogs.verifier(verifierTools));
         this.settings = new AgentRuntimeSettings(20, 2, 2,
                 new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 512),
                 "在当前 Workspace 内处理用户请求。交付时调用 submit_verification。", limits, "test-image",
@@ -283,10 +268,41 @@ final class VerificationFixture implements AutoCloseable {
      */
     String seedExecutorSubmission(String runId, List<String> messageIds, long turn, String submissionCallId,
             String goal) {
+        return seedExecutorSubmission(runId, messageIds, turn, submissionCallId, goal, true);
+    }
+
+    /**
+     * 直接写入一个带提交动作的咨询 Executor 轮次，交付判定为不要求交付。
+     *
+     * @param runId 目标 run ID
+     * @param messageIds 本次纳入的用户消息 ID
+     * @param turn 请求序号
+     * @param submissionCallId 提交动作 ID
+     * @param goal 交付目标
+     * @return 提交动作的模型回复 ID
+     */
+    String seedConsultationSubmission(String runId, List<String> messageIds, long turn, String submissionCallId,
+            String goal) {
+        return seedExecutorSubmission(runId, messageIds, turn, submissionCallId, goal, false);
+    }
+
+    /**
+     * 直接写入一个带提交动作的 Executor 轮次，并按指定判定保存请求。
+     *
+     * @param runId 目标 run ID
+     * @param messageIds 本次纳入的用户消息 ID
+     * @param turn 请求序号
+     * @param submissionCallId 提交动作 ID
+     * @param goal 交付目标
+     * @param required 本批消息是否要求交付
+     * @return 提交动作的模型回复 ID
+     */
+    private String seedExecutorSubmission(String runId, List<String> messageIds, long turn,
+            String submissionCallId, String goal, boolean required) {
         String requestId = "mr-" + runId + "-t" + turn;
         ModelInput input = new ModelInput(settings.modelOptions(), "固定输入", List.of(), List.of());
         store.saveExecutorModelRequest(new ModelRequest(requestId, runId, Optional.empty(), turn, input),
-                messageIds, Optional.of(new DeliveryJudgement(true, "测试交付要求", 1)));
+                messageIds, Optional.of(new DeliveryJudgement(required, "测试交付要求", 1)));
         Message message = new Message(Message.Role.ASSISTANT,
                 List.of(new ToolCallBlock("provider-submit", VerificationTools.SUBMIT_VERIFICATION,
                         deliveryArguments(goal))),

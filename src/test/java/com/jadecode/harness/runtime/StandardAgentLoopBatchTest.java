@@ -13,6 +13,7 @@ import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.jadecode.harness.context.ContextCompactor;
 import com.jadecode.harness.context.HarnessContextTools;
+import com.jadecode.harness.fixture.DeliveryDecisionAdapter;
 import com.jadecode.harness.fixture.LinearContextAssembler;
 import com.jadecode.harness.fixture.NoVerificationCoordinator;
 import com.jadecode.harness.fixture.RecordingSandbox;
@@ -688,8 +689,10 @@ class StandardAgentLoopBatchTest {
                     "在当前 Workspace 内处理用户请求。",
                     new com.jadecode.harness.context.ContextAssembler.Limits(100000, 80000, 4000), "test-image",
                     List.of(), Duration.ofSeconds(30), preapproved, 10, "独立 Verifier。",
-                    Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(tools.definitions(), false)));
-            loop = new StandardAgentLoop(store, database.toolAuthorizationStore(), adapter,
+                    Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(tools.definitions()), AgentRole.VERIFIER,
+                            TestCatalogs.verifier(tools.definitions())));
+            loop = new StandardAgentLoop(store, database.toolAuthorizationStore(),
+                    new DeliveryDecisionAdapter(adapter),
                     new LinearContextAssembler(database.historyReader()), unusedCompactor(),
                     new HarnessContextTools(database.historyReader()), sandbox,
                     new CodingToolAuthorizationPolicy(tools, preapproved), tools, tools, stopper, settings,

@@ -183,9 +183,10 @@ public final class ContextExecutionFixture implements AutoCloseable {
         tools.addAll(harnessTools.definitions());
         settings = new AgentRuntimeSettings(8, 2, 2, SUMMARY_OPTIONS, "在当前 Workspace 内处理用户请求。",
                 limits, "test-image", List.of(), Duration.ofSeconds(30), Map.of(), 10,
-                "独立 Verifier。", Map.of(AgentRole.EXECUTOR,
-                        TestCatalogs.executor(List.copyOf(tools), false)));
-        loop = new StandardAgentLoop(store, database.toolAuthorizationStore(), adapter, assembler, compactor,
+                "独立 Verifier。", Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(List.copyOf(tools)),
+                        AgentRole.VERIFIER, TestCatalogs.verifier(List.copyOf(tools))));
+        loop = new StandardAgentLoop(store, database.toolAuthorizationStore(), new DeliveryDecisionAdapter(adapter),
+                assembler, compactor,
                 harnessTools, sandbox, (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(),
                 codingTools, codingTools, stopper, settings, database.historyReader(),
                 database.verificationStore(), new NoVerificationCoordinator());
