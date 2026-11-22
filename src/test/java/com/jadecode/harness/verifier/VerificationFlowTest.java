@@ -4,6 +4,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.jadecode.harness.fixture.RecordingSandbox.ExecutionPlan;
 import com.jadecode.harness.fixture.RecordingSandbox.WorkerOutcome;
 import com.jadecode.harness.model.ModelAdapter.AttemptResult;
@@ -113,6 +115,56 @@ class VerificationFlowTest {
             assertEquals(VerificationCoordinator.CompletionDecision.SUBMISSION_REQUIRED,
                     fixture.coordinator().checkCompletion(runId));
             assertEquals(Run.Status.RUNNING, fixture.store().findRun(runId).orElseThrow().run().status());
+        } catch (Exception failure) {
+            throw new AssertionError(failure);
+        }
+    }
+
+    /**
+     * 无效的结构化判定即使附带文本 false 也不被接受，后续有效结构化结论才生效。
+     */
+    @Test
+    void invalidStructuredDecisionWithTextFalseIsRejected() {
+        ObjectNode invalid = JsonNodeFactory.instance.objectNode().put("requiresDelivery", "false");
+        Map<String, List<AttemptResult>> script = Map.of(
+                "delivery-run-1-t1", List.of(VerificationFixture.decisionWithText(invalid, "false"),
+                        VerificationFixture.decision(false)),
+                "mr-run-1-t1", List.of(VerificationFixture.text("这是一个学习项目。")));
+        try (VerificationFixture fixture = new VerificationFixture(folder, script)) {
+            Session session = fixture.createSession();
+            String runId = fixture.submit(session, "request-1", "介绍一下这个项目。");
+            fixture.awaitStatus(runId, Run.Status.COMPLETED);
+            DeliveryJudgement judgement = fixture.store().readDeliveryJudgement("mr-run-1-t1").orElseThrow();
+            assertFalse(judgement.required());
+            assertEquals(2, judgement.attemptCount());
+            assertEquals("测试判定", judgement.reason());
+            assertTrue(fixture.verifications().readReports(runId).isEmpty());
+        } catch (Exception failure) {
+            throw new AssertionError(failure);
+        }
+    }
+
+    /**
+     * 纯文本 false 不再被视为判定；重试耗尽后回退要求交付并完成验收。
+     */
+    @Test
+    void textOnlyFalseFallsBackToVerification() {
+        String submit = "call-run-1-t1-b0";
+        String verificationId = "verification-" + submit;
+        Map<String, List<AttemptResult>> script = Map.of(
+                "delivery-run-1-t1", List.of(VerificationFixture.text("false"),
+                        VerificationFixture.text("false")),
+                "mr-run-1-t1", List.of(VerificationFixture.submission("交付功能")),
+                "vr-" + verificationId + "-t1", List.of(VerificationFixture.report(true)));
+        try (VerificationFixture fixture = new VerificationFixture(folder, script)) {
+            Session session = fixture.createSession();
+            String runId = fixture.submit(session, "request-1", "按上次说的做。");
+            fixture.awaitStatus(runId, Run.Status.COMPLETED);
+            DeliveryJudgement judgement = fixture.store().readDeliveryJudgement("mr-run-1-t1").orElseThrow();
+            assertTrue(judgement.required());
+            assertEquals(2, judgement.attemptCount());
+            assertTrue(judgement.reason().contains("判定失败"));
+            assertEquals(1, fixture.verifications().readReports(runId).size());
         } catch (Exception failure) {
             throw new AssertionError(failure);
         }

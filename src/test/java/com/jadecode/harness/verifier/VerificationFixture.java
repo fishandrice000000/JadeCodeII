@@ -454,6 +454,19 @@ final class VerificationFixture implements AutoCloseable {
         return toolReply(StandardDeliveryRequirementJudge.DECISION_TOOL, arguments);
     }
 
+    /**
+     * 构造同时包含判定工具调用和文本的回复，供验证纯文本不参与判定。
+     *
+     * @param arguments 判定工具参数
+     * @param text 附带的文本正文
+     * @return 同时含工具调用块和文本块的助手回复
+     */
+    static Success decisionWithText(ObjectNode arguments, String text) {
+        return new Success(new Message(Message.Role.ASSISTANT, List.of(
+                new ToolCallBlock("provider-decision", StandardDeliveryRequirementJudge.DECISION_TOOL, arguments),
+                new TextBlock(text)), Optional.empty()), Optional.empty(), Optional.empty());
+    }
+
     static Success calls(ToolCallBlock... blocks) {
         return new Success(new Message(Message.Role.ASSISTANT, List.of(blocks), Optional.empty()),
                 Optional.empty(), Optional.empty());

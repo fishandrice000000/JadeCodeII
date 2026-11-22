@@ -99,7 +99,7 @@ public final class StandardDeliveryRequirementJudge {
                 .orElseThrow(() -> new NoSuchElementException("Session " + execution.sessionId()));
         ModelRequest request = new ModelRequest("delivery-" + execution.runId() + "-t" + nextTurn,
                 execution.runId(), Optional.empty(), nextTurn, input(committed, newUserMessages));
-        String lastFailure = "响应没有给出有效结论";
+        String lastFailure = "响应没有给出有效的结构化结论";
         int attempts = 0;
         for (int attempt = 1; attempt <= settings.modelRetryLimit(); attempt++) {
             attempts = attempt;
@@ -110,7 +110,7 @@ public final class StandardDeliveryRequirementJudge {
                 if (parsed.isPresent()) {
                     return parsed;
                 }
-                lastFailure = "响应没有给出有效结论";
+                lastFailure = "响应没有给出有效的结构化结论";
                 continue;
             }
             Failure failure = (Failure) result;
@@ -174,7 +174,7 @@ public final class StandardDeliveryRequirementJudge {
      *
      * @param success 模型成功回复
      * @param attempts 当前尝试次数
-     * @return 有效判定，没有结构化结论或文本无法解析时为空
+     * @return 有效判定，缺少结构化工具结论或参数无效时为空
      */
     private static Optional<DeliveryJudgement> parse(Success success, int attempts) {
         for (ContentBlock block : success.reply().content()) {
@@ -189,30 +189,7 @@ public final class StandardDeliveryRequirementJudge {
                 }
             }
         }
-        String text = textOf(success.reply()).strip();
-        if (text.equalsIgnoreCase("true") || text.equals("是")) {
-            return Optional.of(new DeliveryJudgement(true, "模型文本判定", attempts));
-        }
-        if (text.equalsIgnoreCase("false") || text.equals("否")) {
-            return Optional.of(new DeliveryJudgement(false, "模型文本判定", attempts));
-        }
         return Optional.empty();
-    }
-
-    /**
-     * 拼接回复中的文本块。
-     *
-     * @param reply 模型回复
-     * @return 文本正文
-     */
-    private static String textOf(Message reply) {
-        StringBuilder text = new StringBuilder();
-        for (ContentBlock block : reply.content()) {
-            if (block instanceof TextBlock value) {
-                text.append(value.text());
-            }
-        }
-        return text.toString();
     }
 
     /**
