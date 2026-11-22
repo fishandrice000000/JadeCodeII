@@ -59,11 +59,14 @@ class SqliteDatabaseTest {
         assertTrue(tableColumns(databaseFile, "sessions").containsAll(
                 Set.of("task_id", "rollout_registered_through")));
         assertTrue(tableColumns(databaseFile, "tasks").containsAll(
-                Set.of("version", "goal", "constraints", "memory", "created_order")));
-        assertTrue(tableColumns(databaseFile, "task_changes").containsAll(
-                Set.of("source_history", "note_tool_call_ids")));
+                Set.of("current_version", "created_order")));
+        assertTrue(tableColumns(databaseFile, "task_versions").containsAll(
+                Set.of("version", "content_version", "goal", "constraints", "memory", "covered_history",
+                        "description", "edits", "definition_changed", "content_changed")));
         assertTrue(tableColumns(databaseFile, "task_rollout_requests").containsAll(
                 Set.of("after_evidence_sequence", "through_evidence_sequence", "completed")));
+        assertTrue(tableColumns(databaseFile, "task_rollout_summaries").containsAll(
+                Set.of("request_id", "items")));
         assertTrue(tableColumns(databaseFile, "task_memory_notes").containsAll(
                 Set.of("status", "source_evidence_sequence", "reviewed_version")));
     }

@@ -28,7 +28,8 @@ public final class TaskMemoryText {
      */
     public static String forContext(TaskSnapshot snapshot, Path workspace) {
         StringBuilder text = new StringBuilder();
-        text.append("Task ").append(snapshot.taskId()).append(" 版本 ").append(snapshot.version()).append('\n')
+        text.append("Task ").append(snapshot.taskId()).append(" 版本 ").append(snapshot.version())
+                .append("（内容版本 ").append(snapshot.contentVersion()).append("）\n")
                 .append("共享目标:\n").append(snapshot.definition().goal()).append('\n')
                 .append("共享约束:\n");
         appendConstraints(text, snapshot);
@@ -57,14 +58,30 @@ public final class TaskMemoryText {
     /**
      * 生成只读工具返回的完整 Task 内容，按 Workspace 分组。
      *
-     * @param snapshot 最新已发布快照
+     * @param snapshot 要返回的 Task 快照
      * @param currentWorkspace 当前 Session 的 Workspace
      * @return 版本、定义、全部记忆和覆盖范围
      */
     public static String forTool(TaskSnapshot snapshot, Path currentWorkspace) {
+        return forTool(snapshot, currentWorkspace, false);
+    }
+
+    /**
+     * 生成只读工具返回的完整 Task 内容，按 Workspace 分组。
+     *
+     * @param snapshot 要返回的 Task 快照
+     * @param currentWorkspace 当前 Session 的 Workspace
+     * @param historical 是否明确读取历史版本
+     * @return 版本、定义、全部记忆和覆盖范围
+     */
+    public static String forTool(TaskSnapshot snapshot, Path currentWorkspace, boolean historical) {
         StringBuilder text = new StringBuilder();
-        text.append("Task ").append(snapshot.taskId()).append(" 版本 ").append(snapshot.version()).append('\n')
-                .append("共享目标:\n").append(snapshot.definition().goal()).append('\n')
+        text.append("Task ").append(snapshot.taskId()).append(" 版本 ").append(snapshot.version())
+                .append("（内容版本 ").append(snapshot.contentVersion()).append("）\n");
+        if (historical) {
+            text.append("这是显式查询的历史版本，不代表当前状态。\n");
+        }
+        text.append("共享目标:\n").append(snapshot.definition().goal()).append('\n')
                 .append("共享约束:\n");
         appendConstraints(text, snapshot);
         Map<String, List<MemoryItem>> byWorkspace = new LinkedHashMap<>();
@@ -99,8 +116,9 @@ public final class TaskMemoryText {
      * @return 带固定前缀的提醒正文
      */
     public static String reminder(TaskSnapshot snapshot) {
-        return TaskToolNames.TASK_REMINDER_PREFIX + " Task " + snapshot.taskId() + " 已发布版本 "
-                + snapshot.version() + "。可调用 " + TaskToolNames.READ_TASK_MEMORY + " 查询最新内容。";
+        return TaskToolNames.TASK_REMINDER_PREFIX + " Task " + snapshot.taskId() + " 已有内容更新（最新版本 "
+                + snapshot.version() + "，内容版本 " + snapshot.contentVersion() + "）。可调用 "
+                + TaskToolNames.READ_TASK_MEMORY + " 查询最新内容。";
     }
 
     /**

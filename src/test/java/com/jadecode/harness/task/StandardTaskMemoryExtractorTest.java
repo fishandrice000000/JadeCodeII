@@ -27,7 +27,7 @@ import com.jadecode.harness.storage.SqliteExecutionStore;
 import com.jadecode.harness.storage.SqliteHistoryReader;
 import com.jadecode.harness.storage.SqliteTaskStore;
 import com.jadecode.harness.task.TaskMemoryExtractor.RolloutContext;
-import com.jadecode.harness.task.TaskMemoryExtractor.RolloutSummary;
+import com.jadecode.harness.task.TaskStore.RolloutSummary;
 import com.jadecode.harness.task.TaskStore.HistoryRange;
 import com.jadecode.harness.task.TaskStore.NewTask;
 import com.jadecode.harness.task.TaskStore.RolloutRequest;
@@ -310,9 +310,9 @@ class StandardTaskMemoryExtractorTest {
          *
          * @return 配置
          */
-        private TaskMaintenanceSettings settings() {
-            return new TaskMaintenanceSettings(Duration.ZERO, 1, 100000, 4000, 512, 200, 20, "提炼 Task 记忆。",
-                    new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 512));
+        private TaskMaintenanceSettings.ExtractionSettings settings() {
+            return new TaskMaintenanceSettings.ExtractionSettings(1, 100000, 4000, 200, 20, 512,
+                    "提炼 Task 记忆。", new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 512));
         }
 
         /**

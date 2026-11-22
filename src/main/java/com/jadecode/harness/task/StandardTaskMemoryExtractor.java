@@ -10,7 +10,7 @@ import com.jadecode.harness.model.ModelAdapter.Success;
 import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.task.TaskMemoryExtractor.RolloutContext;
-import com.jadecode.harness.task.TaskMemoryExtractor.RolloutSummary;
+import com.jadecode.harness.task.TaskStore.RolloutSummary;
 import com.jadecode.harness.task.TaskStore.MemoryItem;
 import com.jadecode.harness.task.TaskStore.RolloutRequest;
 import com.jadecode.harness.task.TaskStore.Scope;
@@ -41,7 +41,7 @@ public final class StandardTaskMemoryExtractor implements TaskMemoryExtractor {
     private final ModelAdapter adapter;
 
     /** 提炼请求与窗口配置。 */
-    private final TaskMaintenanceSettings settings;
+    private final TaskMaintenanceSettings.ExtractionSettings settings;
 
     /**
      * 创建结构化 Task 记忆提炼器。
@@ -49,7 +49,7 @@ public final class StandardTaskMemoryExtractor implements TaskMemoryExtractor {
      * @param adapter 发送提炼请求的模型适配器
      * @param settings 提炼请求与窗口配置
      */
-    public StandardTaskMemoryExtractor(ModelAdapter adapter, TaskMaintenanceSettings settings) {
+    public StandardTaskMemoryExtractor(ModelAdapter adapter, TaskMaintenanceSettings.ExtractionSettings settings) {
         this.adapter = Objects.requireNonNull(adapter, "adapter");
         this.settings = Objects.requireNonNull(settings, "settings");
     }
@@ -69,16 +69,16 @@ public final class StandardTaskMemoryExtractor implements TaskMemoryExtractor {
         Objects.requireNonNull(context, "context");
         TaskRolloutPrompts.Prompt prompt = TaskRolloutPrompts.prepare(context, settings);
         int estimated = TaskRolloutPrompts.estimateInput(prompt.input());
-        if (estimated > settings.extractionInputWindowTokens()) {
+        if (estimated > settings.inputWindowTokens()) {
             // 分组规划已尽量保证单组可放入窗口；单 turn 过大时保持请求待处理
             LOGGER.warning("rollout 提炼输入超过窗口: request=" + request.id() + " 估算=" + estimated
-                    + " 窗口=" + settings.extractionInputWindowTokens());
+                    + " 窗口=" + settings.inputWindowTokens());
             return Optional.empty();
         }
         ModelRequest modelRequest = new ModelRequest("task-" + request.id(), "task-" + request.taskId(),
                 Optional.empty(), 1, prompt.input());
         Set<Long> presentedEvidence = new HashSet<>(prompt.evidenceSequences());
-        for (int attempt = 1; attempt <= settings.extractionAttemptLimit(); attempt++) {
+        for (int attempt = 1; attempt <= settings.attemptLimit(); attempt++) {
             AttemptResult result = adapter.complete(modelRequest, attempt, update -> {
             });
             if (result instanceof Success success) {

@@ -18,6 +18,7 @@ import com.jadecode.harness.storage.ExecutionStore.MessageReceipt;
 import com.jadecode.harness.storage.SqliteDatabase;
 import com.jadecode.harness.storage.SqliteExecutionStore;
 import com.jadecode.harness.storage.SqliteTaskStore;
+import com.jadecode.harness.task.TaskStore.MemoryEdit;
 import com.jadecode.harness.task.TaskStore.NewTask;
 import com.jadecode.harness.task.TaskStore.Publication;
 import com.jadecode.harness.task.TaskStore.TaskDefinition;
@@ -60,7 +61,9 @@ class TaskToolsTest {
             TaskStore.MemoryNote note = fixture.store().readPendingMaintenance(fixture.session().taskId())
                     .notes().getFirst();
             fixture.store().publish(new Publication(fixture.session().taskId(), 1, List.of(note.candidate()),
-                    List.of(), List.of(note.toolCallId()), "采用笔记")).orElseThrow();
+                    List.of(MemoryEdit.add("阻塞", note.candidate().scope(), "等待依赖",
+                            note.candidate().evidenceSequences(), List.of("note:" + note.toolCallId()))),
+                    List.of(), List.of(note.toolCallId()), List.of(), "采用笔记")).orElseThrow();
             ToolResult read = fixture.tools().execute("call-read", readCall(), fixture.execution());
             assertEquals(ToolResult.Status.SUCCESS, read.status());
             assertTrue(read.output().contains("版本 2"));
@@ -90,6 +93,34 @@ class TaskToolsTest {
                             .put("scope", "other")),
                     fixture.execution());
             assertEquals(ToolResult.Status.FAILURE, invalid.status());
+        }
+    }
+
+    /**
+     * read_task_memory 默认读最新版，显式 version 读取历史版本并明确标记。
+     *
+     * @throws Exception 创建目录或写入数据失败
+     */
+    @Test
+    void readsHistoricalVersionExplicitly() throws Exception {
+        try (Fixture fixture = new Fixture(folder)) {
+            fixture.store().publish(new Publication(fixture.session().taskId(), 1,
+                    List.of(new TaskStore.MemoryItem("进展", TaskStore.Scope.shared(), "第一步完成", List.of(1L))),
+                    List.of(MemoryEdit.add("进展", TaskStore.Scope.shared(), "第一步完成", List.of(1L), List.of())),
+                    List.of(), List.of(), List.of(), "初始记忆")).orElseThrow();
+            fixture.store().updateDefinition(fixture.session().taskId(),
+                    new TaskDefinition("新目标", List.of("新约束")));
+            ToolResult latest = fixture.tools().execute("call-latest", readCall(), fixture.execution());
+            assertEquals(ToolResult.Status.SUCCESS, latest.status());
+            assertTrue(latest.output().contains("新目标"));
+            assertTrue(latest.output().contains("版本 3"));
+            ToolResult historical = fixture.tools().execute("call-history", readCall(2), fixture.execution());
+            assertEquals(ToolResult.Status.SUCCESS, historical.status());
+            assertTrue(historical.output().contains("历史版本"));
+            assertTrue(historical.output().contains("共享目标"));
+            assertTrue(historical.output().contains("第一步完成"));
+            ToolResult missing = fixture.tools().execute("call-missing", readCall(9), fixture.execution());
+            assertEquals(ToolResult.Status.FAILURE, missing.status());
         }
     }
 
@@ -128,6 +159,17 @@ class TaskToolsTest {
     private static ToolCallBlock readCall() {
         return new ToolCallBlock("provider-read", TaskToolNames.READ_TASK_MEMORY,
                 JsonNodeFactory.instance.objectNode());
+    }
+
+    /**
+     * 构造带历史版本参数的 read_task_memory 调用块。
+     *
+     * @param version 版本号
+     * @return 调用块
+     */
+    private static ToolCallBlock readCall(long version) {
+        return new ToolCallBlock("provider-read-history", TaskToolNames.READ_TASK_MEMORY,
+                JsonNodeFactory.instance.objectNode().put("version", version));
     }
 
     /** 测试数据库与工具。 */
@@ -308,6 +350,19 @@ class TaskToolsTest {
         public Optional<TaskSnapshot> readForSession(String sessionId) {
             Session session = executions.findSession(sessionId).orElseThrow();
             return store.findLatest(session.taskId());
+        }
+
+        /**
+         * 读取指定历史版本。
+         *
+         * @param sessionId Session ID
+         * @param version 版本号
+         * @return 历史版本
+         */
+        @Override
+        public Optional<TaskSnapshot> readForSessionVersion(String sessionId, long version) {
+            Session session = executions.findSession(sessionId).orElseThrow();
+            return store.findVersion(session.taskId(), version);
         }
 
         /**

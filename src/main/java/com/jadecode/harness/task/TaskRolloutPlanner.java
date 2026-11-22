@@ -71,7 +71,8 @@ final class TaskRolloutPlanner {
      * @return 按证据序号连续排列的分组，没有可登记证据时为空
      */
     static List<HistoryRange> plan(String sessionId, SessionHistory history, TaskSnapshot base, Path workspace,
-            List<Evidence<VerificationReport>> reports, RolloutState state, TaskMaintenanceSettings settings) {
+            List<Evidence<VerificationReport>> reports, RolloutState state,
+            TaskMaintenanceSettings.ExtractionSettings settings) {
         long cursor = state.registeredThrough();
         long available = availableThrough(history, state.latestEvidenceSequence());
         if (available <= cursor) {
@@ -96,7 +97,7 @@ final class TaskRolloutPlanner {
                 tokens += block.tokens();
                 continue;
             }
-            boolean over = tokens + block.tokens() > settings.extractionInputWindowTokens();
+            boolean over = tokens + block.tokens() > settings.inputWindowTokens();
             if (over && block.turnBoundary() && groupEnd > groupStart) {
                 groups.add(new HistoryRange(sessionId, groupStart, groupEnd));
                 groupStart = groupEnd;
@@ -133,7 +134,7 @@ final class TaskRolloutPlanner {
      * @return 证据块
      */
     private static List<Block> blocks(SessionHistory history, List<Evidence<VerificationReport>> reports, long cursor,
-            long available, TaskMaintenanceSettings settings) {
+            long available, TaskMaintenanceSettings.ExtractionSettings settings) {
         Map<String, List<Evidence<SessionMessage>>> included = TaskRolloutPrompts.includedEvidence(history);
         Map<String, Run> runs = TaskRolloutPrompts.runsById(history);
         java.util.Set<String> turnRequests = new java.util.HashSet<>();

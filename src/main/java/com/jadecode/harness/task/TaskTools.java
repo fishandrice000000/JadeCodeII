@@ -37,8 +37,9 @@ public final class TaskTools {
                             + "Harness 按原 Tool Call 溯源并去重，候选由 Task Maintainer 合并。",
                     memoryNoteSchema()),
             new ModelInput.ToolDefinition(TaskToolNames.READ_TASK_MEMORY,
-                    "读取当前 Session 绑定 Task 的最新已发布版本、共享与各 Workspace 的记忆以及覆盖区间。",
-                    emptySchema()));
+                    "读取当前 Session 绑定 Task 的最新已发布版本、共享与各 Workspace 的记忆以及覆盖区间。"
+                            + "可选 version 参数用于读取同一 Task 的历史版本。",
+                    readTaskSchema()));
 
     /** 保存候选笔记和 Task 快照。 */
     private final TaskStore store;
@@ -95,7 +96,7 @@ public final class TaskTools {
             return saveNote(toolCallId, block, execution);
         }
         if (TaskToolNames.READ_TASK_MEMORY.equals(block.name())) {
-            return read(toolCallId, execution);
+            return read(toolCallId, block, execution);
         }
         throw new IllegalArgumentException("未知的 Task 工具: " + block.name());
     }
@@ -140,24 +141,38 @@ public final class TaskTools {
     }
 
     /**
-     * 读取最新 Task 内容。
+     * 读取 Task 内容，默认读取最新版，指定 version 时读取历史版本。
      *
      * @param toolCallId 当前调用 ID
+     * @param block 原始调用块
      * @param execution 当前执行描述
      * @return 完整 Task 内容或失败说明
      */
-    private ToolResult read(String toolCallId, Execution execution) {
-        Optional<TaskSnapshot> snapshot;
+    private ToolResult read(String toolCallId, ToolCallBlock block, Execution execution) {
+        Optional<Long> version = optionalVersion(block.arguments().get("version"));
+        TaskSnapshot snapshot;
+        boolean historical = false;
         try {
-            snapshot = maintainer.readForSession(execution.sessionId());
+            if (version.isPresent()) {
+                snapshot = maintainer.readForSessionVersion(execution.sessionId(), version.orElseThrow()).orElse(null);
+                if (snapshot == null) {
+                    return failure(toolCallId, "Task 版本不存在: " + version.orElseThrow());
+                }
+                Optional<TaskSnapshot> latest = maintainer.readForSession(execution.sessionId());
+                historical = latest.isEmpty() || latest.orElseThrow().version() != snapshot.version();
+            } else {
+                snapshot = maintainer.readForSession(execution.sessionId()).orElse(null);
+            }
         } catch (NoSuchElementException missing) {
             return failure(toolCallId, "Session 不存在: " + missing.getMessage());
+        } catch (IllegalArgumentException invalid) {
+            return failure(toolCallId, "version 参数错误: " + invalid.getMessage());
         }
-        if (snapshot.isEmpty()) {
+        if (snapshot == null) {
             return failure(toolCallId, "当前 Session 没有绑定 Task");
         }
         return new ToolResult(toolCallId, ToolResult.Status.SUCCESS,
-                TaskMemoryText.forTool(snapshot.orElseThrow(), execution.workspace()), ToolResult.Source.HARNESS,
+                TaskMemoryText.forTool(snapshot, execution.workspace(), historical), ToolResult.Source.HARNESS,
                 Optional.empty());
     }
 
@@ -214,13 +229,33 @@ public final class TaskTools {
     }
 
     /**
-     * 构造不接受参数的 Schema。
+     * 读取可选的版本号。
      *
-     * @return 空参数对象 Schema
+     * @param node 参数节点
+     * @return 版本号，未提供时为空
+     * @throws IllegalArgumentException 版本号不是正整数
      */
-    private static ObjectNode emptySchema() {
+    private static Optional<Long> optionalVersion(JsonNode node) {
+        if (node == null || node.isNull()) {
+            return Optional.empty();
+        }
+        if (!node.isIntegralNumber() || !node.canConvertToLong() || node.asLong() < 1) {
+            throw new IllegalArgumentException("version 必须是正整数");
+        }
+        return Optional.of(node.asLong());
+    }
+
+    /**
+     * 构造 {@code read_task_memory} 的参数 Schema。
+     *
+     * @return 参数对象 Schema
+     */
+    private static ObjectNode readTaskSchema() {
         ObjectNode schema = NODES.objectNode();
         schema.put("type", "object");
+        ObjectNode properties = schema.putObject("properties");
+        properties.putObject("version").put("type", "integer").put("minimum", 1)
+                .put("description", "可选；指定时读取同一 Task 的历史版本");
         schema.putArray("required");
         return schema;
     }

@@ -4,6 +4,7 @@ import com.jadecode.harness.storage.HistoryReader.Evidence;
 import com.jadecode.harness.storage.HistoryReader.SessionHistory;
 import com.jadecode.harness.task.TaskStore.MemoryItem;
 import com.jadecode.harness.task.TaskStore.RolloutRequest;
+import com.jadecode.harness.task.TaskStore.RolloutSummary;
 import com.jadecode.harness.task.TaskStore.TaskSnapshot;
 import com.jadecode.harness.verifier.VerificationStore.VerificationReport;
 import java.nio.file.Path;
@@ -49,26 +50,6 @@ public interface TaskMemoryExtractor {
             Objects.requireNonNull(workspace, "workspace");
             Objects.requireNonNull(history, "history");
             reports = List.copyOf(reports);
-        }
-    }
-
-    /**
-     * 表示从一个来源区间成功提取的语义记忆。
-     *
-     * @param requestId 摘要对应的原 rollout 请求 ID
-     * @param items 候选结论、适用范围和证据
-     */
-    record RolloutSummary(String requestId, List<MemoryItem> items) {
-
-        /**
-         * 保存一个区间的提炼结果。
-         *
-         * @param requestId 摘要对应的原 rollout 请求 ID
-         * @param items 候选结论、适用范围和证据
-         */
-        public RolloutSummary {
-            Objects.requireNonNull(requestId, "requestId");
-            items = List.copyOf(items);
         }
     }
 }

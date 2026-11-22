@@ -6,15 +6,18 @@ import com.jadecode.harness.storage.ExecutionStore;
 import com.jadecode.harness.storage.HistoryReader;
 import com.jadecode.harness.storage.HistoryReader.Evidence;
 import com.jadecode.harness.storage.HistoryReader.SessionHistory;
+import com.jadecode.harness.task.MemoryCurator.CurationContext;
+import com.jadecode.harness.task.MemoryCurator.CurationSubmission;
+import com.jadecode.harness.task.MemoryCurator.SummaryMaterial;
+import com.jadecode.harness.task.TaskCurationValidator.CurationPlan;
 import com.jadecode.harness.task.TaskMemoryExtractor.RolloutContext;
-import com.jadecode.harness.task.TaskMemoryExtractor.RolloutSummary;
 import com.jadecode.harness.task.TaskStore.HistoryRange;
 import com.jadecode.harness.task.TaskStore.MaintenanceBatch;
-import com.jadecode.harness.task.TaskStore.MemoryItem;
-import com.jadecode.harness.task.TaskStore.MemoryNote;
+import com.jadecode.harness.task.TaskStore.MemoryEdit;
 import com.jadecode.harness.task.TaskStore.Publication;
 import com.jadecode.harness.task.TaskStore.RolloutRequest;
 import com.jadecode.harness.task.TaskStore.RolloutState;
+import com.jadecode.harness.task.TaskStore.RolloutSummary;
 import com.jadecode.harness.task.TaskStore.TaskSnapshot;
 import com.jadecode.harness.verifier.VerificationStore;
 import com.jadecode.harness.verifier.VerificationStore.VerificationReport;
@@ -40,19 +43,17 @@ import java.util.logging.Logger;
 
 /**
  * 按 Task 独立协调后台记忆整理。
- * 同一 Task 同时至多一轮；每轮先补登记关联 Session 的遗漏区间，再领取当时所有待处理请求和笔记。
- * 提炼在数据库事务之外执行，发布时校验基线版本并原子提交新版、变更历史和完成标记。
- * 版本冲突时基于最新版本重新合并，保留用户编辑；失败请求和笔记留在待处理状态。
+ * 同一 Task 同时至多一轮；每轮先补登记关联 Session 的遗漏区间，对尚无摘要的请求各提炼一次，
+ * 再冻结基线与材料并运行一次 Memory Curator。提炼和整理都在数据库事务之外执行，
+ * 发布时校验基线版本并原子提交新版、变更记录和材料标记。
+ * 轮的运行期间收到的维护触发合并为一次后续维护，当前轮结束后再启动。
  */
 public final class StandardTaskMaintainer implements TaskMaintainer {
 
     /** 记录后台维护失败的日志。 */
     private static final Logger LOGGER = Logger.getLogger(StandardTaskMaintainer.class.getName());
 
-    /** 发布基线冲突时最多重新合并并提交的次数。 */
-    private static final int PUBLISH_ATTEMPTS = 3;
-
-    /** 保存 Task、rollout 和笔记的存储。 */
+    /** 保存 Task、rollout、摘要和笔记的存储。 */
     private final TaskStore store;
 
     /** 读取 Session 和 Workspace。 */
@@ -67,6 +68,9 @@ public final class StandardTaskMaintainer implements TaskMaintainer {
     /** 提炼单个 rollout 区间。 */
     private final TaskMemoryExtractor extractor;
 
+    /** 整理冻结的本轮材料。 */
+    private final MemoryCurator curator;
+
     /** 维护配置。 */
     private final TaskMaintenanceSettings settings;
 
@@ -76,31 +80,36 @@ public final class StandardTaskMaintainer implements TaskMaintainer {
     /** 每个 Task 当前进行中的一轮维护。 */
     private final Map<String, CompletableFuture<TaskSnapshot>> rounds = new HashMap<>();
 
+    /** 每个 Task 在当前轮结束后需要启动的一次后续维护。 */
+    private final Map<String, CompletableFuture<TaskSnapshot>> followUps = new HashMap<>();
+
     /**
      * 创建 Task 维护器。
      *
-     * @param store 保存 Task、rollout 和笔记的存储
+     * @param store 保存 Task、rollout、摘要和笔记的存储
      * @param executions 读取 Session 和 Workspace
      * @param history 读取已提交历史
      * @param verifications 读取验收报告
      * @param extractor 提炼单个 rollout 区间
+     * @param curator 整理冻结的本轮材料
      * @param settings 维护配置
      * @param executor 承载后台维护任务的执行器，须与 Runtime 的阻塞等待隔离
      */
     public StandardTaskMaintainer(TaskStore store, ExecutionStore executions, HistoryReader history,
-            VerificationStore verifications, TaskMemoryExtractor extractor, TaskMaintenanceSettings settings,
-            Executor executor) {
+            VerificationStore verifications, TaskMemoryExtractor extractor, MemoryCurator curator,
+            TaskMaintenanceSettings settings, Executor executor) {
         this.store = Objects.requireNonNull(store, "store");
         this.executions = Objects.requireNonNull(executions, "executions");
         this.history = Objects.requireNonNull(history, "history");
         this.verifications = Objects.requireNonNull(verifications, "verifications");
         this.extractor = Objects.requireNonNull(extractor, "extractor");
+        this.curator = Objects.requireNonNull(curator, "curator");
         this.settings = Objects.requireNonNull(settings, "settings");
         this.executor = Objects.requireNonNull(executor, "executor");
     }
 
     /**
-     * 安排一轮异步整理。相同 Task 同时至多有一轮，已有整理时等待同一轮结果。
+     * 安排一轮异步整理。相同 Task 同时至多有一轮；轮进行中再次触发时合并为一次后续维护。
      *
      * @param taskId 需要追赶执行记录的 Task ID
      * @return 本轮结束后可读取的最新发布版本
@@ -108,26 +117,18 @@ public final class StandardTaskMaintainer implements TaskMaintainer {
     @Override
     public CompletionStage<TaskSnapshot> maintain(String taskId) {
         Objects.requireNonNull(taskId, "taskId");
-        TaskSnapshot initial = store.findLatest(taskId)
-                .orElseThrow(() -> new NoSuchElementException("Task " + taskId));
-        CompletableFuture<TaskSnapshot> created;
+        store.findLatest(taskId).orElseThrow(() -> new NoSuchElementException("Task " + taskId));
+        CompletableFuture<TaskSnapshot> future;
         synchronized (rounds) {
-            CompletableFuture<TaskSnapshot> existing = rounds.get(taskId);
-            if (existing != null) {
-                return existing;
+            if (rounds.containsKey(taskId)) {
+                future = followUps.computeIfAbsent(taskId, ignored -> new CompletableFuture<>());
+                return future;
             }
-            created = new CompletableFuture<>();
-            rounds.put(taskId, created);
+            future = new CompletableFuture<>();
+            rounds.put(taskId, future);
         }
-        try {
-            executor.execute(() -> runRound(taskId, created, initial));
-        } catch (RuntimeException rejected) {
-            synchronized (rounds) {
-                rounds.remove(taskId, created);
-            }
-            created.completeExceptionally(rejected);
-        }
-        return created;
+        startRound(taskId, future);
+        return future;
     }
 
     /**
@@ -178,7 +179,47 @@ public final class StandardTaskMaintainer implements TaskMaintainer {
     }
 
     /**
-     * 执行一轮后台维护并完成 future。
+     * 按版本号查询该 Session 绑定 Task 的历史快照。
+     *
+     * @param sessionId 查询历史版本的 Session ID
+     * @param version 要读取的版本号
+     * @return 指定版本的快照，Task 或版本不存在时为空
+     * @throws java.util.NoSuchElementException Session 不存在
+     * @throws IllegalArgumentException 版本号小于一
+     */
+    @Override
+    public Optional<TaskSnapshot> readForSessionVersion(String sessionId, long version) {
+        Objects.requireNonNull(sessionId, "sessionId");
+        Session session = executions.findSession(sessionId)
+                .orElseThrow(() -> new NoSuchElementException("Session " + sessionId));
+        return store.findVersion(session.taskId(), version);
+    }
+
+    /**
+     * 从当前记录启动一轮维护。
+     *
+     * @param taskId Task ID
+     * @param result 本轮结果
+     */
+    private void startRound(String taskId, CompletableFuture<TaskSnapshot> result) {
+        TaskSnapshot initial;
+        try {
+            initial = store.findLatest(taskId).orElseThrow(() -> new NoSuchElementException("Task " + taskId));
+        } catch (RuntimeException failure) {
+            removeRound(taskId, result);
+            result.completeExceptionally(failure);
+            return;
+        }
+        try {
+            executor.execute(() -> runRound(taskId, result, initial));
+        } catch (RuntimeException rejected) {
+            removeRound(taskId, result);
+            result.completeExceptionally(rejected);
+        }
+    }
+
+    /**
+     * 执行一轮后台维护并完成 future，随后启动本轮期间合并的后续维护。
      *
      * @param taskId Task ID
      * @param result 本轮结果
@@ -186,7 +227,7 @@ public final class StandardTaskMaintainer implements TaskMaintainer {
      */
     private void runRound(String taskId, CompletableFuture<TaskSnapshot> result, TaskSnapshot fallback) {
         try {
-            result.complete(runRounds(taskId, fallback));
+            result.complete(runOnce(taskId, fallback));
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             safeComplete(result, taskId, fallback);
@@ -194,9 +235,37 @@ public final class StandardTaskMaintainer implements TaskMaintainer {
             LOGGER.log(Level.WARNING, "Task 维护失败: " + taskId, failure);
             safeComplete(result, taskId, fallback);
         } finally {
+            CompletableFuture<TaskSnapshot> next;
             synchronized (rounds) {
                 rounds.remove(taskId, result);
+                next = followUps.remove(taskId);
+                if (next != null) {
+                    rounds.put(taskId, next);
+                }
             }
+            if (next != null) {
+                startRound(taskId, next);
+            }
+        }
+    }
+
+    /**
+     * 移除失败的当前轮记录；若有合并的后续维护，启动它。
+     *
+     * @param taskId Task ID
+     * @param result 失败的 future
+     */
+    private void removeRound(String taskId, CompletableFuture<TaskSnapshot> result) {
+        CompletableFuture<TaskSnapshot> next;
+        synchronized (rounds) {
+            rounds.remove(taskId, result);
+            next = followUps.remove(taskId);
+            if (next != null) {
+                rounds.put(taskId, next);
+            }
+        }
+        if (next != null) {
+            startRound(taskId, next);
         }
     }
 
@@ -216,33 +285,129 @@ public final class StandardTaskMaintainer implements TaskMaintainer {
     }
 
     /**
-     * 连续执行维护，直到没有新到请求或笔记。
-     * 单轮内失败的请求保持待处理，但不在本次调用中立即重试。
+     * 执行一轮维护：补登记、提炼尚无摘要的请求、冻结材料并运行一次 Memory Curator。
      *
      * @param taskId Task ID
      * @param fallback 读取失败时使用的已发布版本
      * @return 最新已发布版本
-     * @throws InterruptedException 提炼过程被中断
+     * @throws InterruptedException 提炼或整理被中断
      */
-    private TaskSnapshot runRounds(String taskId, TaskSnapshot fallback) throws InterruptedException {
-        Set<String> seenRequests = new HashSet<>();
-        Set<String> seenNotes = new HashSet<>();
-        TaskSnapshot latest = latestOrFallback(taskId, fallback);
+    private TaskSnapshot runOnce(String taskId, TaskSnapshot fallback) throws InterruptedException {
+        catchUp(taskId);
+        Set<String> attempted = new HashSet<>();
+        Map<String, SessionHistory> histories = new HashMap<>();
+        Map<String, List<Evidence<VerificationReport>>> reports = new HashMap<>();
         while (true) {
-            catchUp(taskId);
-            MaintenanceBatch batch = store.readPendingMaintenance(taskId);
-            latest = batch.base();
-            if (batch.requests().isEmpty() && batch.notes().isEmpty()) {
-                return latest;
+            MaintenanceBatch extraction = store.readPendingMaintenance(taskId);
+            Set<String> summarized = new HashSet<>();
+            for (RolloutSummary summary : extraction.summaries()) {
+                summarized.add(summary.requestId());
             }
-            boolean newWork = batch.requests().stream().anyMatch(request -> !seenRequests.contains(request.id()))
-                    || batch.notes().stream().anyMatch(note -> !seenNotes.contains(note.toolCallId()));
-            if (!newWork) {
-                return latest;
+            List<RolloutRequest> pending = extraction.requests().stream()
+                    .filter(request -> !summarized.contains(request.id()))
+                    .filter(request -> !attempted.contains(request.id()))
+                    .toList();
+            if (pending.isEmpty()) {
+                break;
             }
-            batch.requests().forEach(request -> seenRequests.add(request.id()));
-            batch.notes().forEach(note -> seenNotes.add(note.toolCallId()));
-            latest = processBatch(batch);
+            for (RolloutRequest request : pending) {
+                attempted.add(request.id());
+                summarize(request, extraction.base(), histories, reports);
+            }
+        }
+        MaintenanceBatch frozen = store.readPendingMaintenance(taskId);
+        if (frozen.summaries().isEmpty() && frozen.notes().isEmpty()) {
+            return latestOrFallback(taskId, fallback);
+        }
+        CurationContext context = curationContext(frozen);
+        Optional<CurationSubmission> submission = curator.curate(context);
+        if (submission.isEmpty()) {
+            return latestOrFallback(taskId, frozen.base());
+        }
+        CurationPlan plan;
+        try {
+            plan = TaskCurationValidator.validate(context, submission.orElseThrow(), null,
+                    settings.curation().maxEdits());
+        } catch (IllegalArgumentException invalid) {
+            LOGGER.warning("Memory Curator 提交未通过维护校验: " + taskId + " " + invalid.getMessage());
+            return latestOrFallback(taskId, frozen.base());
+        }
+        boolean memoryChanged = !plan.memory().equals(frozen.base().memory());
+        boolean coverageChanged = !plan.completedRolloutIds().isEmpty();
+        if (!memoryChanged && !coverageChanged) {
+            List<String> reviewedNotes = new ArrayList<>(plan.incorporatedNoteIds());
+            reviewedNotes.addAll(plan.reviewedNoteIds());
+            if (!reviewedNotes.isEmpty()) {
+                try {
+                    store.markNotesReviewed(taskId, frozen.base().version(), reviewedNotes);
+                } catch (RuntimeException failure) {
+                    LOGGER.log(Level.WARNING, "Task 笔记审阅标记失败: " + taskId, failure);
+                }
+            }
+            return latestOrFallback(taskId, frozen.base());
+        }
+        Publication publication = new Publication(taskId, frozen.base().version(), plan.memory(), plan.edits(),
+                plan.completedRolloutIds(), plan.incorporatedNoteIds(), plan.reviewedNoteIds(),
+                description(plan, memoryChanged, coverageChanged));
+        try {
+            Optional<TaskSnapshot> published = store.publish(publication);
+            if (published.isEmpty()) {
+                LOGGER.info("Task 基线在整理期间变化，本轮提案未发布: " + taskId);
+                return latestOrFallback(taskId, frozen.base());
+            }
+            return published.orElseThrow();
+        } catch (RuntimeException failure) {
+            LOGGER.log(Level.WARNING, "Task 发布失败: " + taskId, failure);
+            return latestOrFallback(taskId, frozen.base());
+        }
+    }
+
+    /**
+     * 为一条请求提炼并保存摘要。提炼失败时保持请求待处理，同一次维护不再立即重试。
+     *
+     * @param request 待提炼请求
+     * @param base 本轮提炼使用的 Task 基线
+     * @param histories 按 Session 缓存的完整历史
+     * @param reports 按 Session 缓存的验收报告
+     * @throws InterruptedException 提炼被中断
+     */
+    private void summarize(RolloutRequest request, TaskSnapshot base, Map<String, SessionHistory> histories,
+            Map<String, List<Evidence<VerificationReport>>> reports) throws InterruptedException {
+        Session session = executions.findSession(request.range().sessionId())
+                .orElseThrow(() -> new NoSuchElementException("Session " + request.range().sessionId()));
+        SessionHistory rangeHistory = history.readHistoryRange(session.id(),
+                request.range().afterEvidenceSequence(), request.range().throughEvidenceSequence())
+                .orElseThrow(() -> new NoSuchElementException("Session " + session.id()));
+        SessionHistory full = histories.get(session.id());
+        if (full == null) {
+            full = history.readHistory(session.id())
+                    .orElseThrow(() -> new NoSuchElementException("Session " + session.id()));
+            histories.put(session.id(), full);
+        }
+        List<Evidence<VerificationReport>> sessionReports = reports.get(session.id());
+        if (sessionReports == null) {
+            sessionReports = reportsForSession(full);
+            reports.put(session.id(), sessionReports);
+        }
+        List<Evidence<VerificationReport>> rangeReports = sessionReports.stream()
+                .filter(report -> report.sequence() > request.range().afterEvidenceSequence()
+                        && report.sequence() <= request.range().throughEvidenceSequence())
+                .toList();
+        RolloutContext context = new RolloutContext(base, session.workspace(), rangeHistory, rangeReports);
+        Optional<RolloutSummary> summary;
+        try {
+            summary = extractor.summarize(request, context);
+        } catch (RuntimeException failure) {
+            LOGGER.log(Level.WARNING, "rollout 提炼失败: " + request.id(), failure);
+            return;
+        }
+        if (summary.isEmpty()) {
+            return;
+        }
+        try {
+            store.saveRolloutSummary(request.id(), summary.orElseThrow().items());
+        } catch (RuntimeException failure) {
+            LOGGER.log(Level.WARNING, "rollout 摘要保存失败: " + request.id(), failure);
         }
     }
 
@@ -252,7 +417,9 @@ public final class StandardTaskMaintainer implements TaskMaintainer {
      * @param taskId Task ID
      * @throws InterruptedException 查询历史时被中断
      */
-    private void catchUp(String taskId) throws InterruptedException {
+    private void catchUp(String taskId) {
+        TaskSnapshot base = store.findLatest(taskId)
+                .orElseThrow(() -> new NoSuchElementException("Task " + taskId));
         for (Session session : store.findSessionsByTask(taskId)) {
             RolloutState state = store.readRolloutState(session.id());
             if (state.latestEvidenceSequence() <= state.registeredThrough()) {
@@ -260,11 +427,9 @@ public final class StandardTaskMaintainer implements TaskMaintainer {
             }
             SessionHistory full = history.readHistory(session.id())
                     .orElseThrow(() -> new NoSuchElementException("Session " + session.id()));
-            List<Evidence<VerificationReport>> reports = reportsForSession(session.id(), full);
-            TaskSnapshot base = store.findLatest(taskId)
-                    .orElseThrow(() -> new NoSuchElementException("Task " + taskId));
+            List<Evidence<VerificationReport>> reports = reportsForSession(full);
             List<HistoryRange> groups = TaskRolloutPlanner.plan(session.id(), full, base, session.workspace(),
-                    reports, state, settings);
+                    reports, state, settings.extraction());
             if (!groups.isEmpty()) {
                 store.registerRolloutGroups(session.id(), groups);
             }
@@ -272,157 +437,36 @@ public final class StandardTaskMaintainer implements TaskMaintainer {
     }
 
     /**
-     * 提炼一轮请求和笔记，并在需要时发布新版本。
+     * 把冻结批次转换为 Curator 输入，并补齐每份摘要的来源 Workspace。
      *
-     * @param batch 本轮开始时的基线和材料
-     * @return 本轮结束后的最新已发布版本
-     * @throws InterruptedException 提炼被中断
+     * @param batch 冻结批次
+     * @return Curator 输入
      */
-    private TaskSnapshot processBatch(MaintenanceBatch batch) throws InterruptedException {
-        List<MemoryItem> summaryItems = new ArrayList<>();
-        List<String> successfulRequests = new ArrayList<>();
-        Map<String, List<Evidence<VerificationReport>>> reportsBySession = new HashMap<>();
+    private CurationContext curationContext(MaintenanceBatch batch) {
+        Map<String, RolloutRequest> requests = new HashMap<>();
         for (RolloutRequest request : batch.requests()) {
+            requests.put(request.id(), request);
+        }
+        List<SummaryMaterial> summaries = new ArrayList<>();
+        for (RolloutSummary summary : batch.summaries()) {
+            RolloutRequest request = requests.get(summary.requestId());
+            if (request == null) {
+                throw new NoSuchElementException("Rollout request " + summary.requestId());
+            }
             Session session = executions.findSession(request.range().sessionId())
                     .orElseThrow(() -> new NoSuchElementException("Session " + request.range().sessionId()));
-            SessionHistory rangeHistory = history.readHistoryRange(session.id(),
-                    request.range().afterEvidenceSequence(), request.range().throughEvidenceSequence())
-                    .orElseThrow(() -> new NoSuchElementException("Session " + session.id()));
-            List<Evidence<VerificationReport>> reports = reportsBySession.computeIfAbsent(session.id(),
-                    ignored -> reportsForSession(session.id(), history.readHistory(session.id())
-                            .orElseThrow(() -> new NoSuchElementException("Session " + session.id()))))
-                    .stream()
-                    .filter(report -> report.sequence() > request.range().afterEvidenceSequence()
-                            && report.sequence() <= request.range().throughEvidenceSequence())
-                    .toList();
-            RolloutContext context = new RolloutContext(batch.base(), session.workspace(), rangeHistory, reports);
-            Optional<RolloutSummary> summary;
-            try {
-                summary = extractor.summarize(request, context);
-            } catch (InterruptedException interrupted) {
-                throw interrupted;
-            } catch (RuntimeException failure) {
-                LOGGER.log(Level.WARNING, "rollout 提炼失败: " + request.id(), failure);
-                summary = Optional.empty();
-            }
-            if (summary.isPresent()) {
-                successfulRequests.add(request.id());
-                summaryItems.addAll(summary.orElseThrow().items());
-            }
+            summaries.add(new SummaryMaterial(request, session.workspace(), summary));
         }
-        List<MemoryNote> notes = batch.notes();
-        if (successfulRequests.isEmpty() && notes.isEmpty()) {
-            return latestOrFallback(batch.base().taskId(), batch.base());
-        }
-        if (successfulRequests.isEmpty()) {
-            // 没有成功摘要时仍可发布笔记；先合并并判断是否有实际变化
-            MergeOutcome outcome = merge(batch.base().memory(), summaryItems, notes);
-            if (outcome.appliedNotes().isEmpty()) {
-                store.markNotesReviewed(batch.base().taskId(), outcome.discardedNotes());
-                return latestOrFallback(batch.base().taskId(), batch.base());
-            }
-        }
-        return publishWithRetries(batch.base(), successfulRequests, summaryItems, notes);
-    }
-
-    /**
-     * 按最新基线重新合并并提交，版本冲突时复用已提炼结果重试。
-     *
-     * @param initial 本轮开始时的基线
-     * @param successfulRequests 成功提炼的请求 ID
-     * @param summaryItems 已成功提炼的事实
-     * @param notes 本轮已领取的笔记
-     * @return 最新已发布版本
-     */
-    private TaskSnapshot publishWithRetries(TaskSnapshot initial, List<String> successfulRequests,
-            List<MemoryItem> summaryItems, List<MemoryNote> notes) {
-        TaskSnapshot base = initial;
-        String taskId = initial.taskId();
-        for (int attempt = 0; attempt < PUBLISH_ATTEMPTS; attempt++) {
-            MergeOutcome outcome = merge(base.memory(), summaryItems, notes);
-            Publication publication = new Publication(taskId, base.version(), outcome.memory(),
-                    successfulRequests, outcome.appliedNotes(),
-                    description(successfulRequests, summaryItems, outcome.appliedNotes()));
-            Optional<TaskSnapshot> published = store.publish(publication);
-            if (published.isPresent()) {
-                store.markNotesReviewed(taskId, outcome.discardedNotes());
-                return published.orElseThrow();
-            }
-            base = latestOrFallback(taskId, base);
-        }
-        return latestOrFallback(taskId, base);
-    }
-
-    /**
-     * 合并事实和笔记，返回合并结果和笔记处理结果。
-     *
-     * @param base 当前已发布记忆
-     * @param summaryItems 本轮摘要事实
-     * @param notes 本轮笔记
-     * @return 合并结果
-     */
-    private static MergeOutcome merge(List<MemoryItem> base, List<MemoryItem> summaryItems, List<MemoryNote> notes) {
-        List<MemoryItem> merged = new ArrayList<>(base);
-        for (MemoryItem item : summaryItems) {
-            mergeItem(merged, item);
-        }
-        List<String> applied = new ArrayList<>();
-        List<String> discarded = new ArrayList<>();
-        for (MemoryNote note : notes) {
-            boolean changed = mergeItem(merged, note.candidate());
-            if (changed) {
-                applied.add(note.toolCallId());
-            } else {
-                discarded.add(note.toolCallId());
-            }
-        }
-        return new MergeOutcome(merged, applied, discarded);
-    }
-
-    /**
-     * 合并一条事实。同一主题、同一适用范围只保留证据较新的结论；较旧条目直接跳过。
-     * 独立事实应使用不同主题，并保留各自正文和证据。
-     *
-     * @param merged 当前记忆列表
-     * @param incoming 待合并事实
-     * @return 记忆列表发生变化时为 true
-     */
-    private static boolean mergeItem(List<MemoryItem> merged, MemoryItem incoming) {
-        for (int index = 0; index < merged.size(); index++) {
-            MemoryItem existing = merged.get(index);
-            if (!existing.topic().equals(incoming.topic()) || !existing.scope().equals(incoming.scope())) {
-                continue;
-            }
-            if (maxEvidence(incoming) <= maxEvidence(existing)) {
-                return false;
-            }
-            MemoryItem updated = new MemoryItem(existing.topic(), existing.scope(), incoming.text(),
-                    incoming.evidenceSequences());
-            merged.set(index, updated);
-            return !updated.equals(existing);
-        }
-        merged.add(incoming);
-        return true;
-    }
-
-    /**
-     * 读取一条事实中的最大证据序号。
-     *
-     * @param item 事实
-     * @return 最大证据序号，没有证据时为零
-     */
-    private static long maxEvidence(MemoryItem item) {
-        return item.evidenceSequences().stream().mapToLong(Long::longValue).max().orElse(0);
+        return new CurationContext(batch.base(), summaries, batch.notes());
     }
 
     /**
      * 读取 Session 内全部验收报告。
      *
-     * @param sessionId Session ID
      * @param full 完整会话历史
      * @return 按证据序号排列的报告
      */
-    private List<Evidence<VerificationReport>> reportsForSession(String sessionId, SessionHistory full) {
+    private List<Evidence<VerificationReport>> reportsForSession(SessionHistory full) {
         List<Evidence<VerificationReport>> reports = new ArrayList<>();
         for (Run run : full.runs()) {
             reports.addAll(verifications.readReports(run.id()));
@@ -434,14 +478,23 @@ public final class StandardTaskMaintainer implements TaskMaintainer {
     /**
      * 生成发布说明。
      *
-     * @param summaryItems 摘要事实
-     * @param appliedNotes 采用的笔记
+     * @param plan 发布计划
+     * @param memoryChanged 记忆是否变化
+     * @param coverageChanged 覆盖是否推进
      * @return 简要说明
      */
-    private static String description(List<String> successfulRequests, List<MemoryItem> summaryItems,
-            List<String> appliedNotes) {
-        return "纳入 " + successfulRequests.size() + " 个 rollout 区间、" + summaryItems.size()
-                + " 条摘要事实，采用 " + appliedNotes.size() + " 条笔记";
+    private static String description(CurationPlan plan, boolean memoryChanged, boolean coverageChanged) {
+        long additions = plan.edits().stream().filter(edit -> edit.kind() == MemoryEdit.Kind.ADD).count();
+        long updates = plan.edits().stream().filter(edit -> edit.kind() == MemoryEdit.Kind.UPDATE).count();
+        long removals = plan.edits().stream().filter(edit -> edit.kind() == MemoryEdit.Kind.REMOVE).count();
+        String edits = "新增 " + additions + "、更新 " + updates + "、移除 " + removals;
+        if (coverageChanged && memoryChanged) {
+            return "整理记忆（" + edits + "）并纳入 " + plan.completedRolloutIds().size() + " 个 rollout 区间";
+        }
+        if (coverageChanged) {
+            return "纳入 " + plan.completedRolloutIds().size() + " 个 rollout 区间，记忆未变化";
+        }
+        return "整理记忆（" + edits + "）";
     }
 
     /**
@@ -453,28 +506,5 @@ public final class StandardTaskMaintainer implements TaskMaintainer {
      */
     private TaskSnapshot latestOrFallback(String taskId, TaskSnapshot fallback) {
         return store.findLatest(taskId).orElse(fallback);
-    }
-
-    /**
-     * 保存合并后的记忆和笔记处理结果。
-     *
-     * @param memory 合并后的完整记忆
-     * @param appliedNotes 采用的笔记调用 ID
-     * @param discardedNotes 未采用的笔记调用 ID
-     */
-    private record MergeOutcome(List<MemoryItem> memory, List<String> appliedNotes, List<String> discardedNotes) {
-
-        /**
-         * 保存合并结果。
-         *
-         * @param memory 合并后的完整记忆
-         * @param appliedNotes 采用的笔记调用 ID
-         * @param discardedNotes 未采用的笔记调用 ID
-         */
-        private MergeOutcome {
-            memory = List.copyOf(memory);
-            appliedNotes = List.copyOf(appliedNotes);
-            discardedNotes = List.copyOf(discardedNotes);
-        }
     }
 }

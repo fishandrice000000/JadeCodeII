@@ -57,6 +57,7 @@ final class TaskRolloutPrompts {
     /** 内部结构化输出工具定义。 */
     private static final ModelInput.ToolDefinition RECORD_DEFINITION = new ModelInput.ToolDefinition(RECORD_TOOL,
             "记录从本段历史中提炼出的 Task 事实。每项事实给出稳定主题、适用范围、正文和支持它的原始证据序号。"
+                    + "局部证据默认使用 workspace；只有明确适用于整个 Task 时才使用 shared。"
                     + "没有可记录的事实时返回空数组。",
             recordSchema());
 
@@ -71,15 +72,15 @@ final class TaskRolloutPrompts {
      * @param settings 提炼配置
      * @return 固定模型输入和可引用的证据序号
      */
-    static Prompt prepare(RolloutContext context, TaskMaintenanceSettings settings) {
+    static Prompt prepare(RolloutContext context, TaskMaintenanceSettings.ExtractionSettings settings) {
         Set<Long> evidence = new LinkedHashSet<>();
         String transcript = transcript(context, settings, evidence);
         Message message = new Message(Message.Role.USER, List.of(new TextBlock(transcript)),
                 Optional.of(SessionMessage.Source.HARNESS));
         ModelInput.Options options = new ModelInput.Options(settings.modelOptions().provider(),
                 settings.modelOptions().model(), Optional.of("task-" + context.base().taskId()),
-                settings.extractionOutputTokens());
-        ModelInput input = new ModelInput(options, settings.extractionInstructions(), List.of(message),
+                settings.outputTokens());
+        ModelInput input = new ModelInput(options, settings.instructions(), List.of(message),
                 List.of(RECORD_DEFINITION));
         return new Prompt(input, evidence.stream().sorted().toList());
     }
@@ -124,8 +125,8 @@ final class TaskRolloutPrompts {
         return result.providerCallId() + result.content();
     }
 
-    static int fixedTokens(RolloutContext context, TaskMaintenanceSettings settings) {
-        return estimateText(settings.extractionInstructions())
+    static int fixedTokens(RolloutContext context, TaskMaintenanceSettings.ExtractionSettings settings) {
+        return estimateText(settings.instructions())
                 + estimateText(RECORD_DEFINITION.name() + RECORD_DEFINITION.description()
                         + RECORD_DEFINITION.inputSchema())
                 + estimateText(headerPrefix(context))
@@ -154,7 +155,8 @@ final class TaskRolloutPrompts {
      * @param evidence 接收实际呈现的证据序号
      * @return 含 Task 定义、已有主题、历史块和报告块的说明
      */
-    static String transcript(RolloutContext context, TaskMaintenanceSettings settings, Set<Long> evidence) {
+    static String transcript(RolloutContext context, TaskMaintenanceSettings.ExtractionSettings settings,
+            Set<Long> evidence) {
         SessionHistory history = context.history();
         Map<String, List<Evidence<SessionMessage>>> included = includedEvidence(history);
         Map<String, Run> runs = runsById(history);
@@ -185,7 +187,7 @@ final class TaskRolloutPrompts {
      * @param settings 提炼配置
      * @return 标题文本
      */
-    static String header(RolloutContext context, TaskMaintenanceSettings settings) {
+    static String header(RolloutContext context, TaskMaintenanceSettings.ExtractionSettings settings) {
         StringBuilder text = new StringBuilder(headerPrefix(context));
         appendTopics(text, context.base().memory(), settings.existingTopicBudgetTokens());
         text.append(headerSuffix());
@@ -526,7 +528,7 @@ final class TaskRolloutPrompts {
         ArrayNode allowed = scope.putArray("enum");
         allowed.add("shared");
         allowed.add("workspace");
-        scope.put("description", "shared 表示 Task 共享范围，workspace 表示来源 Workspace");
+        scope.put("description", "workspace 表示来源 Workspace（默认）；shared 表示明确适用于整个 Task 的共享范围");
         ObjectNode text = itemProperties.putObject("text");
         text.put("type", "string");
         text.put("description", "计划、进展、决策、阻塞或排查事实");

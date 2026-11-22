@@ -1,6 +1,7 @@
 package com.jadecode.harness.storage;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -18,6 +19,7 @@ import com.jadecode.harness.storage.ExecutionStore.MessageReceipt;
 import com.jadecode.harness.task.TaskStore;
 import com.jadecode.harness.task.TaskStore.ExistingTask;
 import com.jadecode.harness.task.TaskStore.HistoryRange;
+import com.jadecode.harness.task.TaskStore.MemoryEdit;
 import com.jadecode.harness.task.TaskStore.MemoryItem;
 import com.jadecode.harness.task.TaskStore.NewTask;
 import com.jadecode.harness.task.TaskStore.Publication;
@@ -35,7 +37,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
- * 用真实临时 SQLite 核对 Task 创建、Session 固定绑定、rollout 分组、笔记和原子发布。
+ * 用真实临时 SQLite 核对 Task 创建、Session 固定绑定、rollout 摘要、不可变版本和原子发布。
  */
 class SqliteTaskStoreTest {
 
@@ -59,11 +61,15 @@ class SqliteTaskStoreTest {
             assertEquals("task-1", first.taskId());
             TaskSnapshot created = store.findLatest(first.taskId()).orElseThrow();
             assertEquals(1, created.version());
+            assertEquals(1, created.contentVersion());
             assertEquals("共享目标", created.definition().goal());
             assertEquals(List.of("约束一"), created.definition().constraints());
             assertTrue(created.memory().isEmpty());
             assertTrue(created.coveredHistory().isEmpty());
             assertEquals(1, store.readChanges(first.taskId()).size());
+            assertTrue(store.readChanges(first.taskId()).getFirst().definitionChanged());
+            assertTrue(store.readChanges(first.taskId()).getFirst().contentChanged());
+            assertEquals(created, store.findVersion(first.taskId(), 1).orElseThrow());
             Session second = store.createSession(folder.resolve("workspace-2"), new ExistingTask(first.taskId()));
             assertEquals(first.taskId(), second.taskId());
             assertEquals(List.of(first.id(), second.id()),
@@ -74,7 +80,7 @@ class SqliteTaskStoreTest {
     }
 
     /**
-     * rollout 组按连续证据区间登记，重复登记幂等，发布完成标记与覆盖范围同步推进。
+     * rollout 组按连续证据区间登记，发布后覆盖范围保存在版本快照中，覆盖-only 版本不改变内容版本。
      *
      * @throws Exception 创建工作目录失败
      */
@@ -88,26 +94,40 @@ class SqliteTaskStoreTest {
         assertEquals(3, requests.size());
         assertEquals(requests, store.registerRolloutGroups(seed.session().id(), groups));
         assertEquals(6, store.readRolloutState(seed.session().id()).registeredThrough());
+        for (RolloutRequest request : requests) {
+            store.saveRolloutSummary(request.id(), List.of());
+        }
         // 中间组保持待处理时，发布首尾组形成覆盖缺口
+        MemoryItem item = new MemoryItem("进度", Scope.shared(), "首尾组已完成", List.of(2L, 6L));
         Optional<TaskSnapshot> published = store.publish(new Publication(seed.session().taskId(), 1,
-                List.of(new MemoryItem("进度", Scope.shared(), "首尾组已完成", List.of(2L, 6L))),
-                List.of(requests.get(0).id(), requests.get(2).id()), List.of(), "发布首尾组"));
+                List.of(item), List.of(MemoryEdit.add("进度", Scope.shared(), "首尾组已完成", List.of(2L, 6L),
+                        List.of())),
+                List.of(requests.get(0).id(), requests.get(2).id()), List.of(), List.of(), "发布首尾组"));
         assertTrue(published.isPresent());
         assertEquals(2, published.orElseThrow().version());
+        assertEquals(2, published.orElseThrow().contentVersion());
         assertEquals(List.of(new HistoryRange(seed.session().id(), 0, 2),
                 new HistoryRange(seed.session().id(), 4, 6)), published.orElseThrow().coveredHistory());
         assertEquals(List.of(requests.get(1)), store.readPendingMaintenance(seed.session().taskId()).requests());
         Optional<TaskSnapshot> completed = store.publish(new Publication(seed.session().taskId(), 2,
-                published.orElseThrow().memory(), List.of(requests.get(1).id()), List.of(), "补齐中间组"));
+                published.orElseThrow().memory(), List.of(), List.of(requests.get(1).id()), List.of(), List.of(),
+                "补齐中间组"));
         assertTrue(completed.isPresent());
+        assertEquals(3, completed.orElseThrow().version());
+        assertEquals(2, completed.orElseThrow().contentVersion());
         assertEquals(List.of(new HistoryRange(seed.session().id(), 0, 6)),
                 completed.orElseThrow().coveredHistory());
         assertTrue(store.readPendingMaintenance(seed.session().taskId()).requests().isEmpty());
+        assertFalse(store.readChanges(seed.session().taskId()).getLast().contentChanged());
+        // 旧版本仍保留发布时的覆盖缺口
+        assertEquals(List.of(new HistoryRange(seed.session().id(), 0, 2),
+                new HistoryRange(seed.session().id(), 4, 6)),
+                store.findVersion(seed.session().taskId(), 2).orElseThrow().coveredHistory());
         seed.database().close();
     }
 
     /**
-     * 发布事务失败时版本、变更历史和完成标记一起回滚，待处理请求可以再次发布。
+     * 发布事务失败时版本、变更记录和完成标记一起回滚，待处理请求可以再次发布。
      *
      * @throws Exception 创建工作目录失败
      */
@@ -117,28 +137,29 @@ class SqliteTaskStoreTest {
         TaskStore store = seed.store();
         RolloutRequest request = store.registerRolloutGroups(seed.session().id(),
                 List.of(new HistoryRange(seed.session().id(), 0, 2))).getFirst();
+        store.saveRolloutSummary(request.id(), List.of());
+        MemoryItem item = new MemoryItem("进度", Scope.shared(), "完成", List.of(2L));
+        Publication publication = new Publication(seed.session().taskId(), 1, List.of(item),
+                List.of(MemoryEdit.add("进度", Scope.shared(), "完成", List.of(2L), List.of())),
+                List.of(request.id()), List.of(), List.of(), "发布");
         seed.database().armCommitInterceptor(() -> {
             throw new IllegalStateException("注入发布失败");
         });
-        assertThrows(IllegalStateException.class, () -> store.publish(new Publication(seed.session().taskId(), 1,
-                List.of(new MemoryItem("进度", Scope.shared(), "完成", List.of(2L))),
-                List.of(request.id()), List.of(), "发布")));
+        assertThrows(IllegalStateException.class, () -> store.publish(publication));
         TaskSnapshot afterFailure = store.findLatest(seed.session().taskId()).orElseThrow();
         assertEquals(1, afterFailure.version());
         assertTrue(afterFailure.memory().isEmpty());
         assertTrue(afterFailure.coveredHistory().isEmpty());
         assertEquals(1, store.readChanges(seed.session().taskId()).size());
         assertEquals(List.of(request), store.readPendingMaintenance(seed.session().taskId()).requests());
-        Optional<TaskSnapshot> published = store.publish(new Publication(seed.session().taskId(), 1,
-                List.of(new MemoryItem("进度", Scope.shared(), "完成", List.of(2L))),
-                List.of(request.id()), List.of(), "发布"));
+        Optional<TaskSnapshot> published = store.publish(publication);
         assertTrue(published.isPresent());
         assertEquals(2, store.readChanges(seed.session().taskId()).size());
         seed.database().close();
     }
 
     /**
-     * 用户编辑共享定义立即发布新版本，记忆和覆盖范围保持不变。
+     * 用户编辑共享定义立即发布新版本，记忆和覆盖范围保持不变，历史版本保留旧定义。
      *
      * @throws Exception 创建工作目录失败
      */
@@ -148,16 +169,22 @@ class SqliteTaskStoreTest {
         TaskStore store = seed.store();
         RolloutRequest request = store.registerRolloutGroups(seed.session().id(),
                 List.of(new HistoryRange(seed.session().id(), 0, 2))).getFirst();
-        TaskSnapshot published = store.publish(new Publication(seed.session().taskId(), 1,
-                List.of(new MemoryItem("进度", Scope.shared(), "完成", List.of(2L))),
-                List.of(request.id()), List.of(), "发布")).orElseThrow();
+        store.saveRolloutSummary(request.id(), List.of());
+        MemoryItem item = new MemoryItem("进度", Scope.shared(), "完成", List.of(2L));
+        TaskSnapshot published = store.publish(new Publication(seed.session().taskId(), 1, List.of(item),
+                List.of(MemoryEdit.add("进度", Scope.shared(), "完成", List.of(2L), List.of())),
+                List.of(request.id()), List.of(), List.of(), "发布")).orElseThrow();
         TaskSnapshot edited = store.updateDefinition(seed.session().taskId(),
                 new TaskDefinition("新目标", List.of("新约束")));
         assertEquals(published.version() + 1, edited.version());
+        assertEquals(edited.version(), edited.contentVersion());
         assertEquals("新目标", edited.definition().goal());
         assertEquals(published.memory(), edited.memory());
         assertEquals(published.coveredHistory(), edited.coveredHistory());
         assertEquals(3, store.readChanges(seed.session().taskId()).size());
+        assertTrue(store.readChanges(seed.session().taskId()).getLast().definitionChanged());
+        assertEquals("测试目标", store.findVersion(seed.session().taskId(), published.version())
+                .orElseThrow().definition().goal());
         seed.database().close();
     }
 
@@ -179,13 +206,13 @@ class SqliteTaskStoreTest {
         assertThrows(IllegalArgumentException.class, () -> store.saveMemoryNote(seed.noteCallId(),
                 new MemoryItem("阻塞", Scope.of(folder.resolve("other")), "等待依赖", List.of())));
         assertEquals(1, store.readPendingMaintenance(seed.session().taskId()).notes().size());
-        store.markNotesReviewed(seed.session().taskId(), List.of(seed.noteCallId()));
+        assertTrue(store.markNotesReviewed(seed.session().taskId(), 1, List.of(seed.noteCallId())));
         assertTrue(store.readPendingMaintenance(seed.session().taskId()).notes().isEmpty());
         seed.database().close();
     }
 
     /**
-     * 发布采用笔记时在变更历史中记录来源，并移除待处理状态。
+     * 发布采用笔记时在版本变更中记录来源，并移除待处理状态。
      *
      * @throws Exception 创建工作目录失败
      */
@@ -196,11 +223,74 @@ class SqliteTaskStoreTest {
         TaskStore.MemoryNote note = store.saveMemoryNote(seed.noteCallId(),
                 new MemoryItem("阻塞", Scope.of(seed.workspace()), "等待依赖", List.of()));
         Optional<TaskSnapshot> published = store.publish(new Publication(seed.session().taskId(), 1,
-                List.of(note.candidate()), List.of(), List.of(note.toolCallId()), "采用笔记"));
+                List.of(note.candidate()), List.of(MemoryEdit.add("阻塞", Scope.of(seed.workspace()), "等待依赖",
+                        note.candidate().evidenceSequences(), List.of("note:" + note.toolCallId()))),
+                List.of(), List.of(note.toolCallId()), List.of(), "采用笔记"));
         assertTrue(published.isPresent());
         assertTrue(store.readPendingMaintenance(seed.session().taskId()).notes().isEmpty());
         assertEquals(List.of(note.toolCallId()),
-                store.readChanges(seed.session().taskId()).getLast().noteToolCallIds());
+                store.readChanges(seed.session().taskId()).getLast().incorporatedNoteIds());
+        seed.database().close();
+    }
+
+    /**
+     * 笔记审阅标记只在当前版本仍等于基线时提交。
+     *
+     * @throws Exception 创建工作目录失败
+     */
+    @Test
+    void markNotesReviewedRequiresCurrentBaseline() throws Exception {
+        Seed seed = seedNoteTurn();
+        TaskStore store = seed.store();
+        store.saveMemoryNote(seed.noteCallId(), new MemoryItem("阻塞", Scope.of(seed.workspace()), "等待依赖", List.of()));
+        store.updateDefinition(seed.session().taskId(), new TaskDefinition("新目标", List.of()));
+        assertFalse(store.markNotesReviewed(seed.session().taskId(), 1, List.of(seed.noteCallId())));
+        assertEquals(1, store.readPendingMaintenance(seed.session().taskId()).notes().size());
+        assertTrue(store.markNotesReviewed(seed.session().taskId(), 2, List.of(seed.noteCallId())));
+        assertTrue(store.readPendingMaintenance(seed.session().taskId()).notes().isEmpty());
+        seed.database().close();
+    }
+
+    /**
+     * 摘要按请求保存并保持幂等，不同内容被拒绝；空摘要仍可推进覆盖。
+     *
+     * @throws Exception 创建工作目录失败
+     */
+    @Test
+    void savesRolloutSummaryIdempotently() throws Exception {
+        Seed seed = seedTextTurns(1, "已完成。");
+        TaskStore store = seed.store();
+        RolloutRequest request = store.registerRolloutGroups(seed.session().id(),
+                List.of(new HistoryRange(seed.session().id(), 0, 2))).getFirst();
+        store.saveRolloutSummary(request.id(), List.of());
+        assertEquals(1, store.readPendingMaintenance(seed.session().taskId()).summaries().size());
+        assertEquals(List.of(), store.readPendingMaintenance(seed.session().taskId()).summaries().getFirst().items());
+        assertEquals(List.of(), store.saveRolloutSummary(request.id(), List.of()).items());
+        assertThrows(IllegalStateException.class, () -> store.saveRolloutSummary(request.id(),
+                List.of(new MemoryItem("状态", Scope.shared(), "完成", List.of(1L)))));
+        seed.database().close();
+    }
+
+    /**
+     * 发布要求最终记忆与显式改动一致，且完成的请求已有摘要。
+     *
+     * @throws Exception 创建工作目录失败
+     */
+    @Test
+    void publishValidatesEditsAndSummary() throws Exception {
+        Seed seed = seedTextTurns(1, "已完成。");
+        TaskStore store = seed.store();
+        RolloutRequest request = store.registerRolloutGroups(seed.session().id(),
+                List.of(new HistoryRange(seed.session().id(), 0, 2))).getFirst();
+        MemoryItem item = new MemoryItem("进度", Scope.shared(), "完成", List.of(2L));
+        assertThrows(IllegalArgumentException.class, () -> store.publish(new Publication(seed.session().taskId(),
+                1, List.of(item), List.of(MemoryEdit.add("进度", Scope.shared(), "完成", List.of(2L), List.of())),
+                List.of(request.id()), List.of(), List.of(), "无摘要发布")));
+        store.saveRolloutSummary(request.id(), List.of());
+        assertThrows(IllegalArgumentException.class, () -> store.publish(new Publication(seed.session().taskId(),
+                1, List.of(), List.of(MemoryEdit.add("进度", Scope.shared(), "完成", List.of(2L), List.of())),
+                List.of(request.id()), List.of(), List.of(), "不一致发布")));
+        assertEquals(1, store.findLatest(seed.session().taskId()).orElseThrow().version());
         seed.database().close();
     }
 

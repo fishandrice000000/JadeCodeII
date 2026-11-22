@@ -1,17 +1,20 @@
 package com.jadecode.harness.storage;
 
 import com.jadecode.harness.session.Session;
+import com.jadecode.harness.task.TaskMemoryEditor;
 import com.jadecode.harness.task.TaskStore;
 import com.jadecode.harness.task.TaskStore.BindingTarget;
 import com.jadecode.harness.task.TaskStore.ExistingTask;
 import com.jadecode.harness.task.TaskStore.HistoryRange;
 import com.jadecode.harness.task.TaskStore.MaintenanceBatch;
+import com.jadecode.harness.task.TaskStore.MemoryEdit;
 import com.jadecode.harness.task.TaskStore.MemoryItem;
 import com.jadecode.harness.task.TaskStore.MemoryNote;
 import com.jadecode.harness.task.TaskStore.NewTask;
 import com.jadecode.harness.task.TaskStore.Publication;
 import com.jadecode.harness.task.TaskStore.RolloutRequest;
 import com.jadecode.harness.task.TaskStore.RolloutState;
+import com.jadecode.harness.task.TaskStore.RolloutSummary;
 import com.jadecode.harness.task.TaskStore.Scope;
 import com.jadecode.harness.task.TaskStore.TaskDefinition;
 import com.jadecode.harness.task.TaskStore.TaskSnapshot;
@@ -32,7 +35,8 @@ import java.util.Optional;
 import java.util.Set;
 
 /**
- * 基于 Xerial JDBC 的 Task 存储实现，把 Task 版本、Session 固定归属、rollout 分组和候选笔记写入本地 SQLite。
+ * 基于 Xerial JDBC 的 Task 存储实现，把不可变 Task 版本、Session 固定归属、
+ * rollout 请求与摘要、候选笔记写入本地 SQLite。
  * 每个写操作是短事务。覆盖范围由已完成请求的区间并集计算，登记游标与请求在同一次提交中推进。
  * 各方法的完整行为契约见 {@link TaskStore}。
  */
@@ -45,7 +49,7 @@ public final class SqliteTaskStore implements TaskStore {
     private static final String NOTE_INCORPORATED = "INCORPORATED";
 
     /** 已审阅但未采用的笔记状态。 */
-    private static final String NOTE_DISCARDED = "DISCARDED";
+    private static final String NOTE_REVIEWED = "REVIEWED";
 
     /** 存储写入的目标数据库。 */
     private final SqliteDatabase database;
@@ -96,7 +100,7 @@ public final class SqliteTaskStore implements TaskStore {
     }
 
     /**
-     * 在同一事务发布用户明确设定的新目标和约束及对应变更历史。
+     * 在同一事务发布用户明确设定的新目标和约束及对应版本。
      *
      * @param taskId 用户明确要编辑的 Task ID
      * @param definition 新的共享目标和约束
@@ -110,20 +114,16 @@ public final class SqliteTaskStore implements TaskStore {
         return database.write(db -> {
             Connection jdbc = db.jdbc();
             TaskRow current = requireTask(jdbc, taskId);
-            if (current.definition().equals(definition)) {
-                return snapshot(jdbc, current);
+            TaskVersionRow base = requireVersion(jdbc, taskId, current.currentVersion());
+            if (base.definition().equals(definition)) {
+                return snapshot(base);
             }
-            long version = current.version() + 1;
-            try (PreparedStatement update = jdbc.prepareStatement(
-                    "UPDATE tasks SET version = ?, goal = ?, constraints = ? WHERE id = ?")) {
-                update.setLong(1, version);
-                update.setString(2, definition.goal());
-                update.setString(3, TaskJson.writeStrings(definition.constraints()));
-                update.setString(4, taskId);
-                update.executeUpdate();
-            }
-            insertChange(db, jdbc, taskId, version, "用户更新共享目标与约束", List.of(), List.of());
-            return snapshot(jdbc, requireTask(jdbc, taskId));
+            long version = base.version() + 1;
+            long order = db.nextCounter(jdbc, "task-version");
+            insertVersion(db, jdbc, taskId, version, version, definition, base.memory(), base.coveredHistory(),
+                    "用户更新共享目标与约束", List.of(), true, true, order);
+            advanceCurrentVersion(jdbc, taskId, base.version(), version);
+            return snapshot(requireVersion(jdbc, taskId, version));
         });
     }
 
@@ -141,15 +141,31 @@ public final class SqliteTaskStore implements TaskStore {
             if (row.isEmpty()) {
                 return Optional.<TaskSnapshot>empty();
             }
-            return Optional.of(snapshot(db.jdbc(), row.orElseThrow()));
+            return Optional.of(snapshot(requireVersion(db.jdbc(), taskId, row.orElseThrow().currentVersion())));
         });
     }
 
     /**
-     * 按版本顺序读取 Task 的轻量变更历史。
+     * 按版本号读取不可变快照。
      *
      * @param taskId Task ID
-     * @return 已提交的各版本变更及其来源
+     * @param version 要读取的版本号
+     * @return 该版本快照，Task 或版本不存在时为空
+     */
+    @Override
+    public Optional<TaskSnapshot> findVersion(String taskId, long version) {
+        Objects.requireNonNull(taskId, "taskId");
+        if (version < 1) {
+            throw new IllegalArgumentException("Task version starts at one");
+        }
+        return database.read(db -> findVersionRow(db.jdbc(), taskId, version).map(SqliteTaskStore::snapshot));
+    }
+
+    /**
+     * 按版本顺序读取 Task 的变更历史。
+     *
+     * @param taskId Task ID
+     * @return 已提交的各版本变更
      * @throws NoSuchElementException Task 不存在
      */
     @Override
@@ -159,17 +175,13 @@ public final class SqliteTaskStore implements TaskStore {
             Connection jdbc = db.jdbc();
             requireTask(jdbc, taskId);
             List<VersionChange> changes = new ArrayList<>();
-            try (PreparedStatement list = jdbc.prepareStatement(
-                    "SELECT version, description, source_history, note_tool_call_ids FROM task_changes "
-                            + "WHERE task_id = ? ORDER BY version")) {
-                list.setString(1, taskId);
-                try (ResultSet rows = list.executeQuery()) {
-                    while (rows.next()) {
-                        changes.add(new VersionChange(rows.getLong("version"), rows.getString("description"),
-                                TaskJson.readRanges(rows.getString("source_history")),
-                                TaskJson.readStrings(rows.getString("note_tool_call_ids"))));
-                    }
-                }
+            for (TaskVersionRow version : allVersions(jdbc, taskId)) {
+                List<RolloutRequest> completed = completedRequestsForVersion(jdbc, taskId, version.version());
+                List<String> incorporated = incorporatedNotesForVersion(jdbc, taskId, version.version());
+                changes.add(new VersionChange(version.version(), version.description(),
+                        completed.stream().map(RolloutRequest::range).toList(),
+                        completed.stream().map(RolloutRequest::id).toList(), incorporated, version.edits(),
+                        version.definitionChanged(), version.contentChanged()));
             }
             return List.copyOf(changes);
         });
@@ -249,7 +261,6 @@ public final class SqliteTaskStore implements TaskStore {
         Objects.requireNonNull(sessionId, "sessionId");
         return database.read(db -> {
             Connection jdbc = db.jdbc();
-            RolloutState state;
             try (PreparedStatement find = jdbc.prepareStatement(
                     "SELECT task_id, rollout_registered_through FROM sessions WHERE id = ?")) {
                 find.setString(1, sessionId);
@@ -257,11 +268,10 @@ public final class SqliteTaskStore implements TaskStore {
                     if (!rows.next()) {
                         throw new NoSuchElementException("Session " + sessionId);
                     }
-                    state = new RolloutState(rows.getString("task_id"), rows.getLong("rollout_registered_through"),
+                    return new RolloutState(rows.getString("task_id"), rows.getLong("rollout_registered_through"),
                             latestEvidence(jdbc, sessionId));
                 }
             }
-            return state;
         });
     }
 
@@ -383,7 +393,7 @@ public final class SqliteTaskStore implements TaskStore {
     }
 
     /**
-     * 在同一个已提交视图中读取维护基线、待处理 rollout 请求和可用笔记。
+     * 在同一个已提交视图中读取维护基线、待处理请求、已保存摘要和可用笔记。
      *
      * @param taskId 本轮整理对应的 Task ID
      * @return 本轮维护所需的已发布基线和材料
@@ -395,19 +405,57 @@ public final class SqliteTaskStore implements TaskStore {
         return database.read(db -> {
             Connection jdbc = db.jdbc();
             TaskRow row = requireTask(jdbc, taskId);
-            return new MaintenanceBatch(snapshot(jdbc, row), pendingRequests(jdbc, taskId),
-                    pendingNotes(jdbc, taskId));
+            TaskVersionRow base = requireVersion(jdbc, taskId, row.currentVersion());
+            return new MaintenanceBatch(snapshot(base), pendingRequests(jdbc, taskId),
+                    pendingSummaries(jdbc, taskId), pendingNotes(jdbc, taskId));
         });
     }
 
     /**
-     * 在同一事务校验基线版本、保存合并后的记忆与变更历史，并标记本次已纳入的 rollout 请求。
+     * 为一条尚未完成的 rollout 请求保存提炼结果。
      *
-     * @param publication 基线、整理结果及本次实际采用的来源
+     * @param requestId 摘要对应的 rollout 请求 ID
+     * @param items 候选事实，可以为空列表
+     * @return 已保存的摘要
+     * @throws NoSuchElementException 请求不存在
+     * @throws IllegalStateException 请求已经完成，或同一请求已保存不同摘要
+     */
+    @Override
+    public RolloutSummary saveRolloutSummary(String requestId, List<MemoryItem> items) {
+        Objects.requireNonNull(requestId, "requestId");
+        Objects.requireNonNull(items, "items");
+        List<MemoryItem> summaryItems = List.copyOf(items);
+        return database.write(db -> {
+            Connection jdbc = db.jdbc();
+            RolloutRequest request = requireRequest(jdbc, requestId);
+            if (request.completed()) {
+                throw new IllegalStateException("rollout 请求已完成: " + requestId);
+            }
+            Optional<RolloutSummary> existing = findSummary(jdbc, requestId);
+            if (existing.isPresent()) {
+                if (!existing.orElseThrow().items().equals(summaryItems)) {
+                    throw new IllegalStateException("同一 rollout 请求已保存不同摘要: " + requestId);
+                }
+                return existing.orElseThrow();
+            }
+            try (PreparedStatement insert = jdbc.prepareStatement(
+                    "INSERT INTO task_rollout_summaries(request_id, items) VALUES(?, ?)")) {
+                insert.setString(1, requestId);
+                insert.setString(2, TaskJson.writeMemory(summaryItems));
+                insert.executeUpdate();
+            }
+            return new RolloutSummary(requestId, summaryItems);
+        });
+    }
+
+    /**
+     * 在同一事务校验基线版本、保存完整快照与变更记录、推进当前版本，并更新材料标记。
+     *
+     * @param publication 基线、最终记忆、实际改动及本次处理的材料
      * @return 已发布的新版本，基线版本已经变化时为空
      * @throws NoSuchElementException Task、请求或笔记不存在
-     * @throws IllegalArgumentException 采用的来源不属于当前 Task，或内容不合法
-     * @throws IllegalStateException 声明纳入的 rollout 请求已完成或笔记已处理
+     * @throws IllegalArgumentException 最终记忆与改动不一致、材料不属于当前 Task 或内容不合法
+     * @throws IllegalStateException 声明完成的 rollout 或笔记已处理
      */
     @Override
     public Optional<TaskSnapshot> publish(Publication publication) {
@@ -415,11 +463,11 @@ public final class SqliteTaskStore implements TaskStore {
         return database.write(db -> {
             Connection jdbc = db.jdbc();
             TaskRow current = requireTask(jdbc, publication.taskId());
-            if (current.version() != publication.expectedVersion()) {
+            if (current.currentVersion() != publication.expectedVersion()) {
                 return Optional.<TaskSnapshot>empty();
             }
-            List<String> requestIds = distinct(publication.incorporatedRolloutIds(), "rollout 请求");
-            List<String> noteIds = distinct(publication.noteToolCallIds(), "笔记");
+            TaskVersionRow base = requireVersion(jdbc, publication.taskId(), current.currentVersion());
+            List<String> requestIds = distinct(publication.completedRolloutIds(), "rollout 请求");
             List<RolloutRequest> requests = new ArrayList<>();
             for (String requestId : requestIds) {
                 RolloutRequest request = requireRequest(jdbc, requestId);
@@ -429,30 +477,30 @@ public final class SqliteTaskStore implements TaskStore {
                 if (request.completed()) {
                     throw new IllegalStateException("rollout 请求已完成: " + requestId);
                 }
+                if (findSummary(jdbc, requestId).isEmpty()) {
+                    throw new IllegalArgumentException("rollout 请求尚无摘要: " + requestId);
+                }
                 requests.add(request);
             }
-            for (String noteId : noteIds) {
-                NoteRow note = requireNote(jdbc, noteId);
-                if (!note.taskId().equals(publication.taskId())) {
-                    throw new IllegalArgumentException("笔记不属于当前 Task: " + noteId);
-                }
-                if (!NOTE_PENDING.equals(note.status())) {
-                    throw new IllegalStateException("笔记已处理: " + noteId);
-                }
+            List<String> incorporated = distinct(publication.incorporatedNoteIds(), "采用笔记");
+            List<String> reviewed = distinct(publication.reviewedNoteIds(), "审阅笔记");
+            Set<String> overlap = new HashSet<>(incorporated);
+            overlap.retainAll(reviewed);
+            if (!overlap.isEmpty()) {
+                throw new IllegalArgumentException("笔记不能同时标记为采用和仅审阅: " + overlap);
             }
-            long version = current.version() + 1;
-            try (PreparedStatement update = jdbc.prepareStatement(
-                    "UPDATE tasks SET version = ?, memory = ? WHERE id = ? AND version = ?")) {
-                update.setLong(1, version);
-                update.setString(2, TaskJson.writeMemory(publication.memory()));
-                update.setString(3, publication.taskId());
-                update.setLong(4, publication.expectedVersion());
-                if (update.executeUpdate() == 0) {
-                    return Optional.<TaskSnapshot>empty();
-                }
+            for (String noteId : incorporated) {
+                requirePendingNote(jdbc, publication.taskId(), noteId);
             }
-            List<HistoryRange> sources = requests.stream().map(RolloutRequest::range).toList();
-            insertChange(db, jdbc, publication.taskId(), version, publication.description(), sources, noteIds);
+            for (String noteId : reviewed) {
+                requirePendingNote(jdbc, publication.taskId(), noteId);
+            }
+            validateMemory(publication.memory());
+            List<MemoryItem> applied = TaskMemoryEditor.apply(base.memory(), publication.edits());
+            if (!applied.equals(publication.memory())) {
+                throw new IllegalArgumentException("发布记忆与显式改动不一致");
+            }
+            long version = base.version() + 1;
             try (PreparedStatement update = jdbc.prepareStatement(
                     "UPDATE task_rollout_requests SET completed = 1, completed_version = ? "
                             + "WHERE id = ? AND completed = 0")) {
@@ -464,54 +512,79 @@ public final class SqliteTaskStore implements TaskStore {
                     }
                 }
             }
+            List<HistoryRange> covered = coveredHistory(jdbc, publication.taskId());
+            boolean contentChanged = !publication.memory().equals(base.memory());
+            long contentVersion = contentChanged ? version : base.contentVersion();
+            long order = db.nextCounter(jdbc, "task-version");
+            insertVersion(db, jdbc, publication.taskId(), version, contentVersion, base.definition(),
+                    publication.memory(), covered, publication.description(), publication.edits(), false,
+                    contentChanged, order);
+            advanceCurrentVersion(jdbc, publication.taskId(), base.version(), version);
             try (PreparedStatement update = jdbc.prepareStatement(
                     "UPDATE task_memory_notes SET status = ?, reviewed_version = ? "
-                            + "WHERE tool_call_id = ? AND status = ?")) {
-                for (String noteId : noteIds) {
+                            + "WHERE tool_call_id = ? AND task_id = ? AND status = ?")) {
+                for (String noteId : incorporated) {
                     update.setString(1, NOTE_INCORPORATED);
                     update.setLong(2, version);
                     update.setString(3, noteId);
-                    update.setString(4, NOTE_PENDING);
+                    update.setString(4, publication.taskId());
+                    update.setString(5, NOTE_PENDING);
                     if (update.executeUpdate() != 1) {
                         throw new IllegalStateException("笔记未能纳入版本: " + noteId);
                     }
                 }
+                for (String noteId : reviewed) {
+                    update.setString(1, NOTE_REVIEWED);
+                    update.setLong(2, version);
+                    update.setString(3, noteId);
+                    update.setString(4, publication.taskId());
+                    update.setString(5, NOTE_PENDING);
+                    if (update.executeUpdate() != 1) {
+                        throw new IllegalStateException("笔记未能标记已审阅: " + noteId);
+                    }
+                }
             }
-            return Optional.of(snapshot(jdbc, requireTask(jdbc, publication.taskId())));
+            return Optional.of(snapshot(requireVersion(jdbc, publication.taskId(), version)));
         });
     }
 
     /**
-     * 在维护轮结束后把未采用的待处理笔记标为已审阅。
+     * 在没有新版本可发布时把已审阅但未采用的笔记标为已审阅。
      *
      * @param taskId 笔记所属 Task ID
+     * @param expectedVersion 本轮冻结的基线版本
      * @param noteToolCallIds 本轮已审阅但未采用的笔记调用 ID
-     * @throws NoSuchElementException Task 不存在
+     * @return 当前版本仍等于基线且标记已提交时为 true
      */
     @Override
-    public void markNotesReviewed(String taskId, List<String> noteToolCallIds) {
+    public boolean markNotesReviewed(String taskId, long expectedVersion, List<String> noteToolCallIds) {
         Objects.requireNonNull(taskId, "taskId");
         Objects.requireNonNull(noteToolCallIds, "noteToolCallIds");
         List<String> ids = distinct(noteToolCallIds, "笔记");
-        if (ids.isEmpty()) {
-            return;
-        }
-        database.write(db -> {
+        return database.write(db -> {
             Connection jdbc = db.jdbc();
-            TaskRow task = requireTask(jdbc, taskId);
+            TaskRow current = requireTask(jdbc, taskId);
+            if (current.currentVersion() != expectedVersion) {
+                return false;
+            }
+            for (String noteId : ids) {
+                requirePendingNote(jdbc, taskId, noteId);
+            }
             try (PreparedStatement update = jdbc.prepareStatement(
                     "UPDATE task_memory_notes SET status = ?, reviewed_version = ? "
                             + "WHERE tool_call_id = ? AND task_id = ? AND status = ?")) {
                 for (String noteId : ids) {
-                    update.setString(1, NOTE_DISCARDED);
-                    update.setLong(2, task.version());
+                    update.setString(1, NOTE_REVIEWED);
+                    update.setLong(2, current.currentVersion());
                     update.setString(3, noteId);
                     update.setString(4, taskId);
                     update.setString(5, NOTE_PENDING);
-                    update.executeUpdate();
+                    if (update.executeUpdate() != 1) {
+                        throw new IllegalStateException("笔记未能标记已审阅: " + noteId);
+                    }
                 }
             }
-            return null;
+            return true;
         });
     }
 
@@ -529,42 +602,78 @@ public final class SqliteTaskStore implements TaskStore {
         long order = db.nextCounter(jdbc, "task");
         String taskId = "task-" + order;
         try (PreparedStatement insert = jdbc.prepareStatement(
-                "INSERT INTO tasks(id, version, goal, constraints, memory, created_order) VALUES(?, 1, ?, ?, '[]', ?)")) {
+                "INSERT INTO tasks(id, current_version, created_order) VALUES(?, 1, ?)")) {
             insert.setString(1, taskId);
-            insert.setString(2, definition.goal());
-            insert.setString(3, TaskJson.writeStrings(definition.constraints()));
-            insert.setLong(4, order);
+            insert.setLong(2, order);
             insert.executeUpdate();
         }
-        insertChange(db, jdbc, taskId, 1, "创建 Task", List.of(), List.of());
+        long versionOrder = db.nextCounter(jdbc, "task-version");
+        insertVersion(db, jdbc, taskId, 1, 1, definition, List.of(), List.of(), "创建 Task", List.of(), true, true,
+                versionOrder);
         return taskId;
     }
 
     /**
-     * 写入一条版本变更记录。
+     * 写入一条不可变版本快照。
      *
      * @param db 提供计数器的数据库句柄
      * @param jdbc 事务连接
      * @param taskId Task ID
      * @param version 版本号
+     * @param contentVersion 最近一次内容变化的版本号
+     * @param definition 该版本冻结的定义
+     * @param memory 该版本冻结的记忆
+     * @param coveredHistory 该版本冻结的覆盖范围
      * @param description 变更说明
-     * @param sources 本版本纳入的来源区间
-     * @param noteIds 本版本采用的笔记调用 ID
+     * @param edits 实际改动
+     * @param definitionChanged 是否修改定义
+     * @param contentChanged 是否修改定义或记忆内容
+     * @param order 创建顺序
      * @throws SQLException 写入失败
      */
-    private static void insertChange(SqliteDatabase db, Connection jdbc, String taskId, long version,
-            String description, List<HistoryRange> sources, List<String> noteIds) throws SQLException {
-        long order = db.nextCounter(jdbc, "task-change");
+    private static void insertVersion(SqliteDatabase db, Connection jdbc, String taskId, long version,
+            long contentVersion, TaskDefinition definition, List<MemoryItem> memory,
+            List<HistoryRange> coveredHistory, String description, List<MemoryEdit> edits,
+            boolean definitionChanged, boolean contentChanged, long order) throws SQLException {
         try (PreparedStatement insert = jdbc.prepareStatement(
-                "INSERT INTO task_changes(task_id, version, description, source_history, note_tool_call_ids, "
-                        + "created_order) VALUES(?, ?, ?, ?, ?, ?)")) {
+                "INSERT INTO task_versions(task_id, version, content_version, goal, constraints, memory, "
+                        + "covered_history, description, edits, definition_changed, content_changed, created_order) "
+                        + "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
             insert.setString(1, taskId);
             insert.setLong(2, version);
-            insert.setString(3, description);
-            insert.setString(4, TaskJson.writeRanges(sources));
-            insert.setString(5, TaskJson.writeStrings(noteIds));
-            insert.setLong(6, order);
+            insert.setLong(3, contentVersion);
+            insert.setString(4, definition.goal());
+            insert.setString(5, TaskJson.writeStrings(definition.constraints()));
+            insert.setString(6, TaskJson.writeMemory(memory));
+            insert.setString(7, TaskJson.writeRanges(coveredHistory));
+            insert.setString(8, description);
+            insert.setString(9, TaskJson.writeEdits(edits));
+            insert.setInt(10, definitionChanged ? 1 : 0);
+            insert.setInt(11, contentChanged ? 1 : 0);
+            insert.setLong(12, order);
             insert.executeUpdate();
+        }
+    }
+
+    /**
+     * 推进 Task 当前版本指针。
+     *
+     * @param jdbc 事务连接
+     * @param taskId Task ID
+     * @param expected 期望的当前版本
+     * @param version 新版本
+     * @throws SQLException 更新失败
+     */
+    private static void advanceCurrentVersion(Connection jdbc, String taskId, long expected, long version)
+            throws SQLException {
+        try (PreparedStatement update = jdbc.prepareStatement(
+                "UPDATE tasks SET current_version = ? WHERE id = ? AND current_version = ?")) {
+            update.setLong(1, version);
+            update.setString(2, taskId);
+            update.setLong(3, expected);
+            if (update.executeUpdate() != 1) {
+                throw new IllegalStateException("Task 当前版本已经变化: " + taskId);
+            }
         }
     }
 
@@ -591,31 +700,103 @@ public final class SqliteTaskStore implements TaskStore {
      */
     private static Optional<TaskRow> findTask(Connection jdbc, String taskId) throws SQLException {
         try (PreparedStatement find = jdbc.prepareStatement(
-                "SELECT id, version, goal, constraints, memory, created_order FROM tasks WHERE id = ?")) {
+                "SELECT id, current_version, created_order FROM tasks WHERE id = ?")) {
             find.setString(1, taskId);
             try (ResultSet rows = find.executeQuery()) {
                 if (!rows.next()) {
                     return Optional.empty();
                 }
-                return Optional.of(new TaskRow(rows.getString("id"), rows.getLong("version"),
-                        new TaskDefinition(rows.getString("goal"),
-                                TaskJson.readStrings(rows.getString("constraints"))),
-                        TaskJson.readMemory(rows.getString("memory")), rows.getLong("created_order")));
+                return Optional.of(new TaskRow(rows.getString("id"), rows.getLong("current_version"),
+                        rows.getLong("created_order")));
             }
         }
     }
 
     /**
-     * 组装 Task 快照。
+     * 按版本号查询不可变快照行。
      *
      * @param jdbc 读取连接
-     * @param row 当前 Task 行
-     * @return 当前已发布快照
+     * @param taskId Task ID
+     * @param version 版本号
+     * @return 版本行
+     * @throws SQLException 查询失败
+     * @throws NoSuchElementException 版本不存在
+     */
+    private static TaskVersionRow requireVersion(Connection jdbc, String taskId, long version) throws SQLException {
+        return findVersionRow(jdbc, taskId, version)
+                .orElseThrow(() -> new NoSuchElementException("Task " + taskId + " version " + version));
+    }
+
+    /**
+     * 按版本号查询不可变快照行。
+     *
+     * @param jdbc 读取连接
+     * @param taskId Task ID
+     * @param version 版本号
+     * @return 版本行，不存在时为空
      * @throws SQLException 查询失败
      */
-    private static TaskSnapshot snapshot(Connection jdbc, TaskRow row) throws SQLException {
-        return new TaskSnapshot(row.id(), row.version(), row.definition(), row.memory(),
-                coveredHistory(jdbc, row.id()));
+    private static Optional<TaskVersionRow> findVersionRow(Connection jdbc, String taskId, long version)
+            throws SQLException {
+        try (PreparedStatement find = jdbc.prepareStatement("SELECT * FROM task_versions "
+                + "WHERE task_id = ? AND version = ?")) {
+            find.setString(1, taskId);
+            find.setLong(2, version);
+            try (ResultSet rows = find.executeQuery()) {
+                return rows.next() ? Optional.of(mapVersion(rows)) : Optional.empty();
+            }
+        }
+    }
+
+    /**
+     * 读取 Task 的全部版本行。
+     *
+     * @param jdbc 读取连接
+     * @param taskId Task ID
+     * @return 按版本升序排列的版本行
+     * @throws SQLException 查询失败
+     */
+    private static List<TaskVersionRow> allVersions(Connection jdbc, String taskId) throws SQLException {
+        List<TaskVersionRow> versions = new ArrayList<>();
+        try (PreparedStatement list = jdbc.prepareStatement(
+                "SELECT * FROM task_versions WHERE task_id = ? ORDER BY version")) {
+            list.setString(1, taskId);
+            try (ResultSet rows = list.executeQuery()) {
+                while (rows.next()) {
+                    versions.add(mapVersion(rows));
+                }
+            }
+        }
+        return List.copyOf(versions);
+    }
+
+    /**
+     * 从结果集还原版本行。
+     *
+     * @param rows 当前行
+     * @return 版本行
+     * @throws SQLException 列读取失败
+     */
+    private static TaskVersionRow mapVersion(ResultSet rows) throws SQLException {
+        return new TaskVersionRow(rows.getString("task_id"), rows.getLong("version"),
+                rows.getLong("content_version"),
+                new TaskDefinition(rows.getString("goal"),
+                        TaskJson.readStrings(rows.getString("constraints"))),
+                TaskJson.readMemory(rows.getString("memory")),
+                TaskJson.readRanges(rows.getString("covered_history")), rows.getString("description"),
+                TaskJson.readEdits(rows.getString("edits")),
+                rows.getInt("definition_changed") != 0, rows.getInt("content_changed") != 0);
+    }
+
+    /**
+     * 组装 Task 快照。
+     *
+     * @param row 版本行
+     * @return 已发布快照
+     */
+    private static TaskSnapshot snapshot(TaskVersionRow row) {
+        return new TaskSnapshot(row.taskId(), row.version(), row.contentVersion(), row.definition(), row.memory(),
+                row.coveredHistory());
     }
 
     /**
@@ -697,6 +878,33 @@ public final class SqliteTaskStore implements TaskStore {
                 "SELECT id, task_id, session_id, after_evidence_sequence, through_evidence_sequence, completed "
                         + "FROM task_rollout_requests WHERE task_id = ? ORDER BY created_order")) {
             list.setString(1, taskId);
+            try (ResultSet rows = list.executeQuery()) {
+                while (rows.next()) {
+                    requests.add(mapRequest(rows));
+                }
+            }
+        }
+        return List.copyOf(requests);
+    }
+
+    /**
+     * 读取某个版本实际完成的 rollout 请求。
+     *
+     * @param jdbc 读取连接
+     * @param taskId Task ID
+     * @param version 完成标记对应的版本
+     * @return 按登记顺序排列的请求
+     * @throws SQLException 查询失败
+     */
+    private static List<RolloutRequest> completedRequestsForVersion(Connection jdbc, String taskId, long version)
+            throws SQLException {
+        List<RolloutRequest> requests = new ArrayList<>();
+        try (PreparedStatement list = jdbc.prepareStatement(
+                "SELECT id, task_id, session_id, after_evidence_sequence, through_evidence_sequence, completed "
+                        + "FROM task_rollout_requests WHERE task_id = ? AND completed = 1 AND completed_version = ? "
+                        + "ORDER BY created_order")) {
+            list.setString(1, taskId);
+            list.setLong(2, version);
             try (ResultSet rows = list.executeQuery()) {
                 while (rows.next()) {
                     requests.add(mapRequest(rows));
@@ -790,6 +998,53 @@ public final class SqliteTaskStore implements TaskStore {
     }
 
     /**
+     * 读取待处理请求已保存的摘要。
+     *
+     * @param jdbc 读取连接
+     * @param taskId Task ID
+     * @return 按请求登记顺序排列的摘要
+     * @throws SQLException 查询失败
+     */
+    private static List<RolloutSummary> pendingSummaries(Connection jdbc, String taskId) throws SQLException {
+        List<RolloutSummary> summaries = new ArrayList<>();
+        try (PreparedStatement list = jdbc.prepareStatement(
+                "SELECT s.request_id AS request_id, s.items AS items FROM task_rollout_summaries s "
+                        + "JOIN task_rollout_requests r ON s.request_id = r.id "
+                        + "WHERE r.task_id = ? AND r.completed = 0 ORDER BY r.created_order")) {
+            list.setString(1, taskId);
+            try (ResultSet rows = list.executeQuery()) {
+                while (rows.next()) {
+                    summaries.add(new RolloutSummary(rows.getString("request_id"),
+                            TaskJson.readMemory(rows.getString("items"))));
+                }
+            }
+        }
+        return List.copyOf(summaries);
+    }
+
+    /**
+     * 按请求 ID 查询摘要。
+     *
+     * @param jdbc 读取连接
+     * @param requestId 请求 ID
+     * @return 已保存摘要，尚不存在时为空
+     * @throws SQLException 查询失败
+     */
+    private static Optional<RolloutSummary> findSummary(Connection jdbc, String requestId) throws SQLException {
+        try (PreparedStatement find = jdbc.prepareStatement(
+                "SELECT request_id, items FROM task_rollout_summaries WHERE request_id = ?")) {
+            find.setString(1, requestId);
+            try (ResultSet rows = find.executeQuery()) {
+                if (!rows.next()) {
+                    return Optional.empty();
+                }
+                return Optional.of(new RolloutSummary(rows.getString("request_id"),
+                        TaskJson.readMemory(rows.getString("items"))));
+            }
+        }
+    }
+
+    /**
      * 读取待处理笔记。
      *
      * @param jdbc 读取连接
@@ -849,15 +1104,17 @@ public final class SqliteTaskStore implements TaskStore {
     }
 
     /**
-     * 按 Tool Call ID 查询笔记状态。
+     * 校验笔记属于当前 Task 且仍待处理。
      *
      * @param jdbc 读取连接
-     * @param toolCallId 调用 ID
-     * @return 笔记状态行
+     * @param taskId Task ID
+     * @param toolCallId 笔记调用 ID
      * @throws SQLException 查询失败
      * @throws NoSuchElementException 笔记不存在
+     * @throws IllegalArgumentException 笔记不属于当前 Task
+     * @throws IllegalStateException 笔记已处理
      */
-    private static NoteRow requireNote(Connection jdbc, String toolCallId) throws SQLException {
+    private static void requirePendingNote(Connection jdbc, String taskId, String toolCallId) throws SQLException {
         try (PreparedStatement find = jdbc.prepareStatement(
                 "SELECT task_id, status FROM task_memory_notes WHERE tool_call_id = ?")) {
             find.setString(1, toolCallId);
@@ -865,9 +1122,41 @@ public final class SqliteTaskStore implements TaskStore {
                 if (!rows.next()) {
                     throw new NoSuchElementException("Memory note " + toolCallId);
                 }
-                return new NoteRow(rows.getString("task_id"), rows.getString("status"));
+                if (!rows.getString("task_id").equals(taskId)) {
+                    throw new IllegalArgumentException("笔记不属于当前 Task: " + toolCallId);
+                }
+                if (!NOTE_PENDING.equals(rows.getString("status"))) {
+                    throw new IllegalStateException("笔记已处理: " + toolCallId);
+                }
             }
         }
+    }
+
+    /**
+     * 读取某个版本实际采用的笔记调用 ID。
+     *
+     * @param jdbc 读取连接
+     * @param taskId Task ID
+     * @param version 版本号
+     * @return 按处理顺序排列的笔记调用 ID
+     * @throws SQLException 查询失败
+     */
+    private static List<String> incorporatedNotesForVersion(Connection jdbc, String taskId, long version)
+            throws SQLException {
+        List<String> notes = new ArrayList<>();
+        try (PreparedStatement list = jdbc.prepareStatement(
+                "SELECT tool_call_id FROM task_memory_notes WHERE task_id = ? AND status = ? "
+                        + "AND reviewed_version = ? ORDER BY created_order")) {
+            list.setString(1, taskId);
+            list.setString(2, NOTE_INCORPORATED);
+            list.setLong(3, version);
+            try (ResultSet rows = list.executeQuery()) {
+                while (rows.next()) {
+                    notes.add(rows.getString("tool_call_id"));
+                }
+            }
+        }
+        return List.copyOf(notes);
     }
 
     /**
@@ -990,6 +1279,22 @@ public final class SqliteTaskStore implements TaskStore {
     }
 
     /**
+     * 校验最终记忆中的条目身份唯一。
+     *
+     * @param memory 最终记忆
+     * @throws IllegalArgumentException 存在重复的主题和适用范围
+     */
+    private static void validateMemory(List<MemoryItem> memory) {
+        Set<String> keys = new HashSet<>();
+        for (MemoryItem item : memory) {
+            String key = item.topic() + "\u0000" + item.scope();
+            if (!keys.add(key)) {
+                throw new IllegalArgumentException("Task 记忆存在重复条目: " + item.topic());
+            }
+        }
+    }
+
+    /**
      * 将证据序号转为字符串列表，供 JSON 存储。
      *
      * @param sequences 证据序号
@@ -1021,16 +1326,32 @@ public final class SqliteTaskStore implements TaskStore {
     }
 
     /**
-     * 保存 Task 当前行。
+     * 保存 Task 当前指针。
      *
      * @param id Task ID
-     * @param version 当前版本
-     * @param definition 当前共享定义
-     * @param memory 当前语义记忆
+     * @param currentVersion 当前版本
      * @param createdOrder 创建顺序
      */
-    private record TaskRow(String id, long version, TaskDefinition definition, List<MemoryItem> memory,
-            long createdOrder) {
+    private record TaskRow(String id, long currentVersion, long createdOrder) {
+    }
+
+    /**
+     * 保存一个不可变版本。
+     *
+     * @param taskId Task ID
+     * @param version 版本号
+     * @param contentVersion 最近一次内容变化的版本号
+     * @param definition 该版本定义
+     * @param memory 该版本记忆
+     * @param coveredHistory 该版本覆盖范围
+     * @param description 变更说明
+     * @param edits 实际改动
+     * @param definitionChanged 是否修改定义
+     * @param contentChanged 是否修改内容
+     */
+    private record TaskVersionRow(String taskId, long version, long contentVersion, TaskDefinition definition,
+            List<MemoryItem> memory, List<HistoryRange> coveredHistory, String description, List<MemoryEdit> edits,
+            boolean definitionChanged, boolean contentChanged) {
     }
 
     /**
@@ -1038,18 +1359,9 @@ public final class SqliteTaskStore implements TaskStore {
      *
      * @param sessionId 来源 Session ID
      * @param taskId 来源 Session 的 Task ID
-     * @param workspace 来源 Session 的 Workspace
-     * @param sourceSequence 包含原调用的助手回复证据序号
+     * @param workspace 来源 Workspace
+     * @param sourceSequence 原调用的助手回复证据序号
      */
     private record NoteSource(String sessionId, String taskId, Path workspace, long sourceSequence) {
-    }
-
-    /**
-     * 保存笔记状态行。
-     *
-     * @param taskId 笔记所属 Task ID
-     * @param status 处理状态
-     */
-    private record NoteRow(String taskId, String status) {
     }
 }

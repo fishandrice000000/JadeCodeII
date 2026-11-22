@@ -51,17 +51,20 @@ public final class SqliteDatabase implements AutoCloseable {
                     + "value INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS tasks ("
                     + "id TEXT PRIMARY KEY, "
+                    + "current_version INTEGER NOT NULL, "
+                    + "created_order INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS task_versions ("
+                    + "task_id TEXT NOT NULL REFERENCES tasks(id), "
                     + "version INTEGER NOT NULL, "
+                    + "content_version INTEGER NOT NULL, "
                     + "goal TEXT NOT NULL, "
                     + "constraints TEXT NOT NULL, "
                     + "memory TEXT NOT NULL, "
-                    + "created_order INTEGER NOT NULL)",
-            "CREATE TABLE IF NOT EXISTS task_changes ("
-                    + "task_id TEXT NOT NULL REFERENCES tasks(id), "
-                    + "version INTEGER NOT NULL, "
+                    + "covered_history TEXT NOT NULL, "
                     + "description TEXT NOT NULL, "
-                    + "source_history TEXT NOT NULL, "
-                    + "note_tool_call_ids TEXT NOT NULL, "
+                    + "edits TEXT NOT NULL, "
+                    + "definition_changed INTEGER NOT NULL, "
+                    + "content_changed INTEGER NOT NULL, "
                     + "created_order INTEGER NOT NULL, "
                     + "PRIMARY KEY(task_id, version))",
             "CREATE TABLE IF NOT EXISTS sessions ("
@@ -193,6 +196,9 @@ public final class SqliteDatabase implements AutoCloseable {
                     + "UNIQUE(session_id, after_evidence_sequence, through_evidence_sequence))",
             "CREATE INDEX IF NOT EXISTS task_rollout_requests_pending"
                     + " ON task_rollout_requests(task_id, completed, created_order)",
+            "CREATE TABLE IF NOT EXISTS task_rollout_summaries ("
+                    + "request_id TEXT PRIMARY KEY REFERENCES task_rollout_requests(id), "
+                    + "items TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS task_memory_notes ("
                     + "tool_call_id TEXT PRIMARY KEY REFERENCES tool_calls(id), "
                     + "task_id TEXT NOT NULL REFERENCES tasks(id), "

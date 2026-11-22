@@ -25,6 +25,8 @@ import com.jadecode.harness.storage.ExecutionStore;
 import com.jadecode.harness.storage.HistoryReader.Evidence;
 import com.jadecode.harness.storage.HistoryReader.SessionHistory;
 import com.jadecode.harness.storage.SqliteTaskStore;
+import com.jadecode.harness.task.TaskStore.HistoryRange;
+import com.jadecode.harness.task.TaskStore.MemoryEdit;
 import com.jadecode.harness.task.TaskStore.MemoryItem;
 import com.jadecode.harness.task.TaskStore.Publication;
 import com.jadecode.harness.task.TaskStore.Scope;
@@ -32,17 +34,19 @@ import com.jadecode.harness.task.TaskStore.TaskSnapshot;
 import com.jadecode.harness.tool.ToolResult;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
- * 核对 Task 记忆自动装入、按需读取、版本提醒去重和重试快照。
+ * 核对 Task 记忆自动装入、按需读取、内容版本提醒去重和重试快照。
  */
 class TaskMemoryContextTest {
 
@@ -78,33 +82,26 @@ class TaskMemoryContextTest {
     }
 
     /**
-     * 普通 turn 沿用旧快照，新版本只提示一次，后续 turn 不重复提醒。
+     * 普通 turn 只在内容版本变化时提示一次，覆盖-only 版本不再重复提醒。
      */
     @Test
-    void versionReminderIsDeduplicatedPerRunAndVersion() throws Exception {
+    void contentVersionReminderIsDeduplicatedPerRun() throws Exception {
         try (ContextExecutionFixture fixture = fixture(
                 new ScriptedModelAdapter(Map.of(), textReply("默认")))) {
             ContextExecutionFixture.StartedRun started = fixture.startRun("开始。", 8);
             SqliteTaskStore store = fixture.database().taskStore();
-            TaskSnapshot base = store.findLatest(started.session().taskId()).orElseThrow();
-            store.publish(new Publication(started.session().taskId(), base.version(),
-                    List.of(new MemoryItem("初始", Scope.shared(), "初始内容", List.of(1L))), List.of(), List.of(),
-                    "初始记忆")).orElseThrow();
+            publishMemory(store, started.session(), "初始内容", "当前内容", "其他内容");
             fixture.configureTask(new StoreMaintainer(store, fixture.database().executionStore()),
                     TaskTestSupport.DEFAULT_SETTINGS);
-            AtomicBoolean published = new AtomicBoolean();
             Map<String, List<AttemptResult>> script = Map.of(
                     "mr-run-1-t1", List.of(toolCallReply(TaskToolNames.READ_TASK_MEMORY)),
                     "mr-run-1-t2", List.of(toolCallReply(TaskToolNames.READ_TASK_MEMORY)),
                     "mr-run-1-t3", List.of(textReply("完成")));
             ModelAdapter publishing = new PublishingAdapter(new ScriptedModelAdapter(script, textReply("默认")),
-                    () -> {
-                        if (published.compareAndSet(false, true)) {
-                            TaskSnapshot current = store.findLatest(started.session().taskId()).orElseThrow();
-                            store.publish(new Publication(started.session().taskId(), current.version(),
-                                    current.memory(), List.of(), List.of(), "运行中更新")).orElseThrow();
-                        }
-                    });
+                    List.of(() -> {
+                        publishContentChange(store, started.session());
+                        publishCoverageOnly(store, started.session());
+                    }));
             fixture.useAdapter(publishing);
             fixture.advance(started.execution());
             SessionHistory history = fixture.history().readHistory(started.session().id()).orElseThrow();
@@ -115,9 +112,10 @@ class TaskMemoryContextTest {
             assertEquals(1, reminders.size());
             assertEquals(Optional.of("mr-" + started.run().id() + "-t2"),
                     reminders.getFirst().value().includedModelRequestId());
-            String second = fixture.store().readModelProgress("mr-" + started.run().id() + "-t2")
-                    .orElseThrow().request().input().systemInstructions();
-            assertTrue(second.contains("版本 2"));
+            assertTrue(reminders.getFirst().value().body().contains("最新版本 4"));
+            assertTrue(reminders.getFirst().value().body().contains("内容版本 3"));
+            assertEquals(4, store.findLatest(started.session().taskId()).orElseThrow().version());
+            assertEquals(3, store.findLatest(started.session().taskId()).orElseThrow().contentVersion());
         }
     }
 
@@ -130,23 +128,13 @@ class TaskMemoryContextTest {
                 new ScriptedModelAdapter(Map.of(), textReply("默认")))) {
             ContextExecutionFixture.StartedRun started = fixture.startRun("开始。", 8);
             SqliteTaskStore store = fixture.database().taskStore();
-            TaskSnapshot base = store.findLatest(started.session().taskId()).orElseThrow();
-            store.publish(new Publication(started.session().taskId(), base.version(),
-                    List.of(new MemoryItem("初始", Scope.shared(), "初始内容", List.of(1L))), List.of(), List.of(),
-                    "初始记忆")).orElseThrow();
+            publishMemory(store, started.session(), "初始内容", "当前内容", "其他内容");
             fixture.configureTask(new StoreMaintainer(store, fixture.database().executionStore()),
                     TaskTestSupport.DEFAULT_SETTINGS);
-            AtomicBoolean published = new AtomicBoolean();
             Map<String, List<AttemptResult>> script = Map.of(
                     "mr-run-1-t1", List.of(new Failure(FailureKind.REQUEST_FAILED, true, "重试"), textReply("完成")));
             ModelAdapter publishing = new PublishingAdapter(new ScriptedModelAdapter(script, textReply("默认")),
-                    () -> {
-                        if (published.compareAndSet(false, true)) {
-                            TaskSnapshot current = store.findLatest(started.session().taskId()).orElseThrow();
-                            store.publish(new Publication(started.session().taskId(), current.version(),
-                                    current.memory(), List.of(), List.of(), "运行中更新")).orElseThrow();
-                        }
-                    });
+                    List.of(() -> publishContentChange(store, started.session())));
             fixture.useAdapter(publishing);
             fixture.advance(started.execution());
             String first = fixture.store().readModelProgress("mr-" + started.run().id() + "-t1")
@@ -182,8 +170,44 @@ class TaskMemoryContextTest {
                 new MemoryItem("共享", Scope.shared(), shared, List.of(1L)),
                 new MemoryItem("当前", Scope.of(session.workspace()), current, List.of(1L)),
                 new MemoryItem("其他", Scope.of(folder.resolve("other-workspace")), other, List.of(1L)));
-        store.publish(new Publication(session.taskId(), base.version(), memory, List.of(), List.of(), "准备记忆"))
-                .orElseThrow();
+        List<MemoryEdit> edits = memory.stream()
+                .map(item -> MemoryEdit.add(item.topic(), item.scope(), item.text(), item.evidenceSequences(),
+                        List.of()))
+                .toList();
+        store.publish(new Publication(session.taskId(), base.version(), memory, edits, List.of(), List.of(),
+                List.of(), "准备记忆")).orElseThrow();
+    }
+
+    /**
+     * 发布一次内容变化，保留已有记忆并新增一个共享条目。
+     *
+     * @param store Task 存储
+     * @param session 当前会话
+     */
+    private void publishContentChange(SqliteTaskStore store, Session session) {
+        TaskSnapshot current = store.findLatest(session.taskId()).orElseThrow();
+        MemoryItem added = new MemoryItem("运行中", Scope.shared(), "内容更新", List.of(2L));
+        List<MemoryItem> memory = new ArrayList<>(current.memory());
+        memory.add(added);
+        store.publish(new Publication(session.taskId(), current.version(), memory,
+                List.of(MemoryEdit.add("运行中", Scope.shared(), "内容更新", List.of(2L), List.of())), List.of(),
+                List.of(), List.of(), "运行中内容更新")).orElseThrow();
+    }
+
+    /**
+     * 发布一次只推进覆盖的版本。
+     *
+     * @param store Task 存储
+     * @param session 当前会话
+     */
+    private void publishCoverageOnly(SqliteTaskStore store, Session session) {
+        long latest = store.readRolloutState(session.id()).latestEvidenceSequence();
+        var request = store.registerRolloutGroups(session.id(),
+                List.of(new HistoryRange(session.id(), 0, latest))).getFirst();
+        store.saveRolloutSummary(request.id(), List.of());
+        TaskSnapshot current = store.findLatest(session.taskId()).orElseThrow();
+        store.publish(new Publication(session.taskId(), current.version(), current.memory(), List.of(),
+                List.of(request.id()), List.of(), List.of(), "仅推进覆盖")).orElseThrow();
     }
 
     /**
@@ -254,6 +278,19 @@ class TaskMemoryContextTest {
         }
 
         /**
+         * 读取指定历史版本。
+         *
+         * @param sessionId Session ID
+         * @param version 版本号
+         * @return 历史版本
+         */
+        @Override
+        public Optional<TaskSnapshot> readForSessionVersion(String sessionId, long version) {
+            Session session = executions.findSession(sessionId).orElseThrow();
+            return store.findVersion(session.taskId(), version);
+        }
+
+        /**
          * 直接返回最新版本。
          *
          * @param taskId Task ID
@@ -265,31 +302,31 @@ class TaskMemoryContextTest {
         }
     }
 
-    /** 在首次调用前执行一次动作的适配器。 */
+    /** 在每次模型调用返回后执行一次动作的适配器。 */
     private static final class PublishingAdapter implements ModelAdapter {
 
         /** 实际适配器。 */
         private final ModelAdapter delegate;
 
-        /** 首次调用前动作。 */
-        private final AtomicBoolean before = new AtomicBoolean();
+        /** 按调用顺序执行的动作。 */
+        private final List<Runnable> actions;
 
-        /** 首次调用前执行的动作。 */
-        private final Runnable action;
+        /** 已执行的动作数。 */
+        private final AtomicInteger index = new AtomicInteger();
 
         /**
          * 创建包装适配器。
          *
          * @param delegate 实际适配器
-         * @param action 首次调用前动作
+         * @param actions 按调用顺序执行的动作
          */
-        private PublishingAdapter(ModelAdapter delegate, Runnable action) {
+        private PublishingAdapter(ModelAdapter delegate, List<Runnable> actions) {
             this.delegate = delegate;
-            this.action = action;
+            this.actions = List.copyOf(actions);
         }
 
         /**
-         * 首次调用前执行动作，再委托实际适配器。
+         * 委托实际适配器，返回后执行下一个动作。
          *
          * @param request 模型请求
          * @param attemptNumber 尝试序号
@@ -300,10 +337,12 @@ class TaskMemoryContextTest {
         @Override
         public AttemptResult complete(ModelRequest request, int attemptNumber,
                 java.util.function.Consumer<StreamUpdate> onUpdate) throws InterruptedException {
-            if (before.compareAndSet(false, true)) {
-                action.run();
+            AttemptResult result = delegate.complete(request, attemptNumber, onUpdate);
+            int next = index.getAndIncrement();
+            if (next < actions.size()) {
+                actions.get(next).run();
             }
-            return delegate.complete(request, attemptNumber, onUpdate);
+            return result;
         }
     }
 }

@@ -7,7 +7,7 @@ import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
 
-/** 保存 Task、Session 的固定归属、rollout 请求、候选笔记和版本发布记录。 */
+/** 保存 Task、Session 的固定归属、rollout 请求与摘要、候选笔记和不可变版本。 */
 public interface TaskStore {
 
     /**
@@ -23,8 +23,9 @@ public interface TaskStore {
     Session createSession(Path workspace, BindingTarget target);
 
     /**
-     * 在同一事务发布用户明确设定的新目标和约束及对应变更历史。
+     * 在同一事务发布用户明确设定的新目标和约束及对应版本。
      * 已发布的语义记忆和覆盖范围沿用原有内容，用户变更在提交后立即可查询。
+     * 定义与当前版本相同时不创建新版本。
      *
      * @param taskId 用户明确要编辑的 Task ID
      * @param definition 新的共享目标和约束
@@ -42,10 +43,20 @@ public interface TaskStore {
     Optional<TaskSnapshot> findLatest(String taskId);
 
     /**
-     * 按版本顺序读取 Task 的轻量变更历史。
+     * 按版本号读取不可变快照，包含发布时冻结的定义、记忆和覆盖范围。
      *
      * @param taskId Task ID
-     * @return 已提交的各版本变更及其来源
+     * @param version 要读取的版本号
+     * @return 该版本快照，Task 或版本不存在时为空
+     * @throws IllegalArgumentException 版本号小于一
+     */
+    Optional<TaskSnapshot> findVersion(String taskId, long version);
+
+    /**
+     * 按版本顺序读取 Task 的变更历史，包含实际改动、来源区间和材料。
+     *
+     * @param taskId Task ID
+     * @return 已提交的各版本变更
      * @throws NoSuchElementException Task 不存在
      */
     List<VersionChange> readChanges(String taskId);
@@ -103,37 +114,52 @@ public interface TaskStore {
     List<RolloutRequest> readRolloutRequests(String taskId);
 
     /**
-     * 在同一个已提交视图中读取维护基线、本轮开始时已登记的所有待处理 rollout 请求和可用笔记。
-     * Task Maintainer 在同一 Task 的单轮维护区间内调用。
+     * 在同一个已提交视图中读取维护基线、全部待处理请求、已保存摘要和待审阅笔记。
+     * Task Maintainer 在本轮提炼结束后再次调用，以冻结 Memory Curator 的基线版本和材料集合。
      *
-     * @param taskId 本轮整理对应的 Task ID
+     * @param taskId 本轮维护对应的 Task ID
      * @return 本轮维护所需的已发布基线和材料
      * @throws NoSuchElementException Task 不存在
      */
     MaintenanceBatch readPendingMaintenance(String taskId);
 
     /**
-     * 在同一事务校验基线版本、保存合并后的记忆与变更历史，并标记本次已纳入的 rollout 请求。
-     * 覆盖范围按实际纳入的来源计算。摘要失败或尚未纳入的请求保持待处理。
-     * 基线变化时返回空值，调用方读取最新版本、保留用户设定，并复用仍适用的摘要重新合并。
+     * 为一条尚未完成的 rollout 请求保存提炼结果。每条请求最多保留一份成功摘要，
+     * 空条目列表同样表示提炼成功。相同内容重复保存保持幂等，不同内容被拒绝。
      *
-     * @param publication 基线、整理结果及本次实际采用的来源
+     * @param requestId 摘要对应的 rollout 请求 ID
+     * @param items 候选事实，可以为空列表
+     * @return 已保存的摘要
+     * @throws NoSuchElementException 请求不存在
+     * @throws IllegalStateException 请求已经完成，或同一请求已保存不同摘要
+     */
+    RolloutSummary saveRolloutSummary(String requestId, List<MemoryItem> items);
+
+    /**
+     * 在同一事务校验基线版本、保存完整不可变快照与变更记录、推进当前版本，
+     * 并更新本次处理完成的 rollout 与笔记标记。覆盖范围按实际完成的请求计算。
+     * 基线变化时返回空值，调用方结束本轮并保留下轮可复用的摘要与待处理材料。
+     *
+     * @param publication 基线、最终记忆、实际改动及本次处理的材料
      * @return 已发布的新版本，基线版本已经变化时为空
      * @throws NoSuchElementException Task、请求或笔记不存在
-     * @throws IllegalArgumentException 采用的来源不属于当前 Task，或内容不合法
-     * @throws IllegalStateException 声明纳入的 rollout 请求已完成或笔记已处理
+     * @throws IllegalArgumentException 最终记忆与改动不一致、材料不属于当前 Task 或内容不合法
+     * @throws IllegalStateException 声明完成的 rollout 或笔记已处理
      */
     Optional<TaskSnapshot> publish(Publication publication);
 
     /**
-     * 在维护轮结束后把未采用的待处理笔记标为已审阅，不改变 Task 版本。
-     * 已采用或已审阅的笔记保持原状态，重复调用保持幂等。
+     * 在没有新版本可发布时把已审阅但未采用的笔记标为已审阅。
+     * 仅当当前版本仍等于基线版本时提交；版本已变化时不修改任何笔记。
      *
      * @param taskId 笔记所属 Task ID
+     * @param expectedVersion 本轮冻结的基线版本
      * @param noteToolCallIds 本轮已审阅但未采用的笔记调用 ID
-     * @throws NoSuchElementException Task 不存在
+     * @return 当前版本仍等于基线且标记已提交时为 true
+     * @throws NoSuchElementException Task 或笔记不存在
+     * @throws IllegalStateException 笔记已处理
      */
-    void markNotesReviewed(String taskId, List<String> noteToolCallIds);
+    boolean markNotesReviewed(String taskId, long expectedVersion, List<String> noteToolCallIds);
 
     /** 用户创建 Session 时选择的 Task 来源。 */
     sealed interface BindingTarget permits ExistingTask, NewTask {
@@ -211,30 +237,32 @@ public interface TaskStore {
      *
      * @param taskId Task 的持久 ID
      * @param version 已发布的版本号
-     * @param definition 当前共享目标和约束
-     * @param memory 已发布的计划、进展、决策或阻塞等语义记忆
-     * @param coveredHistory 已实际纳入记忆的来源区间，按 Session 和证据序号合并相邻范围
+     * @param contentVersion 截至该版本最近一次定义或记忆内容变化的版本号
+     * @param definition 该版本冻结的共享目标和约束
+     * @param memory 该版本冻结的语义记忆
+     * @param coveredHistory 该版本发布时实际纳入记忆的来源区间
      */
-    record TaskSnapshot(String taskId, long version, TaskDefinition definition, List<MemoryItem> memory,
-            List<HistoryRange> coveredHistory) {
+    record TaskSnapshot(String taskId, long version, long contentVersion, TaskDefinition definition,
+            List<MemoryItem> memory, List<HistoryRange> coveredHistory) {
 
         /**
          * 保存 Task 的已发布快照。
          *
          * @param taskId Task 的持久 ID
          * @param version 已发布的版本号
-         * @param definition 当前共享目标和约束
-         * @param memory 已发布的语义记忆
-         * @param coveredHistory 已实际纳入记忆的来源区间
-         * @throws IllegalArgumentException 版本号小于一
+         * @param contentVersion 最近一次内容变化的版本号
+         * @param definition 该版本冻结的共享目标和约束
+         * @param memory 该版本冻结的语义记忆
+         * @param coveredHistory 该版本实际纳入记忆的来源区间
+         * @throws IllegalArgumentException 版本号小于一，或内容版本不在有效范围内
          */
         public TaskSnapshot {
             Objects.requireNonNull(taskId, "taskId");
             Objects.requireNonNull(definition, "definition");
             memory = List.copyOf(memory);
             coveredHistory = List.copyOf(coveredHistory);
-            if (version < 1) {
-                throw new IllegalArgumentException("Task version starts at one");
+            if (contentVersion < 1 || contentVersion > version) {
+                throw new IllegalArgumentException("Task version and content version are invalid");
             }
         }
     }
@@ -346,7 +374,7 @@ public interface TaskStore {
      *
      * @param toolCallId 原 memory_note 的持久调用 ID
      * @param sessionId 提出笔记的原 Session ID
-     * @param candidate 供 Task Maintainer 整理的候选，证据序号含原调用所在回复
+     * @param candidate 供 Memory Curator 整理的候选，证据序号含原调用所在回复
      */
     record MemoryNote(String toolCallId, String sessionId, MemoryItem candidate) {
 
@@ -390,6 +418,26 @@ public interface TaskStore {
     }
 
     /**
+     * 表示一条 rollout 请求已成功提炼的候选事实。空条目列表表示该区间没有新增事实。
+     *
+     * @param requestId 对应的原 rollout 请求 ID
+     * @param items 候选结论、适用范围和证据
+     */
+    record RolloutSummary(String requestId, List<MemoryItem> items) {
+
+        /**
+         * 保存提炼结果。
+         *
+         * @param requestId 对应的原 rollout 请求 ID
+         * @param items 候选结论、适用范围和证据
+         */
+        public RolloutSummary {
+            Objects.requireNonNull(requestId, "requestId");
+            items = List.copyOf(items);
+        }
+    }
+
+    /**
      * 提供一个 Session 的 rollout 登记位置。
      *
      * @param taskId Session 固定的 Task ID
@@ -415,25 +463,145 @@ public interface TaskStore {
     }
 
     /**
-     * 提供本轮后台整理开始时可用的完整材料。
+     * 提供本轮后台维护开始时可用的完整材料。
      *
      * @param base 本轮开始时最新的 Task 版本
      * @param requests 当时所有仍待处理的 rollout 请求
+     * @param summaries 已成功保存且尚未发布的摘要
      * @param notes 本轮可用于整理的待处理候选笔记
      */
-    record MaintenanceBatch(TaskSnapshot base, List<RolloutRequest> requests, List<MemoryNote> notes) {
+    record MaintenanceBatch(TaskSnapshot base, List<RolloutRequest> requests, List<RolloutSummary> summaries,
+            List<MemoryNote> notes) {
 
         /**
          * 保存一轮维护材料。
          *
          * @param base 本轮开始时最新的 Task 版本
          * @param requests 当时所有仍待处理的 rollout 请求
+         * @param summaries 已成功保存且尚未发布的摘要
          * @param notes 本轮可用于整理的待处理候选笔记
          */
         public MaintenanceBatch {
             Objects.requireNonNull(base, "base");
             requests = List.copyOf(requests);
+            summaries = List.copyOf(summaries);
             notes = List.copyOf(notes);
+        }
+    }
+
+    /**
+     * 描述一条显式记忆改动。新增和更新携带新正文与证据；移除携带理由与依据。
+     *
+     * @param kind 改动类型
+     * @param topic 目标条目的主题
+     * @param scope 目标条目的适用范围
+     * @param text 新增或更新后的正文，移除时为空文本
+     * @param evidenceSequences 支持结论或移除的依据
+     * @param reason 改动说明，移除时必须非空
+     * @param sourceMaterials 本次改动依据的材料标识，可以为空
+     */
+    record MemoryEdit(Kind kind, String topic, Scope scope, String text, List<Long> evidenceSequences,
+            String reason, List<String> sourceMaterials) {
+
+        /**
+         * 保存一条显式改动并规范化证据序号。
+         *
+         * @param kind 改动类型
+         * @param topic 目标条目的主题
+         * @param scope 目标条目的适用范围
+         * @param text 新增或更新后的正文，移除时为空文本
+         * @param evidenceSequences 支持结论或移除的依据
+         * @param reason 改动说明
+         * @param sourceMaterials 本次改动依据的材料标识
+         * @throws IllegalArgumentException 主题、正文、理由或证据不符合改动类型的要求
+         */
+        public MemoryEdit {
+            Objects.requireNonNull(kind, "kind");
+            Objects.requireNonNull(topic, "topic");
+            Objects.requireNonNull(scope, "scope");
+            Objects.requireNonNull(text, "text");
+            Objects.requireNonNull(reason, "reason");
+            topic = topic.strip();
+            evidenceSequences = List.copyOf(evidenceSequences);
+            sourceMaterials = List.copyOf(sourceMaterials);
+            if (topic.isBlank()) {
+                throw new IllegalArgumentException("Memory edit topic cannot be blank");
+            }
+            if (evidenceSequences.isEmpty()) {
+                throw new IllegalArgumentException("Memory edit requires evidence");
+            }
+            for (Long sequence : evidenceSequences) {
+                if (sequence == null || sequence < 1) {
+                    throw new IllegalArgumentException("Memory edit evidence sequences must be positive");
+                }
+            }
+            for (String material : sourceMaterials) {
+                if (material == null || material.isBlank()) {
+                    throw new IllegalArgumentException("Memory edit source materials cannot be blank");
+                }
+            }
+            if (kind != Kind.REMOVE && text.isBlank()) {
+                throw new IllegalArgumentException("Added or updated memory requires text");
+            }
+            if (kind == Kind.REMOVE && reason.isBlank()) {
+                throw new IllegalArgumentException("Removed memory requires a reason");
+            }
+            evidenceSequences = evidenceSequences.stream().distinct().sorted().toList();
+        }
+
+        /**
+         * 创建新增改动。
+         *
+         * @param topic 新条目的主题
+         * @param scope 新条目的适用范围
+         * @param text 新条目正文
+         * @param evidence 支持结论的证据
+         * @param sourceMaterials 依据的材料标识
+         * @return 新增改动
+         */
+        public static MemoryEdit add(String topic, Scope scope, String text, List<Long> evidence,
+                List<String> sourceMaterials) {
+            return new MemoryEdit(Kind.ADD, topic, scope, text, evidence, "", sourceMaterials);
+        }
+
+        /**
+         * 创建更新改动。
+         *
+         * @param topic 目标条目的主题
+         * @param scope 目标条目的适用范围
+         * @param text 更新后的正文
+         * @param evidence 支持结论的证据
+         * @param sourceMaterials 依据的材料标识
+         * @return 更新改动
+         */
+        public static MemoryEdit update(String topic, Scope scope, String text, List<Long> evidence,
+                List<String> sourceMaterials) {
+            return new MemoryEdit(Kind.UPDATE, topic, scope, text, evidence, "", sourceMaterials);
+        }
+
+        /**
+         * 创建移除改动。
+         *
+         * @param topic 目标条目的主题
+         * @param scope 目标条目的适用范围
+         * @param reason 移除理由
+         * @param evidence 移除依据
+         * @param sourceMaterials 依据的材料标识
+         * @return 移除改动
+         */
+        public static MemoryEdit remove(String topic, Scope scope, String reason, List<Long> evidence,
+                List<String> sourceMaterials) {
+            return new MemoryEdit(Kind.REMOVE, topic, scope, "", evidence, reason, sourceMaterials);
+        }
+
+        /** 改动类型。 */
+        public enum Kind {
+            /** 新增条目。 */
+            ADD,
+            /** 更新已有条目。 */
+            UPDATE,
+            /** 移除已有条目。 */
+            REMOVE
         }
     }
 
@@ -442,30 +610,37 @@ public interface TaskStore {
      *
      * @param taskId 该批整理所属的 Task ID
      * @param expectedVersion 合并时采用的当前版本号
-     * @param memory 合并后的完整语义记忆
-     * @param incorporatedRolloutIds 本次成功摘要且实际纳入的请求 ID
-     * @param noteToolCallIds 本次实际采用的笔记调用 ID
+     * @param memory 应用显式改动后的完整记忆
+     * @param edits 本次实际应用的显式改动
+     * @param completedRolloutIds 本次实际审阅并计入覆盖的 rollout 请求 ID
+     * @param incorporatedNoteIds 本次实际采用的笔记调用 ID
+     * @param reviewedNoteIds 本次已审阅但未采用的笔记调用 ID
      * @param description 对此次实际变更的简要说明
      */
-    record Publication(String taskId, long expectedVersion, List<MemoryItem> memory,
-            List<String> incorporatedRolloutIds, List<String> noteToolCallIds, String description) {
+    record Publication(String taskId, long expectedVersion, List<MemoryItem> memory, List<MemoryEdit> edits,
+            List<String> completedRolloutIds, List<String> incorporatedNoteIds, List<String> reviewedNoteIds,
+            String description) {
 
         /**
          * 保存一次待发布变更。
          *
          * @param taskId 该批整理所属的 Task ID
          * @param expectedVersion 合并时采用的当前版本号
-         * @param memory 合并后的完整语义记忆
-         * @param incorporatedRolloutIds 本次成功摘要且实际纳入的请求 ID
-         * @param noteToolCallIds 本次实际采用的笔记调用 ID
+         * @param memory 应用显式改动后的完整记忆
+         * @param edits 本次实际应用的显式改动
+         * @param completedRolloutIds 本次实际审阅并计入覆盖的 rollout 请求 ID
+         * @param incorporatedNoteIds 本次实际采用的笔记调用 ID
+         * @param reviewedNoteIds 本次已审阅但未采用的笔记调用 ID
          * @param description 对此次实际变更的简要说明
          * @throws IllegalArgumentException 版本号小于一，或说明为空白
          */
         public Publication {
             Objects.requireNonNull(taskId, "taskId");
             memory = List.copyOf(memory);
-            incorporatedRolloutIds = List.copyOf(incorporatedRolloutIds);
-            noteToolCallIds = List.copyOf(noteToolCallIds);
+            edits = List.copyOf(edits);
+            completedRolloutIds = List.copyOf(completedRolloutIds);
+            incorporatedNoteIds = List.copyOf(incorporatedNoteIds);
+            reviewedNoteIds = List.copyOf(reviewedNoteIds);
             Objects.requireNonNull(description, "description");
             if (expectedVersion < 1 || description.isBlank()) {
                 throw new IllegalArgumentException("Publication requires a version and description");
@@ -474,15 +649,20 @@ public interface TaskStore {
     }
 
     /**
-     * 记录某个已发布版本的变更和来源。
+     * 记录某个已发布版本的实际变化和来源。
      *
      * @param version 对应的已发布版本号
      * @param description 本次实际变化
      * @param sourceHistory 本版本实际纳入的原始会话区间
-     * @param noteToolCallIds 本版本采用的原笔记调用 ID
+     * @param completedRolloutIds 本版本实际完成的 rollout 请求 ID
+     * @param incorporatedNoteIds 本版本实际采用的笔记调用 ID
+     * @param memoryEdits 本版本应用的显式记忆改动
+     * @param definitionChanged 本版本是否修改了共享目标和约束
+     * @param contentChanged 本版本是否修改了定义或记忆正文
      */
     record VersionChange(long version, String description, List<HistoryRange> sourceHistory,
-            List<String> noteToolCallIds) {
+            List<String> completedRolloutIds, List<String> incorporatedNoteIds, List<MemoryEdit> memoryEdits,
+            boolean definitionChanged, boolean contentChanged) {
 
         /**
          * 保存版本变更记录。
@@ -490,12 +670,18 @@ public interface TaskStore {
          * @param version 对应的已发布版本号
          * @param description 本次实际变化
          * @param sourceHistory 本版本实际纳入的原始会话区间
-         * @param noteToolCallIds 本版本采用的原笔记调用 ID
+         * @param completedRolloutIds 本版本实际完成的 rollout 请求 ID
+         * @param incorporatedNoteIds 本版本实际采用的笔记调用 ID
+         * @param memoryEdits 本版本应用的显式记忆改动
+         * @param definitionChanged 本版本是否修改了共享目标和约束
+         * @param contentChanged 本版本是否修改了定义或记忆正文
          */
         public VersionChange {
             Objects.requireNonNull(description, "description");
             sourceHistory = List.copyOf(sourceHistory);
-            noteToolCallIds = List.copyOf(noteToolCallIds);
+            completedRolloutIds = List.copyOf(completedRolloutIds);
+            incorporatedNoteIds = List.copyOf(incorporatedNoteIds);
+            memoryEdits = List.copyOf(memoryEdits);
         }
     }
 }

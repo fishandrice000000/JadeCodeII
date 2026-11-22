@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.jadecode.harness.task.TaskStore.HistoryRange;
+import com.jadecode.harness.task.TaskStore.MemoryEdit;
 import com.jadecode.harness.task.TaskStore.MemoryItem;
 import com.jadecode.harness.task.TaskStore.Scope;
 import java.nio.file.Path;
@@ -130,6 +131,101 @@ final class TaskJson {
             items.add(new MemoryItem(topic, new Scope(workspace), content, evidence));
         }
         return List.copyOf(items);
+    }
+
+    /**
+     * 写入显式记忆改动列表。
+     *
+     * @param edits 待写入的改动
+     * @return JSON 数组文本
+     */
+    static String writeEdits(List<MemoryEdit> edits) {
+        ArrayNode array = NODES.arrayNode();
+        for (MemoryEdit edit : edits) {
+            ObjectNode object = array.addObject();
+            object.put("kind", switch (edit.kind()) {
+                case ADD -> "add";
+                case UPDATE -> "update";
+                case REMOVE -> "remove";
+            });
+            object.put("topic", edit.topic());
+            edit.scope().workspace().ifPresentOrElse(workspace -> object.put("workspace", workspace.toString()),
+                    () -> object.putNull("workspace"));
+            object.put("text", edit.text());
+            ArrayNode evidence = object.putArray("evidenceSequences");
+            for (Long sequence : edit.evidenceSequences()) {
+                evidence.add(sequence);
+            }
+            object.put("reason", edit.reason());
+            ArrayNode sources = object.putArray("sourceMaterials");
+            for (String source : edit.sourceMaterials()) {
+                sources.add(source);
+            }
+        }
+        return array.toString();
+    }
+
+    /**
+     * 读取显式记忆改动列表。
+     *
+     * @param text JSON 数组文本
+     * @return 按原顺序读取的改动
+     * @throws IllegalStateException 文本结构不合法
+     */
+    static List<MemoryEdit> readEdits(String text) {
+        JsonNode node = read(text);
+        if (!node.isArray()) {
+            throw new IllegalStateException("Task 改动不是数组");
+        }
+        List<MemoryEdit> edits = new ArrayList<>();
+        for (JsonNode element : node) {
+            if (!element.isObject()) {
+                throw new IllegalStateException("Task 改动含非对象项");
+            }
+            String kindText = textField(element, "kind");
+            MemoryEdit.Kind kind = switch (kindText) {
+                case "add" -> MemoryEdit.Kind.ADD;
+                case "update" -> MemoryEdit.Kind.UPDATE;
+                case "remove" -> MemoryEdit.Kind.REMOVE;
+                default -> throw new IllegalStateException("未知的 Task 改动类型: " + kindText);
+            };
+            String topic = textField(element, "topic");
+            JsonNode workspaceNode = element.get("workspace");
+            Optional<Path> workspace;
+            if (workspaceNode == null || workspaceNode.isNull()) {
+                workspace = Optional.empty();
+            } else if (workspaceNode.isTextual()) {
+                workspace = Optional.of(Path.of(workspaceNode.asText()));
+            } else {
+                throw new IllegalStateException("Task 改动的 Workspace 不是文本");
+            }
+            String content = textField(element, "text");
+            String reason = textField(element, "reason");
+            JsonNode evidenceNode = element.get("evidenceSequences");
+            if (evidenceNode == null || !evidenceNode.isArray()) {
+                throw new IllegalStateException("Task 改动缺少证据序号数组");
+            }
+            List<Long> evidence = new ArrayList<>();
+            for (JsonNode sequence : evidenceNode) {
+                if (!sequence.isIntegralNumber() || !sequence.canConvertToLong()) {
+                    throw new IllegalStateException("Task 改动的证据序号不是整数");
+                }
+                evidence.add(sequence.asLong());
+            }
+            JsonNode sourcesNode = element.get("sourceMaterials");
+            if (sourcesNode == null || !sourcesNode.isArray()) {
+                throw new IllegalStateException("Task 改动缺少来源材料数组");
+            }
+            List<String> sources = new ArrayList<>();
+            for (JsonNode source : sourcesNode) {
+                if (!source.isTextual()) {
+                    throw new IllegalStateException("Task 改动的来源材料不是文本");
+                }
+                sources.add(source.asText());
+            }
+            edits.add(new MemoryEdit(kind, topic, new Scope(workspace), content, evidence, reason, sources));
+        }
+        return List.copyOf(edits);
     }
 
     /**

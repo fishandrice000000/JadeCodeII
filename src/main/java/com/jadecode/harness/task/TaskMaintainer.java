@@ -10,10 +10,9 @@ public interface TaskMaintainer {
 
     /**
      * 安排一轮异步整理。相同 Task 同时至多有一轮，已有整理时等待同一轮结果。
-     * 每轮读取当时所有待处理请求，尝试提取各自的摘要，再合并成功结果和可用笔记。
-     * 同一主题、同一适用范围采用较新的证据并替换正文和依据；迟到的同主题旧条目不覆盖结论，
-     * 只有形成独立主题的排查事实才单独保留。
-     * 发布遇到用户更新时，用最新版本重新合并并保留用户的共享设定。
+     * 每轮先补登记遗漏区间，对尚无摘要的待处理请求各尝试一次提炼，再冻结基线与材料并运行一次 Memory Curator。
+     * Curator 启动后到达的材料留到后续轮次。基线过期、额度耗尽或发布失败时结束本轮，
+     * 已保存摘要和待处理材料可在后续维护中复用。
      *
      * @param taskId 需要追赶执行记录的 Task ID
      * @return 本轮结束后可读取的最新发布版本
@@ -44,4 +43,16 @@ public interface TaskMaintainer {
      * @throws java.util.NoSuchElementException Session 不存在
      */
     Optional<TaskSnapshot> readForSession(String sessionId);
+
+    /**
+     * 按版本号读取该 Session 绑定 Task 的历史快照，用于 Executor 显式查询。
+     * 自动注入始终使用最新版本；历史版本只在调用方明确指定版本时返回。
+     *
+     * @param sessionId 查询历史版本的 Session ID
+     * @param version 要读取的版本号
+     * @return 指定版本的快照，Session、Task 或版本不存在时为空
+     * @throws java.util.NoSuchElementException Session 不存在
+     * @throws IllegalArgumentException 版本号小于一
+     */
+    Optional<TaskSnapshot> readForSessionVersion(String sessionId, long version);
 }

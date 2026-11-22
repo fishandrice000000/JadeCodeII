@@ -4,6 +4,8 @@ import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.storage.SqliteDatabase;
 import com.jadecode.harness.task.TaskMaintainer;
 import com.jadecode.harness.task.TaskMaintenanceSettings;
+import com.jadecode.harness.task.TaskMaintenanceSettings.CurationSettings;
+import com.jadecode.harness.task.TaskMaintenanceSettings.ExtractionSettings;
 import com.jadecode.harness.task.TaskStore.TaskDefinition;
 import com.jadecode.harness.task.TaskStore.TaskSnapshot;
 import com.jadecode.harness.task.TaskTools;
@@ -17,9 +19,16 @@ import java.util.concurrent.CompletionStage;
 public final class TaskTestSupport {
 
     /** 测试默认提炼配置。 */
-    public static final TaskMaintenanceSettings DEFAULT_SETTINGS = new TaskMaintenanceSettings(Duration.ZERO, 2,
-            60000, 4000, 512, 200, 20, "提炼 Task 记忆。",
-            new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 512));
+    public static final ExtractionSettings EXTRACTION = new ExtractionSettings(2, 60000, 4000, 200, 20, 512,
+            "提炼 Task 记忆。", new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 512));
+
+    /** 测试默认整理配置。 */
+    public static final CurationSettings CURATION = new CurationSettings(12, 0, 0, 0,
+            "整理 Task 记忆。", new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 512));
+
+    /** 测试默认维护配置。 */
+    public static final TaskMaintenanceSettings DEFAULT_SETTINGS = new TaskMaintenanceSettings(Duration.ZERO,
+            EXTRACTION, CURATION);
 
     /** 不读取 Task 的维护器。 */
     private static final TaskMaintainer NOOP = new NoopMaintainer();
@@ -74,6 +83,18 @@ public final class TaskTestSupport {
         }
 
         /**
+         * 返回空历史版本。
+         *
+         * @param sessionId Session ID
+         * @param version 版本号
+         * @return 空值
+         */
+        @Override
+        public Optional<TaskSnapshot> readForSessionVersion(String sessionId, long version) {
+            return Optional.empty();
+        }
+
+        /**
          * 立即返回一个占位版本。
          *
          * @param taskId Task ID
@@ -81,7 +102,7 @@ public final class TaskTestSupport {
          */
         @Override
         public CompletionStage<TaskSnapshot> maintain(String taskId) {
-            return CompletableFuture.completedFuture(new TaskSnapshot(taskId, 1,
+            return CompletableFuture.completedFuture(new TaskSnapshot(taskId, 1, 1,
                     new TaskDefinition("测试任务", List.of()), List.of(), List.of()));
         }
     }

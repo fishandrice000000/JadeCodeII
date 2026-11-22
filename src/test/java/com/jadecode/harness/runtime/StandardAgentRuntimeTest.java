@@ -406,7 +406,7 @@ class StandardAgentRuntimeTest {
         public CompletionStage<TaskSnapshot> maintain(String taskId) {
             this.taskId.set(taskId);
             maintained.countDown();
-            return CompletableFuture.completedFuture(new TaskSnapshot(taskId, 1,
+            return CompletableFuture.completedFuture(new TaskSnapshot(taskId, 1, 1,
                     new TaskDefinition("测试任务", List.of()), List.of(), List.of()));
         }
 
@@ -430,6 +430,18 @@ class StandardAgentRuntimeTest {
          */
         @Override
         public Optional<TaskSnapshot> readForSession(String sessionId) {
+            return Optional.empty();
+        }
+
+        /**
+         * 测试不提供历史版本。
+         *
+         * @param sessionId Session ID
+         * @param version 版本号
+         * @return 空值
+         */
+        @Override
+        public Optional<TaskSnapshot> readForSessionVersion(String sessionId, long version) {
             return Optional.empty();
         }
 

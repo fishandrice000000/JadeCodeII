@@ -980,7 +980,7 @@ public final class StandardAgentLoop implements AgentLoop {
             if (appended.isPresent()) {
                 pending.add(appended.orElseThrow());
                 pending.sort(Comparator.comparingLong(SessionMessage::number));
-                active.markReminded(reminder.orElseThrow().version());
+                active.markReminded(reminder.orElseThrow().contentVersion());
             }
         }
         Optional<DeliveryJudgement> judgement = execution.verificationId().isPresent()
@@ -1051,7 +1051,7 @@ public final class StandardAgentLoop implements AgentLoop {
             if (snapshot.isPresent()) {
                 TaskSnapshot value = snapshot.orElseThrow();
                 active.replaceTaskMemory(TaskMemoryText.forContext(value, execution.workspace()),
-                        value.version());
+                        value.contentVersion());
             } else {
                 active.clearTaskMemory();
             }
@@ -1064,7 +1064,7 @@ public final class StandardAgentLoop implements AgentLoop {
     }
 
     /**
-     * 比较最新 Task 版本，返回同一 run 同一版本只提示一次的提醒。
+     * 比较最新 Task 的内容版本，返回同一 run 同一内容版本只提示一次的提醒。
      *
      * @param execution 当前 Executor 执行描述
      * @param active 当前执行实例状态
@@ -1076,9 +1076,11 @@ public final class StandardAgentLoop implements AgentLoop {
         }
         try {
             Optional<TaskSnapshot> latest = taskMaintainer.readForSession(execution.sessionId());
-            if (latest.isPresent() && latest.orElseThrow().version() > active.remindedTaskVersion()) {
+            if (latest.isPresent()
+                    && latest.orElseThrow().contentVersion() > active.remindedContentVersion()
+                    && latest.orElseThrow().contentVersion() > active.taskContentVersion()) {
                 TaskSnapshot value = latest.orElseThrow();
-                return Optional.of(new Reminder(value.version(), TaskMemoryText.reminder(value)));
+                return Optional.of(new Reminder(value.contentVersion(), TaskMemoryText.reminder(value)));
             }
         } catch (RuntimeException failure) {
             LOGGER.log(Level.WARNING, "Task 版本检查失败: " + execution.sessionId(), failure);
@@ -1087,17 +1089,17 @@ public final class StandardAgentLoop implements AgentLoop {
     }
 
     /**
-     * 保存一条待写入模型的 Task 版本提醒。
+     * 保存一条待写入模型的 Task 内容更新提醒。
      *
-     * @param version 最新 Task 版本
+     * @param contentVersion 最新内容版本
      * @param text 提醒正文
      */
-    private record Reminder(long version, String text) {
+    private record Reminder(long contentVersion, String text) {
 
         /**
-         * 保存提醒版本和正文。
+         * 保存提醒内容版本和正文。
          *
-         * @param version 最新 Task 版本
+         * @param contentVersion 最新内容版本
          * @param text 提醒正文
          */
         private Reminder {
@@ -1294,8 +1296,11 @@ public final class StandardAgentLoop implements AgentLoop {
         /** 最近一次完整装入上下文的 Task 记忆正文。 */
         private String taskMemory = "";
 
-        /** 当前 run 已提示过的最新 Task 版本。 */
-        private long remindedTaskVersion;
+        /** 最近一次完整装入内容对应的 Task 内容版本。 */
+        private long taskContentVersion;
+
+        /** 当前 run 已提示过的最新 Task 内容版本。 */
+        private long remindedContentVersion;
 
         /** 是否已完整装入 Task 快照。 */
         private boolean taskLoaded;
@@ -1363,14 +1368,15 @@ public final class StandardAgentLoop implements AgentLoop {
         }
 
         /**
-         * 替换完整 Task 记忆并把当前版本记为已提示。
+         * 替换完整 Task 记忆并记录对应内容版本。
          *
          * @param memory 最新 Task 记忆正文
-         * @param version 最新 Task 版本
+         * @param contentVersion 最新内容版本
          */
-        private void replaceTaskMemory(String memory, long version) {
+        private void replaceTaskMemory(String memory, long contentVersion) {
             this.taskMemory = memory;
-            this.remindedTaskVersion = version;
+            this.taskContentVersion = contentVersion;
+            this.remindedContentVersion = contentVersion;
             this.taskLoaded = true;
         }
 
@@ -1379,7 +1385,8 @@ public final class StandardAgentLoop implements AgentLoop {
          */
         private void clearTaskMemory() {
             this.taskMemory = "";
-            this.remindedTaskVersion = 0;
+            this.taskContentVersion = 0;
+            this.remindedContentVersion = 0;
             this.taskLoaded = false;
         }
 
@@ -1393,21 +1400,30 @@ public final class StandardAgentLoop implements AgentLoop {
         }
 
         /**
-         * 读取当前 run 已提示过的 Task 版本。
+         * 读取已装入内容对应的 Task 内容版本。
          *
-         * @return 已提示版本，尚未提示时为零
+         * @return 已装入内容版本，尚未装入时为零
          */
-        private long remindedTaskVersion() {
-            return remindedTaskVersion;
+        private long taskContentVersion() {
+            return taskContentVersion;
         }
 
         /**
-         * 记录已向模型提示的 Task 版本。
+         * 读取当前 run 已提示过的 Task 内容版本。
          *
-         * @param version 已提示版本
+         * @return 已提示内容版本，尚未提示时为零
          */
-        private void markReminded(long version) {
-            this.remindedTaskVersion = version;
+        private long remindedContentVersion() {
+            return remindedContentVersion;
+        }
+
+        /**
+         * 记录已向模型提示的 Task 内容版本。
+         *
+         * @param contentVersion 已提示内容版本
+         */
+        private void markReminded(long contentVersion) {
+            this.remindedContentVersion = contentVersion;
         }
     }
 }
