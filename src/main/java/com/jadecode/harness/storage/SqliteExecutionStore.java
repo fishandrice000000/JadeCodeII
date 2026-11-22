@@ -1,5 +1,6 @@
 package com.jadecode.harness.storage;
 
+import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
 import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.model.StoredModelReply;
 import com.jadecode.harness.session.Run;
@@ -1230,6 +1231,36 @@ public final class SqliteExecutionStore implements ExecutionStore {
                 progress.add(new ToolProgress(call, attemptsOf(jdbc, call.id()), db.findToolResult(jdbc, call.id())));
             }
             return progress;
+        });
+    }
+
+    /**
+     * 按持久 Tool Call ID 读取原调用所属的回复、run 和完整参数。
+     * 查询覆盖 Executor 与 Verifier 的调用，供授权等待和页面展示使用。
+     *
+     * @param toolCallId Harness 分配的持久 Tool Call ID
+     * @return 原调用展示信息，调用不存在时为空
+     * @throws IllegalStateException 已提交的回复或调用引用缺失，无法还原原调用
+     */
+    @Override
+    public Optional<ToolCallDetails> findToolCallDetails(String toolCallId) {
+        Objects.requireNonNull(toolCallId, "toolCallId");
+        return database.read(db -> {
+            Connection jdbc = db.jdbc();
+            ToolCallSite site;
+            try {
+                site = requireToolCallSite(jdbc, toolCallId);
+            } catch (NoSuchElementException missing) {
+                return Optional.empty();
+            }
+            ToolCall call = db.findToolCall(jdbc, toolCallId).orElseThrow(
+                    () -> new IllegalStateException("Tool call 引用缺失: " + toolCallId));
+            StoredModelReply reply = db.findReply(jdbc, site.requestId())
+                    .map(SqliteDatabase.ReplyRow::reply)
+                    .orElseThrow(() -> new IllegalStateException("模型回复缺失: " + site.replyId()));
+            ToolCallBlock block = reply.resolveToolCall(call);
+            return Optional.of(new ToolCallDetails(toolCallId, site.runId(), site.verificationId(), site.replyId(),
+                    site.blockIndex(), block.providerCallId(), block.name(), block.arguments()));
         });
     }
 

@@ -27,6 +27,7 @@ import com.jadecode.harness.task.TaskStore.RolloutRequest;
 import com.jadecode.harness.task.TaskStore.Scope;
 import com.jadecode.harness.task.TaskStore.TaskDefinition;
 import com.jadecode.harness.task.TaskStore.TaskSnapshot;
+import com.jadecode.harness.task.TaskStore.TaskSummary;
 import com.jadecode.harness.tool.ToolCall;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -76,6 +77,34 @@ class SqliteTaskStoreTest {
                     store.findSessionsByTask(first.taskId()).stream().map(Session::id).toList());
             assertThrows(NoSuchElementException.class,
                     () -> store.createSession(workspace, new ExistingTask("task-missing")));
+        }
+    }
+
+    /**
+     * Task 摘要按创建顺序返回当前版本，用户编辑后立即反映新版本。
+     *
+     * @throws Exception 创建工作目录失败
+     */
+    @Test
+    void listsLatestSummariesInCreationOrder() throws Exception {
+        Path firstWorkspace = Files.createDirectories(folder.resolve("first"));
+        Path secondWorkspace = Files.createDirectories(folder.resolve("second"));
+        try (SqliteDatabase database = SqliteDatabase.open(folder.resolve("store.db"))) {
+            TaskStore store = database.taskStore();
+            Session first = store.createSession(firstWorkspace,
+                    new NewTask(new TaskDefinition("第一个目标", List.of())));
+            Session second = store.createSession(secondWorkspace,
+                    new NewTask(new TaskDefinition("第二个目标", List.of())));
+            store.updateDefinition(second.taskId(), new TaskDefinition("更新后的目标", List.of("约束")));
+
+            List<TaskSummary> summaries = store.listSummaries();
+            assertEquals(2, summaries.size());
+            assertEquals(first.taskId(), summaries.get(0).taskId());
+            assertEquals("第一个目标", summaries.get(0).goal());
+            assertEquals(1, summaries.get(0).version());
+            assertEquals(second.taskId(), summaries.get(1).taskId());
+            assertEquals("更新后的目标", summaries.get(1).goal());
+            assertEquals(2, summaries.get(1).version());
         }
     }
 

@@ -386,7 +386,7 @@ public final class SqliteDatabase implements AutoCloseable {
                 return result;
             } catch (SQLException failure) {
                 rollbackQuietly(failure);
-                throw new IllegalStateException("数据库写入失败", failure);
+                throw new StorageException("数据库写入失败", failure);
             } catch (RuntimeException failure) {
                 rollbackQuietly(failure);
                 throw failure;
@@ -411,7 +411,7 @@ public final class SqliteDatabase implements AutoCloseable {
             try {
                 return work.apply(this);
             } catch (SQLException failure) {
-                throw new IllegalStateException("数据库读取失败", failure);
+                throw new StorageException("数据库读取失败", failure);
             }
         } finally {
             accessLock.unlock();

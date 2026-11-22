@@ -1,5 +1,6 @@
 package com.jadecode.harness.storage;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.model.StoredModelReply;
 import com.jadecode.harness.session.Session;
@@ -339,6 +340,16 @@ public interface ExecutionStore {
     List<ToolProgress> readToolProgress(String replyId);
 
     /**
+     * 按持久 Tool Call ID 读取原调用的展示信息和归属。
+     * Executor 与 Verifier 的调用都可以通过该入口定位，授权等待和交互展示据此读取工具名与完整参数。
+     *
+     * @param toolCallId Harness 分配的持久 Tool Call ID
+     * @return 原调用的工具名、参数、回复位置和归属，调用不存在时为空
+     * @throws IllegalStateException 已提交的回复或调用引用缺失，无法还原原调用
+     */
+    Optional<ToolCallDetails> findToolCallDetails(String toolCallId);
+
+    /**
      * 保存用于 run 推进和恢复的持久状态。
      *
      * @param run run 已提交的状态与阶段
@@ -481,6 +492,59 @@ public interface ExecutionStore {
             if (attemptCount < 0) {
                 throw new IllegalArgumentException("Attempt count cannot be negative");
             }
+        }
+    }
+
+    /**
+     * 保存一条已提交 Tool Call 的展示信息和归属。
+     * 工具名、供应商调用 ID 和参数取自原模型回复中的调用块，供授权等待和页面展示使用。
+     *
+     * @param toolCallId Harness 分配的持久 Tool Call ID
+     * @param runId 调用所属的 run ID
+     * @param verificationId Verifier 调用所属的正式验收 ID，Executor 调用为空
+     * @param replyId 包含调用块的完整模型回复 ID
+     * @param blockIndex 调用块在原回复中的下标，计入正文和思考块
+     * @param providerCallId 供应商用于配对调用与结果的标识
+     * @param toolName 模型选择的工具名
+     * @param arguments 原调用块的完整参数对象
+     */
+    record ToolCallDetails(String toolCallId, String runId, Optional<String> verificationId, String replyId,
+            int blockIndex, String providerCallId, String toolName, ObjectNode arguments) {
+
+        /**
+         * 保存调用展示信息并固定参数副本。
+         *
+         * @param toolCallId Harness 分配的持久 Tool Call ID
+         * @param runId 调用所属的 run ID
+         * @param verificationId Verifier 调用所属的正式验收 ID，Executor 调用为空
+         * @param replyId 包含调用块的完整模型回复 ID
+         * @param blockIndex 调用块在原回复中的下标，计入正文和思考块
+         * @param providerCallId 供应商用于配对调用与结果的标识
+         * @param toolName 模型选择的工具名
+         * @param arguments 原调用块的完整参数对象
+         * @throws IllegalArgumentException 调用块下标小于零或工具名为空白
+         */
+        public ToolCallDetails {
+            Objects.requireNonNull(toolCallId, "toolCallId");
+            Objects.requireNonNull(runId, "runId");
+            Objects.requireNonNull(verificationId, "verificationId");
+            Objects.requireNonNull(replyId, "replyId");
+            Objects.requireNonNull(providerCallId, "providerCallId");
+            Objects.requireNonNull(toolName, "toolName");
+            arguments = Objects.requireNonNull(arguments, "arguments").deepCopy();
+            if (blockIndex < 0 || toolName.isBlank()) {
+                throw new IllegalArgumentException("Tool call details require a nonnegative block and tool name");
+            }
+        }
+
+        /**
+         * 返回参数对象的独立副本。
+         *
+         * @return 原调用块的完整参数对象
+         */
+        @Override
+        public ObjectNode arguments() {
+            return arguments.deepCopy();
         }
     }
 

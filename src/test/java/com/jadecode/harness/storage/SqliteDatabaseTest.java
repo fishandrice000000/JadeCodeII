@@ -2,6 +2,7 @@ package com.jadecode.harness.storage;
 
 import com.jadecode.harness.fixture.TaskSessions;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
@@ -117,6 +118,18 @@ class SqliteDatabaseTest {
             assertEquals(1, history.runs().size());
             assertEquals(1, history.turns().size());
         }
+    }
+
+    /**
+     * 数据库关闭后的读取失败使用可区分的存储故障类型。
+     *
+     * @throws Exception 建库失败
+     */
+    @Test
+    void closedDatabaseRaisesStorageException() throws Exception {
+        SqliteDatabase database = SqliteDatabase.open(folder.resolve("store.db"));
+        database.close();
+        assertThrows(StorageException.class, () -> database.executionStore().listSessions());
     }
 
     /**

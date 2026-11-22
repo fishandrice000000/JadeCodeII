@@ -206,7 +206,7 @@ public final class SqliteToolAuthorizationStore implements ToolAuthorizationStor
      * @param decision 用户的批准或拒绝
      * @return 已提交的授权记录及决定
      * @throws NoSuchElementException 指定调用没有授权请求
-     * @throws IllegalStateException 已有不同决定，或所属 run 正在中止或已终结
+     * @throws StateConflictException 已有不同决定，或所属 run 正在中止或已终结
      */
     @Override
     public Approval saveDecision(String toolCallId, Decision decision) {
@@ -218,7 +218,7 @@ public final class SqliteToolAuthorizationStore implements ToolAuthorizationStor
                     .orElseThrow(() -> new NoSuchElementException("Tool call " + toolCallId + " 尚未登记授权请求"));
             if (existing.approval().decision().isPresent()) {
                 if (existing.approval().decision().get() != decision) {
-                    throw new IllegalStateException("Tool call " + toolCallId + " 已保存不同决定");
+                    throw new StateConflictException("Tool call " + toolCallId + " 已保存不同决定");
                 }
                 return existing.approval();
             }
@@ -242,17 +242,17 @@ public final class SqliteToolAuthorizationStore implements ToolAuthorizationStor
      * @param jdbc 事务使用的连接
      * @param runId 待复核的 run ID
      * @return 已复核的 run 行
-     * @throws IllegalStateException run 未处于进行中或已登记中止意图
+     * @throws StateConflictException run 未处于进行中或已登记中止意图
      * @throws SQLException 查询失败
      */
     private RunRow requireRunningRowWithoutAbort(SqliteDatabase db, Connection jdbc, String runId)
             throws SQLException {
         RunRow row = db.requireRunRow(jdbc, runId);
         if (row.run().status() != Run.Status.RUNNING) {
-            throw new IllegalStateException("Run " + runId + " 未处于进行中，无法处理授权");
+            throw new StateConflictException("Run " + runId + " 未处于进行中，无法处理授权");
         }
         if (row.abortIntent().isPresent()) {
-            throw new IllegalStateException("Run " + runId + " 已登记中止意图，无法处理授权");
+            throw new StateConflictException("Run " + runId + " 已登记中止意图，无法处理授权");
         }
         return row;
     }
