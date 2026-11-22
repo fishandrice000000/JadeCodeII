@@ -99,7 +99,7 @@ class VerificationContractTest {
                     executorExecution, fixture.settings().modelOptions(),
                     fixture.settings().executorSystemInstructions(),
                     fixture.settings().toolCatalog(AgentRole.EXECUTOR).definitions(), next,
-                    Optional.empty(), fixture.settings().contextLimits()));
+                    Optional.empty(), fixture.settings().contextLimits(), Optional.empty()));
             String executorText = textOf(executorAssembly.input());
             assertTrue(executorText.contains("说明文档"));
             assertTrue(executorText.contains("验收报告 " + verification.id()));
@@ -211,7 +211,8 @@ class VerificationContractTest {
             fixture.seedVerifierText(first.runId(), verification.id(), 1, "验收第一轮");
             fixture.seedVerifierText(first.runId(), verification.id(), 2, "验收第二轮");
             ModelAdapter summaryAdapter = (request, attempt, onUpdate) -> new Success(new Message(
-                    Message.Role.ASSISTANT, List.of(new TextBlock("验收摘要")), Optional.empty()));
+                    Message.Role.ASSISTANT, List.of(new TextBlock("验收摘要")), Optional.empty()),
+                    Optional.empty(), Optional.empty());
             StandardContextCompactor compactor = new StandardContextCompactor(fixture.history(),
                     fixture.database().contextSummaryStore(), summaryAdapter, fixture.settings().modelOptions(),
                     128, "压缩验收历史", fixture.settings().contextLimits(), 0);

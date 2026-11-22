@@ -139,16 +139,16 @@ class SqliteExecutionStoreTest {
             database.armCommitInterceptor(() -> {
                 throw new IllegalStateException("提交边界注入失败");
             });
-            assertThrows(IllegalStateException.class, () -> store.saveModelReply(reply));
+            assertThrows(IllegalStateException.class, () -> store.saveModelReply(reply, Optional.empty()));
             // 回滚后回复与调用在当前连接上均不可见
             assertTrue(store.readModelProgress(requestId).orElseThrow().reply().isEmpty());
             assertEquals(0, store.countCommittedExecutorReplies(runId));
             // 同一批次重试提交成功后整体可读，每个模型请求最多一条完整回复
-            store.saveModelReply(reply);
+            store.saveModelReply(reply, Optional.empty());
             assertEquals(2, store.readToolProgress(replyId).size());
             assertEquals(1, store.countCommittedExecutorReplies(runId));
             StoredModelReply duplicate = StorageStory.reply("model-reply-duplicate", requestId, scenario);
-            assertThrows(IllegalStateException.class, () -> store.saveModelReply(duplicate));
+            assertThrows(IllegalStateException.class, () -> store.saveModelReply(duplicate, Optional.empty()));
         }
         try (SqliteDatabase reopened = SqliteDatabase.open(file)) {
             SqliteExecutionStore store = reopened.executionStore();
@@ -181,9 +181,9 @@ class SqliteExecutionStoreTest {
             String firstReplyId = "model-reply-1";
             ToolCall firstCall = new ToolCall("tool-call-1", firstReplyId, 0);
             store.saveExecutorModelRequest(new ModelRequest("model-request-1", runId, Optional.empty(), 1,
-                    scenario.modelProgress().request().input()), List.of(firstMessage.messageId()));
+                    scenario.modelProgress().request().input()), List.of(firstMessage.messageId()), Optional.empty());
             store.saveModelReply(new StoredModelReply(firstReplyId, "model-request-1", singleCall,
-                    List.of(firstCall)));
+                    List.of(firstCall)), Optional.empty());
             store.registerSandbox(StorageStory.environment("sandbox-1", runId, workspace));
             store.recordToolStart(new ToolAttempt(firstCall.id(), "sandbox-1", 1,
                     Instant.parse("2026-01-01T00:00:00Z")));
@@ -192,9 +192,9 @@ class SqliteExecutionStoreTest {
             // 第二轮：写入调用已有启动记录且结果缺失，构成未知结果断点
             String secondReplyId = "model-reply-2";
             store.saveExecutorModelRequest(new ModelRequest("model-request-2", runId, Optional.empty(), 2,
-                    scenario.modelProgress().request().input()), List.of());
+                    scenario.modelProgress().request().input()), List.of(), Optional.empty());
             StoredModelReply secondReply = StorageStory.reply(secondReplyId, "model-request-2", scenario);
-            store.saveModelReply(secondReply);
+            store.saveModelReply(secondReply, Optional.empty());
             store.registerSandbox(StorageStory.environment("sandbox-2", runId, workspace));
             store.recordToolStart(new ToolAttempt(secondReply.toolCalls().getFirst().id(), "sandbox-2", 1,
                     Instant.parse("2026-01-01T00:00:01Z")));
@@ -253,7 +253,7 @@ class SqliteExecutionStoreTest {
             SqliteExecutionStore store = database.executionStore();
             runId = runningRunWithCommittedRequest(store, workspace, requestId);
             store.recordModelAttempt(requestId);
-            store.saveModelReply(StorageStory.reply(replyId, requestId, scenario));
+            store.saveModelReply(StorageStory.reply(replyId, requestId, scenario), Optional.empty());
             store.registerSandbox(StorageStory.environment("sandbox-a1", runId, workspace));
             store.recordToolStart(new ToolAttempt(scenario.toolProgress().getFirst().call().id(), "sandbox-a1", 1,
                     Instant.parse("2026-01-01T00:00:00Z")));
@@ -322,7 +322,7 @@ class SqliteExecutionStoreTest {
             firstRunId = first.runId();
             assertEquals(StartResult.STARTED, store.tryStartRun(firstRunId));
             store.saveExecutorModelRequest(StorageStory.request("model-request-1", firstRunId, scenario),
-                    List.of(first.messageId()));
+                    List.of(first.messageId()), Optional.empty());
             // 模型请求发出后收到的追加消息留在原 run，run 中止后仍未纳入
             MessageReceipt carried = receipt(store.acceptUserMessage(sessionId, carriedRequestId,
                     scenario.appendedMessage().body(), 32));
@@ -350,15 +350,16 @@ class SqliteExecutionStoreTest {
                             inputMessages, List.of()));
             assertEquals(StartResult.STARTED, store.tryStartRun(secondRunId));
             assertThrows(IllegalArgumentException.class, () -> store.saveExecutorModelRequest(secondRequest,
-                    List.of(fresh.messageId(), carriedMessageId)));
+                    List.of(fresh.messageId(), carriedMessageId), Optional.empty()));
             assertThrows(IllegalArgumentException.class, () -> store.saveExecutorModelRequest(secondRequest,
-                    List.of(carriedMessageId, carriedMessageId)));
+                    List.of(carriedMessageId, carriedMessageId), Optional.empty()));
             Session other = store.createSession(folder.resolve("workspace-other"));
             MessageReceipt foreign = receipt(store.acceptUserMessage(other.id(), "request-foreign", "别处消息。", 8));
             assertThrows(IllegalArgumentException.class, () -> store.saveExecutorModelRequest(secondRequest,
-                    List.of(carriedMessageId, foreign.messageId())));
+                    List.of(carriedMessageId, foreign.messageId()), Optional.empty()));
             assertTrue(store.readModelProgress("model-request-2").isEmpty());
-            store.saveExecutorModelRequest(secondRequest, pending.stream().map(SessionMessage::id).toList());
+            store.saveExecutorModelRequest(secondRequest, pending.stream().map(SessionMessage::id).toList(),
+                    Optional.empty());
             assertTrue(store.readPendingExecutorMessages(secondRunId).isEmpty());
             assertEquals(secondRequest, store.readModelProgress("model-request-2").orElseThrow().request());
         }
@@ -405,9 +406,10 @@ class SqliteExecutionStoreTest {
             ModelRequest request = StorageStory.request("model-request-next", nextRunId, scenario);
             assertEquals(StartResult.STARTED, store.tryStartRun(nextRunId));
             assertThrows(IllegalArgumentException.class, () -> store.saveExecutorModelRequest(request,
-                    List.of(canceledFirst.messageId())));
+                    List.of(canceledFirst.messageId()), Optional.empty()));
             assertTrue(store.readModelProgress("model-request-next").isEmpty());
-            store.saveExecutorModelRequest(request, pending.stream().map(SessionMessage::id).toList());
+            store.saveExecutorModelRequest(request, pending.stream().map(SessionMessage::id).toList(),
+                    Optional.empty());
             assertTrue(store.readPendingExecutorMessages(nextRunId).isEmpty());
         }
     }
@@ -429,7 +431,7 @@ class SqliteExecutionStoreTest {
             assertEquals(first.runId(), supplement.runId());
             assertEquals(CompletionResult.USER_MESSAGES_PENDING, store.tryCompleteRun(first.runId()));
             store.saveExecutorModelRequest(StorageStory.request("model-request-1", first.runId(), scenario),
-                    List.of(first.messageId(), supplement.messageId()));
+                    List.of(first.messageId(), supplement.messageId()), Optional.empty());
             assertEquals(CompletionResult.COMPLETED, store.tryCompleteRun(first.runId()));
             assertEquals(CompletionResult.COMPLETED, store.tryCompleteRun(first.runId()));
             // 完成提交后到达的用户消息开启新 run
@@ -479,7 +481,7 @@ class SqliteExecutionStoreTest {
                     originalInput);
 
             assertThrows(IllegalArgumentException.class,
-                    () -> store.saveExecutorModelRequest(verifier, List.of(appended.messageId())));
+                    () -> store.saveExecutorModelRequest(verifier, List.of(appended.messageId()), Optional.empty()));
             assertThrows(IllegalArgumentException.class, () -> store.saveVerifierModelRequest(executor));
             assertTrue(store.readModelProgress(executor.id()).isEmpty());
             assertTrue(store.readModelProgress(verifier.id()).isEmpty());
@@ -490,7 +492,7 @@ class SqliteExecutionStoreTest {
             assertEquals(List.of(appended.messageId()), pending.stream().map(SessionMessage::id).toList());
             assertTrue(pending.getFirst().includedModelRequestId().isEmpty());
 
-            store.saveExecutorModelRequest(executor, List.of(appended.messageId()));
+            store.saveExecutorModelRequest(executor, List.of(appended.messageId()), Optional.empty());
             assertTrue(store.readPendingExecutorMessages(runId).isEmpty());
             assertEquals(Optional.of(executor.id()), database.historyReader().readHistory(sessionId).orElseThrow()
                     .messages().getLast().value().includedModelRequestId());
@@ -552,7 +554,8 @@ class SqliteExecutionStoreTest {
                 scenario.active().firstMessage().body(), 64));
         String runId = first.runId();
         assertEquals(StartResult.STARTED, store.tryStartRun(runId));
-        store.saveExecutorModelRequest(StorageStory.request(requestId, runId, scenario), List.of(first.messageId()));
+        store.saveExecutorModelRequest(StorageStory.request(requestId, runId, scenario), List.of(first.messageId()),
+                Optional.empty());
         return runId;
     }
 

@@ -223,13 +223,15 @@ class SqliteToolAuthorizationStoreTest {
         String runId = first.runId();
         assertEquals(StartResult.STARTED, store.tryStartRun(runId));
         store.saveExecutorModelRequest(
-                StorageStory.request("model-request-" + suffix, runId, scenario), List.of(first.messageId()));
+                StorageStory.request("model-request-" + suffix, runId, scenario), List.of(first.messageId()),
+                Optional.empty());
         StoredModelReply fixture = StorageStory.reply("model-reply-" + suffix, "model-request-" + suffix,
                 scenario);
         List<ToolCall> calls = fixture.toolCalls().stream()
                 .map(call -> new ToolCall(call.id() + "-" + suffix, call.modelResponseId(), call.blockIndex()))
                 .toList();
-        store.saveModelReply(new StoredModelReply(fixture.id(), fixture.requestId(), fixture.message(), calls));
+        store.saveModelReply(new StoredModelReply(fixture.id(), fixture.requestId(), fixture.message(), calls),
+                Optional.empty());
         return new RunningBatch(runId, "tool-call-a1-" + suffix, "tool-call-a2-" + suffix);
     }
 

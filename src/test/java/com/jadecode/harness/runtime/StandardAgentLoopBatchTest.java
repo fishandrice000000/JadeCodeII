@@ -303,7 +303,7 @@ class StandardAgentLoopBatchTest {
             sessionId = session.id();
             assertEquals(StartResult.STARTED, store.tryStartRun(runId));
             store.saveExecutorModelRequest(new ModelRequest("mr-run-1-t1", runId, Optional.empty(), 1,
-                    fixtureInput()), List.of(receipt.messageId()));
+                    fixtureInput()), List.of(receipt.messageId()), Optional.empty());
             String replyId = "reply-run-1-t1";
             ToolCall write = new ToolCall("call-run-1-t1-b0", replyId, 0);
             ToolCall read = new ToolCall("call-run-1-t1-b1", replyId, 2);
@@ -312,7 +312,7 @@ class StandardAgentLoopBatchTest {
                     List.of(writeCall("provider-write"), new com.jadecode.harness.model.ContentBlock.TextBlock(
                             "写入后读取。"), readCall("provider-read")),
                     Optional.empty()),
-                    List.of(write, read)));
+                    List.of(write, read)), Optional.empty());
             com.jadecode.harness.tool.Sandbox.Registration oldRegistration = new com.jadecode.harness.tool.Sandbox.Registration(
                     "sb-old", runId, "execution-old", "jadecodeii-sb-old", "test-image", Optional.empty());
             store.registerSandbox(new com.jadecode.harness.tool.Sandbox.Environment(oldRegistration,
@@ -488,7 +488,8 @@ class StandardAgentLoopBatchTest {
      * @return 助手角色的完整回复
      */
     private static Success replyWithCalls(ToolCallBlock... blocks) {
-        return new Success(new Message(Message.Role.ASSISTANT, List.of(blocks), Optional.empty()));
+        return new Success(new Message(Message.Role.ASSISTANT, List.of(blocks), Optional.empty()),
+                Optional.empty(), Optional.empty());
     }
 
     /**
@@ -499,7 +500,8 @@ class StandardAgentLoopBatchTest {
      */
     private static Success textReply(String text) {
         return new Success(new Message(Message.Role.ASSISTANT,
-                List.of(new com.jadecode.harness.model.ContentBlock.TextBlock(text)), Optional.empty()));
+                List.of(new com.jadecode.harness.model.ContentBlock.TextBlock(text)), Optional.empty()),
+                Optional.empty(), Optional.empty());
     }
 
     /**

@@ -178,12 +178,13 @@ class StandardAgentLoopTest {
     @Test
     void restartedRequestAbortsWhenAttemptsAlreadyExhausted() throws Exception {
         try (RuntimeFixture fixture = new RuntimeFixture(script(Map.of(),
-                new Success(new Message(Message.Role.ASSISTANT, List.of(new TextBlock("不应到达")), Optional.empty()))))) {
+                new Success(new Message(Message.Role.ASSISTANT, List.of(new TextBlock("不应到达")), Optional.empty()),
+                        Optional.empty(), Optional.empty())))) {
             StartedRun started = fixture.startRun("处理文件。", 8);
             // 预先保存请求并累计两次尝试，模拟重启前已耗尽
             String requestId = "mr-run-1-t1";
             fixture.store().saveExecutorModelRequest(new ModelRequest(requestId, started.runId(), Optional.empty(),
-                    1, fixtureInput()), List.of(started.messageId()));
+                    1, fixtureInput()), List.of(started.messageId()), Optional.empty());
             fixture.store().recordModelAttempt(requestId);
             fixture.store().recordModelAttempt(requestId);
             List<String> attempted = new CopyOnWriteArrayList<>();
@@ -299,11 +300,11 @@ class StandardAgentLoopTest {
             StartedRun started = fixture.startRun("处理文件。", 8);
             String requestId = "mr-run-1-t1";
             fixture.store().saveExecutorModelRequest(new ModelRequest(requestId, started.runId(), Optional.empty(),
-                    1, fixtureInput()), List.of(started.messageId()));
+                    1, fixtureInput()), List.of(started.messageId()), Optional.empty());
             fixture.store().recordModelAttempt(requestId);
             fixture.store().saveModelReply(new StoredModelReply("reply-run-1-t1", requestId,
                     new Message(Message.Role.ASSISTANT, List.of(new TextBlock("此前完成。")), Optional.empty()),
-                    List.of()));
+                    List.of()), Optional.empty());
             assertEquals(StopReason.FINAL_REPLY, fixture.loop().run(started.execution(), update -> {
             }));
             assertEquals(1, fixture.store().countCommittedExecutorReplies(started.runId()));
@@ -352,7 +353,8 @@ class StandardAgentLoopTest {
      * @return 助手角色的文本回复
      */
     private static Success textReply(String text) {
-        return new Success(new Message(Message.Role.ASSISTANT, List.of(new TextBlock(text)), Optional.empty()));
+        return new Success(new Message(Message.Role.ASSISTANT, List.of(new TextBlock(text)), Optional.empty()),
+                Optional.empty(), Optional.empty());
     }
 
     /**
@@ -374,13 +376,13 @@ class StandardAgentLoopTest {
     private static void settleSingleCallBatch(RuntimeFixture fixture, StartedRun started) {
         String requestId = "mr-" + started.runId() + "-t1";
         fixture.store().saveExecutorModelRequest(new ModelRequest(requestId, started.runId(), Optional.empty(), 1,
-                fixtureInput()), List.of(started.messageId()));
+                fixtureInput()), List.of(started.messageId()), Optional.empty());
         String replyId = "reply-" + started.runId() + "-t1";
         ObjectNode arguments = JsonNodeFactory.instance.objectNode().put("path", "notes.txt");
         ToolCallBlock block = new ToolCallBlock("provider-read", "read_file", arguments);
         ToolCall call = new ToolCall("call-" + started.runId() + "-t1-b0", replyId, 0);
         fixture.store().saveModelReply(new StoredModelReply(replyId, requestId, new Message(Message.Role.ASSISTANT,
-                List.of(block), Optional.empty()), List.of(call)));
+                List.of(block), Optional.empty()), List.of(call)), Optional.empty());
         fixture.store().saveToolResult(new ToolResult(call.id(), ToolResult.Status.SUCCESS, "读取完成。",
                 ToolResult.Source.WORKER, Optional.empty()));
     }

@@ -35,7 +35,8 @@ class ScriptedModelAdapterTest {
     void replaysTheConfiguredReplyWithStableDeltas() {
         Message reply = scenario.modelProgress().reply().orElseThrow().message();
         ScriptedModelAdapter adapter = new ScriptedModelAdapter(
-                Map.of("model-request-a1", List.of(new Success(reply))), defaultReply());
+                Map.of("model-request-a1", List.of(new Success(reply, Optional.empty(), Optional.empty()))),
+                defaultReply());
         ModelRequest request = new ModelRequest("model-request-a1", "run-a", Optional.empty(), 1, minimalInput());
         List<StreamUpdate> updates = new ArrayList<>();
         Success first = assertInstanceOf(Success.class, adapter.complete(request, 1, updates::add));
@@ -65,7 +66,7 @@ class ScriptedModelAdapterTest {
         Failure interrupted = new Failure(FailureKind.STREAM_INTERRUPTED, true, "连接中断");
         Failure fallback = new Failure(FailureKind.INVALID_RESPONSE, true, "默认错误");
         Success recovered = new Success(new Message(Message.Role.ASSISTANT, List.of(new TextBlock("已恢复。")),
-                Optional.empty()));
+                Optional.empty()), Optional.empty(), Optional.empty());
         ScriptedModelAdapter adapter = new ScriptedModelAdapter(
                 Map.of("model-request-a1", List.of(overload, interrupted, recovered)), fallback);
         ModelRequest request = new ModelRequest("model-request-a1", "run-a", Optional.empty(), 1, minimalInput());
@@ -112,6 +113,7 @@ class ScriptedModelAdapterTest {
      * @return 一段固定正文的完整回复
      */
     private static Success defaultReply() {
-        return new Success(new Message(Message.Role.ASSISTANT, List.of(new TextBlock("默认回复。")), Optional.empty()));
+        return new Success(new Message(Message.Role.ASSISTANT, List.of(new TextBlock("默认回复。")), Optional.empty()),
+                Optional.empty(), Optional.empty());
     }
 }

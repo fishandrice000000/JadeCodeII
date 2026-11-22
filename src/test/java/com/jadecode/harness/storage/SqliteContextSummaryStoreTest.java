@@ -135,7 +135,7 @@ class SqliteContextSummaryStoreTest {
             fixture.store().saveVerifierModelRequest(new ModelRequest("vr-1", runId, Optional.of("verification-1"),
                     1, emptyInput()));
             fixture.store().saveModelReply(new StoredModelReply("reply-vr-1", "vr-1", textMessage("验收完成。"),
-                    List.of()));
+                    List.of()), Optional.empty());
             ContextSummaryStore store = fixture.database().contextSummaryStore();
             // 验收作用域独立发布，不影响 Executor 摘要
             ContextSummary verification = new ContextSummary(sessionId, Optional.of("verification-1"), "vr-1",
@@ -171,7 +171,7 @@ class SqliteContextSummaryStoreTest {
     private static void seedTextTurn(ContextExecutionFixture fixture, String runId, long turn) {
         seedRequest(fixture, runId, turn);
         fixture.store().saveModelReply(new StoredModelReply("reply-" + runId + "-t" + turn,
-                "mr-" + runId + "-t" + turn, textMessage("回复 " + turn), List.of()));
+                "mr-" + runId + "-t" + turn, textMessage("回复 " + turn), List.of()), Optional.empty());
     }
 
     /**
@@ -183,7 +183,7 @@ class SqliteContextSummaryStoreTest {
      */
     private static void seedRequest(ContextExecutionFixture fixture, String runId, long turn) {
         fixture.store().saveExecutorModelRequest(new ModelRequest("mr-" + runId + "-t" + turn, runId,
-                Optional.empty(), turn, emptyInput()), List.of());
+                Optional.empty(), turn, emptyInput()), List.of(), Optional.empty());
     }
 
     /**
@@ -198,7 +198,7 @@ class SqliteContextSummaryStoreTest {
         Message message = new Message(Message.Role.ASSISTANT, List.of(new ToolCallBlock("provider-call",
                 "read_file", JsonNodeFactory.instance.objectNode().put("path", "notes.txt"))), Optional.empty());
         fixture.store().saveModelReply(new StoredModelReply(replyId, "mr-" + runId + "-t" + turn, message,
-                List.of(new ToolCall("call-" + runId + "-t" + turn + "-b0", replyId, 0))));
+                List.of(new ToolCall("call-" + runId + "-t" + turn + "-b0", replyId, 0))), Optional.empty());
     }
 
     /**
@@ -228,6 +228,6 @@ class SqliteContextSummaryStoreTest {
      * @return 可提交的完整回复
      */
     private static Success textReply(String text) {
-        return new Success(textMessage(text));
+        return new Success(textMessage(text), Optional.empty(), Optional.empty());
     }
 }

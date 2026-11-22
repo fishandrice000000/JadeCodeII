@@ -312,9 +312,10 @@ class StandardAgentLoopCompactionTest {
         String requestId = "mr-" + runId + "-t" + turn;
         fixture.store().saveExecutorModelRequest(new ModelRequest(requestId, runId, Optional.empty(), turn,
                 new ModelInput(fixture.settings().modelOptions(), "固定输入", List.of(), List.of())),
-                List.of(messageId));
+                List.of(messageId), Optional.empty());
         fixture.store().saveModelReply(new StoredModelReply("reply-" + runId + "-t" + turn, requestId,
-                new Message(Message.Role.ASSISTANT, List.of(new TextBlock(replyText)), Optional.empty()), List.of()));
+                new Message(Message.Role.ASSISTANT, List.of(new TextBlock(replyText)), Optional.empty()), List.of()),
+                Optional.empty());
     }
 
     /**
@@ -330,12 +331,12 @@ class StandardAgentLoopCompactionTest {
         String requestId = "mr-" + runId + "-t" + turn;
         fixture.store().saveExecutorModelRequest(new ModelRequest(requestId, runId, Optional.empty(), turn,
                 new ModelInput(fixture.settings().modelOptions(), "固定输入", List.of(), List.of())),
-                List.of(messageId));
+                List.of(messageId), Optional.empty());
         String replyId = "reply-" + runId + "-t" + turn;
         Message message = new Message(Message.Role.ASSISTANT, List.of(new ToolCallBlock("provider-compact",
                 "compact_context", args("{}"))), Optional.empty());
         fixture.store().saveModelReply(new StoredModelReply(replyId, requestId, message,
-                List.of(new ToolCall("call-" + runId + "-t" + turn + "-b0", replyId, 0))));
+                List.of(new ToolCall("call-" + runId + "-t" + turn + "-b0", replyId, 0))), Optional.empty());
         fixture.store().saveToolResult(new com.jadecode.harness.tool.ToolResult(
                 "call-" + runId + "-t" + turn + "-b0", com.jadecode.harness.tool.ToolResult.Status.SUCCESS,
                 "压缩请求已收到；当前工具批次收尾后、下一次模型请求组装前执行一次上下文压缩。",
@@ -393,7 +394,8 @@ class StandardAgentLoopCompactionTest {
      * @return 可提交的完整回复
      */
     private static Success textReply(String text) {
-        return new Success(new Message(Message.Role.ASSISTANT, List.of(new TextBlock(text)), Optional.empty()));
+        return new Success(new Message(Message.Role.ASSISTANT, List.of(new TextBlock(text)), Optional.empty()),
+                Optional.empty(), Optional.empty());
     }
 
     /**
@@ -416,7 +418,7 @@ class StandardAgentLoopCompactionTest {
                 new TextBlock(text),
                 new ToolCallBlock("provider-write", "write_file",
                         args("{\"path\":\"notes.txt\",\"content\":\"hello\"}"))),
-                Optional.empty()));
+                Optional.empty()), Optional.empty(), Optional.empty());
     }
 
     /**
@@ -426,7 +428,8 @@ class StandardAgentLoopCompactionTest {
      */
     private static Success compactionReply() {
         return new Success(new Message(Message.Role.ASSISTANT, List.of(
-                new ToolCallBlock("provider-compact", "compact_context", args("{}"))), Optional.empty()));
+                new ToolCallBlock("provider-compact", "compact_context", args("{}"))), Optional.empty()),
+                Optional.empty(), Optional.empty());
     }
 
     /**
@@ -438,7 +441,8 @@ class StandardAgentLoopCompactionTest {
         return new Success(new Message(Message.Role.ASSISTANT, List.of(
                 new ToolCallBlock("provider-shell", "shell",
                         args("{\"command\":\"mvn clean verify\"}")),
-                new ToolCallBlock("provider-compact", "compact_context", args("{}"))), Optional.empty()));
+                new ToolCallBlock("provider-compact", "compact_context", args("{}"))), Optional.empty()),
+                Optional.empty(), Optional.empty());
     }
 
     /**

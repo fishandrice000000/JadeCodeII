@@ -372,9 +372,9 @@ class StandardContextCompactorTest {
         String messageId = fixture.appendUserMessage(body);
         String requestId = "mr-" + runId + "-t" + turn;
         fixture.store().saveExecutorModelRequest(new ModelRequest(requestId, runId, Optional.empty(), turn,
-                emptyInput()), List.of(messageId));
+                emptyInput()), List.of(messageId), Optional.empty());
         fixture.store().saveModelReply(new StoredModelReply("reply-" + runId + "-t" + turn, requestId,
-                textMessage("回复 " + turn), List.of()));
+                textMessage("回复 " + turn), List.of()), Optional.empty());
     }
 
     /**
@@ -389,12 +389,12 @@ class StandardContextCompactorTest {
         String messageId = fixture.appendUserMessage(body);
         String requestId = "mr-" + runId + "-t" + turn;
         fixture.store().saveExecutorModelRequest(new ModelRequest(requestId, runId, Optional.empty(), turn,
-                emptyInput()), List.of(messageId));
+                emptyInput()), List.of(messageId), Optional.empty());
         String replyId = "reply-" + runId + "-t" + turn;
         Message message = new Message(Message.Role.ASSISTANT, List.of(new ToolCallBlock("provider-tool",
                 "read_file", JsonNodeFactory.instance.objectNode().put("path", "notes.txt"))), Optional.empty());
         fixture.store().saveModelReply(new StoredModelReply(replyId, requestId, message,
-                List.of(new ToolCall("call-" + runId + "-t" + turn + "-b0", replyId, 0))));
+                List.of(new ToolCall("call-" + runId + "-t" + turn + "-b0", replyId, 0))), Optional.empty());
     }
 
     /**
@@ -407,12 +407,12 @@ class StandardContextCompactorTest {
         String messageId = fixture.appendUserMessage("先压缩上下文。");
         String requestId = "mr-" + runId + "-t1";
         fixture.store().saveExecutorModelRequest(new ModelRequest(requestId, runId, Optional.empty(), 1,
-                emptyInput()), List.of(messageId));
+                emptyInput()), List.of(messageId), Optional.empty());
         String replyId = "reply-" + runId + "-t1";
         Message message = new Message(Message.Role.ASSISTANT, List.of(new ToolCallBlock("provider-compact",
                 "compact_context", JsonNodeFactory.instance.objectNode())), Optional.empty());
         fixture.store().saveModelReply(new StoredModelReply(replyId, requestId, message,
-                List.of(new ToolCall("call-" + runId + "-t1-b0", replyId, 0))));
+                List.of(new ToolCall("call-" + runId + "-t1-b0", replyId, 0))), Optional.empty());
         fixture.store().saveToolResult(new com.jadecode.harness.tool.ToolResult("call-" + runId + "-t1-b0",
                 com.jadecode.harness.tool.ToolResult.Status.SUCCESS, "压缩请求已收到。",
                 com.jadecode.harness.tool.ToolResult.Source.HARNESS, Optional.empty()));
@@ -427,7 +427,7 @@ class StandardContextCompactorTest {
      */
     private static void seedRequest(ContextExecutionFixture fixture, String runId, long turn) {
         fixture.store().saveExecutorModelRequest(new ModelRequest("mr-" + runId + "-t" + turn, runId,
-                Optional.empty(), turn, emptyInput()), List.of());
+                Optional.empty(), turn, emptyInput()), List.of(), Optional.empty());
     }
 
     /**
@@ -472,7 +472,7 @@ class StandardContextCompactorTest {
      * @return 可提交的完整回复
      */
     private static Success textReply(String text) {
-        return new Success(textMessage(text));
+        return new Success(textMessage(text), Optional.empty(), Optional.empty());
     }
 
     /**

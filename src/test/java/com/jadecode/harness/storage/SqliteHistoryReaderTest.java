@@ -219,10 +219,11 @@ class SqliteHistoryReaderTest {
             String runId = first.runId();
             assertEquals(StartResult.STARTED, store.tryStartRun(runId));
             ModelRequest executor = StorageStory.request("executor-request", runId, scenario);
-            store.saveExecutorModelRequest(executor, List.of(first.messageId()));
+            store.saveExecutorModelRequest(executor, List.of(first.messageId()), Optional.empty());
             Message submitted = new Message(Message.Role.ASSISTANT, List.of(new TextBlock("提交交付。")),
                     Optional.empty());
-            store.saveModelReply(new StoredModelReply("executor-reply", executor.id(), submitted, List.of()));
+            store.saveModelReply(new StoredModelReply("executor-reply", executor.id(), submitted, List.of()),
+                    Optional.empty());
             HistorySnapshot beforeVerification = reader.readSnapshot(session.id()).orElseThrow();
             long lastExecutorEvidence = beforeVerification.history().turns().getLast().reply().orElseThrow()
                     .sequence();
@@ -232,7 +233,7 @@ class SqliteHistoryReaderTest {
             store.saveVerifierModelRequest(verifier);
             assertEquals(1, store.recordModelAttempt(verifier.id()));
             StoredModelReply reply = StorageStory.reply("verifier-reply", verifier.id(), scenario);
-            store.saveModelReply(reply);
+            store.saveModelReply(reply, Optional.empty());
             store.registerSandbox(StorageStory.environment("verifier-sandbox", runId, folder.resolve("copy")));
             String firstCallId = reply.toolCalls().getFirst().id();
             store.recordToolStart(
@@ -275,9 +276,9 @@ class SqliteHistoryReaderTest {
         String runA = first.runId();
         assertEquals(StartResult.STARTED, store.tryStartRun(runA));
         store.saveExecutorModelRequest(StorageStory.request("model-request-1", runA, scenario),
-                List.of(first.messageId()));
+                List.of(first.messageId()), Optional.empty());
         store.recordModelAttempt("model-request-1");
-        store.saveModelReply(StorageStory.reply("model-reply-1", "model-request-1", scenario));
+        store.saveModelReply(StorageStory.reply("model-reply-1", "model-request-1", scenario), Optional.empty());
         store.registerSandbox(StorageStory.environment("sandbox-1", runA, workspace));
         store.recordToolStart(
                 new ToolAttempt("tool-call-a1", "sandbox-1", 1, Instant.parse("2026-01-01T00:00:00Z")));
@@ -294,11 +295,12 @@ class SqliteHistoryReaderTest {
         store.saveExecutorModelRequest(
                 new ModelRequest("model-request-2", runA, Optional.empty(), 2,
                         scenario.modelProgress().request().input()),
-                List.of(appended.messageId()));
+                List.of(appended.messageId()), Optional.empty());
         store.recordModelAttempt("model-request-2");
         Message textOnly = new Message(Message.Role.ASSISTANT, List.of(new TextBlock("写入完成，内容已核对。")),
                 Optional.empty());
-        store.saveModelReply(new StoredModelReply("model-reply-2", "model-request-2", textOnly, List.of()));
+        store.saveModelReply(new StoredModelReply("model-reply-2", "model-request-2", textOnly, List.of()),
+                Optional.empty());
         assertEquals(CompletionResult.COMPLETED, store.tryCompleteRun(runA));
         // 会话 B：同一 Workspace 上受理、启动后中止，消息未纳入任何请求
         Session sessionB = store.createSession(workspace);

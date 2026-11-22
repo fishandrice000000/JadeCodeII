@@ -88,24 +88,6 @@ public interface ModelAdapter {
             }
         }
 
-        /**
-         * 保存未报告实测输入量或结束原因的完整回复。
-         *
-         * @param reply 包含原始有序内容块的助手回复
-         */
-        public Success(Message reply) {
-            this(reply, Optional.empty(), Optional.empty());
-        }
-
-        /**
-         * 保存供应商实测输入量但未报告结束原因的完整回复。
-         *
-         * @param reply 包含原始有序内容块的助手回复
-         * @param inputTokens 供应商报告的本次输入 token 总量，未提供时为空
-         */
-        public Success(Message reply, Optional<Integer> inputTokens) {
-            this(reply, inputTokens, Optional.empty());
-        }
     }
 
     /**

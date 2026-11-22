@@ -177,23 +177,6 @@ public interface ExecutionStore {
     List<RunProgress> listRecoverableRuns();
 
     /**
-     * 在首次发送 Executor 请求前一并保存展开后的完整输入和按会话顺序纳入的消息关联。
-     * 每个逻辑请求保存一份输入，包含本次请求选定的配置和上下文内容。
-     * 提交时复核请求在所属历史中的位置以及每条消息的待纳入状态。消息保留受理时的 run 归属，
-     * 包括按 {@link #readPendingExecutorMessages(String)} 从中止 run 带入的追加消息。
-     * 验收期间待处理的用户追加消息由 Executor 后续纳入。重试复用已保存的输入和关联。
-     *
-     * @param request 带有输入快照及稳定位置的 Executor 请求，验收 ID 为空
-     * @param includedMessageIds 本次纳入的待处理会话消息 ID，按会话消息序号排列
-     * @throws NoSuchElementException 请求归属的 run 或指定消息不存在
-     * @throws IllegalArgumentException 请求带有验收 ID，或消息不满足纳入条件、重复出现或顺序不符
-     * @throws IllegalStateException run 未处于进行中、已登记中止意图、请求身份或位置已登记，或指定消息已纳入
-     */
-    default void saveExecutorModelRequest(ModelRequest request, List<String> includedMessageIds) {
-        saveExecutorModelRequest(request, includedMessageIds, Optional.empty());
-    }
-
-    /**
      * 在保存 Executor 输入快照和消息纳入关系时，一并提交本批新用户消息的交付判定。
      * 判定为要求交付时推进 run 的交付代次；判定为咨询时不回退此前尚未完成的交付要求。
      * 没有新用户消息或沿用已有判定时，交付参数为空。
@@ -289,17 +272,6 @@ public interface ExecutionStore {
      * @throws IllegalStateException 已有已提交的回复，或回复及调用的持久身份与已保存记录冲突
      */
     void saveModelReply(StoredModelReply reply, Optional<Integer> inputTokens);
-
-    /**
-     * 保存未报告实测输入量的完整回复。
-     *
-     * @param reply 含有完整有序消息、持久调用 ID 与调用块下标的回复
-     * @throws NoSuchElementException 对应的模型请求不存在
-     * @throws IllegalStateException 已有已提交的回复，或回复及调用的持久身份与已保存记录冲突
-     */
-    default void saveModelReply(StoredModelReply reply) {
-        saveModelReply(reply, Optional.empty());
-    }
 
     /**
      * 在同一事务保存 Sandbox 登记及本次使用的环境定义，提交成功后可创建 Sandbox。

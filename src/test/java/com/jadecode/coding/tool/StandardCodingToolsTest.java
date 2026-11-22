@@ -84,14 +84,15 @@ class StandardCodingToolsTest {
         assertThrows(IllegalArgumentException.class, () -> tools.parseArguments(block("write_file",
                 NODES.objectNode().put("path", "a").put("content", "b").put("expectedContent", "c")
                         .put("expectedSha256", "d"))));
-        assertEquals(new Shell("echo hi", List.of()), tools.parseArguments(block("shell",
+        assertEquals(new Shell("echo hi", List.of(), Optional.empty()), tools.parseArguments(block("shell",
                 NODES.objectNode().put("command", "echo hi"))));
-        assertEquals(new Shell("curl https://repo.example/v1", List.of("repo.example:443")),
+        assertEquals(new Shell("curl https://repo.example/v1", List.of("repo.example:443"), Optional.empty()),
                 tools.parseArguments(block("shell", NODES.objectNode()
                         .put("command", "curl https://repo.example/v1")
                         .set("networkTargets", NODES.arrayNode().add("repo.example:443")))));
-        assertEquals(new Shell("ls", List.of()), tools.parseArguments(block("shell", NODES.objectNode()
-                .put("command", "ls").set("networkTargets", NODES.arrayNode()))));
+        assertEquals(new Shell("ls", List.of(), Optional.empty()),
+                tools.parseArguments(block("shell", NODES.objectNode()
+                        .put("command", "ls").set("networkTargets", NODES.arrayNode()))));
         assertThrows(IllegalArgumentException.class, () -> tools.parseArguments(block("shell", NODES.objectNode()
                 .put("command", "ls").put("networkTargets", "repo.example"))));
         assertThrows(IllegalArgumentException.class, () -> tools.parseArguments(block("shell", NODES.objectNode()

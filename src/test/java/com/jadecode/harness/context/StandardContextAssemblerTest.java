@@ -295,7 +295,8 @@ class StandardContextAssemblerTest {
             fixture.reopen(new ScriptedModelAdapter(Map.of(
                     "mr-run-2-t1", List.of(new Success(new Message(Message.Role.ASSISTANT, List.of(
                             readBlock("call-run-1-t1-b1", 200, 4000),
-                            readBlock("call-run-1-t1-b1", end, 4000)), Optional.empty()))),
+                            readBlock("call-run-1-t1-b1", end, 4000)), Optional.empty()),
+                            Optional.empty(), Optional.empty())),
                     "mr-run-2-t2", List.of(textReply("已读取。"))), textReply("默认回复")));
             StartedRun second = fixture.startRun("续读大结果。", 8);
             assertEquals(StopReason.FINAL_REPLY, fixture.advance(second.execution()));
@@ -387,7 +388,7 @@ class StandardContextAssemblerTest {
         return fixture.assembler().assemble(new Request(execution, fixture.settings().modelOptions(),
                 fixture.settings().executorSystemInstructions(),
                 fixture.settings().toolCatalog(AgentRole.EXECUTOR).definitions(), pending,
-                Optional.empty(), limits));
+                Optional.empty(), limits, Optional.empty()));
     }
 
     /**
@@ -407,7 +408,8 @@ class StandardContextAssemblerTest {
                             Optional.of(SessionMessage.Source.USER))),
                     fixture.settings().toolCatalog(AgentRole.EXECUTOR).definitions());
             fixture.store().saveExecutorModelRequest(
-                    new ModelRequest(requestId, runId, Optional.empty(), 1, seededInput), List.of(messageId));
+                    new ModelRequest(requestId, runId, Optional.empty(), 1, seededInput), List.of(messageId),
+                    Optional.empty());
             String replyId = "reply-" + runId + "-t1";
             Message reply = new Message(Message.Role.ASSISTANT, List.of(new ToolCallBlock("provider-call",
                     "read_file", args("{\"path\":\"notes.txt\"}"))), Optional.empty());
@@ -429,7 +431,7 @@ class StandardContextAssemblerTest {
             Assembly changed = fixture.assembler().assemble(new Request(run.execution(),
                     fixture.settings().modelOptions(), "另一套指令",
                     fixture.settings().toolCatalog(AgentRole.EXECUTOR).definitions(), List.of(),
-                    Optional.empty(), wide));
+                    Optional.empty(), wide, Optional.empty()));
             assertEquals(ContextTokenEstimator.estimateInput(changed.input()), changed.estimatedInputTokens());
             // 摘要替换历史前缀后同样重新估算整份输入
             assertTrue(fixture.summaries().publish(new ContextSummary(fixture.session().id(), Optional.empty(),
@@ -474,7 +476,7 @@ class StandardContextAssemblerTest {
     private static void seedReplyWithoutExecuting(ContextExecutionFixture fixture, String runId,
             StoredModelReply reply) {
         seedRequestWithoutReply(fixture, runId);
-        fixture.store().saveModelReply(reply);
+        fixture.store().saveModelReply(reply, Optional.empty());
     }
 
     /**
@@ -492,7 +494,7 @@ class StandardContextAssemblerTest {
                 List.of());
         fixture.store().saveExecutorModelRequest(
                 new ModelRequest("mr-" + runId + "-t1", runId, Optional.empty(), 1, input),
-                pending.stream().map(SessionMessage::id).toList());
+                pending.stream().map(SessionMessage::id).toList(), Optional.empty());
     }
 
     /**
@@ -532,7 +534,8 @@ class StandardContextAssemblerTest {
      * @return 可提交的完整回复
      */
     private static Success textReply(String text) {
-        return new Success(new Message(Message.Role.ASSISTANT, List.of(new TextBlock(text)), Optional.empty()));
+        return new Success(new Message(Message.Role.ASSISTANT, List.of(new TextBlock(text)), Optional.empty()),
+                Optional.empty(), Optional.empty());
     }
 
     /**
@@ -541,7 +544,7 @@ class StandardContextAssemblerTest {
      * @return 含工具调用块的完整回复
      */
     private static Success toolBatchReply() {
-        return new Success(toolBatchMessage());
+        return new Success(toolBatchMessage(), Optional.empty(), Optional.empty());
     }
 
     /**
@@ -584,7 +587,7 @@ class StandardContextAssemblerTest {
                         """)),
                 new ToolCallBlock("provider-read-2", "read_tool_result", args("""
                         {"toolCallId":"call-missing","offset":0,"length":10}
-                        """))), Optional.empty()));
+                        """))), Optional.empty()), Optional.empty(), Optional.empty());
     }
 
     /**

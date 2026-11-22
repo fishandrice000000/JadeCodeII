@@ -206,13 +206,13 @@ class StandardAgentLoopToolTimeoutTest {
         List<SessionMessage> pending = fixture.store.readPendingExecutorMessages(runId);
         fixture.store.saveExecutorModelRequest(new ModelRequest("mr-" + runId + "-t1", runId, Optional.empty(), 1,
                 new ModelInput(fixture.settings.modelOptions(), "固定输入", List.of(), List.of())),
-                pending.stream().map(SessionMessage::id).toList());
+                pending.stream().map(SessionMessage::id).toList(), Optional.empty());
         String replyId = "reply-" + runId + "-t1";
         ObjectNode arguments = args("{\"command\":\"cat notes.txt\",\"timeoutSeconds\":" + timeoutSeconds + "}");
         fixture.store.saveModelReply(new StoredModelReply(replyId, "mr-" + runId + "-t1",
                 new Message(Message.Role.ASSISTANT, List.of(
                         new ToolCallBlock("provider-shell", "shell", arguments)), Optional.empty()),
-                List.of(new ToolCall(callId, replyId, 0))));
+                List.of(new ToolCall(callId, replyId, 0))), Optional.empty());
         Sandbox.Registration registration = new Sandbox.Registration("sandbox-1", runId, "execution-1",
                 "container-1", "test-image", Optional.empty());
         fixture.store.registerSandbox(new Sandbox.Environment(registration, fixture.workspace, List.of(),
@@ -404,7 +404,8 @@ class StandardAgentLoopToolTimeoutTest {
      * @return 可提交的完整回复
      */
     private static Success textReply(String text) {
-        return new Success(new Message(Message.Role.ASSISTANT, List.of(new TextBlock(text)), Optional.empty()));
+        return new Success(new Message(Message.Role.ASSISTANT, List.of(new TextBlock(text)), Optional.empty()),
+                Optional.empty(), Optional.empty());
     }
 
     /**
@@ -414,7 +415,8 @@ class StandardAgentLoopToolTimeoutTest {
      * @return 可提交的完整回复
      */
     private static Success replyWithCalls(ToolCallBlock... blocks) {
-        return new Success(new Message(Message.Role.ASSISTANT, List.of(blocks), Optional.empty()));
+        return new Success(new Message(Message.Role.ASSISTANT, List.of(blocks), Optional.empty()),
+                Optional.empty(), Optional.empty());
     }
 
     /**

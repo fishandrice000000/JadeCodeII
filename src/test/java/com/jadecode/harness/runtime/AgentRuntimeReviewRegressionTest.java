@@ -119,10 +119,10 @@ class AgentRuntimeReviewRegressionTest {
             runId = first.runId();
             assertEquals(StartResult.STARTED, store.tryStartRun(runId));
             store.saveExecutorModelRequest(new ModelRequest("mr-run-1-t1", runId, Optional.empty(), 1,
-                    fixtureInput()), List.of(first.messageId()));
+                    fixtureInput()), List.of(first.messageId()), Optional.empty());
             store.recordModelAttempt("mr-run-1-t1");
             store.saveModelReply(new StoredModelReply("reply-run-1-t1", "mr-run-1-t1", textMessage("第一次答复。"),
-                    List.of()));
+                    List.of()), Optional.empty());
             receipt(store.acceptUserMessage(session.id(), "request-2", "还有一件事。", 8));
         }
         try (Fixture fixture = new Fixture(Map.of("mr-run-1-t2", List.of(textReply("补充要求已处理。"))), 8,
@@ -298,11 +298,11 @@ class AgentRuntimeReviewRegressionTest {
             runId = first.runId();
             assertEquals(StartResult.STARTED, store.tryStartRun(runId));
             store.saveExecutorModelRequest(new ModelRequest("mr-run-1-t1", runId, Optional.empty(), 1,
-                    fixtureInput()), List.of(first.messageId()));
+                    fixtureInput()), List.of(first.messageId()), Optional.empty());
             String replyId = "reply-run-1-t1";
             ToolCall read = new ToolCall("call-run-1-t1-b0", replyId, 0);
             store.saveModelReply(new StoredModelReply(replyId, "mr-run-1-t1", textMessageWith(readCall("p-read")),
-                    List.of(read)));
+                    List.of(read)), Optional.empty());
             // 旧实例登记的环境使用 old-image，启动记录已提交但结果缺失
             store.registerSandbox(new Sandbox.Environment(new Registration("sb-old", runId, "execution-old",
                     "jadecodeii-sb-old", "old-image", Optional.empty()), folder.resolve("workspace"), List.of(),
@@ -338,12 +338,13 @@ class AgentRuntimeReviewRegressionTest {
             runId = first.runId();
             assertEquals(StartResult.STARTED, store.tryStartRun(runId));
             store.saveExecutorModelRequest(new ModelRequest("mr-run-1-t1", runId, Optional.empty(), 1,
-                    fixtureInput()), List.of(first.messageId()));
+                    fixtureInput()), List.of(first.messageId()), Optional.empty());
             String replyId = "reply-run-1-t1";
             ToolCall read = new ToolCall("call-run-1-t1-b0", replyId, 0);
             ToolCall second = new ToolCall("call-run-1-t1-b1", replyId, 1);
             store.saveModelReply(new StoredModelReply(replyId, "mr-run-1-t1",
-                    textMessageWith(readCall("p-first"), readCall("p-second")), List.of(read, second)));
+                    textMessageWith(readCall("p-first"), readCall("p-second")), List.of(read, second)),
+                    Optional.empty());
             store.registerSandbox(new Sandbox.Environment(new Registration("sb-old", runId, "execution-old",
                     "jadecodeii-sb-old", "test-image", Optional.empty()), folder.resolve("workspace"), List.of(),
                     List.of()));
@@ -531,10 +532,10 @@ class AgentRuntimeReviewRegressionTest {
             runId = first.runId();
             assertEquals(StartResult.STARTED, store.tryStartRun(runId));
             store.saveExecutorModelRequest(new ModelRequest("mr-run-1-t1", runId, Optional.empty(), 1,
-                    fixtureInput()), List.of(first.messageId()));
+                    fixtureInput()), List.of(first.messageId()), Optional.empty());
             store.saveModelReply(new StoredModelReply("reply-run-1-t1", "mr-run-1-t1",
                     textMessageWith(readCall("p-read")),
-                    List.of(new ToolCall("call-run-1-t1-b0", "reply-run-1-t1", 0))));
+                    List.of(new ToolCall("call-run-1-t1-b0", "reply-run-1-t1", 0))), Optional.empty());
             // 登记已提交、容器尚未创建，随后进程崩溃
             store.registerSandbox(new Sandbox.Environment(new Registration("sb-registered", runId, "execution-old",
                     "jadecodeii-sb-registered", "old-image", Optional.empty()), folder.resolve("workspace"),
@@ -568,10 +569,10 @@ class AgentRuntimeReviewRegressionTest {
             runId = first.runId();
             assertEquals(StartResult.STARTED, store.tryStartRun(runId));
             store.saveExecutorModelRequest(new ModelRequest("mr-run-1-t1", runId, Optional.empty(), 1,
-                    fixtureInput()), List.of(first.messageId()));
+                    fixtureInput()), List.of(first.messageId()), Optional.empty());
             store.saveModelReply(new StoredModelReply("reply-run-1-t1", "mr-run-1-t1",
                     textMessageWith(readCall("p-read")),
-                    List.of(new ToolCall("call-run-1-t1-b0", "reply-run-1-t1", 0))));
+                    List.of(new ToolCall("call-run-1-t1-b0", "reply-run-1-t1", 0))), Optional.empty());
             store.registerSandbox(new Sandbox.Environment(new Registration("sb-registered", runId, "execution-old",
                     "jadecodeii-sb-registered", "old-image", Optional.empty()), folder.resolve("workspace"),
                     List.of(), List.of()));
@@ -675,7 +676,8 @@ class AgentRuntimeReviewRegressionTest {
      * @return 助手角色的完整回复
      */
     private static Success replyWithCalls(ToolCallBlock... blocks) {
-        return new Success(new Message(Message.Role.ASSISTANT, List.of(blocks), Optional.empty()));
+        return new Success(new Message(Message.Role.ASSISTANT, List.of(blocks), Optional.empty()),
+                Optional.empty(), Optional.empty());
     }
 
     /**
@@ -685,7 +687,7 @@ class AgentRuntimeReviewRegressionTest {
      * @return 助手角色的文本回复
      */
     private static Success textReply(String text) {
-        return new Success(textMessage(text));
+        return new Success(textMessage(text), Optional.empty(), Optional.empty());
     }
 
     /**
@@ -1036,9 +1038,10 @@ class AgentRuntimeReviewRegressionTest {
         private void commitTextReply(String runId, String requestId, String replyId, String text,
                 List<String> includedMessageIds) {
             store.saveExecutorModelRequest(new ModelRequest(requestId, runId, Optional.empty(), 1, fixtureInput()),
-                    includedMessageIds);
+                    includedMessageIds, Optional.empty());
             store.recordModelAttempt(requestId);
-            store.saveModelReply(new StoredModelReply(replyId, requestId, textMessage(text), List.of()));
+            store.saveModelReply(new StoredModelReply(replyId, requestId, textMessage(text), List.of()),
+                    Optional.empty());
         }
 
         /**
@@ -1054,9 +1057,9 @@ class AgentRuntimeReviewRegressionTest {
         private void commitSingleCallReply(String runId, String requestId, String replyId, String toolCallId,
                 ToolCallBlock block, List<String> includedMessageIds) {
             store.saveExecutorModelRequest(new ModelRequest(requestId, runId, Optional.empty(), 1, fixtureInput()),
-                    includedMessageIds);
+                    includedMessageIds, Optional.empty());
             store.saveModelReply(new StoredModelReply(replyId, requestId, textMessageWith(block),
-                    List.of(new ToolCall(toolCallId, replyId, 0))));
+                    List.of(new ToolCall(toolCallId, replyId, 0))), Optional.empty());
         }
 
         /**
@@ -1072,10 +1075,11 @@ class AgentRuntimeReviewRegressionTest {
         private void commitTwoCallReply(String runId, String requestId, String replyId, ToolCallBlock first,
                 ToolCallBlock second, List<String> includedMessageIds) {
             store.saveExecutorModelRequest(new ModelRequest(requestId, runId, Optional.empty(), 1, fixtureInput()),
-                    includedMessageIds);
+                    includedMessageIds, Optional.empty());
             store.saveModelReply(new StoredModelReply(replyId, requestId, textMessageWith(first, second),
                     List.of(new ToolCall("call-run-1-t1-b0", replyId, 0),
-                            new ToolCall("call-run-1-t1-b1", replyId, 1))));
+                            new ToolCall("call-run-1-t1-b1", replyId, 1))),
+                    Optional.empty());
         }
 
         /**

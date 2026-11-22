@@ -44,23 +44,6 @@ public interface ContextAssembler {
             Limits limits, Optional<VerificationRun> verification) {
 
         /**
-         * 创建 Executor 请求的组装描述。
-         *
-         * @param execution 本次使用的原 Session 或独立验收历史
-         * @param options 本次选定的模型供应商、模型与请求配置
-         * @param systemInstructions 当前角色使用的指令
-         * @param tools 本次请求可使用的工具定义
-         * @param pendingMessages Executor 按会话顺序选择的待处理消息
-         * @param taskMemory 当前适用的已发布 Task 记忆
-         * @param limits 窗口与工具结果片段的配置
-         */
-        public Request(Execution execution, ModelInput.Options options, String systemInstructions,
-                List<ModelInput.ToolDefinition> tools, List<SessionMessage> pendingMessages,
-                Optional<String> taskMemory, Limits limits) {
-            this(execution, options, systemInstructions, tools, pendingMessages, taskMemory, limits, Optional.empty());
-        }
-
-        /**
          * 保存一次上下文组装请求。
          *
          * @param execution 本次使用的原 Session 或独立验收历史

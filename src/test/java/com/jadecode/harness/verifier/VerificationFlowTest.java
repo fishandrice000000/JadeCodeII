@@ -194,7 +194,8 @@ class VerificationFlowTest {
                 "delivery-run-1-t1", List.of(VerificationFixture.decision(true)),
                 "mr-run-1-t1", List.of(new com.jadecode.harness.model.ModelAdapter.Success(
                         new com.jadecode.harness.model.Message(com.jadecode.harness.model.Message.Role.ASSISTANT,
-                                List.of(read, submit), Optional.empty()))),
+                                List.of(read, submit), Optional.empty()),
+                        Optional.empty(), Optional.empty())),
                 "mr-run-1-t2", List.of(VerificationFixture.submission("交付 notes.txt")),
                 "vr-" + verificationId + "-t1", List.of(VerificationFixture.report(true)));
         try (VerificationFixture fixture = new VerificationFixture(folder, script)) {

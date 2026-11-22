@@ -320,7 +320,8 @@ class StandardAgentRuntimeTest {
      * @return 助手角色的完整回复
      */
     private static Success replyWithCalls(ToolCallBlock... blocks) {
-        return new Success(new Message(Message.Role.ASSISTANT, List.of(blocks), Optional.empty()));
+        return new Success(new Message(Message.Role.ASSISTANT, List.of(blocks), Optional.empty()),
+                Optional.empty(), Optional.empty());
     }
 
     /**
@@ -474,7 +475,7 @@ class StandardAgentRuntimeTest {
                     Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(tools.definitions(), false)));
             StandardAgentLoop loop = new StandardAgentLoop(store, database.toolAuthorizationStore(),
                     new ScriptedModelAdapter(script, new Success(new Message(Message.Role.ASSISTANT,
-                            List.of(new TextBlock("已完成。")), Optional.empty()))),
+                            List.of(new TextBlock("已完成。")), Optional.empty()), Optional.empty(), Optional.empty())),
                     new LinearContextAssembler(database.historyReader()), unusedCompactor(),
                     new HarnessContextTools(database.historyReader()), sandbox,
                     new CodingToolAuthorizationPolicy(tools, Map.of()), tools, tools, stopper, settings,

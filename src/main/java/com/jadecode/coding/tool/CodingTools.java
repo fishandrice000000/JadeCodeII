@@ -111,15 +111,6 @@ public interface CodingTools extends ToolRecovery, ToolTimeoutPolicy {
             }
         }
 
-        /**
-         * 保存未显式声明时限的 Shell 调用。
-         *
-         * @param command 提交给工作环境 Shell 的命令正文
-         * @param networkTargets 该调用申请访问的联网目标，缺省或空列表表示离线执行
-         */
-        public Shell(String command, List<String> networkTargets) {
-            this(command, networkTargets, Optional.empty());
-        }
     }
 
     /** 描述结构化单文件写入执行前必须满足的目标状态。 */

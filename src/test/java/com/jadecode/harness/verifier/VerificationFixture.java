@@ -294,7 +294,7 @@ final class VerificationFixture implements AutoCloseable {
         String replyId = "reply-" + runId + "-t" + turn;
         StoredModelReply reply = new StoredModelReply(replyId, requestId, message,
                 List.of(new ToolCall(submissionCallId, replyId, 0)));
-        store.saveModelReply(reply);
+        store.saveModelReply(reply, Optional.empty());
         return replyId;
     }
 
@@ -319,7 +319,7 @@ final class VerificationFixture implements AutoCloseable {
                 List.of(new ToolCallBlock("provider-" + callId, toolName, arguments)), Optional.empty());
         String replyId = "reply-" + runId + "-t" + turn;
         store.saveModelReply(new StoredModelReply(replyId, requestId, message,
-                List.of(new ToolCall(callId, replyId, 0))));
+                List.of(new ToolCall(callId, replyId, 0))), Optional.empty());
         return replyId;
     }
 
@@ -360,7 +360,7 @@ final class VerificationFixture implements AutoCloseable {
         String replyId = "vreply-" + verificationId + "-t" + turn;
         StoredModelReply reply = new StoredModelReply(replyId, requestId, message,
                 List.of(new ToolCall(callId, replyId, 0)));
-        store.saveModelReply(reply);
+        store.saveModelReply(reply, Optional.empty());
         return replyId;
     }
 
@@ -378,7 +378,8 @@ final class VerificationFixture implements AutoCloseable {
         store.saveVerifierModelRequest(new ModelRequest(requestId, runId, Optional.of(verificationId), turn, input));
         store.recordModelAttempt(requestId);
         store.saveModelReply(new StoredModelReply("vreply-" + verificationId + "-t" + turn, requestId,
-                new Message(Message.Role.ASSISTANT, List.of(new TextBlock(text)), Optional.empty()), List.of()));
+                new Message(Message.Role.ASSISTANT, List.of(new TextBlock(text)), Optional.empty()), List.of()),
+                Optional.empty());
     }
 
     /**
@@ -426,7 +427,8 @@ final class VerificationFixture implements AutoCloseable {
 
     static Success toolReply(String toolName, ObjectNode arguments) {
         return new Success(new Message(Message.Role.ASSISTANT,
-                List.of(new ToolCallBlock("provider-" + toolName, toolName, arguments)), Optional.empty()));
+                List.of(new ToolCallBlock("provider-" + toolName, toolName, arguments)), Optional.empty()),
+                Optional.empty(), Optional.empty());
     }
 
     static Success decision(boolean required) {
@@ -437,11 +439,13 @@ final class VerificationFixture implements AutoCloseable {
     }
 
     static Success calls(ToolCallBlock... blocks) {
-        return new Success(new Message(Message.Role.ASSISTANT, List.of(blocks), Optional.empty()));
+        return new Success(new Message(Message.Role.ASSISTANT, List.of(blocks), Optional.empty()),
+                Optional.empty(), Optional.empty());
     }
 
     static Success text(String value) {
-        return new Success(new Message(Message.Role.ASSISTANT, List.of(new TextBlock(value)), Optional.empty()));
+        return new Success(new Message(Message.Role.ASSISTANT, List.of(new TextBlock(value)), Optional.empty()),
+                Optional.empty(), Optional.empty());
     }
 
     static Success submission(String goal) {

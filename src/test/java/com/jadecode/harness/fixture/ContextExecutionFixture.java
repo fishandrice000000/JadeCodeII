@@ -214,7 +214,8 @@ public final class ContextExecutionFixture implements AutoCloseable {
             ContextAssembler.Limits probeLimits) {
         return assembler.assemble(new ContextAssembler.Request(execution, settings.modelOptions(),
                 settings.executorSystemInstructions(),
-                settings.toolCatalog(AgentRole.EXECUTOR).definitions(), pending, Optional.empty(), probeLimits));
+                settings.toolCatalog(AgentRole.EXECUTOR).definitions(), pending, Optional.empty(), probeLimits,
+                Optional.empty()));
     }
 
     /**
