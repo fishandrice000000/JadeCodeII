@@ -298,6 +298,9 @@ public final class StandardTaskMaintainer implements TaskMaintainer {
         Map<String, SessionHistory> histories = new HashMap<>();
         Map<String, List<Evidence<VerificationReport>>> reports = new HashMap<>();
         while (true) {
+            // 新请求可能带来新的 Session 证据和验收报告，每轮重新读取完整历史
+            histories.clear();
+            reports.clear();
             MaintenanceBatch extraction = store.readPendingMaintenance(taskId);
             Set<String> summarized = new HashSet<>();
             for (RolloutSummary summary : extraction.summaries()) {
