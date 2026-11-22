@@ -1,5 +1,6 @@
 package com.jadecode.harness.storage;
 
+import com.jadecode.harness.fixture.TaskSessions;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -214,7 +215,7 @@ class SqliteHistoryReaderTest {
         try (SqliteDatabase database = SqliteDatabase.open(folder.resolve("store.db"))) {
             SqliteExecutionStore store = database.executionStore();
             SqliteHistoryReader reader = database.historyReader();
-            Session session = store.createSession(folder.resolve("workspace"));
+            Session session = TaskSessions.create(database, folder.resolve("workspace"));
             MessageReceipt first = receipt(store.acceptUserMessage(session.id(), "request-1", "实现并验收。", 8));
             String runId = first.runId();
             assertEquals(StartResult.STARTED, store.tryStartRun(runId));
@@ -270,7 +271,7 @@ class SqliteHistoryReaderTest {
         SqliteExecutionStore store = database.executionStore();
         SqliteHistoryReader reader = database.historyReader();
         // 会话 A：受理、启动、两轮模型请求与工具批次后完成
-        Session sessionA = store.createSession(workspace);
+        Session sessionA = TaskSessions.create(database, workspace);
         MessageReceipt first = receipt(store.acceptUserMessage(sessionA.id(), "request-1",
                 scenario.active().firstMessage().body(), 16));
         String runA = first.runId();
@@ -303,7 +304,7 @@ class SqliteHistoryReaderTest {
                 Optional.empty());
         assertEquals(CompletionResult.COMPLETED, store.tryCompleteRun(runA));
         // 会话 B：同一 Workspace 上受理、启动后中止，消息未纳入任何请求
-        Session sessionB = store.createSession(workspace);
+        Session sessionB = TaskSessions.create(database, workspace);
         MessageReceipt queued = receipt(store.acceptUserMessage(sessionB.id(), "request-b1",
                 scenario.queued().firstMessage().body(), 8));
         String runB = queued.runId();

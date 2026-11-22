@@ -1,5 +1,6 @@
 package com.jadecode.harness.storage;
 
+import com.jadecode.harness.fixture.TaskSessions;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -55,6 +56,16 @@ class SqliteDatabaseTest {
                 Set.of("delivery_required", "delivery_generation")));
         assertTrue(tableColumns(databaseFile, "sandbox_instances").contains("verification_id"));
         assertTrue(indexNames(databaseFile, "sandbox_instances").contains("sandbox_instances_verification"));
+        assertTrue(tableColumns(databaseFile, "sessions").containsAll(
+                Set.of("task_id", "rollout_registered_through")));
+        assertTrue(tableColumns(databaseFile, "tasks").containsAll(
+                Set.of("version", "goal", "constraints", "memory", "created_order")));
+        assertTrue(tableColumns(databaseFile, "task_changes").containsAll(
+                Set.of("source_history", "note_tool_call_ids")));
+        assertTrue(tableColumns(databaseFile, "task_rollout_requests").containsAll(
+                Set.of("after_evidence_sequence", "through_evidence_sequence", "completed")));
+        assertTrue(tableColumns(databaseFile, "task_memory_notes").containsAll(
+                Set.of("status", "source_evidence_sequence", "reviewed_version")));
     }
 
     /**
@@ -73,7 +84,7 @@ class SqliteDatabaseTest {
         String runId;
         try (SqliteDatabase database = SqliteDatabase.open(databaseFile)) {
             ExecutionStore store = database.executionStore();
-            Session session = store.createSession(workspace);
+            Session session = TaskSessions.create(database, workspace);
             sessionId = session.id();
             MessageReceipt receipt = (MessageReceipt) store.acceptUserMessage(session.id(), "request-1",
                     "读取 notes.txt。", 8);

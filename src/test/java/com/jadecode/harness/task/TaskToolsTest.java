@@ -1,0 +1,333 @@
+package com.jadecode.harness.task;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
+import com.jadecode.harness.model.Message;
+import com.jadecode.harness.model.ModelInput;
+import com.jadecode.harness.model.ModelRequest;
+import com.jadecode.harness.model.StoredModelReply;
+import com.jadecode.harness.runtime.AgentLoop.Execution;
+import com.jadecode.harness.session.Session;
+import com.jadecode.harness.session.SessionMessage;
+import com.jadecode.harness.storage.ExecutionStore;
+import com.jadecode.harness.storage.ExecutionStore.MessageReceipt;
+import com.jadecode.harness.storage.SqliteDatabase;
+import com.jadecode.harness.storage.SqliteExecutionStore;
+import com.jadecode.harness.storage.SqliteTaskStore;
+import com.jadecode.harness.task.TaskStore.NewTask;
+import com.jadecode.harness.task.TaskStore.Publication;
+import com.jadecode.harness.task.TaskStore.TaskDefinition;
+import com.jadecode.harness.task.TaskStore.TaskSnapshot;
+import com.jadecode.harness.tool.ToolCall;
+import com.jadecode.harness.tool.ToolCatalog;
+import com.jadecode.harness.tool.ToolResult;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+/**
+ * 用真实 SQLite 核对 memory_note 与 read_task_memory 的工具契约。
+ */
+class TaskToolsTest {
+
+    /** 每个测试独立的临时目录。 */
+    @TempDir
+    Path folder;
+
+    /**
+     * memory_note 保存候选并补入回复证据，read_task_memory 返回最新版本和覆盖范围。
+     *
+     * @throws Exception 创建目录或写入数据失败
+     */
+    @Test
+    void savesNoteAndReadsPublishedTask() throws Exception {
+        try (Fixture fixture = new Fixture(folder)) {
+            ToolResult saved = fixture.tools().execute(fixture.noteCallId(), noteCall(JsonNodeFactory.instance
+                    .objectNode().put("topic", "阻塞").put("text", "等待依赖").put("scope", "workspace")),
+                    fixture.execution());
+            assertEquals(ToolResult.Status.SUCCESS, saved.status());
+            assertEquals(1, fixture.store().readPendingMaintenance(fixture.session().taskId()).notes().size());
+            TaskStore.MemoryNote note = fixture.store().readPendingMaintenance(fixture.session().taskId())
+                    .notes().getFirst();
+            fixture.store().publish(new Publication(fixture.session().taskId(), 1, List.of(note.candidate()),
+                    List.of(), List.of(note.toolCallId()), "采用笔记")).orElseThrow();
+            ToolResult read = fixture.tools().execute("call-read", readCall(), fixture.execution());
+            assertEquals(ToolResult.Status.SUCCESS, read.status());
+            assertTrue(read.output().contains("版本 2"));
+            assertTrue(read.output().contains("共享目标"));
+            assertTrue(read.output().contains("阻塞"));
+            assertTrue(read.output().contains("等待依赖"));
+        }
+    }
+
+    /**
+     * 同一 memory_note 调用重复执行保持幂等，非法 scope 返回失败结果。
+     *
+     * @throws Exception 创建目录或写入数据失败
+     */
+    @Test
+    void duplicateNoteIsIdempotentAndInvalidScopeFails() throws Exception {
+        try (Fixture fixture = new Fixture(folder)) {
+            ToolCallBlock note = noteCall(JsonNodeFactory.instance.objectNode().put("topic", "进展")
+                    .put("text", "第一步完成"));
+            ToolResult first = fixture.tools().execute(fixture.noteCallId(), note, fixture.execution());
+            ToolResult second = fixture.tools().execute(fixture.noteCallId(), note, fixture.execution());
+            assertEquals(ToolResult.Status.SUCCESS, first.status());
+            assertEquals(ToolResult.Status.SUCCESS, second.status());
+            assertEquals(1, fixture.store().readPendingMaintenance(fixture.session().taskId()).notes().size());
+            ToolResult invalid = fixture.tools().execute("call-other",
+                    noteCall(JsonNodeFactory.instance.objectNode().put("topic", "进展").put("text", "第二步")
+                            .put("scope", "other")),
+                    fixture.execution());
+            assertEquals(ToolResult.Status.FAILURE, invalid.status());
+        }
+    }
+
+    /**
+     * Verifier 执行不能读写 Task；未发布 Task 的读取返回失败。
+     *
+     * @throws Exception 创建目录或写入数据失败
+     */
+    @Test
+    void verifierCannotUseTaskTools() throws Exception {
+        try (Fixture fixture = new Fixture(folder)) {
+            Execution verifier = new Execution(fixture.session().id(), fixture.runId(),
+                    Optional.of("verification-1"), fixture.workspace(), 8, fixture.workspace(),
+                    new ToolCatalog(List.of()));
+            ToolResult result = fixture.tools().execute("call-read", readCall(), verifier);
+            assertEquals(ToolResult.Status.FAILURE, result.status());
+            assertTrue(result.output().contains("Verifier"));
+        }
+    }
+
+    /**
+     * 构造 memory_note 调用块。
+     *
+     * @param arguments 参数
+     * @return 调用块
+     */
+    private static ToolCallBlock noteCall(ObjectNode arguments) {
+        return new ToolCallBlock("provider-note", TaskToolNames.MEMORY_NOTE, arguments);
+    }
+
+    /**
+     * 构造 read_task_memory 调用块。
+     *
+     * @return 调用块
+     */
+    private static ToolCallBlock readCall() {
+        return new ToolCallBlock("provider-read", TaskToolNames.READ_TASK_MEMORY,
+                JsonNodeFactory.instance.objectNode());
+    }
+
+    /** 测试数据库与工具。 */
+    private static final class Fixture implements AutoCloseable {
+
+        /** 数据库文件。 */
+        private final Path databaseFile;
+
+        /** Workspace。 */
+        private final Path workspace;
+
+        /** 数据库。 */
+        private final SqliteDatabase database;
+
+        /** Task 存储。 */
+        private final SqliteTaskStore store;
+
+        /** 执行存储。 */
+        private final SqliteExecutionStore executions;
+
+        /** 会话。 */
+        private final Session session;
+
+        /** run ID。 */
+        private final String runId;
+
+        /** memory_note 调用 ID。 */
+        private final String noteCallId;
+
+        /** Task 工具。 */
+        private final TaskTools tools;
+
+        /**
+         * 创建测试数据。
+         *
+         * @param folder 临时目录
+         * @throws Exception 创建目录或写入数据失败
+         */
+        private Fixture(Path folder) throws Exception {
+            this.workspace = folder.resolve("workspace");
+            Files.createDirectories(workspace);
+            this.databaseFile = folder.resolve("store.db");
+            this.database = SqliteDatabase.open(databaseFile);
+            this.store = database.taskStore();
+            this.executions = database.executionStore();
+            this.session = store.createSession(workspace,
+                    new NewTask(new TaskDefinition("共享目标", List.of("共享约束"))));
+            MessageReceipt first = (MessageReceipt) executions.acceptUserMessage(session.id(), "request-1",
+                    "记录进展。", 32);
+            this.runId = first.runId();
+            assertEquals(ExecutionStore.StartResult.STARTED, executions.tryStartRun(runId));
+            List<SessionMessage> pending = executions.readPendingExecutorMessages(runId);
+            executions.saveExecutorModelRequest(new ModelRequest("mr-" + runId + "-t1", runId, Optional.empty(), 1,
+                    new ModelInput(options(), "固定输入", List.of(), List.of())),
+                    pending.stream().map(SessionMessage::id).toList(), Optional.empty());
+            ObjectNode arguments = JsonNodeFactory.instance.objectNode().put("topic", "进展").put("text", "第一步完成");
+            this.noteCallId = "call-" + runId + "-t1-b0";
+            Message reply = new Message(Message.Role.ASSISTANT,
+                    List.of(new ToolCallBlock("provider-note", TaskToolNames.MEMORY_NOTE, arguments)),
+                    Optional.empty());
+            executions.saveModelReply(new StoredModelReply("reply-" + runId + "-t1", "mr-" + runId + "-t1", reply,
+                    List.of(new ToolCall(noteCallId, "reply-" + runId + "-t1", 0))), Optional.empty());
+            this.tools = new TaskTools(store, new StoreMaintainer(store, executions));
+        }
+
+        /**
+         * 返回当前 Executor 执行描述。
+         *
+         * @return 执行描述
+         */
+        private Execution execution() {
+            return new Execution(session.id(), runId, Optional.empty(), workspace, 8, workspace,
+                    new ToolCatalog(List.of()));
+        }
+
+        /**
+         * 返回 Task 存储。
+         *
+         * @return Task 存储
+         */
+        private SqliteTaskStore store() {
+            return store;
+        }
+
+        /**
+         * 返回 Task 工具。
+         *
+         * @return Task 工具
+         */
+        private TaskTools tools() {
+            return tools;
+        }
+
+        /**
+         * 返回会话。
+         *
+         * @return 会话
+         */
+        private Session session() {
+            return session;
+        }
+
+        /**
+         * 返回 run ID。
+         *
+         * @return run ID
+         */
+        private String runId() {
+            return runId;
+        }
+
+        /**
+         * 返回 memory_note 调用 ID。
+         *
+         * @return 调用 ID
+         */
+        private String noteCallId() {
+            return noteCallId;
+        }
+
+        /**
+         * 返回 Workspace。
+         *
+         * @return Workspace
+         */
+        private Path workspace() {
+            return workspace;
+        }
+
+        /**
+         * 关闭数据库。
+         */
+        @Override
+        public void close() {
+            database.close();
+        }
+    }
+
+    /** 直接读取 TaskStore 的维护器。 */
+    private static final class StoreMaintainer implements TaskMaintainer {
+
+        /** Task 存储。 */
+        private final TaskStore store;
+
+        /** 执行存储。 */
+        private final ExecutionStore executions;
+
+        /**
+         * 创建维护器。
+         *
+         * @param store Task 存储
+         * @param executions 执行存储
+         */
+        private StoreMaintainer(TaskStore store, ExecutionStore executions) {
+            this.store = store;
+            this.executions = executions;
+        }
+
+        /**
+         * 读取 Session 绑定 Task 的最新版本。
+         *
+         * @param sessionId Session ID
+         * @param maxWait 最长等待时间
+         * @return 最新版本
+         */
+        @Override
+        public Optional<TaskSnapshot> refreshForContext(String sessionId, Duration maxWait) {
+            return readForSession(sessionId);
+        }
+
+        /**
+         * 读取 Session 绑定 Task 的最新版本。
+         *
+         * @param sessionId Session ID
+         * @return 最新版本
+         */
+        @Override
+        public Optional<TaskSnapshot> readForSession(String sessionId) {
+            Session session = executions.findSession(sessionId).orElseThrow();
+            return store.findLatest(session.taskId());
+        }
+
+        /**
+         * 直接返回最新版本。
+         *
+         * @param taskId Task ID
+         * @return 已完成结果
+         */
+        @Override
+        public CompletionStage<TaskSnapshot> maintain(String taskId) {
+            return CompletableFuture.completedFuture(store.findLatest(taskId).orElseThrow());
+        }
+    }
+
+    /**
+     * 返回测试模型配置。
+     *
+     * @return 模型配置
+     */
+    private static ModelInput.Options options() {
+        return new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64);
+    }
+}

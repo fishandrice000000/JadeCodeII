@@ -49,10 +49,26 @@ public final class SqliteDatabase implements AutoCloseable {
             "CREATE TABLE IF NOT EXISTS store_counters ("
                     + "name TEXT PRIMARY KEY, "
                     + "value INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS tasks ("
+                    + "id TEXT PRIMARY KEY, "
+                    + "version INTEGER NOT NULL, "
+                    + "goal TEXT NOT NULL, "
+                    + "constraints TEXT NOT NULL, "
+                    + "memory TEXT NOT NULL, "
+                    + "created_order INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS task_changes ("
+                    + "task_id TEXT NOT NULL REFERENCES tasks(id), "
+                    + "version INTEGER NOT NULL, "
+                    + "description TEXT NOT NULL, "
+                    + "source_history TEXT NOT NULL, "
+                    + "note_tool_call_ids TEXT NOT NULL, "
+                    + "created_order INTEGER NOT NULL, "
+                    + "PRIMARY KEY(task_id, version))",
             "CREATE TABLE IF NOT EXISTS sessions ("
                     + "id TEXT PRIMARY KEY, "
                     + "workspace_path TEXT NOT NULL, "
-                    + "task_id TEXT, "
+                    + "task_id TEXT NOT NULL REFERENCES tasks(id), "
+                    + "rollout_registered_through INTEGER NOT NULL DEFAULT 0, "
                     + "authorization_mode TEXT NOT NULL DEFAULT 'NORMAL')",
             "CREATE TABLE IF NOT EXISTS runs ("
                     + "id TEXT PRIMARY KEY, "
@@ -165,6 +181,32 @@ public final class SqliteDatabase implements AutoCloseable {
                     + "covered_through_request_id TEXT NOT NULL REFERENCES model_requests(id), "
                     + "summary_text TEXT NOT NULL, "
                     + "PRIMARY KEY(session_id, scope))",
+            "CREATE TABLE IF NOT EXISTS task_rollout_requests ("
+                    + "id TEXT PRIMARY KEY, "
+                    + "task_id TEXT NOT NULL REFERENCES tasks(id), "
+                    + "session_id TEXT NOT NULL REFERENCES sessions(id), "
+                    + "after_evidence_sequence INTEGER NOT NULL, "
+                    + "through_evidence_sequence INTEGER NOT NULL, "
+                    + "completed INTEGER NOT NULL DEFAULT 0, "
+                    + "completed_version INTEGER, "
+                    + "created_order INTEGER NOT NULL, "
+                    + "UNIQUE(session_id, after_evidence_sequence, through_evidence_sequence))",
+            "CREATE INDEX IF NOT EXISTS task_rollout_requests_pending"
+                    + " ON task_rollout_requests(task_id, completed, created_order)",
+            "CREATE TABLE IF NOT EXISTS task_memory_notes ("
+                    + "tool_call_id TEXT PRIMARY KEY REFERENCES tool_calls(id), "
+                    + "task_id TEXT NOT NULL REFERENCES tasks(id), "
+                    + "session_id TEXT NOT NULL REFERENCES sessions(id), "
+                    + "topic TEXT NOT NULL, "
+                    + "workspace_path TEXT, "
+                    + "text TEXT NOT NULL, "
+                    + "evidence_sequences TEXT NOT NULL, "
+                    + "source_evidence_sequence INTEGER NOT NULL, "
+                    + "status TEXT NOT NULL, "
+                    + "reviewed_version INTEGER, "
+                    + "created_order INTEGER NOT NULL)",
+            "CREATE INDEX IF NOT EXISTS task_memory_notes_pending"
+                    + " ON task_memory_notes(task_id, status, created_order)",
             "CREATE TABLE IF NOT EXISTS session_commit_log ("
                     + "session_id TEXT NOT NULL, "
                     + "commit_position INTEGER NOT NULL, "
@@ -280,6 +322,15 @@ public final class SqliteDatabase implements AutoCloseable {
      */
     public SqliteVerificationStore verificationStore() {
         return new SqliteVerificationStore(this);
+    }
+
+    /**
+     * 创建包裹本数据库的 Task 存储。
+     *
+     * @return 供 Session 创建、Task 发布和维护流程使用的存储
+     */
+    public SqliteTaskStore taskStore() {
+        return new SqliteTaskStore(this);
     }
 
     /**
@@ -746,7 +797,7 @@ public final class SqliteDatabase implements AutoCloseable {
      */
     static Session mapSession(ResultSet rows) throws SQLException {
         return new Session(rows.getString("id"), Path.of(rows.getString("workspace_path")),
-                optionalColumn(rows, "task_id"));
+                rows.getString("task_id"));
     }
 
     /**

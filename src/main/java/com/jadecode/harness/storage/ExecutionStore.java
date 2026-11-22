@@ -9,7 +9,6 @@ import com.jadecode.harness.tool.Sandbox;
 import com.jadecode.harness.tool.ToolAttempt;
 import com.jadecode.harness.tool.ToolCall;
 import com.jadecode.harness.tool.ToolResult;
-import java.nio.file.Path;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Objects;
@@ -21,14 +20,6 @@ import java.util.Optional;
  * 存储无法完成读写时抛出 {@link IllegalStateException}。失败的写入事务整体回滚。
  */
 public interface ExecutionStore {
-
-    /**
-     * 持久化一个未绑定 Task 的新 Session，由存储分配会话 ID。
-     *
-     * @param workspace 调用方确定的 Workspace 目录，与其他会话共享该目录时使用同一工作目录身份
-     * @return 已提交的 Session
-     */
-    Session createSession(Path workspace);
 
     /**
      * 按持久 ID 查询 Session。

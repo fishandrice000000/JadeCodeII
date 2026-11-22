@@ -1,5 +1,6 @@
 package com.jadecode.harness.storage;
 
+import com.jadecode.harness.fixture.TaskSessions;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -87,7 +88,7 @@ class SqliteContextSummaryStoreTest {
             assertThrows(IllegalArgumentException.class, () -> store.publish(
                     new ContextSummary(sessionId, Optional.empty(), "mr-missing-t1", "S"), Optional.empty()));
             // 端点属于其他会话
-            Session other = fixture.store().createSession(folder.resolve("other-workspace"));
+            Session other = TaskSessions.create(fixture.database(), folder.resolve("other-workspace"));
             MessageReceipt receipt = (MessageReceipt) fixture.store().acceptUserMessage(other.id(), "other-1",
                     "另一会话。", 8);
             assertTrue(fixture.store().tryStartRun(receipt.runId()) == ExecutionStore.StartResult.STARTED);

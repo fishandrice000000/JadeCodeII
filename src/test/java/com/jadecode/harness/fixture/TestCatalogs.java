@@ -2,6 +2,7 @@ package com.jadecode.harness.fixture;
 
 import com.jadecode.harness.context.HarnessContextTools;
 import com.jadecode.harness.model.ModelInput;
+import com.jadecode.harness.task.TaskToolNames;
 import com.jadecode.harness.tool.ToolCatalog;
 import com.jadecode.harness.tool.ToolRoute;
 import com.jadecode.harness.verifier.VerificationTools;
@@ -53,13 +54,16 @@ public final class TestCatalogs {
             if (VerificationTools.isSubmission(tool.name()) || VerificationTools.isReport(tool.name())) {
                 continue;
             }
-            if (verifier && "write_file".equals(tool.name())) {
+            if (verifier && ("write_file".equals(tool.name())
+                    || TaskToolNames.INTERNAL_TOOL_NAMES.contains(tool.name()))) {
                 continue;
             }
             ToolRoute route = HarnessContextTools.READ_TOOL_RESULT.equals(tool.name())
                     || HarnessContextTools.COMPACT_CONTEXT.equals(tool.name())
                             ? ToolRoute.CONTEXT
-                            : ToolRoute.SANDBOX;
+                            : TaskToolNames.INTERNAL_TOOL_NAMES.contains(tool.name())
+                                    ? ToolRoute.TASK
+                                    : ToolRoute.SANDBOX;
             entries.add(new ToolCatalog.Entry(tool, route));
         }
         return entries;

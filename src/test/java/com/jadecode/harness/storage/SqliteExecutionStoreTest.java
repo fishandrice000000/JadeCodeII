@@ -1,5 +1,6 @@
 package com.jadecode.harness.storage;
 
+import com.jadecode.harness.fixture.TaskSessions;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -67,7 +68,7 @@ class SqliteExecutionStoreTest {
         Path workspace = folder.resolve("workspace");
         try (SqliteDatabase database = SqliteDatabase.open(folder.resolve("store.db"))) {
             SqliteExecutionStore store = database.executionStore();
-            Session session = store.createSession(workspace);
+            Session session = TaskSessions.create(database, workspace);
             MessageReceipt first = receipt(store.acceptUserMessage(session.id(), "request-1", "第一份正文", 8));
             assertEquals(Run.Status.QUEUED, store.findRun(first.runId()).orElseThrow().run().status());
             assertEquals(8, store.findRun(first.runId()).orElseThrow().executorReplyLimit());
@@ -77,7 +78,7 @@ class SqliteExecutionStoreTest {
             MessageReceipt appended = receipt(store.acceptUserMessage(session.id(), "request-2", "追加要求", 8));
             assertEquals(first.runId(), appended.runId());
             // 新建 run 需要正数回复额度，追加到未结束 run 时不校验
-            Session idle = store.createSession(folder.resolve("workspace-2"));
+            Session idle = TaskSessions.create(database, folder.resolve("workspace-2"));
             assertThrows(IllegalArgumentException.class,
                     () -> store.acceptUserMessage(idle.id(), "request-idle", "正文", 0));
             // 未知会话与未知 run 的行为
@@ -99,7 +100,7 @@ class SqliteExecutionStoreTest {
     void concurrentAcceptanceSharesOneUnfinishedRun() throws Exception {
         try (SqliteDatabase database = SqliteDatabase.open(folder.resolve("store.db"))) {
             SqliteExecutionStore store = database.executionStore();
-            Session session = store.createSession(folder.resolve("workspace"));
+            Session session = TaskSessions.create(database, folder.resolve("workspace"));
             ExecutorService pool = Executors.newFixedThreadPool(4);
             try {
                 List<Future<MessageAcceptance>> submissions = new ArrayList<>();
@@ -134,7 +135,7 @@ class SqliteExecutionStoreTest {
         String runId;
         try (SqliteDatabase database = SqliteDatabase.open(file)) {
             SqliteExecutionStore store = database.executionStore();
-            runId = runningRunWithCommittedRequest(store, workspace, requestId);
+            runId = runningRunWithCommittedRequest(database, store, workspace, requestId);
             StoredModelReply reply = StorageStory.reply(replyId, requestId, scenario);
             database.armCommitInterceptor(() -> {
                 throw new IllegalStateException("提交边界注入失败");
@@ -168,7 +169,7 @@ class SqliteExecutionStoreTest {
         Path file = folder.resolve("store.db");
         try (SqliteDatabase database = SqliteDatabase.open(file)) {
             SqliteExecutionStore store = database.executionStore();
-            Session session = store.createSession(workspace);
+            Session session = TaskSessions.create(database, workspace);
             MessageReceipt firstMessage = receipt(store.acceptUserMessage(session.id(), "request-1",
                     scenario.active().firstMessage().body(), 16));
             String runId = firstMessage.runId();
@@ -251,7 +252,7 @@ class SqliteExecutionStoreTest {
         String runId;
         try (SqliteDatabase database = SqliteDatabase.open(file)) {
             SqliteExecutionStore store = database.executionStore();
-            runId = runningRunWithCommittedRequest(store, workspace, requestId);
+            runId = runningRunWithCommittedRequest(database, store, workspace, requestId);
             store.recordModelAttempt(requestId);
             store.saveModelReply(StorageStory.reply(replyId, requestId, scenario), Optional.empty());
             store.registerSandbox(StorageStory.environment("sandbox-a1", runId, workspace));
@@ -291,7 +292,7 @@ class SqliteExecutionStoreTest {
             assertEquals("test-image", environment.registration().imageIdentity());
             assertEquals(workspace.toAbsolutePath().normalize(), environment.workingDirectory());
             // 同一 Workspace 的第二个会话排队等待，资格释放后按受理顺序启动
-            Session queuedSession = store.createSession(workspace);
+            Session queuedSession = TaskSessions.create(reopened, workspace);
             MessageReceipt queuedReceipt = receipt(store.acceptUserMessage(queuedSession.id(), "request-b1",
                     scenario.queued().firstMessage().body(), 8));
             assertEquals(StartResult.RESOURCES_OCCUPIED, store.tryStartRun(queuedReceipt.runId()));
@@ -315,7 +316,7 @@ class SqliteExecutionStoreTest {
         ModelRequest secondRequest;
         try (SqliteDatabase database = SqliteDatabase.open(file)) {
             SqliteExecutionStore store = database.executionStore();
-            Session session = store.createSession(workspace);
+            Session session = TaskSessions.create(database, workspace);
             sessionId = session.id();
             MessageReceipt first = receipt(store.acceptUserMessage(sessionId, "request-1",
                     scenario.active().firstMessage().body(), 32));
@@ -353,7 +354,7 @@ class SqliteExecutionStoreTest {
                     List.of(fresh.messageId(), carriedMessageId), Optional.empty()));
             assertThrows(IllegalArgumentException.class, () -> store.saveExecutorModelRequest(secondRequest,
                     List.of(carriedMessageId, carriedMessageId), Optional.empty()));
-            Session other = store.createSession(folder.resolve("workspace-other"));
+            Session other = TaskSessions.create(database, folder.resolve("workspace-other"));
             MessageReceipt foreign = receipt(store.acceptUserMessage(other.id(), "request-foreign", "别处消息。", 8));
             assertThrows(IllegalArgumentException.class, () -> store.saveExecutorModelRequest(secondRequest,
                     List.of(carriedMessageId, foreign.messageId()), Optional.empty()));
@@ -382,7 +383,7 @@ class SqliteExecutionStoreTest {
         Path workspace = folder.resolve("workspace");
         try (SqliteDatabase database = SqliteDatabase.open(folder.resolve("store.db"))) {
             SqliteExecutionStore store = database.executionStore();
-            Session session = store.createSession(workspace);
+            Session session = TaskSessions.create(database, workspace);
             // 排队 run 在启动前被取消，首条消息从未纳入任何请求
             MessageReceipt canceledFirst = receipt(store.acceptUserMessage(session.id(), "request-1",
                     "取消前的原始任务。", 16));
@@ -422,7 +423,7 @@ class SqliteExecutionStoreTest {
         Path workspace = folder.resolve("workspace");
         try (SqliteDatabase database = SqliteDatabase.open(folder.resolve("store.db"))) {
             SqliteExecutionStore store = database.executionStore();
-            Session session = store.createSession(workspace);
+            Session session = TaskSessions.create(database, workspace);
             MessageReceipt first = receipt(store.acceptUserMessage(session.id(), "request-1", "整理工作目录。", 8));
             assertEquals(StartResult.STARTED, store.tryStartRun(first.runId()));
             // 先提交的用户补充留在原 run 处理
@@ -448,7 +449,7 @@ class SqliteExecutionStoreTest {
             assertFalse(store.recordAbortIntent(fresh.runId(), "终态后再中止"));
             assertThrows(IllegalStateException.class, () -> store.commitAbortedRun(first.runId()));
             // 已登记中止意图的排队 run 不再是启动候选，由恢复流程处理
-            Session waiting = store.createSession(workspace);
+            Session waiting = TaskSessions.create(database, workspace);
             MessageReceipt waitingReceipt = receipt(
                     store.acceptUserMessage(waiting.id(), "request-4", "等待资格。", 8));
             assertTrue(store.recordAbortIntent(waitingReceipt.runId(), "等待中超时"));
@@ -467,7 +468,8 @@ class SqliteExecutionStoreTest {
     void leavesPendingMessagesForExecutorAfterSavingVerifierRequest() {
         try (SqliteDatabase database = SqliteDatabase.open(folder.resolve("store.db"))) {
             SqliteExecutionStore store = database.executionStore();
-            String runId = runningRunWithCommittedRequest(store, folder.resolve("workspace"), "initial-request");
+            String runId = runningRunWithCommittedRequest(database, store, folder.resolve("workspace"),
+                    "initial-request");
             String sessionId = store.findRun(runId).orElseThrow().run().sessionId();
             String supplement = "附加一项交付要求。";
             MessageReceipt appended = receipt(store.acceptUserMessage(sessionId, "request-append", supplement, 8));
@@ -507,26 +509,26 @@ class SqliteExecutionStoreTest {
         try (SqliteDatabase database = SqliteDatabase.open(folder.resolve("store.db"))) {
             SqliteExecutionStore store = database.executionStore();
             // 受理更早且满足全部资格的候选先行
-            Session first = store.createSession(folder.resolve("workspace-first"));
+            Session first = TaskSessions.create(database, folder.resolve("workspace-first"));
             MessageReceipt firstReceipt = receipt(
                     store.acceptUserMessage(first.id(), "request-first", "先到的任务。", 8));
-            Session second = store.createSession(folder.resolve("workspace-second"));
+            Session second = TaskSessions.create(database, folder.resolve("workspace-second"));
             MessageReceipt secondReceipt = receipt(
                     store.acceptUserMessage(second.id(), "request-second", "后到的任务。", 8));
             assertEquals(StartResult.EARLIER_ELIGIBLE_TURN, store.tryStartRun(secondReceipt.runId()));
             assertEquals(StartResult.STARTED, store.tryStartRun(firstReceipt.runId()));
             assertEquals(StartResult.STARTED, store.tryStartRun(secondReceipt.runId()));
             // 同一 Workspace 的写入资格串行占用，释放后按受理顺序启动
-            Session early = store.createSession(folder.resolve("workspace-shared"));
+            Session early = TaskSessions.create(database, folder.resolve("workspace-shared"));
             MessageReceipt earlyReceipt = receipt(
                     store.acceptUserMessage(early.id(), "request-early", "先占用的任务。", 8));
             assertEquals(StartResult.STARTED, store.tryStartRun(earlyReceipt.runId()));
-            Session late = store.createSession(folder.resolve("workspace-shared"));
+            Session late = TaskSessions.create(database, folder.resolve("workspace-shared"));
             MessageReceipt lateReceipt = receipt(
                     store.acceptUserMessage(late.id(), "request-late", "等待的任务。", 8));
             assertEquals(StartResult.RESOURCES_OCCUPIED, store.tryStartRun(lateReceipt.runId()));
             // 较早受理但资格未满足的候选继续排队，不阻塞其他 Workspace
-            Session other = store.createSession(folder.resolve("workspace-other"));
+            Session other = TaskSessions.create(database, folder.resolve("workspace-other"));
             MessageReceipt otherReceipt = receipt(
                     store.acceptUserMessage(other.id(), "request-other", "另一目录的任务。", 8));
             assertEquals(List.of(lateReceipt.runId(), otherReceipt.runId()),
@@ -548,8 +550,9 @@ class SqliteExecutionStoreTest {
      * @param requestId 首个模型请求 ID
      * @return 已处于进行中状态的 run ID
      */
-    private String runningRunWithCommittedRequest(SqliteExecutionStore store, Path workspace, String requestId) {
-        Session session = store.createSession(workspace);
+    private String runningRunWithCommittedRequest(SqliteDatabase database, SqliteExecutionStore store, Path workspace,
+            String requestId) {
+        Session session = TaskSessions.create(database, workspace);
         MessageReceipt first = receipt(store.acceptUserMessage(session.id(), "request-a1",
                 scenario.active().firstMessage().body(), 64));
         String runId = first.runId();

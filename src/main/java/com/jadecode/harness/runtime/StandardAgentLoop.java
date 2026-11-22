@@ -21,6 +21,11 @@ import com.jadecode.harness.storage.ExecutionStore.ModelProgress;
 import com.jadecode.harness.storage.ExecutionStore.RunProgress;
 import com.jadecode.harness.storage.ExecutionStore.ToolProgress;
 import com.jadecode.harness.storage.HistoryReader;
+import com.jadecode.harness.task.TaskMaintainer;
+import com.jadecode.harness.task.TaskMaintenanceSettings;
+import com.jadecode.harness.task.TaskMemoryText;
+import com.jadecode.harness.task.TaskTools;
+import com.jadecode.harness.task.TaskStore.TaskSnapshot;
 import com.jadecode.harness.tool.Sandbox;
 import com.jadecode.harness.tool.Sandbox.CreationResult;
 import com.jadecode.harness.tool.Sandbox.Environment;
@@ -48,6 +53,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -57,6 +63,8 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 /**
  * 在持久执行规则下推进 Executor 或某次独立验收的 Verifier。
@@ -74,6 +82,9 @@ import java.util.function.Consumer;
  * 重新组装仍超出窗口时按 run 约定中止，环境停止无法确认时保留进行中状态与执行资格。
  */
 public final class StandardAgentLoop implements AgentLoop {
+
+    /** 记录 Task 记忆读取等非致命问题的日志。 */
+    private static final Logger LOGGER = Logger.getLogger(StandardAgentLoop.class.getName());
 
     /** 确认旧环境停止失败时写入 run 的等待原因前缀。 */
     private static final String WAITING_FOR_STOP_REASON = "等待 Sandbox 停止确认";
@@ -123,6 +134,15 @@ public final class StandardAgentLoop implements AgentLoop {
     /** 判断新用户消息是否要求交付。 */
     private final StandardDeliveryRequirementJudge deliveryJudge;
 
+    /** 按 Task 刷新和维护共享记忆。 */
+    private final TaskMaintainer taskMaintainer;
+
+    /** 由 Harness 直接执行的 Task 读写工具。 */
+    private final TaskTools taskTools;
+
+    /** Task 等待和提炼配置。 */
+    private final TaskMaintenanceSettings taskSettings;
+
     /** 本进程内每个 run 和角色的执行实例状态。 */
     private final Map<String, ActiveExecution> executions = new ConcurrentHashMap<>();
 
@@ -144,12 +164,16 @@ public final class StandardAgentLoop implements AgentLoop {
      * @param history 读取会话历史，用于交付判定
      * @param verifications 提供验收历史、额度和报告提交
      * @param coordinator 受理 Executor 的显式提交动作
+     * @param taskMaintainer 按 Task 刷新和维护共享记忆
+     * @param taskTools 由 Harness 直接执行的 Task 读写工具
+     * @param taskSettings Task 等待和提炼配置
      */
     public StandardAgentLoop(ExecutionStore store, ToolAuthorizationStore authorizations, ModelAdapter adapter,
             ContextAssembler assembler, ContextCompactor compactor, HarnessContextTools harnessTools,
             Sandbox sandbox, ToolAuthorizationPolicy policy, ToolRecovery toolRecovery,
             ToolTimeoutPolicy timeoutPolicy, EnvironmentStopper stopper, AgentRuntimeSettings settings,
-            HistoryReader history, VerificationStore verifications, VerificationCoordinator coordinator) {
+            HistoryReader history, VerificationStore verifications, VerificationCoordinator coordinator,
+            TaskMaintainer taskMaintainer, TaskTools taskTools, TaskMaintenanceSettings taskSettings) {
         this.store = Objects.requireNonNull(store, "store");
         this.authorizations = Objects.requireNonNull(authorizations, "authorizations");
         this.adapter = Objects.requireNonNull(adapter, "adapter");
@@ -164,6 +188,9 @@ public final class StandardAgentLoop implements AgentLoop {
         this.settings = Objects.requireNonNull(settings, "settings");
         this.verifications = Objects.requireNonNull(verifications, "verifications");
         this.coordinator = Objects.requireNonNull(coordinator, "coordinator");
+        this.taskMaintainer = Objects.requireNonNull(taskMaintainer, "taskMaintainer");
+        this.taskTools = Objects.requireNonNull(taskTools, "taskTools");
+        this.taskSettings = Objects.requireNonNull(taskSettings, "taskSettings");
         this.deliveryJudge = new StandardDeliveryRequirementJudge(adapter, Objects.requireNonNull(history, "history"),
                 settings);
     }
@@ -246,7 +273,7 @@ public final class StandardAgentLoop implements AgentLoop {
                             ? "Verifier 回复额度已用尽"
                             : "回复额度已用尽");
                 }
-                Optional<StopReason> rejected = prepareNewRequest(execution, verification);
+                Optional<StopReason> rejected = prepareNewRequest(execution, verification, active);
                 if (rejected.isPresent()) {
                     return rejected.orElseThrow();
                 }
@@ -368,6 +395,18 @@ public final class StandardAgentLoop implements AgentLoop {
             // Harness 工具在进程内执行，不登记 Sandbox 启动记录；中断后按同一调用重做并行幂等
             store.saveToolResult(harnessTools.execute(call.id(), block, execution,
                     settings.contextLimits().toolResultExcerptChars()));
+            return null;
+        }
+        if (route == ToolRoute.TASK) {
+            // Task 工具同样在进程内执行；参数、绑定或重复写入问题以失败结果交回模型
+            ToolResult result;
+            try {
+                result = taskTools.execute(call.id(), block, execution);
+            } catch (RuntimeException failure) {
+                result = new ToolResult(call.id(), ToolResult.Status.FAILURE,
+                        "Task 工具执行失败: " + failure.getMessage(), ToolResult.Source.HARNESS, Optional.empty());
+            }
+            store.saveToolResult(result);
             return null;
         }
         if (!callProgress.attempts().isEmpty()) {
@@ -919,23 +958,44 @@ public final class StandardAgentLoop implements AgentLoop {
      * @return 请求已保存时为空值，中止或等待环境停止时为对应的停止原因
      * @throws InterruptedException 压缩、判定、中止或停止环境时线程被中断
      */
-    private Optional<StopReason> prepareNewRequest(Execution execution, Optional<VerificationRun> verification)
-            throws InterruptedException {
+    private Optional<StopReason> prepareNewRequest(Execution execution, Optional<VerificationRun> verification,
+            ActiveExecution active) throws InterruptedException {
         String runId = execution.runId();
-        long nextTurn = latestModelProgress(execution).map(progress -> progress.request().turnNumber())
-                .orElse(0L) + 1;
-        List<SessionMessage> pending = execution.verificationId().isPresent()
+        Optional<ModelProgress> latest = latestModelProgress(execution);
+        long nextTurn = latest.map(progress -> progress.request().turnNumber()).orElse(0L) + 1;
+        Optional<Reminder> reminder = Optional.empty();
+        if (execution.verificationId().isEmpty()) {
+            if (latest.isEmpty() || !active.taskLoaded()) {
+                // 开始、重启续接和阶段切换后的首个请求装入最新完整快照
+                loadTaskContext(execution, active, true);
+            } else {
+                reminder = taskReminder(execution, active);
+            }
+        }
+        List<SessionMessage> pending = new ArrayList<>(execution.verificationId().isPresent()
                 ? List.of()
-                : store.readPendingExecutorMessages(runId);
+                : store.readPendingExecutorMessages(runId));
+        if (reminder.isPresent()) {
+            Optional<SessionMessage> appended = store.appendHarnessMessage(runId, reminder.orElseThrow().text());
+            if (appended.isPresent()) {
+                pending.add(appended.orElseThrow());
+                pending.sort(Comparator.comparingLong(SessionMessage::number));
+                active.markReminded(reminder.orElseThrow().version());
+            }
+        }
         Optional<DeliveryJudgement> judgement = execution.verificationId().isPresent()
                 ? Optional.empty()
                 : deliveryJudge.judge(execution, nextTurn, pending);
-        Assembly assembly = assemble(execution, pending, verification);
+        Assembly assembly = assemble(execution, pending, verification, active.taskMemory());
         if (harnessTools.compactionRequested(execution)
                 || assembly.windowStatus() != WindowStatus.WITHIN_THRESHOLD) {
             // 主动请求只在紧邻批次后触发一次；端点仍按完整批次、保留数与窗口规则选择
-            compactor.compact(execution, settings.compactionAttemptLimit());
-            assembly = assemble(execution, pending, verification);
+            ContextCompactor.Result compacted = compactor.compact(execution, settings.compactionAttemptLimit());
+            if (compacted.status() == ContextCompactor.Status.COMMITTED && execution.verificationId().isEmpty()) {
+                // Compaction 成功提交后先补登记并装入最新 Task 快照，再重新组装
+                loadTaskContext(execution, active, true);
+            }
+            assembly = assemble(execution, pending, verification, active.taskMemory());
         }
         if (assembly.windowStatus() == WindowStatus.OVER_LIMIT) {
             return Optional.of(abortRun(runId, "上下文超过模型窗口限制: 估算 "
@@ -961,13 +1021,88 @@ public final class StandardAgentLoop implements AgentLoop {
      * @return 组装结果与窗口状态
      */
     private Assembly assemble(Execution execution, List<SessionMessage> pending,
-            Optional<VerificationRun> verification) {
+            Optional<VerificationRun> verification, String taskMemory) {
         String instructions = verification.isPresent()
                 ? settings.verifierSystemInstructions()
                 : settings.executorSystemInstructions();
+        Optional<String> memory = taskMemory.isBlank() ? Optional.empty() : Optional.of(taskMemory);
         return assembler.assemble(new ContextAssembler.Request(execution, settings.modelOptions(),
-                instructions, execution.toolCatalog().definitions(), pending, Optional.empty(),
+                instructions, execution.toolCatalog().definitions(), pending, memory,
                 settings.contextLimits(), verification));
+    }
+
+    /**
+     * 装入最新 Task 快照。首次请求、重启续接和 Compaction 成功后使用等待刷新，其余请求只读版本。
+     *
+     * @param execution 当前 Executor 执行描述
+     * @param active 当前执行实例状态
+     * @param wait 是否等待维护追赶
+     * @throws InterruptedException 等待维护时线程被中断
+     */
+    private void loadTaskContext(Execution execution, ActiveExecution active, boolean wait)
+            throws InterruptedException {
+        if (execution.verificationId().isPresent()) {
+            return;
+        }
+        try {
+            Optional<TaskSnapshot> snapshot = wait
+                    ? taskMaintainer.refreshForContext(execution.sessionId(), taskSettings.contextWait())
+                    : taskMaintainer.readForSession(execution.sessionId());
+            if (snapshot.isPresent()) {
+                TaskSnapshot value = snapshot.orElseThrow();
+                active.replaceTaskMemory(TaskMemoryText.forContext(value, execution.workspace()),
+                        value.version());
+            } else {
+                active.clearTaskMemory();
+            }
+        } catch (InterruptedException interrupted) {
+            throw interrupted;
+        } catch (RuntimeException failure) {
+            // Task 记忆是可选上下文；读取失败时沿用已装入内容，不阻塞 run
+            LOGGER.log(Level.WARNING, "Task 记忆读取失败: " + execution.sessionId(), failure);
+        }
+    }
+
+    /**
+     * 比较最新 Task 版本，返回同一 run 同一版本只提示一次的提醒。
+     *
+     * @param execution 当前 Executor 执行描述
+     * @param active 当前执行实例状态
+     * @return 待写入 Session 的提醒，无需提示时为空
+     */
+    private Optional<Reminder> taskReminder(Execution execution, ActiveExecution active) {
+        if (execution.verificationId().isPresent()) {
+            return Optional.empty();
+        }
+        try {
+            Optional<TaskSnapshot> latest = taskMaintainer.readForSession(execution.sessionId());
+            if (latest.isPresent() && latest.orElseThrow().version() > active.remindedTaskVersion()) {
+                TaskSnapshot value = latest.orElseThrow();
+                return Optional.of(new Reminder(value.version(), TaskMemoryText.reminder(value)));
+            }
+        } catch (RuntimeException failure) {
+            LOGGER.log(Level.WARNING, "Task 版本检查失败: " + execution.sessionId(), failure);
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * 保存一条待写入模型的 Task 版本提醒。
+     *
+     * @param version 最新 Task 版本
+     * @param text 提醒正文
+     */
+    private record Reminder(long version, String text) {
+
+        /**
+         * 保存提醒版本和正文。
+         *
+         * @param version 最新 Task 版本
+         * @param text 提醒正文
+         */
+        private Reminder {
+            Objects.requireNonNull(text, "text");
+        }
     }
 
     /**
@@ -1156,6 +1291,15 @@ public final class StandardAgentLoop implements AgentLoop {
         /** 默认环境的登记序号，重建时递增。 */
         private int defaultEnvironmentSequence;
 
+        /** 最近一次完整装入上下文的 Task 记忆正文。 */
+        private String taskMemory = "";
+
+        /** 当前 run 已提示过的最新 Task 版本。 */
+        private long remindedTaskVersion;
+
+        /** 是否已完整装入 Task 快照。 */
+        private boolean taskLoaded;
+
         /**
          * 以指定执行实例身份创建状态。
          *
@@ -1207,6 +1351,63 @@ public final class StandardAgentLoop implements AgentLoop {
          */
         private void clearDefaultEnvironment() {
             this.defaultEnvironment = null;
+        }
+
+        /**
+         * 读取最近完整装入的 Task 记忆。
+         *
+         * @return Task 记忆正文，未装入时为空字符串
+         */
+        private String taskMemory() {
+            return taskMemory;
+        }
+
+        /**
+         * 替换完整 Task 记忆并把当前版本记为已提示。
+         *
+         * @param memory 最新 Task 记忆正文
+         * @param version 最新 Task 版本
+         */
+        private void replaceTaskMemory(String memory, long version) {
+            this.taskMemory = memory;
+            this.remindedTaskVersion = version;
+            this.taskLoaded = true;
+        }
+
+        /**
+         * 清除 Task 记忆并回到未装入状态。
+         */
+        private void clearTaskMemory() {
+            this.taskMemory = "";
+            this.remindedTaskVersion = 0;
+            this.taskLoaded = false;
+        }
+
+        /**
+         * 判断是否已完整装入 Task 快照。
+         *
+         * @return 已装入时为 true
+         */
+        private boolean taskLoaded() {
+            return taskLoaded;
+        }
+
+        /**
+         * 读取当前 run 已提示过的 Task 版本。
+         *
+         * @return 已提示版本，尚未提示时为零
+         */
+        private long remindedTaskVersion() {
+            return remindedTaskVersion;
+        }
+
+        /**
+         * 记录已向模型提示的 Task 版本。
+         *
+         * @param version 已提示版本
+         */
+        private void markReminded(long version) {
+            this.remindedTaskVersion = version;
         }
     }
 }

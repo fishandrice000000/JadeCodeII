@@ -20,12 +20,13 @@ public interface TaskMaintainer {
     CompletionStage<TaskSnapshot> maintain(String taskId);
 
     /**
-     * 在开始、续接或 Compaction 后重组上下文时触发整理并有限等待。
+     * 在开始、重启续接或 Compaction 后重组上下文时触发整理并有限等待。
      * 等待结束或超时后读取当时最新的已发布版本，调用方根据覆盖区间补入续接所需的 History。
+     * 创建 Session 时必须绑定 Task，因此正常调用总能读取到 Task；只有 Task 记录缺失时返回空值。
      *
      * @param sessionId 正在组装上下文的 Session ID
      * @param maxWait 允许等待后台维护的最长时间，零表示立即读取
-     * @return 已发布的 Task 和覆盖范围，独立会话返回空值
+     * @return 已发布的 Task 和覆盖范围，Task 记录缺失时为空
      * @throws java.util.NoSuchElementException Session 不存在
      * @throws IllegalArgumentException 最长等待时间为负
      * @throws InterruptedException 等待维护时执行线程被中断
@@ -38,7 +39,7 @@ public interface TaskMaintainer {
      * 已持久化的请求继续使用原输入快照重试。
      *
      * @param sessionId 查询共享记忆的 Session ID
-     * @return 已发布的快照和覆盖范围，独立会话返回空值
+     * @return 已发布的快照和覆盖范围，Task 记录缺失时为空
      * @throws java.util.NoSuchElementException Session 不存在
      */
     Optional<TaskSnapshot> readForSession(String sessionId);

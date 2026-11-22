@@ -1,5 +1,7 @@
 package com.jadecode.harness.verifier;
 
+import com.jadecode.harness.fixture.TaskTestSupport;
+import com.jadecode.harness.fixture.TaskSessions;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.jadecode.coding.tool.CodingToolAuthorizationPolicy;
@@ -177,13 +179,15 @@ final class VerificationFixture implements AutoCloseable {
         this.coordinator = new StandardVerificationCoordinator(store, verifications, history, copyWorkspace, settings);
         this.loop = new StandardAgentLoop(store, database.toolAuthorizationStore(), adapter, assembler, compactor,
                 harness, sandbox, new CodingToolAuthorizationPolicy(coding, preapproved), coding, coding, stopper,
-                settings, history, verifications, coordinator);
+                settings, history, verifications, coordinator, TaskTestSupport.maintainer(),
+                TaskTestSupport.tools(database),
+                TaskTestSupport.DEFAULT_SETTINGS);
         this.runtime = new StandardAgentRuntime(store, database.toolAuthorizationStore(), loop, stopper, coordinator,
-                verifications, settings, pool);
+                verifications, settings, TaskTestSupport.maintainer(), pool);
     }
 
     Session createSession() {
-        return store.createSession(workspace);
+        return TaskSessions.create(database, workspace);
     }
 
     String submit(Session session, String requestId, String body) {

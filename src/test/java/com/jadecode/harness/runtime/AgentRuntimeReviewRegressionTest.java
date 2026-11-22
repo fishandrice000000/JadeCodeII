@@ -1,5 +1,7 @@
 package com.jadecode.harness.runtime;
 
+import com.jadecode.harness.fixture.TaskTestSupport;
+import com.jadecode.harness.fixture.TaskSessions;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -114,7 +116,7 @@ class AgentRuntimeReviewRegressionTest {
         String runId;
         try (SqliteDatabase database = SqliteDatabase.open(file)) {
             SqliteExecutionStore store = database.executionStore();
-            Session session = store.createSession(folder.resolve("workspace"));
+            Session session = TaskSessions.create(database, folder.resolve("workspace"));
             sessionId = session.id();
             MessageReceipt first = receipt(store.acceptUserMessage(session.id(), "request-1", "先给一个答复。", 8));
             runId = first.runId();
@@ -293,7 +295,7 @@ class AgentRuntimeReviewRegressionTest {
         String runId;
         try (SqliteDatabase database = SqliteDatabase.open(file)) {
             SqliteExecutionStore store = database.executionStore();
-            Session session = store.createSession(folder.resolve("workspace"));
+            Session session = TaskSessions.create(database, folder.resolve("workspace"));
             sessionId = session.id();
             MessageReceipt first = receipt(store.acceptUserMessage(session.id(), "request-1", "读取文件。", 8));
             runId = first.runId();
@@ -333,7 +335,7 @@ class AgentRuntimeReviewRegressionTest {
         String runId;
         try (SqliteDatabase database = SqliteDatabase.open(file)) {
             SqliteExecutionStore store = database.executionStore();
-            Session session = store.createSession(folder.resolve("workspace"));
+            Session session = TaskSessions.create(database, folder.resolve("workspace"));
             sessionId = session.id();
             MessageReceipt first = receipt(store.acceptUserMessage(session.id(), "request-1", "读取文件。", 8));
             runId = first.runId();
@@ -413,7 +415,7 @@ class AgentRuntimeReviewRegressionTest {
         String queuedRunId;
         try (SqliteDatabase database = SqliteDatabase.open(file)) {
             SqliteExecutionStore store = database.executionStore();
-            Session newcomer = store.createSession(folder.resolve("workspace"));
+            Session newcomer = TaskSessions.create(database, folder.resolve("workspace"));
             sessionId = newcomer.id();
             MessageReceipt queued = receipt(store.acceptUserMessage(newcomer.id(), "request-b", "接着处理。", 8));
             queuedRunId = queued.runId();
@@ -527,7 +529,7 @@ class AgentRuntimeReviewRegressionTest {
         String runId;
         try (SqliteDatabase database = SqliteDatabase.open(file)) {
             SqliteExecutionStore store = database.executionStore();
-            Session session = store.createSession(folder.resolve("workspace"));
+            Session session = TaskSessions.create(database, folder.resolve("workspace"));
             sessionId = session.id();
             MessageReceipt first = receipt(store.acceptUserMessage(session.id(), "request-1", "读取文件。", 8));
             runId = first.runId();
@@ -564,7 +566,7 @@ class AgentRuntimeReviewRegressionTest {
         String runId;
         try (SqliteDatabase database = SqliteDatabase.open(file)) {
             SqliteExecutionStore store = database.executionStore();
-            Session session = store.createSession(folder.resolve("workspace"));
+            Session session = TaskSessions.create(database, folder.resolve("workspace"));
             sessionId = session.id();
             MessageReceipt first = receipt(store.acceptUserMessage(session.id(), "request-1", "读取文件。", 8));
             runId = first.runId();
@@ -1007,10 +1009,11 @@ class AgentRuntimeReviewRegressionTest {
                     new LinearContextAssembler(database.historyReader()), unusedCompactor(),
                     new HarnessContextTools(database.historyReader()), sandbox,
                     new CodingToolAuthorizationPolicy(tools, preapproved), tools, tools, stopper, settings,
-                    database.historyReader(), database.verificationStore(), coordinator);
+                    database.historyReader(), database.verificationStore(), coordinator, TaskTestSupport.maintainer(),
+                    TaskTestSupport.tools(database), TaskTestSupport.DEFAULT_SETTINGS);
             loop = behavior == null ? standard : behavior::run;
             runtime = new StandardAgentRuntime(store, authorizations, loop, stopper, coordinator,
-                    database.verificationStore(), settings, executor);
+                    database.verificationStore(), settings, TaskTestSupport.maintainer(), executor);
         }
 
         /**
@@ -1026,7 +1029,7 @@ class AgentRuntimeReviewRegressionTest {
             } catch (IOException failure) {
                 throw new IllegalStateException("测试无法创建工作目录", failure);
             }
-            return store.createSession(workspace);
+            return TaskSessions.create(database, workspace);
         }
 
         /**

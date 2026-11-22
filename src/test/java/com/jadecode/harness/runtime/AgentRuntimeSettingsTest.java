@@ -7,8 +7,10 @@ import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.jadecode.harness.context.ContextAssembler;
 import com.jadecode.harness.fixture.TestCatalogs;
 import com.jadecode.harness.model.ModelInput;
+import com.jadecode.harness.task.TaskToolNames;
 import com.jadecode.harness.tool.ToolCatalog;
 import com.jadecode.harness.tool.ToolRoute;
+import com.jadecode.harness.verifier.VerificationTools;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -35,6 +37,15 @@ class AgentRuntimeSettingsTest {
                 ToolRoute.SUBMIT_VERIFICATION_REPORT)));
         ToolCatalog submitOnVerifier = new ToolCatalog(List.of(new ToolCatalog.Entry(read,
                 ToolRoute.SUBMIT_VERIFICATION)));
+        ModelInput.ToolDefinition task = new ModelInput.ToolDefinition(TaskToolNames.MEMORY_NOTE, "Task 工具",
+                JsonNodeFactory.instance.objectNode());
+        ToolCatalog taskOnExecutor = TestCatalogs.executor(List.of(task));
+        ToolCatalog taskWithWrongRoute = new ToolCatalog(List.of(
+                new ToolCatalog.Entry(task, ToolRoute.SANDBOX),
+                new ToolCatalog.Entry(VerificationTools.submissionDefinition(), ToolRoute.SUBMIT_VERIFICATION)));
+        ToolCatalog taskOnVerifier = new ToolCatalog(List.of(
+                new ToolCatalog.Entry(task, ToolRoute.TASK),
+                new ToolCatalog.Entry(VerificationTools.reportDefinition(), ToolRoute.SUBMIT_VERIFICATION_REPORT)));
 
         assertDoesNotThrow(() -> settings(Map.of(AgentRole.EXECUTOR, submit, AgentRole.VERIFIER, report)));
         assertThrows(IllegalArgumentException.class,
@@ -49,6 +60,11 @@ class AgentRuntimeSettingsTest {
                 () -> settings(Map.of(AgentRole.EXECUTOR, reportOnExecutor, AgentRole.VERIFIER, report)));
         assertThrows(IllegalArgumentException.class,
                 () -> settings(Map.of(AgentRole.EXECUTOR, submit, AgentRole.VERIFIER, submitOnVerifier)));
+        assertDoesNotThrow(() -> settings(Map.of(AgentRole.EXECUTOR, taskOnExecutor, AgentRole.VERIFIER, report)));
+        assertThrows(IllegalArgumentException.class,
+                () -> settings(Map.of(AgentRole.EXECUTOR, taskWithWrongRoute, AgentRole.VERIFIER, report)));
+        assertThrows(IllegalArgumentException.class,
+                () -> settings(Map.of(AgentRole.EXECUTOR, submit, AgentRole.VERIFIER, taskOnVerifier)));
     }
 
     /**

@@ -1,5 +1,7 @@
 package com.jadecode.harness.runtime;
 
+import com.jadecode.harness.fixture.TaskTestSupport;
+import com.jadecode.harness.fixture.TaskSessions;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -338,7 +340,8 @@ class StandardAgentLoopToolTimeoutTest {
                     new LinearContextAssembler(database.historyReader()), unusedCompactor(),
                     new HarnessContextTools(database.historyReader()), sandbox,
                     new CodingToolAuthorizationPolicy(tools, preapproved), tools, tools, stopper, settings,
-                    database.historyReader(), database.verificationStore(), new NoVerificationCoordinator());
+                    database.historyReader(), database.verificationStore(), new NoVerificationCoordinator(),
+                    TaskTestSupport.maintainer(), TaskTestSupport.tools(database), TaskTestSupport.DEFAULT_SETTINGS);
         }
 
         /**
@@ -348,7 +351,7 @@ class StandardAgentLoopToolTimeoutTest {
          * @return 已启动的 run 及其执行描述
          */
         private StartedRun startRun(String body) {
-            Session session = store.createSession(workspace);
+            Session session = TaskSessions.create(database, workspace);
             requestSequence += 1;
             MessageReceipt receipt = receipt(store.acceptUserMessage(session.id(), "request-" + requestSequence,
                     body, 8));

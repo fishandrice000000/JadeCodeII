@@ -1,5 +1,7 @@
 package com.jadecode.harness.runtime;
 
+import com.jadecode.harness.fixture.TaskTestSupport;
+import com.jadecode.harness.fixture.TaskSessions;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -297,7 +299,7 @@ class StandardAgentLoopBatchTest {
         String sessionId;
         try (SqliteDatabase database = SqliteDatabase.open(file)) {
             SqliteExecutionStore store = database.executionStore();
-            Session session = store.createSession(folder.resolve("workspace"));
+            Session session = TaskSessions.create(database, folder.resolve("workspace"));
             MessageReceipt receipt = receipt(store.acceptUserMessage(session.id(), "request-1",
                     "创建并读取 notes.txt。", 8));
             runId = receipt.runId();
@@ -696,7 +698,8 @@ class StandardAgentLoopBatchTest {
                     new LinearContextAssembler(database.historyReader()), unusedCompactor(),
                     new HarnessContextTools(database.historyReader()), sandbox,
                     new CodingToolAuthorizationPolicy(tools, preapproved), tools, tools, stopper, settings,
-                    database.historyReader(), database.verificationStore(), new NoVerificationCoordinator());
+                    database.historyReader(), database.verificationStore(), new NoVerificationCoordinator(),
+                    TaskTestSupport.maintainer(), TaskTestSupport.tools(database), TaskTestSupport.DEFAULT_SETTINGS);
         }
 
         /**
@@ -713,7 +716,7 @@ class StandardAgentLoopBatchTest {
             } catch (IOException failure) {
                 throw new IllegalStateException("测试无法创建工作目录", failure);
             }
-            Session session = store.createSession(workspace);
+            Session session = TaskSessions.create(database, workspace);
             MessageReceipt receipt = receipt(store.acceptUserMessage(session.id(), "request-" + workspaceName,
                     body, 8));
             String runId = receipt.runId();
@@ -737,7 +740,7 @@ class StandardAgentLoopBatchTest {
             } catch (IOException failure) {
                 throw new IllegalStateException("测试无法创建工作目录", failure);
             }
-            Session session = store.createSession(workspace);
+            Session session = TaskSessions.create(database, workspace);
             assertTrue(authorizations().setSessionMode(session.id(), Mode.YOLO));
             MessageReceipt receipt = receipt(store.acceptUserMessage(session.id(), "request-" + workspaceName,
                     body, 8));

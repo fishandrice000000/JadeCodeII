@@ -12,6 +12,7 @@ import com.jadecode.harness.storage.ExecutionStore.CompletionResult;
 import com.jadecode.harness.storage.ExecutionStore.MessageAcceptance;
 import com.jadecode.harness.storage.ExecutionStore.RunProgress;
 import com.jadecode.harness.storage.ExecutionStore.StartResult;
+import com.jadecode.harness.task.TaskMaintainer;
 import com.jadecode.harness.tool.Sandbox.Environment;
 import com.jadecode.harness.verifier.VerificationCoordinator;
 import com.jadecode.harness.verifier.VerificationStore;
@@ -62,6 +63,9 @@ public final class StandardAgentRuntime implements AgentRuntime {
     /** Runtime 使用的本地设置。 */
     private final AgentRuntimeSettings settings;
 
+    /** 在 run 终结后触发 Task 整理。 */
+    private final TaskMaintainer taskMaintainer;
+
     /** 承载 run 推进任务的执行器。 */
     private final Executor executor;
 
@@ -90,11 +94,12 @@ public final class StandardAgentRuntime implements AgentRuntime {
      * @param coordinator 判断交付完成条件并受理验收提交
      * @param verifications 读取在途验收，供验收阶段续接
      * @param settings Runtime 使用的本地设置
+     * @param taskMaintainer 在 run 终结后触发 Task 整理
      * @param executor 承载 run 推进任务的执行器
      */
     public StandardAgentRuntime(ExecutionStore store, ToolAuthorizationStore authorizations, AgentLoop loop,
             EnvironmentStopper stopper, VerificationCoordinator coordinator, VerificationStore verifications,
-            AgentRuntimeSettings settings, Executor executor) {
+            AgentRuntimeSettings settings, TaskMaintainer taskMaintainer, Executor executor) {
         this.store = Objects.requireNonNull(store, "store");
         this.authorizations = Objects.requireNonNull(authorizations, "authorizations");
         this.loop = Objects.requireNonNull(loop, "loop");
@@ -102,6 +107,7 @@ public final class StandardAgentRuntime implements AgentRuntime {
         this.coordinator = Objects.requireNonNull(coordinator, "coordinator");
         this.verifications = Objects.requireNonNull(verifications, "verifications");
         this.settings = Objects.requireNonNull(settings, "settings");
+        this.taskMaintainer = Objects.requireNonNull(taskMaintainer, "taskMaintainer");
         this.executor = Objects.requireNonNull(executor, "executor");
     }
 
@@ -405,6 +411,7 @@ public final class StandardAgentRuntime implements AgentRuntime {
                 if (progress != null && progress.run().status() == Run.Status.RUNNING) {
                     submitRunTask(runId);
                 } else {
+                    triggerTaskMaintenance(runId);
                     advanceQueue();
                 }
             }
@@ -435,7 +442,10 @@ public final class StandardAgentRuntime implements AgentRuntime {
         switch (coordinator.checkCompletion(runId)) {
             case READY -> {
                 switch (store.tryCompleteRun(runId)) {
-                    case COMPLETED -> advanceQueue();
+                    case COMPLETED -> {
+                        triggerTaskMaintenance(runId);
+                        advanceQueue();
+                    }
                     case USER_MESSAGES_PENDING -> submitRunTask(runId);
                     case ABORT_REQUESTED -> submitAbortCompletion(runId);
                     case NOT_RUNNING -> LOGGER.warning("完成提交遇到未启动的 run: " + runId);
@@ -456,6 +466,27 @@ public final class StandardAgentRuntime implements AgentRuntime {
                 // 验收由 Verifier 推进；Executor 路径不应在此结束
             }
         }
+    }
+
+    /**
+     * 在 run 终结后异步触发 Task 整理。整理失败只记录日志，不影响已完成或已中止的 run。
+     *
+     * @param runId 刚进入终态的 run ID
+     */
+    private void triggerTaskMaintenance(String runId) {
+        RunProgress progress = store.findRun(runId).orElse(null);
+        if (progress == null) {
+            return;
+        }
+        Session session = store.findSession(progress.run().sessionId()).orElse(null);
+        if (session == null) {
+            return;
+        }
+        taskMaintainer.maintain(session.taskId()).whenComplete((snapshot, failure) -> {
+            if (failure != null) {
+                LOGGER.log(Level.WARNING, "Task 整理触发失败: " + session.taskId(), failure);
+            }
+        });
     }
 
     /**
@@ -488,6 +519,7 @@ public final class StandardAgentRuntime implements AgentRuntime {
         }
         cleanupEnded(runId);
         store.commitAbortedRun(runId);
+        triggerTaskMaintenance(runId);
         return StopReason.ABORTED;
     }
 

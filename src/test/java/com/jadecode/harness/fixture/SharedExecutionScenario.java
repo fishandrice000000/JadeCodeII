@@ -69,8 +69,8 @@ public record SharedExecutionScenario(SessionRun active, SessionRun queued, Sess
      * @return 同时包含中断状态与两个可能恢复结果的案例
      */
     public static SharedExecutionScenario create(Path workspace, String imageIdentity) {
-        Session activeSession = new Session("session-a", workspace, Optional.empty());
-        Session queuedSession = new Session("session-b", workspace, Optional.empty());
+        Session activeSession = new Session("session-a", workspace, "task-a");
+        Session queuedSession = new Session("session-b", workspace, "task-b");
         Run activeRun = new Run("run-a", activeSession.id(), 1, 1, Run.Status.RUNNING,
                 Optional.of(Run.Phase.WORK), Optional.empty());
         Run queuedRun = new Run("run-b", queuedSession.id(), 1, 2, Run.Status.QUEUED, Optional.empty(),

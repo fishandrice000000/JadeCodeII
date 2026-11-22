@@ -4,6 +4,7 @@ import com.jadecode.harness.context.ContextAssembler;
 import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.tool.Sandbox;
 import com.jadecode.harness.tool.ToolCatalog;
+import com.jadecode.harness.task.TaskToolNames;
 import com.jadecode.harness.tool.ToolRoute;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -57,7 +58,8 @@ public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetry
      * @param verifierSystemInstructions Verifier 组装输入时使用的系统指令
      * @param toolCatalogs Executor 与 Verifier 的完整工具目录
      * @throws IllegalArgumentException 任一额度、尝试次数或时限小于一，缺少 Executor 或 Verifier 目录，
-     *         Executor 未登记提交动作，Verifier 未登记报告动作，或角色目录登记了另一角色的验收动作
+     *         Executor 未登记提交动作，Verifier 未登记报告动作，角色目录登记了另一角色的验收动作，
+     *         Task 工具未使用 TASK 路径或出现在 Verifier 目录
      */
     public AgentRuntimeSettings {
         Objects.requireNonNull(modelOptions, "modelOptions");
@@ -99,6 +101,16 @@ public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetry
         }
         if (verifier.hasRoute(ToolRoute.SUBMIT_VERIFICATION)) {
             throw new IllegalArgumentException("Verifier 工具目录不能登记提交验收动作");
+        }
+        for (String taskTool : List.of(TaskToolNames.MEMORY_NOTE, TaskToolNames.READ_TASK_MEMORY)) {
+            executor.find(taskTool).ifPresent(entry -> {
+                if (entry.route() != ToolRoute.TASK) {
+                    throw new IllegalArgumentException("Executor Task 工具必须使用 TASK 执行路径: " + taskTool);
+                }
+            });
+            if (verifier.find(taskTool).isPresent()) {
+                throw new IllegalArgumentException("Verifier 工具目录不能登记 Task 工具: " + taskTool);
+            }
         }
     }
 

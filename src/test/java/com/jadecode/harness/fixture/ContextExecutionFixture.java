@@ -1,5 +1,6 @@
 package com.jadecode.harness.fixture;
 
+import com.jadecode.harness.fixture.TaskSessions;
 import com.jadecode.harness.context.ContextAssembler;
 import com.jadecode.harness.context.ContextSummaryStore;
 import com.jadecode.harness.context.HarnessContextTools;
@@ -25,6 +26,9 @@ import com.jadecode.harness.storage.ExecutionStore.StartResult;
 import com.jadecode.harness.storage.SqliteDatabase;
 import com.jadecode.harness.storage.SqliteExecutionStore;
 import com.jadecode.harness.storage.SqliteHistoryReader;
+import com.jadecode.harness.task.TaskMaintainer;
+import com.jadecode.harness.task.TaskMaintenanceSettings;
+import com.jadecode.harness.task.TaskTools;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -95,6 +99,15 @@ public final class ContextExecutionFixture implements AutoCloseable {
 
     /** 当前使用的停止确认器。 */
     private EnvironmentStopper stopper;
+
+    /** 当前使用的 Task 维护器。 */
+    private TaskMaintainer taskMaintainer = TaskTestSupport.maintainer();
+
+    /** 当前使用的 Task 配置。 */
+    private TaskMaintenanceSettings taskSettings = TaskTestSupport.DEFAULT_SETTINGS;
+
+    /** 当前使用的 Task 工具。 */
+    private TaskTools taskTools;
 
     /** 由真实组装器组装的上下文。 */
     private StandardContextAssembler assembler;
@@ -178,9 +191,11 @@ public final class ContextExecutionFixture implements AutoCloseable {
         compactor = new StandardContextCompactor(history, summaries, adapter, SUMMARY_OPTIONS, SUMMARY_OUTPUT_TOKENS,
                 SUMMARY_INSTRUCTIONS, limits, retainedCompleteTurns);
         harnessTools = new HarnessContextTools(history);
+        taskTools = new TaskTools(database.taskStore(), taskMaintainer);
         StandardCodingTools codingTools = new StandardCodingTools(MAX_SHELL_TIMEOUT_SECONDS);
         List<ModelInput.ToolDefinition> tools = new ArrayList<>(codingTools.definitions());
         tools.addAll(harnessTools.definitions());
+        tools.addAll(taskTools.definitions());
         settings = new AgentRuntimeSettings(8, 2, 2, SUMMARY_OPTIONS, "在当前 Workspace 内处理用户请求。",
                 limits, "test-image", List.of(), Duration.ofSeconds(30), Map.of(), 10,
                 "独立 Verifier。", Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(List.copyOf(tools)),
@@ -189,7 +204,30 @@ public final class ContextExecutionFixture implements AutoCloseable {
                 assembler, compactor,
                 harnessTools, sandbox, (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(),
                 codingTools, codingTools, stopper, settings, database.historyReader(),
-                database.verificationStore(), new NoVerificationCoordinator());
+                database.verificationStore(), new NoVerificationCoordinator(), taskMaintainer, taskTools,
+                taskSettings);
+    }
+
+    /**
+     * 更换模型适配器并在当前数据库上重建执行循环。
+     *
+     * @param newAdapter 新的模型适配器
+     */
+    public void useAdapter(ModelAdapter newAdapter) {
+        this.adapter = Objects.requireNonNull(newAdapter, "newAdapter");
+        buildRuntime();
+    }
+
+    /**
+     * 更换 Task 维护器和配置并重建执行循环。
+     *
+     * @param maintainer Task 维护器
+     * @param settings Task 等待与提炼配置
+     */
+    public void configureTask(TaskMaintainer maintainer, TaskMaintenanceSettings settings) {
+        this.taskMaintainer = Objects.requireNonNull(maintainer, "maintainer");
+        this.taskSettings = Objects.requireNonNull(settings, "settings");
+        buildRuntime();
     }
 
     /**
@@ -230,7 +268,7 @@ public final class ContextExecutionFixture implements AutoCloseable {
      */
     public StartedRun startRun(String body, int replyLimit) {
         if (session == null) {
-            session = store.createSession(workspace);
+            session = TaskSessions.create(database, workspace);
         }
         MessageReceipt receipt = receipt(store.acceptUserMessage(session.id(), nextRequestId(), body, replyLimit));
         if (store.tryStartRun(receipt.runId()) != StartResult.STARTED) {

@@ -1,5 +1,7 @@
 package com.jadecode.harness.runtime;
 
+import com.jadecode.harness.fixture.TaskTestSupport;
+import com.jadecode.harness.fixture.TaskSessions;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -199,7 +201,9 @@ class StandardAgentLoopTest {
                     unusedSandbox,
                     (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(), fixture.tools(),
                     fixture.tools(), fixture.stopper(), fixture.settings(), fixture.database().historyReader(),
-                    fixture.database().verificationStore(), new NoVerificationCoordinator());
+                    fixture.database().verificationStore(), new NoVerificationCoordinator(),
+                    TaskTestSupport.maintainer(),
+                    TaskTestSupport.tools(fixture.database()), TaskTestSupport.DEFAULT_SETTINGS);
             assertEquals(StopReason.ABORTED, loop.run(started.execution(), update -> {
             }));
             assertTrue(attempted.isEmpty());
@@ -449,7 +453,8 @@ class StandardAgentLoopTest {
                     new HarnessContextTools(database.historyReader()), unusedSandbox,
                     (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(), tools, tools, stopper,
                     settings, database.historyReader(), database.verificationStore(),
-                    new NoVerificationCoordinator());
+                    new NoVerificationCoordinator(), TaskTestSupport.maintainer(), TaskTestSupport.tools(database),
+                    TaskTestSupport.DEFAULT_SETTINGS);
         }
 
         @Override
@@ -466,7 +471,7 @@ class StandardAgentLoopTest {
          * @return 已启动的 run 及其身份
          */
         private StartedRun startRun(String body, int replyLimit) {
-            Session session = store.createSession(folder.resolve("workspace"));
+            Session session = TaskSessions.create(database, folder.resolve("workspace"));
             MessageReceipt receipt = receipt(store.acceptUserMessage(session.id(), "request-1", body, 8));
             String runId = receipt.runId();
             assertEquals(StartResult.STARTED, store.tryStartRun(runId));

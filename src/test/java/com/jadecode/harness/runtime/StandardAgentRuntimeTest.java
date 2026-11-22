@@ -1,5 +1,7 @@
 package com.jadecode.harness.runtime;
 
+import com.jadecode.harness.fixture.TaskTestSupport;
+import com.jadecode.harness.fixture.TaskSessions;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -42,7 +44,6 @@ import com.jadecode.harness.verifier.VerificationCoordinator.CompletionDecision;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -81,9 +82,7 @@ class StandardAgentRuntimeTest {
             Session holderA = fixture.createSession("workspace-a");
             Session holderD = fixture.createSession("workspace-b");
             Session queuedB = fixture.createSession("workspace-a");
-            Session taskC = fixture.createSession("workspace-c");
-            fixture.bindTask(holderD.id(), "task-x");
-            fixture.bindTask(taskC.id(), "task-x");
+            Session taskC = fixture.createSessionWithTask("workspace-c", holderD.taskId());
             // A 启动并等待审批，占用第一个 Workspace；D 启动并等待审批，占用 Task
             String runA = fixture.submit(holderA.id(), "request-a", "清理 A。");
             assertEquals(Run.Status.RUNNING, fixture.statusOf(runA));
@@ -266,7 +265,7 @@ class StandardAgentRuntimeTest {
         Path file = folder.resolve("store.db");
         try (SqliteDatabase database = SqliteDatabase.open(file)) {
             SqliteExecutionStore store = database.executionStore();
-            Session session = store.createSession(folder.resolve("workspace"));
+            Session session = TaskSessions.create(database, folder.resolve("workspace"));
             MessageReceipt first = receipt(store.acceptUserMessage(session.id(), "request-1", "清理文件。", 8));
             assertEquals(StartResult.STARTED, store.tryStartRun(first.runId()));
             store.registerSandbox(new com.jadecode.harness.tool.Sandbox.Environment(
@@ -274,7 +273,7 @@ class StandardAgentRuntimeTest {
                             Optional.empty()),
                     folder.resolve("workspace"), List.of(), List.of()));
             assertTrue(store.recordAbortIntent(first.runId(), "重启前的取消"));
-            Session contender = store.createSession(folder.resolve("workspace"));
+            Session contender = TaskSessions.create(database, folder.resolve("workspace"));
             MessageReceipt queued = receipt(store.acceptUserMessage(contender.id(), "request-b", "接着处理。", 8));
             assertEquals(Run.Status.QUEUED, store.findRun(queued.runId()).orElseThrow().run().status());
         }
@@ -482,9 +481,11 @@ class StandardAgentRuntimeTest {
                     new LinearContextAssembler(database.historyReader()), unusedCompactor(),
                     new HarnessContextTools(database.historyReader()), sandbox,
                     new CodingToolAuthorizationPolicy(tools, Map.of()), tools, tools, stopper, settings,
-                    database.historyReader(), database.verificationStore(), new ConstantCoordinator());
+                    database.historyReader(), database.verificationStore(), new ConstantCoordinator(),
+                    TaskTestSupport.maintainer(), TaskTestSupport.tools(database), TaskTestSupport.DEFAULT_SETTINGS);
             runtime = new StandardAgentRuntime(store, database.toolAuthorizationStore(), loop, stopper,
-                    new ConstantCoordinator(), database.verificationStore(), settings, executor);
+                    new ConstantCoordinator(), database.verificationStore(), settings, TaskTestSupport.maintainer(),
+                    executor);
         }
 
         /**
@@ -500,7 +501,7 @@ class StandardAgentRuntimeTest {
             } catch (IOException failure) {
                 throw new IllegalStateException("测试无法创建工作目录", failure);
             }
-            return store.createSession(workspace);
+            return TaskSessions.create(database, workspace);
         }
 
         /**
@@ -526,19 +527,20 @@ class StandardAgentRuntimeTest {
         }
 
         /**
-         * 以直接 SQL 为会话绑定 Task，模拟 Task Maintainer 的首次绑定。
+         * 创建复用指定 Task 的会话。
          *
-         * @param sessionId 会话 ID
-         * @param taskId 待绑定的 Task ID
+         * @param workspaceName 工作目录名
+         * @param taskId 已有 Task ID
+         * @return 已提交的会话
          */
-        private void bindTask(String sessionId, String taskId) {
-            try (var connection = java.sql.DriverManager.getConnection("jdbc:sqlite:" + file);
-                    var statement = connection.createStatement()) {
-                statement.executeUpdate("UPDATE sessions SET task_id = '" + taskId + "' WHERE id = '"
-                        + sessionId + "'");
-            } catch (SQLException failure) {
-                throw new IllegalStateException("测试无法绑定 Task", failure);
+        private Session createSessionWithTask(String workspaceName, String taskId) {
+            Path workspace = folder.resolve(workspaceName);
+            try {
+                Files.createDirectories(workspace);
+            } catch (IOException failure) {
+                throw new IllegalStateException("测试无法创建工作目录", failure);
             }
+            return TaskSessions.createBound(database, workspace, taskId);
         }
 
         private SqliteExecutionStore store() {

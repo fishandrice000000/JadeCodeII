@@ -13,7 +13,6 @@ import com.jadecode.harness.tool.Sandbox.Registration;
 import com.jadecode.harness.tool.ToolAttempt;
 import com.jadecode.harness.tool.ToolCall;
 import com.jadecode.harness.tool.ToolResult;
-import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -45,29 +44,6 @@ public final class SqliteExecutionStore implements ExecutionStore {
      */
     public SqliteExecutionStore(SqliteDatabase database) {
         this.database = Objects.requireNonNull(database, "database");
-    }
-
-    /**
-     * 持久化一个未绑定 Task 的新 Session，由存储分配会话 ID。
-     *
-     * @param workspace 调用方确定的 Workspace 目录，按绝对路径归一后保存
-     * @return 已提交的 Session
-     */
-    @Override
-    public Session createSession(Path workspace) {
-        Objects.requireNonNull(workspace, "workspace");
-        Path identity = workspace.toAbsolutePath().normalize();
-        return database.write(db -> {
-            Connection jdbc = db.jdbc();
-            String sessionId = "session-" + db.nextCounter(jdbc, "session");
-            try (PreparedStatement insert = jdbc
-                    .prepareStatement("INSERT INTO sessions(id, workspace_path) VALUES(?, ?)")) {
-                insert.setString(1, sessionId);
-                insert.setString(2, identity.toString());
-                insert.executeUpdate();
-            }
-            return new Session(sessionId, identity, Optional.empty());
-        });
     }
 
     /**
@@ -339,9 +315,7 @@ public final class SqliteExecutionStore implements ExecutionStore {
             Session session = db.requireSession(jdbc, row.get().run().sessionId());
             Optional<String> workspaceHolder = runningHolder(jdbc, "s.workspace_path = ?",
                     List.of(session.workspace().toString()));
-            Optional<String> taskHolder = session.taskId().isPresent()
-                    ? runningHolder(jdbc, "s.task_id = ?", List.of(session.taskId().get()))
-                    : Optional.empty();
+            Optional<String> taskHolder = runningHolder(jdbc, "s.task_id = ?", List.of(session.taskId()));
             return Optional.of(new ExecutionOccupancy(workspaceHolder, taskHolder));
         });
     }
@@ -370,8 +344,7 @@ public final class SqliteExecutionStore implements ExecutionStore {
             if (runningHolder(jdbc, "s.workspace_path = ?", List.of(session.workspace().toString())).isPresent()) {
                 return StartResult.RESOURCES_OCCUPIED;
             }
-            if (session.taskId().isPresent()
-                    && runningHolder(jdbc, "s.task_id = ?", List.of(session.taskId().get())).isPresent()) {
+            if (runningHolder(jdbc, "s.task_id = ?", List.of(session.taskId())).isPresent()) {
                 return StartResult.RESOURCES_OCCUPIED;
             }
             if (earlierEligibleQueuedRun(jdbc, run.acceptedOrder()).isPresent()) {

@@ -1,5 +1,6 @@
 package com.jadecode.harness.storage;
 
+import com.jadecode.harness.fixture.TaskSessions;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -47,7 +48,7 @@ class SqliteToolAuthorizationStoreTest {
         try (SqliteDatabase database = SqliteDatabase.open(folder.resolve("store.db"))) {
             SqliteExecutionStore store = database.executionStore();
             SqliteToolAuthorizationStore authorizations = database.toolAuthorizationStore();
-            Session session = store.createSession(folder.resolve("workspace"));
+            Session session = TaskSessions.create(database, folder.resolve("workspace"));
             assertEquals(Optional.of(Mode.NORMAL), authorizations.readSessionMode(session.id()));
             assertTrue(authorizations.setSessionMode(session.id(), Mode.YOLO));
             assertEquals(Optional.of(Mode.YOLO), authorizations.readSessionMode(session.id()));
@@ -84,7 +85,7 @@ class SqliteToolAuthorizationStoreTest {
         try (SqliteDatabase database = SqliteDatabase.open(file)) {
             SqliteExecutionStore store = database.executionStore();
             SqliteToolAuthorizationStore authorizations = database.toolAuthorizationStore();
-            RunningBatch batch = runningBatch(store);
+            RunningBatch batch = runningBatch(database, store);
             runId = batch.runId();
             firstCall = batch.firstCall();
             secondCall = batch.secondCall();
@@ -131,7 +132,7 @@ class SqliteToolAuthorizationStoreTest {
         try (SqliteDatabase database = SqliteDatabase.open(folder.resolve("store.db"))) {
             SqliteExecutionStore store = database.executionStore();
             SqliteToolAuthorizationStore authorizations = database.toolAuthorizationStore();
-            RunningBatch batch = runningBatch(store);
+            RunningBatch batch = runningBatch(database, store);
             Approval offline = authorizations.requestApproval(batch.firstCall(), List.of());
             // 登记中止意图后不再有可决定的请求，保存决定被拒绝
             assertTrue(store.recordAbortIntent(batch.runId(), "用户取消"));
@@ -146,7 +147,7 @@ class SqliteToolAuthorizationStoreTest {
             assertThrows(IllegalStateException.class,
                     () -> authorizations.saveDecision(batch.firstCall(), Decision.APPROVED));
             // 已有启动记录或最终结果的调用不能新登记授权
-            RunningBatch fresh = runningBatch(store, "fresh");
+            RunningBatch fresh = runningBatch(database, store, "fresh");
             store.registerSandbox(StorageStory.environment("sandbox-fresh", fresh.runId(), folder.resolve("ws")));
             store.recordToolStart(new ToolAttempt(fresh.firstCall(), "sandbox-fresh", 1,
                     Instant.parse("2026-01-01T00:00:00Z")));
@@ -158,7 +159,7 @@ class SqliteToolAuthorizationStoreTest {
                     () -> authorizations.requestApproval(fresh.firstCall(), List.of()));
             assertTrue(authorizations.findPendingApproval(fresh.runId()).isEmpty());
             // 排队中的 run 没有可处理的请求
-            Session contender = store.createSession(folder.resolve("ws"));
+            Session contender = TaskSessions.create(database, folder.resolve("ws"));
             MessageReceipt queued = receipt(store.acceptUserMessage(contender.id(), "request-q", "稍后处理。", 8));
             assertEquals(Optional.empty(), authorizations.findPendingApproval(queued.runId()));
             // 未知身份的读取与登记行为
@@ -179,7 +180,7 @@ class SqliteToolAuthorizationStoreTest {
         try (SqliteDatabase database = SqliteDatabase.open(folder.resolve("store.db"))) {
             SqliteExecutionStore store = database.executionStore();
             SqliteToolAuthorizationStore authorizations = database.toolAuthorizationStore();
-            RunningBatch batch = runningBatch(store);
+            RunningBatch batch = runningBatch(database, store);
             database.armCommitInterceptor(() -> {
                 throw new IllegalStateException("提交边界注入失败");
             });
@@ -205,8 +206,8 @@ class SqliteToolAuthorizationStoreTest {
      * @param store 执行存储
      * @return 会话、run 与两条调用的持久身份
      */
-    private RunningBatch runningBatch(SqliteExecutionStore store) {
-        return runningBatch(store, "1");
+    private RunningBatch runningBatch(SqliteDatabase database, SqliteExecutionStore store) {
+        return runningBatch(database, store, "1");
     }
 
     /**
@@ -216,8 +217,8 @@ class SqliteToolAuthorizationStoreTest {
      * @param suffix 批次内模型请求与回复的持久身份后缀
      * @return 会话、run 与两条调用的持久身份
      */
-    private RunningBatch runningBatch(SqliteExecutionStore store, String suffix) {
-        Session session = store.createSession(folder.resolve("workspace"));
+    private RunningBatch runningBatch(SqliteDatabase database, SqliteExecutionStore store, String suffix) {
+        Session session = TaskSessions.create(database, folder.resolve("workspace"));
         MessageReceipt first = receipt(store.acceptUserMessage(session.id(), "request-" + suffix,
                 scenario.active().firstMessage().body(), 16));
         String runId = first.runId();

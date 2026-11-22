@@ -10,7 +10,8 @@ import com.jadecode.harness.storage.HistoryReader.Evidence;
 import com.jadecode.harness.storage.HistoryReader.HistorySnapshot;
 import com.jadecode.harness.storage.HistoryReader.SessionHistory;
 import com.jadecode.harness.task.TaskStore.BindingTarget;
-import com.jadecode.harness.task.TaskStore.HistoryRange;
+import com.jadecode.harness.task.TaskStore.TaskDefinition;
+import com.jadecode.harness.task.TaskStore.TaskSnapshot;
 import com.jadecode.harness.verifier.VerificationStore.VerificationReport;
 import java.nio.file.Path;
 import java.util.List;
@@ -24,16 +25,16 @@ import java.util.Optional;
 public interface SessionApi {
 
     /**
-     * 创建使用指定 Workspace 的会话。用户可同时选择已有 Task 或提交新 Task 的定义。
-     * 需要创建 Task 时，在同一事务中保存初始版本和会话绑定。
+     * 创建使用指定 Workspace 并绑定 Task 的会话。用户必须选择已有 Task 或提交新 Task 的定义。
+     * 需要创建 Task 时，在同一事务中保存初始版本和会话归属。
      *
      * @param workspace 会话使用的有效 Workspace 目录
-     * @param task 初次绑定所选的已有 Task 或新定义，独立会话使用空值
+     * @param task 创建会话时选定的已有 Task 或新定义
      * @return 已提交的会话，包含服务分配的 ID
      * @throws NoSuchElementException 所选已有 Task 不存在
      * @throws IllegalArgumentException 工作目录无效
      */
-    Session createSession(Path workspace, Optional<BindingTarget> task);
+    Session createSession(Path workspace, BindingTarget task);
 
     /**
      * 列出已有会话供用户打开，按会话 ID 升序排列。
@@ -129,17 +130,15 @@ public interface SessionApi {
     Approval decideToolCall(String toolCallId, Decision decision);
 
     /**
-     * 首次将空闲会话绑定到已有 Task 或新 Task。绑定后固定归属，可同时登记用户选中的既有 History 区间。
+     * 发布用户明确设定的 Task 共享目标和约束。
+     * 用户编辑立即生效，已发布的语义记忆和覆盖范围沿用原有内容。
      *
-     * @param sessionId 用户当前操作的会话 ID
-     * @param task 用户选择的绑定对象
-     * @param initialHistory 用户选中的绑定前证据区间，未选择时为空
-     * @return 已提交的绑定后会话
-     * @throws NoSuchElementException 会话或所选已有 Task 不存在
-     * @throws IllegalArgumentException 区间归属不符或超出本会话已提交的 History
-     * @throws IllegalStateException 会话已绑定，或仍有排队或进行中的 run
+     * @param taskId 用户要编辑的 Task ID
+     * @param definition 新的共享目标和约束
+     * @return 已发布的 Task 版本
+     * @throws NoSuchElementException Task 不存在
      */
-    Session bindTask(String sessionId, BindingTarget task, Optional<HistoryRange> initialHistory);
+    TaskSnapshot updateTaskDefinition(String taskId, TaskDefinition definition);
 
     /**
      * 在会话空闲时切换 Shell 授权模式。下一次受理新 run 时使用提交后的模式。
