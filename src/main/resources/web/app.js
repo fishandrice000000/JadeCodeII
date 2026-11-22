@@ -946,6 +946,35 @@ function renderSidebar() {
   }
 }
 
+function inspectorIsNarrow() {
+  return window.matchMedia("(max-width: 1100px)").matches;
+}
+
+function inspectorIsOpen() {
+  if (inspectorIsNarrow()) {
+    return document.body.classList.contains("inspector-open");
+  }
+  return !document.body.classList.contains("inspector-collapsed");
+}
+
+function toggleInspector() {
+  if (inspectorIsNarrow()) {
+    document.body.classList.toggle("inspector-open");
+  } else {
+    document.body.classList.toggle("inspector-collapsed");
+  }
+  renderHeader();
+}
+
+function closeInspector() {
+  if (inspectorIsNarrow()) {
+    document.body.classList.remove("inspector-open");
+  } else {
+    document.body.classList.add("inspector-collapsed");
+  }
+  renderHeader();
+}
+
 function renderHeader() {
   const title = $("#session-title");
   const meta = $("#session-meta");
@@ -994,13 +1023,15 @@ function renderHeader() {
       onClick: abortSelectedRun,
     }));
   }
+  const inspectorOpen = inspectorIsOpen();
   actions.append(el("button", {
     type: "button",
     className: "secondary-button",
-    text: "详情",
-    title: "切换右侧详情面板",
+    text: inspectorOpen ? "收起详情" : "详情",
+    title: inspectorOpen ? "收起右侧详情面板" : "展开右侧详情面板",
     dataset: { testid: "toggle-inspector" },
-    onClick: () => document.body.classList.toggle("inspector-open"),
+    attrs: { "aria-expanded": String(inspectorOpen), "aria-controls": "inspector" },
+    onClick: toggleInspector,
   }));
 }
 
@@ -1418,9 +1449,9 @@ function renderTaskPanel() {
     el("div", { className: "task-toolbar" }, [
       el("div", { className: "summary-line" }, [
         el("span", { className: "card-title", text: task.taskId }),
-        badge(`v${task.version}`, historical ? "warning" : "success"),
+        badge(`版本 v${task.version}`, historical ? "warning" : "success"),
         historical ? badge("历史版本", "warning") : null,
-        badge(`内容 v${task.contentVersion}`, "neutral"),
+        badge(`内容版本 v${task.contentVersion}`, "neutral"),
       ]),
       el("div", { className: "inline-actions" }, [
         taskVersionSelect(),
@@ -1441,6 +1472,10 @@ function renderTaskPanel() {
       ]),
     ]),
   ]);
+  card.append(el("p", {
+    className: "muted small task-version-hint",
+    text: "版本是 Task 的不可变发布快照；内容版本只在定义或记忆正文变化时推进。选择历史版本只读查看。",
+  }));
   card.append(el("div", { className: "task-section" }, [
     el("h4", { text: "共享目标" }),
     el("div", { className: "message-body", text: task.definition.goal, dataset: { testid: "task-goal" } }),
@@ -1461,6 +1496,8 @@ function renderTaskPanel() {
 function taskVersionSelect() {
   const select = el("select", {
     dataset: { testid: "task-version-select" },
+    title: "选择历史版本只读查看；最新版默认显示",
+    attrs: { "aria-label": "查看 Task 版本" },
     onChange: (event) => loadTaskVersion(Number(event.target.value)),
   });
   const versions = new Set((state.taskChanges || []).map((change) => change.version));
@@ -1628,9 +1665,8 @@ function bindEvents() {
   $("#toggle-sidebar").addEventListener("click", () => {
     document.body.classList.toggle("sidebar-open");
   });
-  $("#close-inspector").addEventListener("click", () => {
-    document.body.classList.remove("inspector-open");
-  });
+  $("#close-inspector").addEventListener("click", closeInspector);
+  window.addEventListener("resize", renderHeader);
   window.addEventListener("hashchange", () => {
     const target = decodeURIComponent(location.hash.slice(1));
     if (target && target !== state.sessionId) {

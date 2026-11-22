@@ -37,7 +37,23 @@ test("工作台按快照、补发和固定数据展示状态", async ({ page }) 
   await expect(task).toContainText("接入支付");
   await expect(task).toContainText("不修改支付网关协议");
   await expect(task).toContainText("接口约定");
-  await expect(task).toContainText("v2");
+  await expect(task).toContainText("版本 v2");
+  await expect(task).toContainText("内容版本 v2");
+  await expect(task).toContainText("选择历史版本只读查看");
+});
+
+test("详情按钮可收起和展开右侧面板", async ({ page }) => {
+  await page.goto("/");
+  const inspector = page.locator("#inspector");
+  const toggle = page.locator('[data-testid="toggle-inspector"]');
+  await expect(inspector).toBeVisible();
+  await expect(toggle).toHaveText("收起详情");
+  await toggle.click();
+  await expect(inspector).toBeHidden();
+  await expect(toggle).toHaveText("详情");
+  await toggle.click();
+  await expect(inspector).toBeVisible();
+  await expect(toggle).toHaveText("收起详情");
 });
 
 test("SSE 断开后重新读取快照且不重复补发", async ({ page, request }) => {
@@ -67,10 +83,12 @@ test("空闲 Session 切换 YOLO，Task 历史版本和编辑立即生效", asyn
   await page.locator('[data-session-id="session-1"]').click();
   await expect(page.locator('[data-testid="task-panel"]')).toContainText("接入支付");
   const versionSelect = page.locator('[data-testid="task-version-select"]');
+  const historicalBadge = page.locator('[data-testid="task-panel"] .badge')
+    .filter({ hasText: "历史版本" });
   await versionSelect.selectOption("1");
-  await expect(page.locator('[data-testid="task-panel"]')).toContainText("历史版本");
+  await expect(historicalBadge).toHaveCount(1);
   await versionSelect.selectOption("2");
-  await expect(page.locator('[data-testid="task-panel"]')).not.toContainText("历史版本");
+  await expect(historicalBadge).toHaveCount(0);
 
   await page.locator('[data-testid="task-edit"]').click();
   await page.locator('[data-testid="task-goal-input"]').fill("接入支付（更新）");
