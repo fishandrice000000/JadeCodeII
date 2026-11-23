@@ -1,6 +1,7 @@
 package com.jadecode.acceptance;
 
 import com.jadecode.app.LocalService.Settings;
+import com.jadecode.harness.FaultHook.CrashPoint;
 import java.io.IOException;
 import java.net.URI;
 import java.time.Duration;
@@ -38,12 +39,13 @@ public interface FirstReleaseFixture extends AutoCloseable {
      * 等待已登记的故障触发并确认原进程已经退出。返回前保留 SQLite、Workspace 和遗留 Sandbox 供新进程恢复。
      *
      * @param timeout 等待故障触发和进程退出的最长时间
+     * @return 已核对断点和原进程退出状态的回执
      * @throws TimeoutException 到达时限仍未确认故障触发及进程退出
      * @throws IOException 进程在到达故障边界之前退出，或无法确认退出原因
      * @throws InterruptedException 等待期间线程被中断
      * @throws IllegalStateException 尚未为当前进程登记故障
      */
-    void awaitCrash(Duration timeout) throws IOException, TimeoutException, InterruptedException;
+    CrashHit awaitCrash(Duration timeout) throws IOException, TimeoutException, InterruptedException;
 
     /**
      * 在验收完成后关闭测试持有的进程与 Sandbox 资源。
@@ -53,17 +55,14 @@ public interface FirstReleaseFixture extends AutoCloseable {
     @Override
     void close() throws IOException;
 
-    /** 标明故障注入需要准确命中的执行和提交边界。 */
-    enum CrashPoint {
-        /** 完整模型回复及工具引用的写入事务已经开始，尚未提交。 */
-        BEFORE_MODEL_REPLY_COMMIT,
-        /** Executor 工具已产生可观察的文件写入，最终结果尚未提交。 */
-        AFTER_FILE_WRITE_BEFORE_RESULT_COMMIT,
-        /** 中止意图已经提交，在途工具仍在运行。 */
-        AFTER_ABORT_INTENT_COMMIT_BEFORE_TOOL_STOP,
-        /** 新 Task 版本及其来源处理标记的事务已经开始，尚未提交。 */
-        BEFORE_TASK_PUBLICATION_COMMIT,
-        /** 验收已受理，Verifier 工具已有启动记录，最终结果尚未提交。 */
-        AFTER_VERIFIER_TOOL_START_BEFORE_RESULT_COMMIT
+    /**
+     * 记录验收子进程实际命中的边界和已确认的退出信息。
+     *
+     * @param point 与故障登记匹配的断点
+     * @param subjectId 断点关联的持久业务 ID
+     * @param pid 命中断点后退出的服务子进程 ID
+     * @param exitCode 验收子进程的实际退出码
+     */
+    record CrashHit(CrashPoint point, String subjectId, long pid, int exitCode) {
     }
 }

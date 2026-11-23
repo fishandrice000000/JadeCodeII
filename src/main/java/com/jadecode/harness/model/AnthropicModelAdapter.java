@@ -199,13 +199,14 @@ public final class AnthropicModelAdapter implements ModelAdapter {
     }
 
     /**
-     * 按端点的认证方式构建 SDK 客户端。
+     * 按端点的认证方式构建 SDK 客户端。每次调用只发起一次 SDK 尝试，由 Harness 负责重试。
      *
      * @param endpoint 供应商端点配置
      * @return 已固定 Base URL、认证与请求头的客户端
      */
     private static AnthropicClient buildClient(Endpoint endpoint) {
-        AnthropicOkHttpClient.Builder builder = AnthropicOkHttpClient.builder().baseUrl(endpoint.baseUrl());
+        AnthropicOkHttpClient.Builder builder = AnthropicOkHttpClient.builder().baseUrl(endpoint.baseUrl())
+                .maxRetries(0);
         if (endpoint.auth() == Auth.OPENCODE_GO) {
             builder.authToken(endpoint.apiKey()).replaceHeaders("User-Agent", "jadecodeii/0.1.0")
                     .putHeader("x-opencode-client", "jadecodeii");

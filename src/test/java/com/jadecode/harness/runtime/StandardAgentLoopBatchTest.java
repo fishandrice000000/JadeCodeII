@@ -1,7 +1,9 @@
 package com.jadecode.harness.runtime;
 
+import com.jadecode.harness.FaultHook;
 import com.jadecode.harness.fixture.TaskTestSupport;
 import com.jadecode.harness.fixture.TaskSessions;
+import com.jadecode.harness.model.ExecutionModelOptions;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -687,10 +689,12 @@ class StandardAgentLoopBatchTest {
             preapproved = preapprovedCommands;
             StandardCodingTools tools = new StandardCodingTools();
             settings = new AgentRuntimeSettings(8, 2, 2,
-                    new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
+                    new ExecutionModelOptions(
+                            new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
+                            "test-database"),
                     "在当前 Workspace 内处理用户请求。",
                     new com.jadecode.harness.context.ContextAssembler.Limits(100000, 80000, 4000), "test-image",
-                    List.of(), Duration.ofSeconds(30), preapproved, 10, "独立 Verifier。",
+                    Map.of(), Duration.ofSeconds(30), 10, 0.5, "独立 Verifier。",
                     Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(tools.definitions()), AgentRole.VERIFIER,
                             TestCatalogs.verifier(tools.definitions())));
             loop = new StandardAgentLoop(store, database.toolAuthorizationStore(),
@@ -699,7 +703,8 @@ class StandardAgentLoopBatchTest {
                     new HarnessContextTools(database.historyReader()), sandbox,
                     new CodingToolAuthorizationPolicy(tools, preapproved), tools, tools, stopper, settings,
                     database.historyReader(), database.verificationStore(), new NoVerificationCoordinator(),
-                    TaskTestSupport.maintainer(), TaskTestSupport.tools(database), TaskTestSupport.DEFAULT_SETTINGS);
+                    TaskTestSupport.maintainer(), TaskTestSupport.tools(database), TaskTestSupport.DEFAULT_SETTINGS,
+                    FaultHook.NONE);
         }
 
         /**

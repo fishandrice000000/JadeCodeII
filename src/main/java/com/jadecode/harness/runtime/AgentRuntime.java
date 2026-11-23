@@ -45,9 +45,11 @@ public interface AgentRuntime {
     ToolAuthorizationStore.Approval decideToolCall(String toolCallId, ToolAuthorizationStore.Decision decision);
 
     /**
-     * 依据已提交记录恢复服务启动时的执行。先处理已登记的中止意图，再续接进行中的 run，
-     * 并按资格与受理顺序启动可推进的排队项。续接沿用原 run 及其资格。
-     * 旧环境仍可能运行时，先协调停止并确认，再推进恢复中的工具调用。
+     * 依据已提交记录完成服务启动恢复。对每个旧中止意图，在返回前提交中止终态或记录等待
+     * Sandbox 停止确认并保留资格。随后安排进行中的 run 续接及符合资格的排队项。
+     * 同一 Workspace 的后续 run 在中止终态提交释放资格后才能开始。
+     *
+     * @throws InterruptedException 启动恢复期间当前线程被中断
      */
-    void recoverAfterRestart();
+    void recoverAfterRestart() throws InterruptedException;
 }

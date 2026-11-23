@@ -4,6 +4,7 @@ import com.jadecode.harness.context.ContextSummaryStore.ContextSummary;
 import com.jadecode.harness.model.ContentBlock;
 import com.jadecode.harness.model.ContentBlock.TextBlock;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
+import com.jadecode.harness.model.ExecutionModelOptions;
 import com.jadecode.harness.model.Message;
 import com.jadecode.harness.model.ModelAdapter;
 import com.jadecode.harness.model.ModelAdapter.AttemptResult;
@@ -61,8 +62,11 @@ public final class StandardContextCompactor implements ContextCompactor {
     /** 生成摘要使用的模型适配器。 */
     private final ModelAdapter adapter;
 
-    /** 摘要请求使用的模型路由，沿用当前角色的供应商、模型与会话标识，并使用独立输出上限。 */
-    private final ModelInput.Options options;
+    /** 为当前角色派生供应商、模型与会话身份的配置。 */
+    private final ExecutionModelOptions roleOptions;
+
+    /** 摘要回复独立使用的输出 token 上限。 */
+    private final int summaryOutputTokens;
 
     /** 摘要请求使用的专用系统指令。 */
     private final String instructions;
@@ -79,7 +83,7 @@ public final class StandardContextCompactor implements ContextCompactor {
      * @param history 读取已提交 History 的读取器
      * @param summaries 读取与发布摘要的存储
      * @param adapter 生成摘要使用的模型适配器
-     * @param roleOptions 当前角色的请求配置，摘要沿用其中的供应商、模型与 Provider 会话标识
+     * @param roleOptions 用于派生当前角色请求路由的配置
      * @param summaryOutputTokens 摘要请求独立使用的输出 token 上限
      * @param instructions 摘要请求使用的专用系统指令
      * @param limits 摘要输入窗口与工具结果片段限制
@@ -87,14 +91,14 @@ public final class StandardContextCompactor implements ContextCompactor {
      * @throws IllegalArgumentException 输出上限、保留数或窗口限制不合要求
      */
     public StandardContextCompactor(HistoryReader history, ContextSummaryStore summaries, ModelAdapter adapter,
-            ModelInput.Options roleOptions, int summaryOutputTokens, String instructions,
+            ExecutionModelOptions roleOptions, int summaryOutputTokens, String instructions,
             ContextAssembler.Limits limits, int retainedCompleteTurns) {
         this.history = Objects.requireNonNull(history, "history");
         this.summaries = Objects.requireNonNull(summaries, "summaries");
         this.adapter = Objects.requireNonNull(adapter, "adapter");
         this.instructions = Objects.requireNonNull(instructions, "instructions");
         this.limits = Objects.requireNonNull(limits, "limits");
-        ModelInput.Options current = Objects.requireNonNull(roleOptions, "roleOptions");
+        this.roleOptions = Objects.requireNonNull(roleOptions, "roleOptions");
         if (summaryOutputTokens < 1) {
             throw new IllegalArgumentException("摘要输出上限必须为正数");
         }
@@ -105,8 +109,7 @@ public final class StandardContextCompactor implements ContextCompactor {
             throw new IllegalArgumentException("输入窗口与片段上限必须为正数");
         }
         // 摘要沿用当前角色路由，只替换输出上限，保证 Provider 会话标识稳定
-        this.options = new ModelInput.Options(current.provider(), current.model(), current.providerSessionId(),
-                summaryOutputTokens);
+        this.summaryOutputTokens = summaryOutputTokens;
         this.retainedCompleteTurns = retainedCompleteTurns;
     }
 
@@ -152,7 +155,7 @@ public final class StandardContextCompactor implements ContextCompactor {
         for (int index = boundaries.size() - 1; index >= 0; index--) {
             int end = boundaries.get(index);
             String transcript = transcript(turns.subList(base + 1, end + 1), includedByRequest, runsById);
-            ModelInput input = summaryInput(latest, transcript);
+            ModelInput input = summaryInput(execution, latest, transcript);
             if (ContextTokenEstimator.estimateInput(input) > limits.inputWindowTokens()) {
                 // 当前前缀放不进摘要请求窗口，改选更短的完整 turn 前缀
                 continue;
@@ -206,15 +209,19 @@ public final class StandardContextCompactor implements ContextCompactor {
     /**
      * 生成摘要请求的输入：上一份摘要与本次新增的完整历史前缀。
      *
+     * @param execution 摘要所属的 Executor 或 Verifier 执行
      * @param latest 最近已提交的摘要
      * @param transcript 本次新增前缀的说明文本
      * @return 空工具列表的摘要模型输入
      */
-    private ModelInput summaryInput(Optional<ContextSummary> latest, String transcript) {
+    private ModelInput summaryInput(Execution execution, Optional<ContextSummary> latest, String transcript) {
         String body = PREVIOUS_SUMMARY_HEADING + latest.map(ContextSummary::text).orElse(NO_SUMMARY)
                 + NEW_HISTORY_HEADING + transcript;
         Message message = new Message(Message.Role.USER, List.of(new TextBlock(body)),
                 Optional.of(SessionMessage.Source.HARNESS));
+        ModelInput.Options role = roleOptions.forRole(execution.sessionId(), execution.verificationId());
+        ModelInput.Options options = new ModelInput.Options(role.provider(), role.model(), role.providerSessionId(),
+                summaryOutputTokens);
         return new ModelInput(options, instructions, List.of(message), List.of());
     }
 

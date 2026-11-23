@@ -71,7 +71,7 @@ class VerificationContractTest {
                     Optional.of(verification.id()), verification.copy().directory(), verification.replyLimit(),
                     session.workspace(), fixture.settings().toolCatalog(AgentRole.VERIFIER));
             ContextAssembler.Assembly verifierAssembly = assembler.assemble(new ContextAssembler.Request(
-                    verifierExecution, fixture.settings().modelOptions(),
+                    verifierExecution, fixture.settings().modelOptions().base(),
                     fixture.settings().verifierSystemInstructions(),
                     fixture.settings().toolCatalog(AgentRole.VERIFIER).definitions(), List.of(),
                     Optional.empty(), fixture.settings().contextLimits(), Optional.of(verification)));
@@ -96,7 +96,7 @@ class VerificationContractTest {
                     fixture.settings().toolCatalog(AgentRole.EXECUTOR));
             List<SessionMessage> next = fixture.store().readPendingExecutorMessages(first.runId());
             ContextAssembler.Assembly executorAssembly = assembler.assemble(new ContextAssembler.Request(
-                    executorExecution, fixture.settings().modelOptions(),
+                    executorExecution, fixture.settings().modelOptions().base(),
                     fixture.settings().executorSystemInstructions(),
                     fixture.settings().toolCatalog(AgentRole.EXECUTOR).definitions(), next,
                     Optional.empty(), fixture.settings().contextLimits(), Optional.empty()));
@@ -149,7 +149,7 @@ class VerificationContractTest {
 
             List<SessionMessage> pending = fixture.store().readPendingExecutorMessages(first.runId());
             List<String> pendingIds = pending.stream().map(SessionMessage::id).toList();
-            ModelInput input = new ModelInput(fixture.settings().modelOptions(), "固定输入", List.of(),
+            ModelInput input = new ModelInput(fixture.settings().modelOptions().base(), "固定输入", List.of(),
                     List.of());
             fixture.store().saveExecutorModelRequest(new ModelRequest("mr-run-1-t2", first.runId(),
                     Optional.empty(), 2, input), pendingIds,
@@ -231,7 +231,7 @@ class VerificationContractTest {
             StandardContextAssembler assembler = new StandardContextAssembler(fixture.history(),
                     fixture.database().contextSummaryStore());
             ContextAssembler.Assembly assembly = assembler.assemble(new ContextAssembler.Request(execution,
-                    fixture.settings().modelOptions(), fixture.settings().verifierSystemInstructions(),
+                    fixture.settings().modelOptions().base(), fixture.settings().verifierSystemInstructions(),
                     fixture.settings().toolCatalog(AgentRole.VERIFIER).definitions(), List.of(), Optional.empty(),
                     fixture.settings().contextLimits(), Optional.of(verification)));
             String text = textOf(assembly.input());

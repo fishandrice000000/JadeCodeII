@@ -51,7 +51,7 @@ class SqliteVerificationStoreTest {
             String requestId = "mr-run-1-t2";
             fixture.store().saveExecutorModelRequest(new com.jadecode.harness.model.ModelRequest(requestId,
                     started.runId, Optional.empty(), 2,
-                    new com.jadecode.harness.model.ModelInput(fixture.settings().modelOptions(), "固定输入",
+                    new com.jadecode.harness.model.ModelInput(fixture.settings().modelOptions().base(), "固定输入",
                             List.of(), List.of())),
                     List.of(), Optional.empty());
             assertThrows(NoSuchElementException.class,

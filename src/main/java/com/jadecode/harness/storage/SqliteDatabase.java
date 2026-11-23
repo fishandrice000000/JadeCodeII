@@ -6,6 +6,8 @@ import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.jadecode.harness.FaultHook;
+import com.jadecode.harness.FaultHook.CrashPoint;
 import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.model.StoredModelReply;
 import com.jadecode.harness.session.Run;
@@ -32,6 +34,7 @@ import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -46,6 +49,9 @@ public final class SqliteDatabase implements AutoCloseable {
 
     /** 首版基础表和补充列的建表语句，按外键依赖排列。 */
     private static final String[] SCHEMA = {
+            "CREATE TABLE IF NOT EXISTS service_state ("
+                    + "singleton INTEGER PRIMARY KEY CHECK (singleton = 1), "
+                    + "database_id TEXT NOT NULL, model_source TEXT)",
             "CREATE TABLE IF NOT EXISTS store_counters ("
                     + "name TEXT PRIMARY KEY, "
                     + "value INTEGER NOT NULL)",
@@ -233,6 +239,9 @@ public final class SqliteDatabase implements AutoCloseable {
     /** 串行化全部数据库访问的互斥锁，按获取顺序确定并发操作的提交顺序。 */
     private final ReentrantLock accessLock = new ReentrantLock();
 
+    /** 同步接收已写入但尚未提交的事务边界。 */
+    private final FaultHook faultHook;
+
     /** 验收测试登记的一次性提交拦截点，下次事务提交前触发后自动清除。 */
     private Runnable commitInterceptor;
 
@@ -244,7 +253,20 @@ public final class SqliteDatabase implements AutoCloseable {
      * @throws IllegalStateException 无法创建目录、连接数据库或初始化表结构
      */
     public static SqliteDatabase open(Path databaseFile) {
+        return open(databaseFile, FaultHook.NONE);
+    }
+
+    /**
+     * 打开数据库并登记验收所需的事务边界回调。
+     *
+     * @param databaseFile 数据库文件位置，父目录不存在时先创建
+     * @param faultHook 在对应事务的写入完成后、提交前同步调用的回调
+     * @return 已完成初始化的数据库句柄
+     * @throws IllegalStateException 无法创建目录、连接数据库或初始化表结构
+     */
+    public static SqliteDatabase open(Path databaseFile, FaultHook faultHook) {
         Objects.requireNonNull(databaseFile, "databaseFile");
+        Objects.requireNonNull(faultHook, "faultHook");
         Path location = databaseFile.toAbsolutePath().normalize();
         try {
             Path parent = location.getParent();
@@ -256,7 +278,16 @@ public final class SqliteDatabase implements AutoCloseable {
         }
         try {
             Connection connection = DriverManager.getConnection("jdbc:sqlite:" + location);
-            return new SqliteDatabase(connection);
+            try {
+                return new SqliteDatabase(connection, faultHook);
+            } catch (SQLException failure) {
+                try {
+                    connection.close();
+                } catch (SQLException cleanupFailure) {
+                    failure.addSuppressed(cleanupFailure);
+                }
+                throw failure;
+            }
         } catch (SQLException failure) {
             throw new IllegalStateException("无法打开 SQLite 数据库: " + location, failure);
         }
@@ -266,10 +297,12 @@ public final class SqliteDatabase implements AutoCloseable {
      * 建立连接并完成连接级设置与表结构初始化。
      *
      * @param connection 数据库的唯一 JDBC 连接
-     * @throws SQLException 连接级设置或建表失败
+     * @param faultHook 提交前的同步边界回调
+     * @throws SQLException 连接级设置、建表或数据库身份初始化失败
      */
-    private SqliteDatabase(Connection connection) throws SQLException {
+    private SqliteDatabase(Connection connection, FaultHook faultHook) throws SQLException {
         this.connection = connection;
+        this.faultHook = faultHook;
         try (Statement setup = connection.createStatement()) {
             setup.execute("PRAGMA foreign_keys = ON");
             setup.execute("PRAGMA busy_timeout = 10000");
@@ -283,6 +316,78 @@ public final class SqliteDatabase implements AutoCloseable {
             ddl.execute("CREATE INDEX IF NOT EXISTS sandbox_instances_verification"
                     + " ON sandbox_instances(run_id, verification_id)");
         }
+        try (PreparedStatement identity = connection.prepareStatement(
+                "INSERT INTO service_state(singleton, database_id) VALUES(1, ?) ON CONFLICT(singleton) DO NOTHING")) {
+            identity.setString(1, UUID.randomUUID().toString());
+            identity.executeUpdate();
+        }
+    }
+
+    /**
+     * 读取本数据库的持久身份。新数据库初始化时生成，重启复用原值。
+     *
+     * @return 用于派生模型供应商会话身份的数据库 ID
+     */
+    public String databaseId() {
+        return read(db -> {
+            try (Statement query = db.jdbc().createStatement();
+                    ResultSet row = query.executeQuery("SELECT database_id FROM service_state WHERE singleton = 1")) {
+                row.next();
+                return row.getString(1);
+            }
+        });
+    }
+
+    /**
+     * 在启动恢复前绑定此次服务的模型来源。原来源与配置一致时可以接续当前 run。
+     * 来源切换和未结束 run 的检查在同一事务进行，以保留原请求的模型路由。
+     *
+     * @param sourceId 不含凭据的来源标识，能区分 Provider、模型或验收脚本
+     * @throws IllegalArgumentException 来源标识为空白
+     * @throws IllegalStateException 存在进行中或排队的 run 且原来源不同
+     */
+    public void bindModelSource(String sourceId) {
+        if (Objects.requireNonNull(sourceId, "sourceId").isBlank()) {
+            throw new IllegalArgumentException("模型来源标识不能为空");
+        }
+        write(db -> {
+            Connection jdbc = db.jdbc();
+            String previous;
+            try (Statement query = jdbc.createStatement();
+                    ResultSet row = query.executeQuery("SELECT model_source FROM service_state WHERE singleton = 1")) {
+                row.next();
+                previous = row.getString(1);
+            }
+            if (sourceId.equals(previous)) {
+                return null;
+            }
+            if (previous != null) {
+                try (Statement query = jdbc.createStatement();
+                        ResultSet active = query.executeQuery(
+                                "SELECT 1 FROM runs WHERE status IN ('RUNNING', 'QUEUED') LIMIT 1")) {
+                    if (active.next()) {
+                        throw new IllegalStateException("未结束的 run 仍使用模型来源 " + previous
+                                + "，启动配置选择了 " + sourceId);
+                    }
+                }
+            }
+            try (PreparedStatement update = jdbc.prepareStatement(
+                    "UPDATE service_state SET model_source = ? WHERE singleton = 1")) {
+                update.setString(1, sourceId);
+                update.executeUpdate();
+            }
+            return null;
+        });
+    }
+
+    /**
+     * 在同一写线程上通知指定提交边界。
+     *
+     * @param point 已到达的事务边界
+     * @param subjectId 即将提交的业务对象 ID
+     */
+    void reachFault(CrashPoint point, String subjectId) {
+        faultHook.reached(point, subjectId);
     }
 
     /**

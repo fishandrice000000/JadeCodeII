@@ -10,9 +10,11 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.jadecode.harness.FaultHook.CrashPoint;
 import com.jadecode.harness.fixture.SharedExecutionScenario;
 import com.jadecode.harness.model.ContentBlock.TextBlock;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
+import com.jadecode.harness.model.ExecutionModelOptions;
 import com.jadecode.harness.model.Message;
 import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.ModelRequest;
@@ -43,6 +45,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -124,6 +127,44 @@ class SqliteExecutionStoreTest {
     }
 
     /**
+     * 同一数据库重开后保留 OpenCode Go 会话身份，并阻止在有未结束 run 时切换模型来源。
+     */
+    @Test
+    void persistsModelSourceAndNamespaceAcrossRestart() {
+        Path file = folder.resolve("store.db");
+        ModelInput.Options route = new ModelInput.Options("opencode-go", "deepseek-v4.1-flash", Optional.empty(), 64);
+        String databaseId;
+        String runId;
+        ModelInput.Options executor;
+        try (SqliteDatabase database = SqliteDatabase.open(file);
+                SqliteDatabase unrelated = SqliteDatabase.open(folder.resolve("other.db"))) {
+            database.bindModelSource("opencode-go:deepseek-v4.1-flash");
+            Session session = TaskSessions.create(database, folder.resolve("workspace"));
+            runId = receipt(database.executionStore().acceptUserMessage(session.id(), "request", "继续。", 8)).runId();
+            databaseId = database.databaseId();
+            ExecutionModelOptions options = new ExecutionModelOptions(route, databaseId);
+            executor = options.forRole(session.id(), Optional.empty());
+            assertNotEquals(executor, new ExecutionModelOptions(route, unrelated.databaseId())
+                    .forRole(session.id(), Optional.empty()));
+            assertNotEquals(executor, options.forDeliveryJudgement(session.id()));
+            assertNotEquals(executor, options.forRole(session.id(), Optional.of("verification-1")));
+            assertNotEquals(options.forRole(session.id(), Optional.of("verification-1")),
+                    options.forRole(session.id(), Optional.of("verification-2")));
+        }
+        try (SqliteDatabase database = SqliteDatabase.open(file)) {
+            assertEquals(databaseId, database.databaseId());
+            assertEquals(executor, new ExecutionModelOptions(route, database.databaseId())
+                    .forRole("session-1", Optional.empty()));
+            database.bindModelSource("opencode-go:deepseek-v4.1-flash");
+            assertThrows(IllegalStateException.class, () -> database.bindModelSource("deepseek-official"));
+            SqliteExecutionStore store = database.executionStore();
+            store.recordAbortIntent(runId, "结束再切换");
+            store.commitAbortedRun(runId);
+            database.bindModelSource("deepseek-official");
+        }
+    }
+
+    /**
      * 在提交完整回复与 Tool Calls 的边界注入事务失败，核对重开数据库后整批记录同在或同不在。
      */
     @Test
@@ -133,13 +174,17 @@ class SqliteExecutionStoreTest {
         String requestId = "model-request-a1";
         String replyId = "model-reply-a1";
         String runId;
-        try (SqliteDatabase database = SqliteDatabase.open(file)) {
+        AtomicBoolean armed = new AtomicBoolean(true);
+        try (SqliteDatabase database = SqliteDatabase.open(file, (point, subjectId) -> {
+            assertEquals(CrashPoint.BEFORE_MODEL_REPLY_COMMIT, point);
+            assertEquals(requestId, subjectId);
+            if (armed.getAndSet(false)) {
+                throw new IllegalStateException("提交边界注入失败");
+            }
+        })) {
             SqliteExecutionStore store = database.executionStore();
             runId = runningRunWithCommittedRequest(database, store, workspace, requestId);
             StoredModelReply reply = StorageStory.reply(replyId, requestId, scenario);
-            database.armCommitInterceptor(() -> {
-                throw new IllegalStateException("提交边界注入失败");
-            });
             assertThrows(IllegalStateException.class, () -> store.saveModelReply(reply, Optional.empty()));
             // 回滚后回复与调用在当前连接上均不可见
             assertTrue(store.readModelProgress(requestId).orElseThrow().reply().isEmpty());

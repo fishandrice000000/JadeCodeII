@@ -98,7 +98,8 @@ public final class StandardDeliveryRequirementJudge {
         SessionHistory committed = history.readHistory(execution.sessionId())
                 .orElseThrow(() -> new NoSuchElementException("Session " + execution.sessionId()));
         ModelRequest request = new ModelRequest("delivery-" + execution.runId() + "-t" + nextTurn,
-                execution.runId(), Optional.empty(), nextTurn, input(committed, newUserMessages));
+                execution.runId(), Optional.empty(), nextTurn,
+                input(execution.sessionId(), committed, newUserMessages));
         String lastFailure = "响应没有给出有效的结构化结论";
         int attempts = 0;
         for (int attempt = 1; attempt <= settings.modelRetryLimit(); attempt++) {
@@ -126,11 +127,12 @@ public final class StandardDeliveryRequirementJudge {
     /**
      * 构造判定请求的固定输入。
      *
+     * @param sessionId 原 Session ID，用于派生交付判定的会话身份
      * @param committed 已提交的会话历史
      * @param newUserMessages 本批新用户消息，按会话消息序号排列
      * @return 判定模型输入
      */
-    private ModelInput input(SessionHistory committed, List<SessionMessage> newUserMessages) {
+    private ModelInput input(String sessionId, SessionHistory committed, List<SessionMessage> newUserMessages) {
         Map<String, List<SessionMessage>> included = new LinkedHashMap<>();
         for (HistoryReader.Evidence<SessionMessage> message : committed.messages()) {
             message.value().includedModelRequestId().ifPresent(requestId -> included
@@ -163,7 +165,7 @@ public final class StandardDeliveryRequirementJudge {
         }
         Message message = new Message(Message.Role.USER, List.of(new TextBlock(transcript.toString())),
                 Optional.of(SessionMessage.Source.HARNESS));
-        return new ModelInput(settings.modelOptions(),
+        return new ModelInput(settings.modelOptions().forDeliveryJudgement(sessionId),
                 "判断本批新用户消息是否要求实际交付。只根据用户消息和前文含义判断，不执行代码。"
                         + "必须调用 " + DECISION_TOOL + " 返回结论。",
                 List.of(message), List.of(DECISION_DEFINITION));

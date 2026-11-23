@@ -1,5 +1,6 @@
 package com.jadecode.harness.storage;
 
+import com.jadecode.harness.FaultHook.CrashPoint;
 import com.jadecode.harness.session.Session;
 import com.jadecode.harness.task.TaskMemoryEditor;
 import com.jadecode.harness.task.TaskStore;
@@ -571,7 +572,9 @@ public final class SqliteTaskStore implements TaskStore {
                     }
                 }
             }
-            return Optional.of(snapshot(requireVersion(jdbc, publication.taskId(), version)));
+            TaskSnapshot published = snapshot(requireVersion(jdbc, publication.taskId(), version));
+            db.reachFault(CrashPoint.BEFORE_TASK_PUBLICATION_COMMIT, publication.taskId());
+            return Optional.of(published);
         });
     }
 

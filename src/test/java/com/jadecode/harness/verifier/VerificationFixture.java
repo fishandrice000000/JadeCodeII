@@ -1,5 +1,6 @@
 package com.jadecode.harness.verifier;
 
+import com.jadecode.harness.FaultHook;
 import com.jadecode.harness.fixture.TaskTestSupport;
 import com.jadecode.harness.fixture.TaskSessions;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
@@ -14,6 +15,7 @@ import com.jadecode.harness.fixture.RecordingSandbox;
 import com.jadecode.harness.fixture.TestCatalogs;
 import com.jadecode.harness.model.ContentBlock.TextBlock;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
+import com.jadecode.harness.model.ExecutionModelOptions;
 import com.jadecode.harness.model.Message;
 import com.jadecode.harness.model.ModelAdapter.AttemptResult;
 import com.jadecode.harness.model.ModelAdapter.Success;
@@ -26,6 +28,7 @@ import com.jadecode.harness.runtime.AgentRuntimeSettings;
 import com.jadecode.harness.runtime.EnvironmentStopper;
 import com.jadecode.harness.runtime.StandardAgentLoop;
 import com.jadecode.harness.runtime.StandardAgentRuntime;
+import com.jadecode.harness.runtime.WorkspaceExecution;
 import com.jadecode.harness.session.Run;
 import com.jadecode.harness.session.Session;
 import com.jadecode.harness.storage.ExecutionStore.DeliveryJudgement;
@@ -158,17 +161,18 @@ final class VerificationFixture implements AutoCloseable {
         List<ModelInput.ToolDefinition> executorTools = new ArrayList<>(coding.definitions());
         executorTools.addAll(harness.definitions());
         ContextAssembler.Limits limits = new ContextAssembler.Limits(200000, 160000, 4000);
-        Map<Path, List<String>> preapproved = preapprovedCommands.isEmpty()
-                ? Map.of()
-                : Map.of(workspace, List.copyOf(preapprovedCommands));
         ToolCatalog executorCatalog = TestCatalogs.executor(executorTools);
         Map<AgentRole, ToolCatalog> catalogs = Map.of(AgentRole.EXECUTOR, executorCatalog, AgentRole.VERIFIER,
                 TestCatalogs.verifier(verifierTools));
         this.settings = new AgentRuntimeSettings(20, 2, 2,
-                new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 512),
+                new ExecutionModelOptions(new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 512),
+                        "test-database"),
                 "在当前 Workspace 内处理用户请求。交付时调用 submit_verification。", limits, "test-image",
-                List.of(new Sandbox.CacheMount(workspace.resolve("cache"), "/cache")), Duration.ofSeconds(30),
-                preapproved, 10, "你是独立 Verifier，只检查副本中的代码、Diff、构建与测试证据。", catalogs);
+                Map.of(workspace,
+                        new WorkspaceExecution("test-image",
+                                List.of(new Sandbox.CacheMount(workspace.resolve("cache"), "/cache")),
+                                preapprovedCommands)),
+                Duration.ofSeconds(30), 10, 0.5, "你是独立 Verifier，只检查副本中的代码、Diff、构建与测试证据。", catalogs);
         this.adapter = new ScriptedModelAdapter(script, text("已完成。"));
         StandardContextAssembler assembler = new StandardContextAssembler(history, database.contextSummaryStore());
         StandardContextCompactor compactor = new StandardContextCompactor(history, database.contextSummaryStore(),
@@ -178,12 +182,13 @@ final class VerificationFixture implements AutoCloseable {
                         Path.of(databaseFile + "-journal")));
         this.coordinator = new StandardVerificationCoordinator(store, verifications, history, copyWorkspace, settings);
         this.loop = new StandardAgentLoop(store, database.toolAuthorizationStore(), adapter, assembler, compactor,
-                harness, sandbox, new CodingToolAuthorizationPolicy(coding, preapproved), coding, coding, stopper,
+                harness, sandbox, new CodingToolAuthorizationPolicy(coding, settings.preapprovedShellCommands()),
+                coding, coding, stopper,
                 settings, history, verifications, coordinator, TaskTestSupport.maintainer(),
                 TaskTestSupport.tools(database),
-                TaskTestSupport.DEFAULT_SETTINGS);
+                TaskTestSupport.DEFAULT_SETTINGS, FaultHook.NONE);
         this.runtime = new StandardAgentRuntime(store, database.toolAuthorizationStore(), loop, stopper, coordinator,
-                verifications, settings, TaskTestSupport.maintainer(), pool);
+                verifications, settings, TaskTestSupport.maintainer(), pool, FaultHook.NONE);
     }
 
     Session createSession() {
@@ -304,7 +309,7 @@ final class VerificationFixture implements AutoCloseable {
     private String seedExecutorSubmission(String runId, List<String> messageIds, long turn,
             String submissionCallId, String goal, boolean required) {
         String requestId = "mr-" + runId + "-t" + turn;
-        ModelInput input = new ModelInput(settings.modelOptions(), "固定输入", List.of(), List.of());
+        ModelInput input = new ModelInput(settings.modelOptions().base(), "固定输入", List.of(), List.of());
         store.saveExecutorModelRequest(new ModelRequest(requestId, runId, Optional.empty(), turn, input),
                 messageIds, Optional.of(new DeliveryJudgement(required, "测试交付要求", 1)));
         Message message = new Message(Message.Role.ASSISTANT,
@@ -332,7 +337,7 @@ final class VerificationFixture implements AutoCloseable {
     String seedExecutorTool(String runId, List<String> messageIds, long turn, String callId, String toolName,
             ObjectNode arguments) {
         String requestId = "mr-" + runId + "-t" + turn;
-        ModelInput input = new ModelInput(settings.modelOptions(), "固定输入", List.of(), List.of());
+        ModelInput input = new ModelInput(settings.modelOptions().base(), "固定输入", List.of(), List.of());
         store.saveExecutorModelRequest(new ModelRequest(requestId, runId, Optional.empty(), turn, input),
                 messageIds, Optional.empty());
         Message message = new Message(Message.Role.ASSISTANT,
@@ -372,7 +377,7 @@ final class VerificationFixture implements AutoCloseable {
     String seedVerifierTool(String runId, String verificationId, long turn, String callId, String toolName,
             ObjectNode arguments) {
         String requestId = "vr-" + verificationId + "-t" + turn;
-        ModelInput input = new ModelInput(settings.modelOptions(), "固定输入", List.of(), List.of());
+        ModelInput input = new ModelInput(settings.modelOptions().base(), "固定输入", List.of(), List.of());
         store.saveVerifierModelRequest(new ModelRequest(requestId, runId, Optional.of(verificationId), turn, input));
         store.recordModelAttempt(requestId);
         Message message = new Message(Message.Role.ASSISTANT,
@@ -394,7 +399,7 @@ final class VerificationFixture implements AutoCloseable {
      */
     void seedVerifierText(String runId, String verificationId, long turn, String text) {
         String requestId = "vr-" + verificationId + "-t" + turn;
-        ModelInput input = new ModelInput(settings.modelOptions(), "固定输入", List.of(), List.of());
+        ModelInput input = new ModelInput(settings.modelOptions().base(), "固定输入", List.of(), List.of());
         store.saveVerifierModelRequest(new ModelRequest(requestId, runId, Optional.of(verificationId), turn, input));
         store.recordModelAttempt(requestId);
         store.saveModelReply(new StoredModelReply("vreply-" + verificationId + "-t" + turn, requestId,

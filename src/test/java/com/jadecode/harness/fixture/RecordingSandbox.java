@@ -47,6 +47,9 @@ public final class RecordingSandbox implements Sandbox {
     /** 创建环境时是否报告缺少本地镜像。 */
     private volatile boolean imageMissing;
 
+    /** 模拟创建容器命令失败时返回的错误。 */
+    private volatile String creationFailure;
+
     /** 当前正在执行的停止操作数。 */
     private final AtomicInteger stopInFlight = new AtomicInteger();
 
@@ -73,13 +76,18 @@ public final class RecordingSandbox implements Sandbox {
      *
      * @param environment 容器登记、工作目录、缓存与网络设置
      * @return 创建结果
+     * @throws IOException 已配置的创建命令错误
      */
     @Override
-    public CreationResult create(Environment environment) {
+    public CreationResult create(Environment environment) throws IOException {
         Objects.requireNonNull(environment, "environment");
         environmentsByRegistration.put(environment.registration().id(), environment);
         events.add("create:" + environment.registration().containerName() + ":"
                 + environment.registration().imageIdentity());
+        String failure = creationFailure;
+        if (failure != null) {
+            throw new IOException(failure);
+        }
         return imageMissing ? CreationResult.IMAGE_MISSING : CreationResult.CREATED;
     }
 
@@ -220,6 +228,15 @@ public final class RecordingSandbox implements Sandbox {
      */
     public void reportImageMissing() {
         imageMissing = true;
+    }
+
+    /**
+     * 配置后续容器创建返回 I/O 故障。
+     *
+     * @param message 容器创建错误
+     */
+    public void failCreation(String message) {
+        creationFailure = Objects.requireNonNull(message, "message");
     }
 
     /**

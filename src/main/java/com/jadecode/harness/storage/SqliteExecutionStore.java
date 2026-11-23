@@ -1,5 +1,6 @@
 package com.jadecode.harness.storage;
 
+import com.jadecode.harness.FaultHook.CrashPoint;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
 import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.model.StoredModelReply;
@@ -915,6 +916,7 @@ public final class SqliteExecutionStore implements ExecutionStore {
                         CommitLogJson.writeReplyTurnView(request.runId(), row.run().number(), request.id(),
                                 request.turnNumber(), new Evidence<>(evidenceSequence, reply)));
             }
+            db.reachFault(CrashPoint.BEFORE_MODEL_REPLY_COMMIT, request.id());
             return null;
         });
     }

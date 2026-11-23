@@ -1,5 +1,7 @@
 package com.jadecode.harness.runtime;
 
+import com.jadecode.harness.FaultHook;
+import com.jadecode.harness.FaultHook.CrashPoint;
 import com.jadecode.harness.context.ContextAssembler;
 import com.jadecode.harness.context.ContextAssembler.Assembly;
 import com.jadecode.harness.context.ContextAssembler.WindowStatus;
@@ -143,6 +145,9 @@ public final class StandardAgentLoop implements AgentLoop {
     /** Task 等待和提炼配置。 */
     private final TaskMaintenanceSettings taskSettings;
 
+    /** 通知验收需要观测的工具执行边界。 */
+    private final FaultHook faultHook;
+
     /** 本进程内每个 run 和角色的执行实例状态。 */
     private final Map<String, ActiveExecution> executions = new ConcurrentHashMap<>();
 
@@ -167,13 +172,15 @@ public final class StandardAgentLoop implements AgentLoop {
      * @param taskMaintainer 按 Task 刷新和维护共享记忆
      * @param taskTools 由 Harness 直接执行的 Task 读写工具
      * @param taskSettings Task 等待和提炼配置
+     * @param faultHook 同步接收工具执行边界的回调
      */
     public StandardAgentLoop(ExecutionStore store, ToolAuthorizationStore authorizations, ModelAdapter adapter,
             ContextAssembler assembler, ContextCompactor compactor, HarnessContextTools harnessTools,
             Sandbox sandbox, ToolAuthorizationPolicy policy, ToolRecovery toolRecovery,
             ToolTimeoutPolicy timeoutPolicy, EnvironmentStopper stopper, AgentRuntimeSettings settings,
             HistoryReader history, VerificationStore verifications, VerificationCoordinator coordinator,
-            TaskMaintainer taskMaintainer, TaskTools taskTools, TaskMaintenanceSettings taskSettings) {
+            TaskMaintainer taskMaintainer, TaskTools taskTools, TaskMaintenanceSettings taskSettings,
+            FaultHook faultHook) {
         this.store = Objects.requireNonNull(store, "store");
         this.authorizations = Objects.requireNonNull(authorizations, "authorizations");
         this.adapter = Objects.requireNonNull(adapter, "adapter");
@@ -191,6 +198,7 @@ public final class StandardAgentLoop implements AgentLoop {
         this.taskMaintainer = Objects.requireNonNull(taskMaintainer, "taskMaintainer");
         this.taskTools = Objects.requireNonNull(taskTools, "taskTools");
         this.taskSettings = Objects.requireNonNull(taskSettings, "taskSettings");
+        this.faultHook = Objects.requireNonNull(faultHook, "faultHook");
         this.deliveryJudge = new StandardDeliveryRequirementJudge(adapter, Objects.requireNonNull(history, "history"),
                 settings);
     }
@@ -609,20 +617,26 @@ public final class StandardAgentLoop implements AgentLoop {
         PreparedEnvironment prepared = networkTargets.isEmpty()
                 ? ensureDefaultEnvironment(execution, active)
                 : createNetworkedEnvironment(execution, call, networkTargets, active);
-        if (prepared.environment() == null) {
-            // 恢复时实际尝试的可能是原登记的旧镜像，中止原因显示该标识
-            return abortRun(runId, "缺少 Sandbox 镜像: " + prepared.imageIdentity());
+        if (prepared.failure().isPresent()) {
+            return handleCreationFailure(execution, active, call, prepared);
         }
         Environment environment = prepared.environment();
         int attemptNumber = callAttempts(reply, call).size() + 1;
         store.recordToolStart(
                 new ToolAttempt(call.id(), environment.registration().id(), attemptNumber, Instant.now()));
+        if (execution.verificationId().isPresent()) {
+            faultHook.reached(CrashPoint.AFTER_VERIFIER_TOOL_START_BEFORE_RESULT_COMMIT, call.id());
+        }
         WorkerResult worker;
         try {
             worker = sandbox.execute(environment.registration(), call.id(), block, timeout);
         } catch (TimeoutException | IOException failure) {
             return handleExecutionFailure(execution, reply, call, block, environment, allowSafeRetry, failure,
                     onUpdate);
+        }
+        if (execution.verificationId().isEmpty() && block.name().equals("write_file")
+                && worker.status() == WorkerStatus.SUCCESS) {
+            faultHook.reached(CrashPoint.AFTER_FILE_WRITE_BEFORE_RESULT_COMMIT, call.id());
         }
         store.saveToolResult(workerResult(call.id(), worker));
         if (!networkTargets.isEmpty()) {
@@ -635,6 +649,44 @@ public final class StandardAgentLoop implements AgentLoop {
             clearStopWaiting(runId);
         }
         return null;
+    }
+
+    /**
+     * 按角色处理已登记环境的创建故障。Verifier 确认全部旧环境停止后提交 Q80 失败报告，
+     * Executor 沿用中止流程。优先处理已登记的用户中止意图。
+     *
+     * @param execution 当前角色执行描述
+     * @param active 当前角色执行实例
+     * @param call 需要该环境的原工具调用
+     * @param prepared 登记的环境与创建失败原因
+     * @return 角色切换、中止或等待环境停止
+     * @throws InterruptedException 确认环境停止时线程被中断
+     */
+    private StopReason handleCreationFailure(Execution execution, ActiveExecution active, ToolCall call,
+            PreparedEnvironment prepared) throws InterruptedException {
+        String reason = prepared.failure().orElseThrow();
+        String runId = execution.runId();
+        if (execution.verificationId().isEmpty()) {
+            return abortRun(runId, reason);
+        }
+        if (!stopEnvironments(runId, active, true)) {
+            return StopReason.WAITING_FOR_SANDBOX_STOP;
+        }
+        if (abortPending(runId)) {
+            return completeAbort(runId);
+        }
+        try {
+            verifications.commitEnvironmentFailure(execution.verificationId().orElseThrow(), reason,
+                    List.of("Tool Call " + call.id(),
+                            "Sandbox " + prepared.environment().registration().containerName()));
+        } catch (IllegalStateException failure) {
+            if (abortPending(runId)) {
+                return completeAbort(runId);
+            }
+            throw failure;
+        }
+        executions.remove(executionKey(execution));
+        return StopReason.PHASE_CHANGED;
     }
 
     /**
@@ -738,41 +790,36 @@ public final class StandardAgentLoop implements AgentLoop {
      *
      * @param execution 本次推进使用的会话、角色历史、工作目录和回复额度
      * @param active 当前 run 的执行实例状态
-     * @return 可用的默认环境；缺少本地镜像时环境为空且带上实际尝试使用的镜像标识
+     * @return 已登记的默认环境，以及创建未成功时的故障原因
      * @throws InterruptedException 创建环境时线程被中断
      */
     private PreparedEnvironment ensureDefaultEnvironment(Execution execution, ActiveExecution active)
             throws InterruptedException {
         Optional<Environment> existing = active.defaultEnvironment();
         if (existing.isPresent()) {
-            return new PreparedEnvironment(existing.orElseThrow(),
-                    existing.orElseThrow().registration().imageIdentity());
+            return new PreparedEnvironment(existing.orElseThrow(), Optional.empty());
         }
         Environment definition = registeredDefaultDefinition(execution)
-                .orElse(new Environment(
+                .orElseGet(() -> new Environment(
                         new Registration("definition", execution.runId(), active.executionId(), "definition",
-                                settings.sandboxImageIdentity(), Optional.empty()),
+                                settings.workspaceExecution(execution.workspace()).image(), Optional.empty()),
                         execution.workingDirectory(), cacheMountsFor(execution), List.of()));
-        String sandboxId = active.nextDefaultSandboxId();
+        String sandboxId = active.nextSandboxId();
         Registration registration = new Registration(sandboxId, execution.runId(), active.executionId(),
                 "jadecodeii-" + sandboxId, definition.registration().imageIdentity(), Optional.empty());
         Environment environment = new Environment(registration, definition.workingDirectory(),
                 definition.cacheMounts(), List.of());
-        store.registerSandbox(environment);
-        try {
-            if (sandbox.create(environment) != CreationResult.CREATED) {
-                return new PreparedEnvironment(null, registration.imageIdentity());
-            }
-        } catch (IOException failure) {
-            throw new IllegalStateException("Sandbox 创建失败: " + failure.getMessage(), failure);
+        PreparedEnvironment prepared = createEnvironment(environment);
+        if (prepared.failure().isEmpty()) {
+            active.replaceDefaultEnvironment(environment);
         }
-        active.replaceDefaultEnvironment(environment);
-        return new PreparedEnvironment(environment, registration.imageIdentity());
+        return prepared;
     }
 
     /**
      * 为一条联网调用登记并创建绑定该调用的临时环境。
-     * 创建返回缺少镜像时返回空值，由调用方记录镜像版本并中止。
+     * 恢复使用原调用登记的镜像和挂载，其次使用该角色的默认环境定义。
+     * 创建失败时返回实际镜像标识和原因，由调用方按角色收尾。
      *
      * @param execution 本次推进使用的会话、角色历史、工作目录和回复额度
      * @param call 使用临时环境的调用引用
@@ -783,39 +830,50 @@ public final class StandardAgentLoop implements AgentLoop {
      */
     private PreparedEnvironment createNetworkedEnvironment(Execution execution, ToolCall call,
             List<String> networkTargets, ActiveExecution active) throws InterruptedException {
-        String sandboxId = "sb-" + active.executionId() + "-net-" + call.id();
+        Optional<Environment> definition = store.listSandboxEnvironments(execution.runId(), execution.verificationId())
+                .stream()
+                .filter(environment -> environment.registration().networkToolCallId().filter(call.id()::equals)
+                        .isPresent())
+                .findFirst()
+                .or(() -> registeredDefaultDefinition(execution));
+        String sandboxId = active.nextSandboxId() + "-net-" + call.id();
+        String image = definition.map(environment -> environment.registration().imageIdentity())
+                .orElseGet(() -> settings.workspaceExecution(execution.workspace()).image());
         Registration registration = new Registration(sandboxId, execution.runId(), active.executionId(),
-                "jadecodeii-" + sandboxId, settings.sandboxImageIdentity(), Optional.of(call.id()));
+                "jadecodeii-" + sandboxId, image, Optional.of(call.id()));
         Environment environment = new Environment(registration, execution.workingDirectory(),
-                cacheMountsFor(execution), networkTargets);
-        store.registerSandbox(environment);
-        try {
-            if (sandbox.create(environment) != CreationResult.CREATED) {
-                return new PreparedEnvironment(null, registration.imageIdentity());
-            }
-        } catch (IOException failure) {
-            throw new IllegalStateException("Sandbox 创建失败: " + failure.getMessage(), failure);
-        }
-        return new PreparedEnvironment(environment, registration.imageIdentity());
+                definition.map(Environment::cacheMounts).orElseGet(() -> cacheMountsFor(execution)), networkTargets);
+        return createEnvironment(environment);
     }
 
     /**
-     * 保存一次环境准备的结果。环境为空表示本地缺少该次尝试实际使用的镜像标识。
+     * 先提交环境登记，再请求创建容器，并返回实际尝试的镜像和已知故障。
      *
-     * @param environment 可用的环境，缺少本地镜像时为空
-     * @param imageIdentity 本次实际尝试使用的镜像标识
+     * @param environment 本次准备创建的环境
+     * @return 环境登记及可向用户展示的创建故障
+     * @throws InterruptedException 创建环境时线程被中断
      */
-    private record PreparedEnvironment(Environment environment, String imageIdentity) {
-
-        /**
-         * 保存环境准备结果。
-         *
-         * @param environment 可用的环境，缺少本地镜像时为空
-         * @param imageIdentity 本次实际尝试使用的镜像标识
-         */
-        private PreparedEnvironment {
-            Objects.requireNonNull(imageIdentity, "imageIdentity");
+    private PreparedEnvironment createEnvironment(Environment environment) throws InterruptedException {
+        store.registerSandbox(environment);
+        String image = environment.registration().imageIdentity();
+        try {
+            if (sandbox.create(environment) == CreationResult.CREATED) {
+                return new PreparedEnvironment(environment, Optional.empty());
+            }
+            return new PreparedEnvironment(environment, Optional.of("缺少 Sandbox 镜像: " + image));
+        } catch (IOException failure) {
+            return new PreparedEnvironment(environment,
+                    Optional.of("Sandbox 创建失败: " + image + "（" + failure.getMessage() + "）"));
         }
+    }
+
+    /**
+     * 保存已登记的环境和对应的创建结果。
+     *
+     * @param environment 恢复和故障报告使用的环境登记
+     * @param failure 创建未成功时的原因，创建成功时为空
+     */
+    private record PreparedEnvironment(Environment environment, Optional<String> failure) {
     }
 
     /**
@@ -928,13 +986,14 @@ public final class StandardAgentLoop implements AgentLoop {
      * @return 当前角色使用的缓存挂载
      */
     private List<Sandbox.CacheMount> cacheMountsFor(Execution execution) {
+        List<Sandbox.CacheMount> configured = settings.workspaceExecution(execution.workspace()).cacheMounts();
         Path workspace = execution.workspace().toAbsolutePath().normalize();
         Path working = execution.workingDirectory().toAbsolutePath().normalize();
         if (workspace.equals(working)) {
-            return settings.sandboxCacheMounts();
+            return configured;
         }
         List<Sandbox.CacheMount> mounts = new ArrayList<>();
-        for (Sandbox.CacheMount mount : settings.sandboxCacheMounts()) {
+        for (Sandbox.CacheMount mount : configured) {
             Path source = mount.source().toAbsolutePath().normalize();
             if (source.startsWith(workspace)) {
                 Path remapped = working.resolve(workspace.relativize(source)).normalize();
@@ -1026,7 +1085,8 @@ public final class StandardAgentLoop implements AgentLoop {
                 ? settings.verifierSystemInstructions()
                 : settings.executorSystemInstructions();
         Optional<String> memory = taskMemory.isBlank() ? Optional.empty() : Optional.of(taskMemory);
-        return assembler.assemble(new ContextAssembler.Request(execution, settings.modelOptions(),
+        return assembler.assemble(new ContextAssembler.Request(execution,
+                settings.modelOptions().forRole(execution.sessionId(), execution.verificationId()),
                 instructions, execution.toolCatalog().definitions(), pending, memory,
                 settings.contextLimits(), verification));
     }
@@ -1290,8 +1350,8 @@ public final class StandardAgentLoop implements AgentLoop {
         /** 已创建的默认环境，尚未创建或已停止待重建时为空。 */
         private Environment defaultEnvironment;
 
-        /** 默认环境的登记序号，重建时递增。 */
-        private int defaultEnvironmentSequence;
+        /** 当前执行实例的 Sandbox 登记序号，创建时递增。 */
+        private int sandboxSequence;
 
         /** 最近一次完整装入上下文的 Task 记忆正文。 */
         private String taskMemory = "";
@@ -1324,13 +1384,13 @@ public final class StandardAgentLoop implements AgentLoop {
         }
 
         /**
-         * 生成本执行实例下一个默认环境的登记 ID。
+         * 生成本执行实例下一个环境登记的编号。
          *
-         * @return 未使用的默认环境登记 ID
+         * @return 未使用的环境登记 ID
          */
-        private String nextDefaultSandboxId() {
-            defaultEnvironmentSequence += 1;
-            return "sb-" + executionId + "-" + defaultEnvironmentSequence;
+        private String nextSandboxId() {
+            sandboxSequence += 1;
+            return "sb-" + executionId + "-" + sandboxSequence;
         }
 
         /**

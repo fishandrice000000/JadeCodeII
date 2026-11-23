@@ -1,7 +1,9 @@
 package com.jadecode.harness.runtime;
 
+import com.jadecode.harness.FaultHook;
 import com.jadecode.harness.fixture.TaskTestSupport;
 import com.jadecode.harness.fixture.TaskSessions;
+import com.jadecode.harness.model.ExecutionModelOptions;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -203,7 +205,7 @@ class StandardAgentLoopTest {
                     fixture.tools(), fixture.stopper(), fixture.settings(), fixture.database().historyReader(),
                     fixture.database().verificationStore(), new NoVerificationCoordinator(),
                     TaskTestSupport.maintainer(),
-                    TaskTestSupport.tools(fixture.database()), TaskTestSupport.DEFAULT_SETTINGS);
+                    TaskTestSupport.tools(fixture.database()), TaskTestSupport.DEFAULT_SETTINGS, FaultHook.NONE);
             assertEquals(StopReason.ABORTED, loop.run(started.execution(), update -> {
             }));
             assertTrue(attempted.isEmpty());
@@ -440,9 +442,11 @@ class StandardAgentLoopTest {
             store = database.executionStore();
             assembler = new LinearContextAssembler(database.historyReader());
             settings = new AgentRuntimeSettings(8, 2, 2,
-                    new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
+                    new ExecutionModelOptions(
+                            new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
+                            "test-database"),
                     "在当前 Workspace 内处理用户请求。", new Limits(100000, 80000, 4000), "test-image",
-                    List.of(), Duration.ofSeconds(30), Map.of(), 10, "独立 Verifier。",
+                    Map.of(), Duration.ofSeconds(30), 10, 0.5, "独立 Verifier。",
                     Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(List.of()), AgentRole.VERIFIER,
                             TestCatalogs.verifier(List.of())));
             stopper = new EnvironmentStopper(unusedSandbox, Duration.ofSeconds(5), List.of(Duration.ofMillis(1)),
@@ -454,7 +458,7 @@ class StandardAgentLoopTest {
                     (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(), tools, tools, stopper,
                     settings, database.historyReader(), database.verificationStore(),
                     new NoVerificationCoordinator(), TaskTestSupport.maintainer(), TaskTestSupport.tools(database),
-                    TaskTestSupport.DEFAULT_SETTINGS);
+                    TaskTestSupport.DEFAULT_SETTINGS, FaultHook.NONE);
         }
 
         @Override

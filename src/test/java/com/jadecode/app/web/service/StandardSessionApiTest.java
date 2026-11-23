@@ -307,6 +307,19 @@ class StandardSessionApiTest {
             return 0;
         }
 
+        /**
+         * 拒绝写入环境故障，此替身为 HTTP 查询提供预置报告。
+         *
+         * @param verificationId 验收 ID
+         * @param summary 故障原因
+         * @param evidence 故障证据
+         * @return 报告提交结果
+         */
+        @Override
+        public ReportCommit commitEnvironmentFailure(String verificationId, String summary, List<String> evidence) {
+            throw new UnsupportedOperationException();
+        }
+
         @Override
         public ReportCommit commitReport(VerificationReport report, com.jadecode.harness.tool.ToolResult reportResult) {
             throw new UnsupportedOperationException();

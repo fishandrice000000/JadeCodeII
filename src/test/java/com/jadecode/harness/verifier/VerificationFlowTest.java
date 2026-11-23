@@ -446,6 +446,68 @@ class VerificationFlowTest {
     }
 
     /**
+     * Verifier 缺镜像时由 Harness 保存失败报告，Executor 在同一 run 收到故障说明。
+     *
+     * @throws Exception 测试 Workspace 或等待失败
+     */
+    @Test
+    void missingVerifierImageReportsFailureAndReturnsToExecutor() throws Exception {
+        Map<String, List<AttemptResult>> script = Map.of(
+                "delivery-run-1-t1", List.of(VerificationFixture.decision(true)),
+                "mr-run-1-t1", List.of(VerificationFixture.submission("交付 notes.txt")),
+                "mr-run-1-t2", List.of(new Failure(FailureKind.REQUEST_FAILED, false, "测试到此结束")),
+                "vr-verification-call-run-1-t1-b0-t1", List.of(VerificationFixture.toolReply("read_file",
+                        VerificationFixture.pathArguments("notes.txt"))));
+        try (VerificationFixture fixture = new VerificationFixture(folder, script)) {
+            fixture.sandbox().reportImageMissing();
+            Session session = fixture.createSession();
+            String runId = fixture.submit(session, "request-1", "验收 notes.txt。");
+            fixture.awaitStatus(runId, Run.Status.ABORTED);
+            assertTrue(fixture.store().readModelProgress("mr-run-1-t2").isPresent());
+            VerificationReport report = fixture.verifications().readReports(runId).getFirst().value();
+            assertFalse(report.passed());
+            assertTrue(report.summary().contains("缺少 Sandbox 镜像: test-image"));
+            assertEquals(Run.Phase.WORK, fixture.run(runId).phase().orElseThrow());
+            assertTrue(fixture.verifications().findActive(runId).isEmpty());
+        }
+    }
+
+    /**
+     * 创建失败且停止未确认时保留副本和资格，确认后提交环境故障报告。
+     *
+     * @throws Exception 测试 Workspace 或恢复失败
+     */
+    @Test
+    void failedVerifierCreationWaitsForStopConfirmationBeforeReporting() throws Exception {
+        Map<String, List<AttemptResult>> script = Map.of(
+                "delivery-run-1-t1", List.of(VerificationFixture.decision(true)),
+                "mr-run-1-t1", List.of(VerificationFixture.submission("交付 notes.txt")),
+                "mr-run-1-t2", List.of(new Failure(FailureKind.REQUEST_FAILED, false, "测试到此结束")),
+                "vr-verification-call-run-1-t1-b0-t1", List.of(VerificationFixture.toolReply("read_file",
+                        VerificationFixture.pathArguments("notes.txt"))));
+        try (VerificationFixture fixture = new VerificationFixture(folder, script)) {
+            fixture.sandbox().failCreation("Docker 创建拒绝");
+            fixture.sandbox().failStops(50);
+            Session session = fixture.createSession();
+            String runId = fixture.submit(session, "request-1", "验收 notes.txt。");
+            fixture.await(() -> fixture.run(runId).reason().orElse("").contains("等待 Sandbox 停止确认"));
+            VerificationRun pending = fixture.verifications().findActive(runId).orElseThrow();
+            assertTrue(Files.isDirectory(pending.copy().directory()));
+            assertTrue(fixture.verifications().readReports(runId).isEmpty());
+            assertEquals(Optional.of(runId), fixture.store().readExecutionOccupancy(runId).orElseThrow()
+                    .workspaceHolderRunId());
+            fixture.sandbox().failStops(0);
+            fixture.runtime().recoverAfterRestart();
+            fixture.awaitStatus(runId, Run.Status.ABORTED);
+            fixture.awaitMissing(pending.copy().directory());
+            VerificationReport report = fixture.verifications().readReports(runId).getFirst().value();
+            assertEquals(pending.id(), report.verificationId());
+            assertFalse(report.passed());
+            assertTrue(report.summary().contains("Docker 创建拒绝"));
+        }
+    }
+
+    /**
      * Verifier 报告前旧环境无法确认停止时保留验收阶段、副本和执行资格；恢复后继续提交报告。
      */
     @Test

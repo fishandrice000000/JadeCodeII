@@ -1,7 +1,9 @@
 package com.jadecode.harness.runtime;
 
+import com.jadecode.harness.FaultHook;
 import com.jadecode.harness.fixture.TaskTestSupport;
 import com.jadecode.harness.fixture.TaskSessions;
+import com.jadecode.harness.model.ExecutionModelOptions;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -52,6 +54,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
@@ -287,11 +290,24 @@ class StandardAgentRuntimeTest {
             MessageReceipt queued = receipt(store.acceptUserMessage(contender.id(), "request-b", "接着处理。", 8));
             assertEquals(Run.Status.QUEUED, store.findRun(queued.runId()).orElseThrow().run().status());
         }
-        try (RuntimeFixture reopened = new RuntimeFixture(Map.of(), 8, file, Runnable::run)) {
+        List<Runnable> scheduled = new ArrayList<>();
+        try (RuntimeFixture reopened = new RuntimeFixture(Map.of(), 8, file, scheduled::add)) {
+            reopened.sandbox().failStops(50);
+            reopened.runtime().recoverAfterRestart();
+            assertEquals(Run.Status.RUNNING, reopened.statusOf("run-1"));
+            assertTrue(reopened.store().findRun("run-1").orElseThrow().run().reason().orElseThrow()
+                    .contains("等待 Sandbox 停止确认"));
+            assertEquals(Run.Status.QUEUED, reopened.statusOf("run-2"));
+            assertTrue(scheduled.isEmpty());
+
+            reopened.sandbox().failStops(0);
             reopened.runtime().recoverAfterRestart();
             assertEquals(Run.Status.ABORTED, reopened.statusOf("run-1"));
             assertTrue(reopened.sandbox().events().stream()
                     .anyMatch(event -> event.equals("stop:jadecodeii-sb-old")));
+            assertEquals(Run.Status.RUNNING, reopened.statusOf("run-2"));
+            assertEquals(1, scheduled.size());
+            scheduled.getFirst().run();
             assertEquals(Run.Status.COMPLETED, reopened.statusOf("run-2"));
         }
     }
@@ -587,10 +603,12 @@ class StandardAgentRuntimeTest {
                     });
             StandardCodingTools tools = new StandardCodingTools();
             AgentRuntimeSettings settings = new AgentRuntimeSettings(replyLimit, 2, 2,
-                    new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
+                    new ExecutionModelOptions(
+                            new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
+                            "test-database"),
                     "在当前 Workspace 内处理用户请求。",
                     new com.jadecode.harness.context.ContextAssembler.Limits(100000, 80000, 4000), "test-image",
-                    List.of(), Duration.ofSeconds(30), Map.of(), 10, "独立 Verifier。",
+                    Map.of(), Duration.ofSeconds(30), 10, 0.5, "独立 Verifier。",
                     Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(tools.definitions()), AgentRole.VERIFIER,
                             TestCatalogs.verifier(tools.definitions())));
             StandardAgentLoop loop = new StandardAgentLoop(store, database.toolAuthorizationStore(),
@@ -602,9 +620,10 @@ class StandardAgentRuntimeTest {
                     new CodingToolAuthorizationPolicy(tools, Map.of()), tools, tools, stopper, settings,
                     database.historyReader(), database.verificationStore(), new ConstantCoordinator(),
                     taskMaintainer, new TaskTools(database.taskStore(), taskMaintainer),
-                    TaskTestSupport.DEFAULT_SETTINGS);
+                    TaskTestSupport.DEFAULT_SETTINGS, FaultHook.NONE);
             runtime = new StandardAgentRuntime(store, database.toolAuthorizationStore(), loop, stopper,
-                    new ConstantCoordinator(), database.verificationStore(), settings, taskMaintainer, executor);
+                    new ConstantCoordinator(), database.verificationStore(), settings, taskMaintainer, executor,
+                    FaultHook.NONE);
         }
 
         /**

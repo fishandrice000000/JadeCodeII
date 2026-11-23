@@ -385,7 +385,7 @@ class StandardContextAssemblerTest {
      */
     private static Assembly assemble(ContextExecutionFixture fixture, Execution execution,
             List<SessionMessage> pending, Limits limits) {
-        return fixture.assembler().assemble(new Request(execution, fixture.settings().modelOptions(),
+        return fixture.assembler().assemble(new Request(execution, fixture.settings().modelOptions().base(),
                 fixture.settings().executorSystemInstructions(),
                 fixture.settings().toolCatalog(AgentRole.EXECUTOR).definitions(), pending,
                 Optional.empty(), limits, Optional.empty()));
@@ -402,7 +402,7 @@ class StandardContextAssemblerTest {
             String messageId = fixture.store().readPendingExecutorMessages(runId).getFirst().id();
             SessionMessage message = fixture.store().readPendingExecutorMessages(runId).getFirst();
             String requestId = "mr-" + runId + "-t1";
-            ModelInput seededInput = new ModelInput(fixture.settings().modelOptions(),
+            ModelInput seededInput = new ModelInput(fixture.settings().modelOptions().base(),
                     fixture.settings().executorSystemInstructions(),
                     List.of(new Message(Message.Role.USER, List.of(new TextBlock(message.body())),
                             Optional.of(SessionMessage.Source.USER))),
@@ -429,7 +429,7 @@ class StandardContextAssemblerTest {
 
             // 系统指令变化时对整份新输入重新估算
             Assembly changed = fixture.assembler().assemble(new Request(run.execution(),
-                    fixture.settings().modelOptions(), "另一套指令",
+                    fixture.settings().modelOptions().base(), "另一套指令",
                     fixture.settings().toolCatalog(AgentRole.EXECUTOR).definitions(), List.of(),
                     Optional.empty(), wide, Optional.empty()));
             assertEquals(ContextTokenEstimator.estimateInput(changed.input()), changed.estimatedInputTokens());
@@ -488,7 +488,7 @@ class StandardContextAssemblerTest {
     private static void seedRequestWithoutReply(ContextExecutionFixture fixture, String runId) {
         List<SessionMessage> pending = fixture.store().readPendingExecutorMessages(runId);
         String inputBody = pending.isEmpty() ? "" : pending.getFirst().body();
-        ModelInput input = new ModelInput(fixture.settings().modelOptions(), "固定输入",
+        ModelInput input = new ModelInput(fixture.settings().modelOptions().base(), "固定输入",
                 List.of(new Message(Message.Role.USER, List.of(new TextBlock(inputBody)),
                         Optional.of(SessionMessage.Source.USER))),
                 List.of());

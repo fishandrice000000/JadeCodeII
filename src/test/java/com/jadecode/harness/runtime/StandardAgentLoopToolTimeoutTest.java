@@ -1,7 +1,9 @@
 package com.jadecode.harness.runtime;
 
+import com.jadecode.harness.FaultHook;
 import com.jadecode.harness.fixture.TaskTestSupport;
 import com.jadecode.harness.fixture.TaskSessions;
+import com.jadecode.harness.model.ExecutionModelOptions;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -208,7 +210,7 @@ class StandardAgentLoopToolTimeoutTest {
         String callId = "call-" + runId + "-t1-b0";
         List<SessionMessage> pending = fixture.store.readPendingExecutorMessages(runId);
         fixture.store.saveExecutorModelRequest(new ModelRequest("mr-" + runId + "-t1", runId, Optional.empty(), 1,
-                new ModelInput(fixture.settings.modelOptions(), "固定输入", List.of(), List.of())),
+                new ModelInput(fixture.settings.modelOptions().base(), "固定输入", List.of(), List.of())),
                 pending.stream().map(SessionMessage::id).toList(), Optional.empty());
         String replyId = "reply-" + runId + "-t1";
         ObjectNode arguments = args("{\"command\":\"cat notes.txt\",\"timeoutSeconds\":" + timeoutSeconds + "}");
@@ -330,9 +332,11 @@ class StandardAgentLoopToolTimeoutTest {
             Map<Path, List<String>> preapproved = preapprovedCommands.isEmpty() ? Map.of()
                     : Map.of(workspace, preapprovedCommands);
             settings = new AgentRuntimeSettings(8, 2, 2,
-                    new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
+                    new ExecutionModelOptions(
+                            new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
+                            "test-database"),
                     "在当前 Workspace 内处理用户请求。", new Limits(100000, 80000, 4000),
-                    "test-image", List.of(), DEFAULT_TIMEOUT, preapproved, 10, "独立 Verifier。",
+                    "test-image", Map.of(), DEFAULT_TIMEOUT, 10, 0.5, "独立 Verifier。",
                     Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(tools.definitions()), AgentRole.VERIFIER,
                             TestCatalogs.verifier(tools.definitions())));
             ScriptedModelAdapter adapter = new ScriptedModelAdapter(script, textReply("默认回复"));
@@ -341,7 +345,8 @@ class StandardAgentLoopToolTimeoutTest {
                     new HarnessContextTools(database.historyReader()), sandbox,
                     new CodingToolAuthorizationPolicy(tools, preapproved), tools, tools, stopper, settings,
                     database.historyReader(), database.verificationStore(), new NoVerificationCoordinator(),
-                    TaskTestSupport.maintainer(), TaskTestSupport.tools(database), TaskTestSupport.DEFAULT_SETTINGS);
+                    TaskTestSupport.maintainer(), TaskTestSupport.tools(database), TaskTestSupport.DEFAULT_SETTINGS,
+                    FaultHook.NONE);
         }
 
         /**

@@ -81,9 +81,9 @@ class StandardContextCompactorTest {
             // 摘要输入固定为旧摘要与新增的完整 turn 前缀，保留最近两个完整 turn
             ModelRequest request = adapter.requests().getFirst();
             assertEquals("compact-session-1-mr-run-1-t4", request.id());
-            assertEquals(fixture.settings().modelOptions().provider(), request.input().options().provider());
-            assertEquals(fixture.settings().modelOptions().model(), request.input().options().model());
-            assertEquals(fixture.settings().modelOptions().providerSessionId(),
+            assertEquals(fixture.settings().modelOptions().base().provider(), request.input().options().provider());
+            assertEquals(fixture.settings().modelOptions().base().model(), request.input().options().model());
+            assertEquals(fixture.settings().modelOptions().base().providerSessionId(),
                     request.input().options().providerSessionId());
             assertEquals(ContextExecutionFixture.SUMMARY_OUTPUT_TOKENS, request.input().options().maxOutputTokens());
             assertTrue(request.input().tools().isEmpty());
@@ -357,7 +357,7 @@ class StandardContextCompactorTest {
     private static StandardContextCompactor compactor(ContextExecutionFixture fixture, ModelAdapter adapter,
             Limits limits, int retainedCompleteTurns) {
         return new StandardContextCompactor(fixture.history(), fixture.summaries(), adapter,
-                ContextExecutionFixture.SUMMARY_OPTIONS, ContextExecutionFixture.SUMMARY_OUTPUT_TOKENS,
+                fixture.settings().modelOptions(), ContextExecutionFixture.SUMMARY_OUTPUT_TOKENS,
                 ContextExecutionFixture.SUMMARY_INSTRUCTIONS, limits, retainedCompleteTurns);
     }
 

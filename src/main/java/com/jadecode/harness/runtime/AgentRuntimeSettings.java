@@ -1,13 +1,13 @@
 package com.jadecode.harness.runtime;
 
 import com.jadecode.harness.context.ContextAssembler;
-import com.jadecode.harness.model.ModelInput;
-import com.jadecode.harness.tool.Sandbox;
-import com.jadecode.harness.tool.ToolCatalog;
+import com.jadecode.harness.model.ExecutionModelOptions;
 import com.jadecode.harness.task.TaskToolNames;
+import com.jadecode.harness.tool.ToolCatalog;
 import com.jadecode.harness.tool.ToolRoute;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -23,23 +23,22 @@ import java.util.Objects;
  * @param defaultExecutorReplyLimit 新建 run 时使用的 Executor 完整回复额度
  * @param modelRetryLimit 同一个逻辑模型请求允许的最大尝试次数，跨重启累计
  * @param compactionAttemptLimit 一次自动或主动压缩允许的摘要生成尝试次数
- * @param modelOptions 新模型请求选用的供应商、模型与输出上限
+ * @param modelOptions 为新请求派生角色路由和供应商会话身份的配置
  * @param executorSystemInstructions Executor 组装输入时使用的系统指令
  * @param contextLimits 上下文组装的窗口与片段限制
- * @param sandboxImageIdentity 工具 Sandbox 使用的确定镜像标识
- * @param sandboxCacheMounts 项目显式声明的依赖缓存挂载
+ * @param defaultSandboxImage 未登记 Workspace 使用的基础镜像
+ * @param workspaces 按原 Workspace 实际路径指定的项目执行配置
  * @param toolTimeout 未显式指定时限时等待单次工具执行回执的时限
- * @param preapprovedShellCommands 每个 Workspace 预授权的离线 Shell 完整命令清单
  * @param verifierReplyLimitMinimum 单次 Verifier 完整回复额度的配置下限
+ * @param verifierReplyRatio 按 Executor 额度计算 Verifier 额度的比例
  * @param verifierSystemInstructions Verifier 组装输入时使用的系统指令
  * @param toolCatalogs Executor 与 Verifier 的完整工具目录
  */
 public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetryLimit, int compactionAttemptLimit,
-        ModelInput.Options modelOptions, String executorSystemInstructions,
-        ContextAssembler.Limits contextLimits, String sandboxImageIdentity,
-        List<Sandbox.CacheMount> sandboxCacheMounts, Duration toolTimeout,
-        Map<Path, List<String>> preapprovedShellCommands, int verifierReplyLimitMinimum,
-        String verifierSystemInstructions, Map<AgentRole, ToolCatalog> toolCatalogs) {
+        ExecutionModelOptions modelOptions, String executorSystemInstructions,
+        ContextAssembler.Limits contextLimits, String defaultSandboxImage,
+        Map<Path, WorkspaceExecution> workspaces, Duration toolTimeout, int verifierReplyLimitMinimum,
+        double verifierReplyRatio, String verifierSystemInstructions, Map<AgentRole, ToolCatalog> toolCatalogs) {
 
     /**
      * 固定 Runtime 与执行循环使用的本地设置，并校验角色目录与验收动作的归属。
@@ -47,17 +46,17 @@ public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetry
      * @param defaultExecutorReplyLimit 新建 run 时使用的 Executor 完整回复额度
      * @param modelRetryLimit 同一个逻辑模型请求允许的最大尝试次数
      * @param compactionAttemptLimit 一次自动或主动压缩允许的摘要生成尝试次数
-     * @param modelOptions 新模型请求选用的供应商、模型与输出上限
+     * @param modelOptions 为新请求派生角色路由和供应商会话身份的配置
      * @param executorSystemInstructions Executor 组装输入时使用的系统指令
      * @param contextLimits 上下文组装的窗口与片段限制
-     * @param sandboxImageIdentity 工具 Sandbox 使用的确定镜像标识
-     * @param sandboxCacheMounts 项目显式声明的依赖缓存挂载
+     * @param defaultSandboxImage 未登记 Workspace 使用的基础镜像
+     * @param workspaces 按原 Workspace 实际路径指定的项目执行配置
      * @param toolTimeout 未显式指定时限时等待单次工具执行回执的时限
-     * @param preapprovedShellCommands 每个 Workspace 预授权的离线 Shell 完整命令清单
      * @param verifierReplyLimitMinimum 单次 Verifier 完整回复额度的配置下限
+     * @param verifierReplyRatio 按 Executor 额度计算 Verifier 额度的比例
      * @param verifierSystemInstructions Verifier 组装输入时使用的系统指令
      * @param toolCatalogs Executor 与 Verifier 的完整工具目录
-     * @throws IllegalArgumentException 任一额度、尝试次数或时限小于一，缺少 Executor 或 Verifier 目录，
+     * @throws IllegalArgumentException 额度、比例、尝试次数或时限无效，基础镜像为空白，缺少角色目录，
      *         Executor 未登记提交动作，Verifier 未登记报告动作，角色目录登记了另一角色的验收动作，
      *         Task 工具未使用 TASK 路径或出现在 Verifier 目录
      */
@@ -65,19 +64,19 @@ public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetry
         Objects.requireNonNull(modelOptions, "modelOptions");
         Objects.requireNonNull(executorSystemInstructions, "executorSystemInstructions");
         Objects.requireNonNull(contextLimits, "contextLimits");
-        Objects.requireNonNull(sandboxImageIdentity, "sandboxImageIdentity");
         Objects.requireNonNull(toolTimeout, "toolTimeout");
-        Objects.requireNonNull(preapprovedShellCommands, "preapprovedShellCommands");
         Objects.requireNonNull(verifierSystemInstructions, "verifierSystemInstructions");
         Objects.requireNonNull(toolCatalogs, "toolCatalogs");
-        sandboxCacheMounts = List.copyOf(sandboxCacheMounts);
-        preapprovedShellCommands = Map.copyOf(preapprovedShellCommands);
+        if (Objects.requireNonNull(defaultSandboxImage, "defaultSandboxImage").isBlank()) {
+            throw new IllegalArgumentException("基础 Sandbox 镜像不能为空");
+        }
+        workspaces = Map.copyOf(workspaces);
         toolCatalogs = Map.copyOf(toolCatalogs);
         if (defaultExecutorReplyLimit < 1 || modelRetryLimit < 1 || compactionAttemptLimit < 1) {
             throw new IllegalArgumentException("Reply, retry and compaction limits must be positive");
         }
-        if (verifierReplyLimitMinimum < 1) {
-            throw new IllegalArgumentException("Verifier reply limit minimum must be positive");
+        if (verifierReplyLimitMinimum < 1 || !Double.isFinite(verifierReplyRatio) || verifierReplyRatio <= 0) {
+            throw new IllegalArgumentException("Verifier 回复额度下限和比例必须为正数");
         }
         if (toolTimeout.isZero() || toolTimeout.isNegative()) {
             throw new IllegalArgumentException("Tool timeout must be positive");
@@ -131,9 +130,31 @@ public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetry
     }
 
     /**
+     * 读取原 Workspace 的执行配置。未登记目录使用基础镜像和空挂载、空预授权清单。
+     *
+     * @param workspace 原 Session 的实际 Workspace 路径
+     * @return 同一 Workspace 下所有 Session 共用的配置
+     */
+    public WorkspaceExecution workspaceExecution(Path workspace) {
+        WorkspaceExecution project = workspaces.get(workspace);
+        return project == null ? new WorkspaceExecution(defaultSandboxImage, List.of(), List.of()) : project;
+    }
+
+    /**
+     * 从 Workspace 配置提取授权评估使用的命令清单。
+     *
+     * @return 按实际 Workspace 路径定位的完整离线命令清单
+     */
+    public Map<Path, List<String>> preapprovedShellCommands() {
+        Map<Path, List<String>> commands = new LinkedHashMap<>();
+        workspaces.forEach((workspace, project) -> commands.put(workspace, project.preapprovedShellCommands()));
+        return Map.copyOf(commands);
+    }
+
+    /**
      * 按对应 run 的 Executor 总回复额度计算一次正式验收的 Verifier 额度。
-     * 额度取配置下限与 Executor 额度一半中的较大值；结果与 Executor 额度相同时再加一，
-     * 保证两个角色始终使用不同的额度。正式默认值和换算比例留待代表性任务校准。
+     * 额度取配置下限与 Executor 额度乘以比例后向下取整的较大值。
+     * 结果与 Executor 额度相同时调整一个单位，保证两个角色使用不同的额度。
      *
      * @param executorReplyLimit 该 run 受理时持久化的 Executor 总回复额度
      * @return 本次 Verifier 的正数完整回复额度，且不等于 Executor 额度
@@ -143,7 +164,10 @@ public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetry
         if (executorReplyLimit < 1) {
             throw new IllegalArgumentException("Executor reply limit must be positive");
         }
-        int candidate = Math.max(verifierReplyLimitMinimum, executorReplyLimit / 2);
-        return candidate == executorReplyLimit ? executorReplyLimit + 1 : candidate;
+        int candidate = Math.max(verifierReplyLimitMinimum, (int) (executorReplyLimit * verifierReplyRatio));
+        if (candidate != executorReplyLimit) {
+            return candidate;
+        }
+        return candidate == Integer.MAX_VALUE ? candidate - 1 : candidate + 1;
     }
 }

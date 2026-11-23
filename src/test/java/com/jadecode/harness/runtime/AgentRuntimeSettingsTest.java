@@ -1,5 +1,6 @@
 package com.jadecode.harness.runtime;
 
+import com.jadecode.harness.model.ExecutionModelOptions;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -75,8 +76,9 @@ class AgentRuntimeSettingsTest {
      */
     private static AgentRuntimeSettings settings(Map<AgentRole, ToolCatalog> catalogs) {
         return new AgentRuntimeSettings(8, 2, 2,
-                new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
-                "执行角色", new ContextAssembler.Limits(1000, 800, 100), "test-image", List.of(),
-                Duration.ofSeconds(30), Map.<java.nio.file.Path, List<String>>of(), 10, "验收角色", catalogs);
+                new ExecutionModelOptions(new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
+                        "test-database"),
+                "执行角色", new ContextAssembler.Limits(1000, 800, 100), "test-image", Map.of(),
+                Duration.ofSeconds(30), 10, 0.5, "验收角色", catalogs);
     }
 }

@@ -1,5 +1,6 @@
 package com.jadecode.harness.fixture;
 
+import com.jadecode.harness.FaultHook;
 import com.jadecode.harness.fixture.TaskSessions;
 import com.jadecode.harness.context.ContextAssembler;
 import com.jadecode.harness.context.ContextSummaryStore;
@@ -7,6 +8,7 @@ import com.jadecode.harness.context.HarnessContextTools;
 import com.jadecode.harness.context.StandardContextAssembler;
 import com.jadecode.harness.context.StandardContextCompactor;
 import com.jadecode.coding.tool.StandardCodingTools;
+import com.jadecode.harness.model.ExecutionModelOptions;
 import com.jadecode.harness.model.ModelAdapter;
 import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.runtime.AgentLoop.Execution;
@@ -188,7 +190,8 @@ public final class ContextExecutionFixture implements AutoCloseable {
      */
     private void buildRuntime() {
         assembler = new StandardContextAssembler(history, summaries);
-        compactor = new StandardContextCompactor(history, summaries, adapter, SUMMARY_OPTIONS, SUMMARY_OUTPUT_TOKENS,
+        compactor = new StandardContextCompactor(history, summaries, adapter,
+                new ExecutionModelOptions(SUMMARY_OPTIONS, "test-database"), SUMMARY_OUTPUT_TOKENS,
                 SUMMARY_INSTRUCTIONS, limits, retainedCompleteTurns);
         harnessTools = new HarnessContextTools(history);
         taskTools = new TaskTools(database.taskStore(), taskMaintainer);
@@ -196,8 +199,9 @@ public final class ContextExecutionFixture implements AutoCloseable {
         List<ModelInput.ToolDefinition> tools = new ArrayList<>(codingTools.definitions());
         tools.addAll(harnessTools.definitions());
         tools.addAll(taskTools.definitions());
-        settings = new AgentRuntimeSettings(8, 2, 2, SUMMARY_OPTIONS, "在当前 Workspace 内处理用户请求。",
-                limits, "test-image", List.of(), Duration.ofSeconds(30), Map.of(), 10,
+        settings = new AgentRuntimeSettings(8, 2, 2, new ExecutionModelOptions(SUMMARY_OPTIONS, "test-database"),
+                "在当前 Workspace 内处理用户请求。",
+                limits, "test-image", Map.of(), Duration.ofSeconds(30), 10, 0.5,
                 "独立 Verifier。", Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(List.copyOf(tools)),
                         AgentRole.VERIFIER, TestCatalogs.verifier(List.copyOf(tools))));
         loop = new StandardAgentLoop(store, database.toolAuthorizationStore(), new DeliveryDecisionAdapter(adapter),
@@ -205,7 +209,7 @@ public final class ContextExecutionFixture implements AutoCloseable {
                 harnessTools, sandbox, (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(),
                 codingTools, codingTools, stopper, settings, database.historyReader(),
                 database.verificationStore(), new NoVerificationCoordinator(), taskMaintainer, taskTools,
-                taskSettings);
+                taskSettings, FaultHook.NONE);
     }
 
     /**
@@ -251,7 +255,7 @@ public final class ContextExecutionFixture implements AutoCloseable {
     public ContextAssembler.Assembly estimate(Execution execution,
             List<com.jadecode.harness.session.SessionMessage> pending,
             ContextAssembler.Limits probeLimits) {
-        return assembler.assemble(new ContextAssembler.Request(execution, settings.modelOptions(),
+        return assembler.assemble(new ContextAssembler.Request(execution, settings.modelOptions().base(),
                 settings.executorSystemInstructions(),
                 settings.toolCatalog(AgentRole.EXECUTOR).definitions(), pending, Optional.empty(), probeLimits,
                 Optional.empty()));

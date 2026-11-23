@@ -126,6 +126,21 @@ public interface VerificationStore {
     ReportCommit commitReport(VerificationReport report, ToolResult reportResult);
 
     /**
+     * 保存 Harness 在已受理验收中发现的环境故障。调用方在确认旧执行已停止后提交。
+     * 同一事务保存失败报告、标记副本待清理、将原 run 切回工作阶段并通知 Executor。
+     * 重复提交同一报告返回原报告记录。
+     *
+     * @param verificationId 正式验收 ID
+     * @param summary 环境故障原因
+     * @param evidence 可追溯到本次故障的执行信息
+     * @return 已提交的失败报告与当前 run 状态
+     * @throws java.util.NoSuchElementException 指定验收不存在
+     * @throws IllegalArgumentException 报告说明或证据不符合报告契约
+     * @throws IllegalStateException 已有不同报告，或验收已失去推进原 run 的资格
+     */
+    ReportCommit commitEnvironmentFailure(String verificationId, String summary, List<String> evidence);
+
+    /**
      * 读取原 run 各次已结束验收的报告及其原始证据序号。
      *
      * @param runId 原 run ID

@@ -1,5 +1,7 @@
 package com.jadecode.harness.runtime;
 
+import com.jadecode.harness.FaultHook;
+import com.jadecode.harness.FaultHook.CrashPoint;
 import com.jadecode.harness.runtime.AgentLoop.Execution;
 import com.jadecode.harness.runtime.AgentLoop.ModelUpdate;
 import com.jadecode.harness.runtime.AgentLoop.StopReason;
@@ -16,6 +18,7 @@ import com.jadecode.harness.tool.Sandbox.Environment;
 import com.jadecode.harness.verifier.VerificationCoordinator;
 import com.jadecode.harness.verifier.VerificationStore;
 import com.jadecode.harness.verifier.VerificationStore.VerificationRun;
+import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
@@ -83,6 +86,9 @@ public final class StandardAgentRuntime implements AgentRuntime {
     /** 接收实时模型片段的订阅方。 */
     private final CopyOnWriteArrayList<Consumer<ModelUpdate>> updateListeners = new CopyOnWriteArrayList<>();
 
+    /** 同步通知验收中止意图已提交的边界。 */
+    private final FaultHook faultHook;
+
     /**
      * 创建协调 run 生命周期的 Runtime。
      *
@@ -95,10 +101,11 @@ public final class StandardAgentRuntime implements AgentRuntime {
      * @param settings Runtime 使用的本地设置
      * @param taskMaintainer 在 run 终结后触发 Task 整理
      * @param executor 承载 run 推进任务的执行器
+     * @param faultHook 同步接收中止意图持久化边界的回调
      */
     public StandardAgentRuntime(ExecutionStore store, ToolAuthorizationStore authorizations, AgentLoop loop,
             EnvironmentStopper stopper, VerificationCoordinator coordinator, VerificationStore verifications,
-            AgentRuntimeSettings settings, TaskMaintainer taskMaintainer, Executor executor) {
+            AgentRuntimeSettings settings, TaskMaintainer taskMaintainer, Executor executor, FaultHook faultHook) {
         this.store = Objects.requireNonNull(store, "store");
         this.authorizations = Objects.requireNonNull(authorizations, "authorizations");
         this.loop = Objects.requireNonNull(loop, "loop");
@@ -108,6 +115,7 @@ public final class StandardAgentRuntime implements AgentRuntime {
         this.settings = Objects.requireNonNull(settings, "settings");
         this.taskMaintainer = Objects.requireNonNull(taskMaintainer, "taskMaintainer");
         this.executor = Objects.requireNonNull(executor, "executor");
+        this.faultHook = Objects.requireNonNull(faultHook, "faultHook");
     }
 
     /**
@@ -150,6 +158,7 @@ public final class StandardAgentRuntime implements AgentRuntime {
         if (effective.isEmpty()) {
             return Optional.empty();
         }
+        faultHook.reached(CrashPoint.AFTER_ABORT_INTENT_COMMIT_BEFORE_TOOL_STOP, runId);
         Thread task = taskThreads.get(runId);
         if (task != null) {
             task.interrupt();
@@ -179,24 +188,30 @@ public final class StandardAgentRuntime implements AgentRuntime {
     }
 
     /**
-     * 依据已提交记录恢复服务启动时的执行。先处理已登记的中止意图，
-     * 再续接进行中的 run，并按资格与受理顺序启动可推进的排队项。
-     * 续接沿用原 run 及其资格，旧环境由执行循环在进入时确认停止。
+     * 处理启动时已登记的中止意图，确认终态或保存 Sandbox 停止等待原因后再安排其他
+     * 进行中及排队的 run。旧环境由各执行循环在续接时确认停止。
+     *
+     * @throws InterruptedException 启动恢复期间当前线程被中断
      */
     @Override
-    public void recoverAfterRestart() {
-        try {
-            coordinator.recoverCleanup();
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-            return;
+    public void recoverAfterRestart() throws InterruptedException {
+        if (Thread.interrupted()) {
+            throw new InterruptedException("启动恢复已中断");
         }
-        for (RunProgress progress : store.listRecoverableRuns()) {
-            String runId = progress.run().id();
-            if (progress.abortIntentReason().isPresent()) {
-                submitAbortCompletion(runId);
-            } else if (progress.run().status() == Run.Status.RUNNING) {
-                submitRunTask(runId);
+        coordinator.recoverCleanup();
+        List<RunProgress> recoverable = store.listRecoverableRuns();
+        for (RunProgress progress : recoverable) {
+            if (progress.abortIntentReason().isPresent()
+                    && completeAbort(progress.run().id()) == StopReason.ABORTED) {
+                triggerTaskMaintenanceIfAborted(progress.run().id());
+            }
+        }
+        if (Thread.interrupted()) {
+            throw new InterruptedException("启动恢复已中断");
+        }
+        for (RunProgress progress : recoverable) {
+            if (progress.abortIntentReason().isEmpty() && progress.run().status() == Run.Status.RUNNING) {
+                submitRunTask(progress.run().id());
             }
         }
         advanceQueue();

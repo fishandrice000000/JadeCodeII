@@ -1,0 +1,32 @@
+package com.jadecode.harness;
+
+/** 在执行线程上同步通知首版验收所需的故障边界。 */
+@FunctionalInterface
+public interface FaultHook {
+
+    /** 正式装配和普通测试使用的空处理器。 */
+    FaultHook NONE = (point, subjectId) -> {
+    };
+
+    /**
+     * 在调用线程越过执行或提交边界之前接收通知。
+     *
+     * @param point 实际到达的边界
+     * @param subjectId 该边界对应的持久请求、工具调用、run 或 Task 的 ID
+     */
+    void reached(CrashPoint point, String subjectId);
+
+    /** 标明故障注入需要准确命中的执行和提交边界。 */
+    enum CrashPoint {
+        /** 模型回复和全部工具引用已写入事务，即将提交，主体为模型请求 ID。 */
+        BEFORE_MODEL_REPLY_COMMIT,
+        /** Executor 的文件写入已经成功，结果尚未提交，主体为 Tool Call ID。 */
+        AFTER_FILE_WRITE_BEFORE_RESULT_COMMIT,
+        /** 中止意图已提交，Runtime 尚未请求停止工具，主体为 run ID。 */
+        AFTER_ABORT_INTENT_COMMIT_BEFORE_TOOL_STOP,
+        /** Task 新版本及材料状态已写入事务，即将提交，主体为 Task ID。 */
+        BEFORE_TASK_PUBLICATION_COMMIT,
+        /** Verifier 工具启动已登记，最终结果尚待提交，主体为 Tool Call ID。 */
+        AFTER_VERIFIER_TOOL_START_BEFORE_RESULT_COMMIT
+    }
+}

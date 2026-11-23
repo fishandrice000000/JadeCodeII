@@ -325,8 +325,31 @@ public final class SqliteVerificationStore implements VerificationStore {
      */
     @Override
     public ReportCommit commitReport(VerificationReport report, ToolResult reportResult) {
+        return commitReport(report, Optional.of(reportResult));
+    }
+
+    /**
+     * 将 Harness 发现的环境故障作为失败报告提交并原子切回工作阶段。
+     *
+     * @param verificationId 当前正式验收 ID
+     * @param summary 环境故障原因
+     * @param evidence 本次故障的执行信息
+     * @return 已提交的报告与原 run 状态
+     */
+    @Override
+    public ReportCommit commitEnvironmentFailure(String verificationId, String summary, List<String> evidence) {
+        return commitReport(new VerificationReport(verificationId, false, summary, evidence), Optional.empty());
+    }
+
+    /**
+     * 复核验收归属和阶段，在同一事务保存报告、阶段和副本状态。模型提交时一并保存报告调用结果。
+     *
+     * @param report 正式验收的结论
+     * @param reportResult 模型提交报告的工具结果，Harness 环境故障报告时为空
+     * @return 已提交的报告与原 run 状态
+     */
+    private ReportCommit commitReport(VerificationReport report, Optional<ToolResult> reportResult) {
         Objects.requireNonNull(report, "report");
-        Objects.requireNonNull(reportResult, "reportResult");
         return database.write(db -> {
             Connection jdbc = db.jdbc();
             VerificationRun verification = findById(jdbc, report.verificationId())
@@ -352,22 +375,8 @@ public final class SqliteVerificationStore implements VerificationStore {
             if (!verificationState(jdbc, verification.id()).active()) {
                 throw new IllegalStateException("验收已经不能推进原 run: " + verification.id());
             }
-            ToolCallSite site = SqliteExecutionStore.requireToolCallSite(jdbc, reportResult.toolCallId());
-            if (!site.verificationId().equals(Optional.of(report.verificationId()))) {
-                throw new IllegalArgumentException("报告工具结果不属于该次验收");
-            }
-            if (!VerificationTools.SUBMIT_VERIFICATION_REPORT.equals(toolName(db, jdbc, site))) {
-                throw new IllegalArgumentException("验收报告调用不是报告动作");
-            }
-            if (toolCallCount(jdbc, site.replyId()) != 1) {
-                throw new IllegalArgumentException("验收报告动作必须独占工具批次");
-            }
-            if (reportResult.status() != ToolResult.Status.SUCCESS
-                    || reportResult.source() != ToolResult.Source.HARNESS) {
-                throw new IllegalArgumentException("验收报告结果必须是由 Harness 记录的成功结果");
-            }
-            if (db.findToolResult(jdbc, reportResult.toolCallId()).isPresent()) {
-                throw new IllegalStateException("报告调用已有最终结果，但未登记报告");
+            if (reportResult.isPresent()) {
+                validateReportResult(db, jdbc, report.verificationId(), reportResult.orElseThrow());
             }
             boolean complete = report.passed()
                     && SqliteExecutionStore.pendingUserMessageCount(jdbc, run.id(), run.sessionId()) == 0;
@@ -387,8 +396,10 @@ public final class SqliteVerificationStore implements VerificationStore {
                 update.setString(1, report.verificationId());
                 update.executeUpdate();
             }
-            long resultSequence = db.nextCounter(jdbc, "evidence-sequence");
-            SqliteExecutionStore.insertToolResult(jdbc, reportResult, resultSequence);
+            if (reportResult.isPresent()) {
+                long resultSequence = db.nextCounter(jdbc, "evidence-sequence");
+                SqliteExecutionStore.insertToolResult(jdbc, reportResult.orElseThrow(), resultSequence);
+            }
             Run next;
             if (complete) {
                 next = new Run(run.id(), run.sessionId(), run.number(), run.acceptedOrder(),
@@ -413,6 +424,36 @@ public final class SqliteVerificationStore implements VerificationStore {
                     CommitLogJson.writeRunView(next));
             return new ReportCommit(new Evidence<>(sequence, report), next);
         });
+    }
+
+    /**
+     * 核对模型报告动作的归属、独占批次、结果类型以及该调用既有状态。
+     *
+     * @param db 当前写事务所属数据库
+     * @param jdbc 当前写事务的连接
+     * @param verificationId 正式验收 ID
+     * @param reportResult 报告调用的最终结果
+     * @throws SQLException 查询调用或批次失败
+     */
+    private static void validateReportResult(SqliteDatabase db, Connection jdbc, String verificationId,
+            ToolResult reportResult) throws SQLException {
+        ToolCallSite site = SqliteExecutionStore.requireToolCallSite(jdbc, reportResult.toolCallId());
+        if (!site.verificationId().equals(Optional.of(verificationId))) {
+            throw new IllegalArgumentException("报告工具结果不属于该次验收");
+        }
+        if (!VerificationTools.SUBMIT_VERIFICATION_REPORT.equals(toolName(db, jdbc, site))) {
+            throw new IllegalArgumentException("验收报告调用不是报告动作");
+        }
+        if (toolCallCount(jdbc, site.replyId()) != 1) {
+            throw new IllegalArgumentException("验收报告动作必须独占工具批次");
+        }
+        if (reportResult.status() != ToolResult.Status.SUCCESS
+                || reportResult.source() != ToolResult.Source.HARNESS) {
+            throw new IllegalArgumentException("验收报告结果必须是由 Harness 记录的成功结果");
+        }
+        if (db.findToolResult(jdbc, reportResult.toolCallId()).isPresent()) {
+            throw new IllegalStateException("报告调用已有最终结果，但未登记报告");
+        }
     }
 
     /**

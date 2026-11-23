@@ -1,7 +1,9 @@
 package com.jadecode.harness.runtime;
 
+import com.jadecode.harness.FaultHook;
 import com.jadecode.harness.fixture.TaskTestSupport;
 import com.jadecode.harness.fixture.TaskSessions;
+import com.jadecode.harness.model.ExecutionModelOptions;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -999,9 +1001,11 @@ class AgentRuntimeReviewRegressionTest {
                     });
             StandardCodingTools tools = new StandardCodingTools();
             settings = new AgentRuntimeSettings(replyLimit, 2, 2,
-                    new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
+                    new ExecutionModelOptions(
+                            new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
+                            "test-database"),
                     "在当前 Workspace 内处理用户请求。", new Limits(100000, 80000, 4000),
-                    "test-image", List.of(), Duration.ofSeconds(30), preapproved, 10, "独立 Verifier。",
+                    "test-image", Map.of(), Duration.ofSeconds(30), 10, 0.5, "独立 Verifier。",
                     Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(tools.definitions()), AgentRole.VERIFIER,
                             TestCatalogs.verifier(tools.definitions())));
             StandardAgentLoop standard = new StandardAgentLoop(store, authorizations,
@@ -1010,10 +1014,10 @@ class AgentRuntimeReviewRegressionTest {
                     new HarnessContextTools(database.historyReader()), sandbox,
                     new CodingToolAuthorizationPolicy(tools, preapproved), tools, tools, stopper, settings,
                     database.historyReader(), database.verificationStore(), coordinator, TaskTestSupport.maintainer(),
-                    TaskTestSupport.tools(database), TaskTestSupport.DEFAULT_SETTINGS);
+                    TaskTestSupport.tools(database), TaskTestSupport.DEFAULT_SETTINGS, FaultHook.NONE);
             loop = behavior == null ? standard : behavior::run;
             runtime = new StandardAgentRuntime(store, authorizations, loop, stopper, coordinator,
-                    database.verificationStore(), settings, TaskTestSupport.maintainer(), executor);
+                    database.verificationStore(), settings, TaskTestSupport.maintainer(), executor, FaultHook.NONE);
         }
 
         /**
