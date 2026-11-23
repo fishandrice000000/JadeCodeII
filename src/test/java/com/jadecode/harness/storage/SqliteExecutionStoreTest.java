@@ -440,19 +440,19 @@ class SqliteExecutionStoreTest {
             assertNotEquals(first.runId(), fresh.runId());
             assertEquals(CompletionResult.NOT_RUNNING, store.tryCompleteRun(fresh.runId()));
             // 排队 run 可直接提交中止，重复提交返回原终态并保留首次原因
-            assertTrue(store.recordAbortIntent(fresh.runId(), "用户取消"));
-            assertTrue(store.recordAbortIntent(fresh.runId(), "再次取消"));
+            assertEquals(Optional.of("用户取消"), store.recordAbortIntent(fresh.runId(), "用户取消"));
+            assertEquals(Optional.of("用户取消"), store.recordAbortIntent(fresh.runId(), "再次取消"));
             Run aborted = store.commitAbortedRun(fresh.runId());
             assertEquals(Run.Status.ABORTED, aborted.status());
             assertEquals(Optional.of("用户取消"), aborted.reason());
             assertEquals(aborted, store.commitAbortedRun(fresh.runId()));
-            assertFalse(store.recordAbortIntent(fresh.runId(), "终态后再中止"));
+            assertTrue(store.recordAbortIntent(fresh.runId(), "终态后再中止").isEmpty());
             assertThrows(IllegalStateException.class, () -> store.commitAbortedRun(first.runId()));
             // 已登记中止意图的排队 run 不再是启动候选，由恢复流程处理
             Session waiting = TaskSessions.create(database, workspace);
             MessageReceipt waitingReceipt = receipt(
                     store.acceptUserMessage(waiting.id(), "request-4", "等待资格。", 8));
-            assertTrue(store.recordAbortIntent(waitingReceipt.runId(), "等待中超时"));
+            assertTrue(store.recordAbortIntent(waitingReceipt.runId(), "等待中超时").isPresent());
             assertTrue(store.listQueuedRuns().isEmpty());
             List<RunProgress> recoverable = store.listRecoverableRuns();
             assertEquals(1, recoverable.size());

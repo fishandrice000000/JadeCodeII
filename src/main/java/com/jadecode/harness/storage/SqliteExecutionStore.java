@@ -370,11 +370,11 @@ public final class SqliteExecutionStore implements ExecutionStore {
      *
      * @param runId 需要中止的 run ID
      * @param reason 用户取消或无法继续推进的原因
-     * @return 已登记中止意图时为 true，run 已终结时为 false
+     * @return 已登记意图时返回首次有效原因，run 已终结时为空
      * @throws NoSuchElementException run 不存在
      */
     @Override
-    public boolean recordAbortIntent(String runId, String reason) {
+    public Optional<String> recordAbortIntent(String runId, String reason) {
         Objects.requireNonNull(runId, "runId");
         Objects.requireNonNull(reason, "reason");
         return database.write(db -> {
@@ -382,15 +382,18 @@ public final class SqliteExecutionStore implements ExecutionStore {
             RunRow row = db.requireRunRow(jdbc, runId);
             Run.Status status = row.run().status();
             if (status == Run.Status.ABORTED || status == Run.Status.COMPLETED) {
-                return false;
+                return Optional.empty();
             }
-            try (PreparedStatement update = jdbc.prepareStatement(
-                    "UPDATE runs SET abort_intent = COALESCE(abort_intent, ?) WHERE id = ?")) {
-                update.setString(1, reason);
-                update.setString(2, runId);
-                update.executeUpdate();
+            String effective = row.abortIntent().orElse(reason);
+            if (row.abortIntent().isEmpty()) {
+                try (PreparedStatement update = jdbc.prepareStatement(
+                        "UPDATE runs SET abort_intent = ? WHERE id = ?")) {
+                    update.setString(1, effective);
+                    update.setString(2, runId);
+                    update.executeUpdate();
+                }
             }
-            return true;
+            return Optional.of(effective);
         });
     }
 

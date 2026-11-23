@@ -113,10 +113,10 @@ public interface SessionApi {
      *
      * @param runId 用户选择取消的 run ID
      * @param reason 需要持久保存的取消原因
-     * @return 已登记意图时为 true，run 已终结时为 false
+     * @return 已登记意图时返回首次有效原因，run 已终结时为空
      * @throws NoSuchElementException run 不存在
      */
-    boolean requestAbort(String runId, String reason);
+    Optional<String> requestAbort(String runId, String reason);
 
     /**
      * 查询 run 当前等待用户处理的持久授权请求，供重新打开页面或状态变化时加载。

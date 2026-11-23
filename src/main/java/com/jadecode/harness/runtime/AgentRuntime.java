@@ -27,10 +27,10 @@ public interface AgentRuntime {
      *
      * @param runId 待中止的 run ID
      * @param reason 需要持久保存的中止原因
-     * @return 中止意图已登记时为 true，run 已终结时为 false
+     * @return 已登记意图时返回首次有效原因，run 已终结时为空
      * @throws java.util.NoSuchElementException 指定的 run 不存在
      */
-    boolean requestAbort(String runId, String reason);
+    java.util.Optional<String> requestAbort(String runId, String reason);
 
     /**
      * 保存用户对原 Tool Call 的批准或拒绝，并安排仍在等待的 run 继续推进。

@@ -58,6 +58,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.Flow;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -104,6 +105,30 @@ public final class WebUiFixtureServer {
             respond(exchange, 204);
         });
         control.createContext("/ping", exchange -> respond(exchange, 204));
+        control.createContext("/gate-snapshot", exchange -> {
+            if (!exchange.getRequestMethod().equalsIgnoreCase("POST")) {
+                respond(exchange, 405);
+                return;
+            }
+            api.gateSnapshot("session-1");
+            respond(exchange, 204);
+        });
+        control.createContext("/release-snapshot", exchange -> {
+            if (!exchange.getRequestMethod().equalsIgnoreCase("POST")) {
+                respond(exchange, 405);
+                return;
+            }
+            api.releaseSnapshot();
+            respond(exchange, 204);
+        });
+        control.createContext("/defer-message-commit", exchange -> {
+            if (!exchange.getRequestMethod().equalsIgnoreCase("POST")) {
+                respond(exchange, 405);
+                return;
+            }
+            api.deferNextMessageCommit();
+            respond(exchange, 204);
+        });
         control.setExecutor(java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor());
         URI uri = web.start(port);
         control.start();
@@ -176,6 +201,18 @@ public final class WebUiFixtureServer {
 
         /** 下一个新建 Task 的序号。 */
         private long nextTask = 3;
+
+        /** 控制快照阻塞的锁。 */
+        private final Object snapshotGateLock = new Object();
+
+        /** 下一次要阻塞的快照 Session。 */
+        private String gatedSnapshotSession;
+
+        /** 阻塞快照响应的闩锁。 */
+        private CountDownLatch snapshotGate;
+
+        /** 是否推迟下一次消息提交。 */
+        private boolean deferNextMessageCommit;
 
         /**
          * 构造固定的三个 Session、Task、审批和报告。
@@ -253,10 +290,10 @@ public final class WebUiFixtureServer {
                             List.of("make test 退出码 1")))));
 
             nextRunNumber.put(active.id(), 4L);
-            nextRunNumber.put(idle.id(), 1L);
+            nextRunNumber.put(idle.id(), 0L);
             nextRunNumber.put(queued.id(), 2L);
             nextMessageNumber.put(active.id(), 4L);
-            nextMessageNumber.put(idle.id(), 1L);
+            nextMessageNumber.put(idle.id(), 0L);
             nextMessageNumber.put(queued.id(), 2L);
             nextEvidence = 9;
         }
@@ -328,6 +365,38 @@ public final class WebUiFixtureServer {
             Evidence<SessionMessage> evidence = evidence(gap);
             messages.get(sessionId).add(evidence);
             updates.publish(sessionId, new SessionHistory(List.of(), List.of(evidence), List.of()));
+        }
+
+        /**
+         * 阻塞指定 Session 的下一次快照响应。
+         *
+         * @param sessionId 要阻塞的 Session ID
+         */
+        void gateSnapshot(String sessionId) {
+            synchronized (snapshotGateLock) {
+                gatedSnapshotSession = sessionId;
+                snapshotGate = new CountDownLatch(1);
+            }
+        }
+
+        /**
+         * 放行当前被阻塞的快照响应。
+         */
+        void releaseSnapshot() {
+            CountDownLatch gate;
+            synchronized (snapshotGateLock) {
+                gate = snapshotGate;
+            }
+            if (gate != null) {
+                gate.countDown();
+            }
+        }
+
+        /**
+         * 让下一次消息提交先返回回执，再异步发布 run 和消息。
+         */
+        synchronized void deferNextMessageCommit() {
+            deferNextMessageCommit = true;
         }
 
         @Override
@@ -409,10 +478,30 @@ public final class WebUiFixtureServer {
                     Optional.of(requestId), Optional.of(request));
             Evidence<SessionMessage> evidence = evidence(message);
             messages.get(sessionId).add(evidence);
-            updates.publish(sessionId, new SessionHistory(List.of(run), List.of(evidence), List.of()));
-            Thread thread = new Thread(() -> scriptedReply(sessionId, runId, request), "fixture-reply");
-            thread.setDaemon(true);
-            thread.start();
+            SessionHistory changes = new SessionHistory(List.of(run), List.of(evidence), List.of());
+            boolean deferred = deferNextMessageCommit;
+            deferNextMessageCommit = false;
+            Runnable publish = () -> {
+                updates.publish(sessionId, changes);
+                Thread thread = new Thread(() -> scriptedReply(sessionId, runId, request), "fixture-reply");
+                thread.setDaemon(true);
+                thread.start();
+            };
+            if (deferred) {
+                Thread thread = new Thread(() -> {
+                    try {
+                        Thread.sleep(800);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                    publish.run();
+                }, "fixture-deferred-commit");
+                thread.setDaemon(true);
+                thread.start();
+            } else {
+                publish.run();
+            }
             return new MessageReceipt(message.id(), runId);
         }
 
@@ -499,16 +588,35 @@ public final class WebUiFixtureServer {
         }
 
         @Override
-        public synchronized Optional<HistorySnapshot> readSnapshot(String sessionId) {
-            if (!sessions.containsKey(sessionId)) {
-                return Optional.empty();
+        public Optional<HistorySnapshot> readSnapshot(String sessionId) {
+            CountDownLatch gate;
+            synchronized (snapshotGateLock) {
+                gate = sessionId.equals(gatedSnapshotSession) ? snapshotGate : null;
             }
-            List<Run> sessionRuns = runs.get(sessionId);
-            Optional<Run> latest = sessionRuns.isEmpty()
-                    ? Optional.empty()
-                    : Optional.of(sessionRuns.getLast());
-            return Optional.of(new HistorySnapshot(history(sessionId), latest,
-                    new ReplayCursor(sessionId, updates.cursor(sessionId))));
+            if (gate != null) {
+                try {
+                    gate.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+                synchronized (snapshotGateLock) {
+                    if (snapshotGate == gate) {
+                        snapshotGate = null;
+                        gatedSnapshotSession = null;
+                    }
+                }
+            }
+            synchronized (this) {
+                if (!sessions.containsKey(sessionId)) {
+                    return Optional.empty();
+                }
+                List<Run> sessionRuns = runs.get(sessionId);
+                Optional<Run> latest = sessionRuns.isEmpty()
+                        ? Optional.empty()
+                        : Optional.of(sessionRuns.getLast());
+                return Optional.of(new HistorySnapshot(history(sessionId), latest,
+                        new ReplayCursor(sessionId, updates.cursor(sessionId))));
+            }
         }
 
         /**
@@ -532,7 +640,7 @@ public final class WebUiFixtureServer {
         }
 
         @Override
-        public synchronized boolean requestAbort(String runId, String reason) {
+        public synchronized Optional<String> requestAbort(String runId, String reason) {
             for (Map.Entry<String, List<Run>> entry : runs.entrySet()) {
                 List<Run> sessionRuns = entry.getValue();
                 for (int index = 0; index < sessionRuns.size(); index++) {
@@ -541,14 +649,14 @@ public final class WebUiFixtureServer {
                         continue;
                     }
                     if (run.status() == Run.Status.COMPLETED || run.status() == Run.Status.ABORTED) {
-                        return false;
+                        return Optional.empty();
                     }
                     Run aborted = new Run(run.id(), run.sessionId(), run.number(), run.acceptedOrder(),
                             Run.Status.ABORTED, run.phase(), Optional.of(reason));
                     sessionRuns.set(index, aborted);
                     pending.remove(entry.getKey());
                     updates.publish(entry.getKey(), new SessionHistory(List.of(aborted), List.of(), List.of()));
-                    return true;
+                    return Optional.of(reason);
                 }
             }
             throw new NoSuchElementException("run " + runId);

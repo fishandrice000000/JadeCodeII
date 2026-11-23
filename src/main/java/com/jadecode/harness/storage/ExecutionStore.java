@@ -119,10 +119,10 @@ public interface ExecutionStore {
      *
      * @param runId 需要中止的 run ID
      * @param reason 用户取消或无法继续推进的原因
-     * @return 已登记中止意图时为 true，run 已终结时为 false
+     * @return 已登记意图时返回首次有效原因，run 已终结时为空
      * @throws NoSuchElementException run 不存在
      */
-    boolean recordAbortIntent(String runId, String reason);
+    Optional<String> recordAbortIntent(String runId, String reason);
 
     /**
      * 在 Runtime 确认在途执行已结束后，将已有中止意图的 run 标记为 {@link Run.Status#ABORTED}，

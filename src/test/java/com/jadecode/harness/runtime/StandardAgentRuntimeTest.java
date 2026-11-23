@@ -193,7 +193,7 @@ class StandardAgentRuntimeTest {
                 // 在途执行阻塞时登记中止意图并中断，环境停止后提交终态并释放资格
                 await(() -> fixture.sandbox().events().stream()
                         .anyMatch(event -> event.startsWith("execute:call-run-1-t1-b0")));
-                assertTrue(fixture.runtime().requestAbort(runId, "用户取消"));
+                assertTrue(fixture.runtime().requestAbort(runId, "用户取消").isPresent());
                 await(() -> fixture.statusOf(runId) == Run.Status.ABORTED);
                 assertTrue(fixture.sandbox().events().stream().anyMatch(event -> event.startsWith("stop:")));
                 // 资格释放后排队候选自动启动并完成
@@ -282,7 +282,7 @@ class StandardAgentRuntimeTest {
                     new Registration("sb-old", first.runId(), "execution-old", "jadecodeii-sb-old", "test-image",
                             Optional.empty()),
                     folder.resolve("workspace"), List.of(), List.of()));
-            assertTrue(store.recordAbortIntent(first.runId(), "重启前的取消"));
+            assertTrue(store.recordAbortIntent(first.runId(), "重启前的取消").isPresent());
             Session contender = TaskSessions.create(database, folder.resolve("workspace"));
             MessageReceipt queued = receipt(store.acceptUserMessage(contender.id(), "request-b", "接着处理。", 8));
             assertEquals(Run.Status.QUEUED, store.findRun(queued.runId()).orElseThrow().run().status());

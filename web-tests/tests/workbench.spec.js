@@ -73,6 +73,47 @@ test("SSE 断开后重新读取快照且不重复补发", async ({ page, request
   await expect(page.getByText("快照之后补发的提交")).toHaveCount(1);
 });
 
+test("切换 Session 后丢弃迟到的旧快照", async ({ page, request }) => {
+  await request.post(`${control}/gate-snapshot`);
+  try {
+    await page.goto("/");
+    await page.locator('[data-session-id="session-3"]').click();
+    await expect(page.locator('[data-testid="session-title"]')).toHaveText("session-3");
+    await expect(page.locator('[data-testid="connection-state"]')).toHaveText("已连接");
+    await request.post(`${control}/release-snapshot`);
+    await page.waitForTimeout(400);
+    await expect(page.locator('[data-testid="session-title"]')).toHaveText("session-3");
+    await expect(page.locator('[data-testid="history"]')).toContainText("等待执行");
+    await expect(page.locator('[data-testid="history"]')).not.toContainText("完成支付回调测试");
+    await expect(page.locator('[data-testid="run-status"]')).toContainText("排队");
+  } finally {
+    await request.post(`${control}/release-snapshot`);
+  }
+});
+
+test("重连发出的旧快照不覆盖当前 Session", async ({ page, request }) => {
+  await page.goto("/");
+  await expect(page.locator('[data-testid="session-title"]')).toHaveText("session-1");
+  await expect(page.locator('[data-testid="connection-state"]')).toHaveText("已连接");
+  await request.post(`${control}/gate-snapshot`);
+  try {
+    await request.post(`${control}/close-sse`);
+    await expect(page.locator('[data-testid="connection-state"]')).toHaveText("重连中", {
+      timeout: 5_000,
+    });
+    await page.waitForTimeout(1_400);
+    await page.locator('[data-session-id="session-3"]').click();
+    await expect(page.locator('[data-testid="session-title"]')).toHaveText("session-3");
+    await expect(page.locator('[data-testid="connection-state"]')).toHaveText("已连接");
+    await request.post(`${control}/release-snapshot`);
+    await page.waitForTimeout(400);
+    await expect(page.locator('[data-testid="session-title"]')).toHaveText("session-3");
+    await expect(page.locator('[data-testid="history"]')).toContainText("等待执行");
+  } finally {
+    await request.post(`${control}/release-snapshot`);
+  }
+});
+
 test("空闲 Session 切换 YOLO，Task 历史版本和编辑立即生效", async ({ page }) => {
   await page.goto("/");
   await page.locator('[data-session-id="session-2"]').click();
@@ -122,6 +163,53 @@ test("发送消息时预览被新尝试替换并接替为正式回复", async ({
   await expect(page.locator('[data-testid="history"]')).toContainText("第二次尝试完成");
   await expect(page.locator('[data-testid="preview"]')).toHaveCount(0);
   await expect(page.locator('[data-testid="run-status"]')).toContainText("完成");
+});
+
+test("发送新消息后跟随 202 回执的 run", async ({ page, request }) => {
+  await page.goto("/");
+  await page.locator('[data-session-id="session-2"]').click();
+  await expect(page.locator('[data-testid="run-id"]')).toHaveText("run-session-2-1");
+  const messageUrl = "/sessions/session-2/messages";
+
+  let response = page.waitForResponse((candidate) => candidate.url().includes(messageUrl)
+    && candidate.request().method() === "POST");
+  await page.locator('[data-testid="composer-input"]').fill("第二次执行");
+  await page.locator('[data-testid="send-message"]').click();
+  let receipt = await (await response).json();
+  await expect(page.locator('[data-testid="run-id"]')).toHaveText(receipt.runId);
+  await expect(page.locator('[data-testid="run-status"]')).toContainText("完成", {
+    timeout: 8_000,
+  });
+
+  await request.post(`${control}/defer-message-commit`);
+  response = page.waitForResponse((candidate) => candidate.url().includes(messageUrl)
+    && candidate.request().method() === "POST");
+  await page.locator('[data-testid="composer-input"]').fill("第三次执行");
+  await page.locator('[data-testid="send-message"]').click();
+  receipt = await (await response).json();
+  await expect(page.locator('[data-testid="run-id"]')).not.toHaveText(receipt.runId);
+  await expect(page.locator('[data-testid="run-id"]')).toHaveText(receipt.runId, {
+    timeout: 5_000,
+  });
+  await expect(page.locator('[data-testid="run-status"]')).toContainText("完成", {
+    timeout: 8_000,
+  });
+});
+
+test("消息正文保留缩进和换行", async ({ page }) => {
+  await page.goto("/");
+  await page.locator('[data-session-id="session-2"]').click();
+  const body = "    return value\n\t// 保留缩进";
+  const response = page.waitForResponse((candidate) =>
+    candidate.url().includes("/sessions/session-2/messages")
+      && candidate.request().method() === "POST");
+  await page.locator('[data-testid="composer-input"]').fill(body);
+  await page.locator('[data-testid="send-message"]').click();
+  await response;
+  const message = page.locator('[data-testid="message-body"]')
+    .filter({ hasText: "return value" }).last();
+  await expect(message).toBeVisible();
+  await expect.poll(() => message.evaluate((node) => node.textContent)).toBe(body);
 });
 
 test("批准原调用并取消进行中的 run", async ({ page }) => {

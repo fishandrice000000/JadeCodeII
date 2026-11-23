@@ -224,12 +224,12 @@ class LocalWebServerTest {
         assertEquals(200, mode.statusCode());
         assertEquals("YOLO", json(mode).get("mode").asText());
 
-        api.abortAccepted = false;
+        api.abortResult = Optional.empty();
         HttpResponse<String> terminal = send("POST", "/runs/run-1/abort", null, null);
         assertEquals(409, terminal.statusCode());
         assertEquals("run_terminal", errorCode(terminal));
 
-        api.abortAccepted = true;
+        api.abortResult = Optional.of("用户取消");
         HttpResponse<String> aborted = send("POST", "/runs/run-1/abort", null, null);
         assertEquals(202, aborted.statusCode());
         assertEquals("用户取消", json(aborted).get("reason").asText());
@@ -467,8 +467,8 @@ class LocalWebServerTest {
         /** 验收报告。 */
         private List<Evidence<VerificationReport>> reports = List.of();
 
-        /** 取消是否成功。 */
-        private boolean abortAccepted = true;
+        /** 取消结果。 */
+        private Optional<String> abortResult = Optional.of("用户取消");
 
         /** 待审批项。 */
         private Optional<PendingApproval> pending = Optional.empty();
@@ -557,8 +557,8 @@ class LocalWebServerTest {
         }
 
         @Override
-        public boolean requestAbort(String runId, String reason) {
-            return abortAccepted;
+        public Optional<String> requestAbort(String runId, String reason) {
+            return abortResult;
         }
 
         @Override

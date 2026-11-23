@@ -223,7 +223,7 @@ class StandardSessionApiTest {
         }
 
         @Override
-        public boolean requestAbort(String runId, String reason) {
+        public Optional<String> requestAbort(String runId, String reason) {
             return store.recordAbortIntent(runId, reason);
         }
 

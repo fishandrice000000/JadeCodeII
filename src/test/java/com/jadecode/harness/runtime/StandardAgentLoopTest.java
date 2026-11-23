@@ -267,7 +267,7 @@ class StandardAgentLoopTest {
             return textReply("不应到达");
         })) {
             StartedRun started = fixture.startRun("处理文件。", 8);
-            assertTrue(fixture.store().recordAbortIntent(started.runId(), "用户取消"));
+            assertTrue(fixture.store().recordAbortIntent(started.runId(), "用户取消").isPresent());
             assertEquals(StopReason.ABORTED, fixture.loop().run(started.execution(), update -> {
             }));
             assertTrue(attempted.isEmpty());

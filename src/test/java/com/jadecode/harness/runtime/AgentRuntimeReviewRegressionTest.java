@@ -395,7 +395,7 @@ class AgentRuntimeReviewRegressionTest {
             String queued = receipt(fixture.store.acceptUserMessage(newcomer.id(), "request-b", "接着处理。", 8))
                     .runId();
             assertEquals(Run.Status.QUEUED, fixture.statusOf(queued));
-            assertTrue(fixture.runtime.requestAbort(queued, "用户取消"));
+            assertTrue(fixture.runtime.requestAbort(queued, "用户取消").isPresent());
             assertEquals(Run.Status.ABORTED, fixture.statusOf(queued));
             assertEquals(Optional.of("用户取消"), fixture.store.findRun(queued).orElseThrow().run().reason());
             // 下一条消息创建新 run，不与已中止的排队项合并
@@ -419,7 +419,7 @@ class AgentRuntimeReviewRegressionTest {
             sessionId = newcomer.id();
             MessageReceipt queued = receipt(store.acceptUserMessage(newcomer.id(), "request-b", "接着处理。", 8));
             queuedRunId = queued.runId();
-            assertTrue(store.recordAbortIntent(queuedRunId, "重启前的取消"));
+            assertTrue(store.recordAbortIntent(queuedRunId, "重启前的取消").isPresent());
             assertEquals(Run.Status.QUEUED, store.findRun(queuedRunId).orElseThrow().run().status());
         }
         try (Fixture fixture = new Fixture(Map.of("mr-run-2-t1", List.of(textReply("新 run 已处理。"))), 8,
@@ -510,7 +510,7 @@ class AgentRuntimeReviewRegressionTest {
                         .runId();
                 assertTrue(checked.await(10, TimeUnit.SECONDS));
                 // 任务因检查异常交回控制权，调度槽已释放：取消请求能够调度收尾任务
-                assertTrue(fixture.runtime.requestAbort(runId, "用户取消"));
+                assertTrue(fixture.runtime.requestAbort(runId, "用户取消").isPresent());
                 await(() -> fixture.statusOf(runId) == Run.Status.ABORTED);
                 assertEquals(1, checks.get());
             }
@@ -618,7 +618,7 @@ class AgentRuntimeReviewRegressionTest {
                         "execution-old", "jadecodeii-sb-old", "test-image", Optional.empty()),
                         folder.resolve("workspace"), List.of(), List.of()));
                 fixture.sandbox.failStops(500);
-                assertTrue(fixture.runtime.requestAbort(runId, "用户取消"));
+                assertTrue(fixture.runtime.requestAbort(runId, "用户取消").isPresent());
                 // 单线程执行器上连续两次静默等待：第一次确保推进任务退出，
                 // 第二次确保它在退出时可能安排的收尾任务也已结束
                 awaitExecutorQuiescent(pool);

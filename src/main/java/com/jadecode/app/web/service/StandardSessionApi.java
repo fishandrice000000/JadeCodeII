@@ -207,10 +207,10 @@ public final class StandardSessionApi implements SessionApi {
      *
      * @param runId run ID
      * @param reason 中止原因
-     * @return 已登记时为 true，run 已终结时为 false
+     * @return 已登记时返回首次有效原因，run 已终结时为空
      */
     @Override
-    public boolean requestAbort(String runId, String reason) {
+    public Optional<String> requestAbort(String runId, String reason) {
         return runtime.requestAbort(runId, reason);
     }
 

@@ -32,6 +32,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.NoSuchElementException;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -418,7 +419,7 @@ public final class LocalWebServer implements AutoCloseable {
     private void submitMessage(HttpExchange exchange, String sessionId) throws IOException {
         WebDtos.SubmitMessageRequest request = security.readJson(exchange, WebDtos.SubmitMessageRequest.class);
         String requestId = requireText(request.requestId(), "requestId 不能为空");
-        String body = requireText(request.body(), "消息正文不能为空");
+        String body = requireNonBlankText(request.body(), "消息正文不能为空");
         MessageAcceptance acceptance = api.submitMessage(sessionId, requestId, body);
         if (acceptance instanceof MessageReceipt receipt) {
             writeJson(exchange, 202,
@@ -459,10 +460,11 @@ public final class LocalWebServer implements AutoCloseable {
         String reason = request == null || request.reason() == null || request.reason().isBlank()
                 ? "用户取消"
                 : request.reason().strip();
-        if (!api.requestAbort(runId, reason)) {
+        Optional<String> effective = api.requestAbort(runId, reason);
+        if (effective.isEmpty()) {
             throw ApiException.runTerminal("run 已经完成或中止");
         }
-        writeJson(exchange, 202, new WebDtos.AbortAcceptedView(runId, reason));
+        writeJson(exchange, 202, new WebDtos.AbortAcceptedView(runId, effective.orElseThrow()));
     }
 
     /**
@@ -838,6 +840,20 @@ public final class LocalWebServer implements AutoCloseable {
             throw ApiException.invalidInput(message);
         }
         return value.strip();
+    }
+
+    /**
+     * 校验必填文本并保留原始空白和换行。
+     *
+     * @param value 原值
+     * @param message 缺失时的说明
+     * @return 未经裁剪的原始文本
+     */
+    private static String requireNonBlankText(String value, String message) {
+        if (value == null || value.isBlank()) {
+            throw ApiException.invalidInput(message);
+        }
+        return value;
     }
 
     /**

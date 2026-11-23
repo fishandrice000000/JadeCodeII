@@ -62,6 +62,7 @@ const state = {
   selectionToken: 0,
   runRefreshToken: 0,
   composerRequest: null,
+  followRun: null,
   sending: false,
   previewFrame: null,
   toastTimer: null,
@@ -251,6 +252,10 @@ async function loadSessions() {
   renderSidebar();
 }
 
+function isCurrentSelection(token, sessionId) {
+  return token === state.selectionToken && sessionId === state.sessionId;
+}
+
 async function selectSession(sessionId) {
   if (!sessionId) {
     return;
@@ -269,6 +274,7 @@ async function selectSession(sessionId) {
   state.taskVersion = null;
   state.taskChanges = [];
   state.composerRequest = null;
+  state.followRun = null;
   state.sending = false;
   state.runRefreshToken++;
   clearPreviews();
@@ -280,8 +286,8 @@ async function selectSession(sessionId) {
     }
     state.details = details;
     history.replaceState(null, "", `#${encodeURIComponent(sessionId)}`);
-    await loadSnapshotAndSubscribe();
-    if (token !== state.selectionToken) {
+    const applied = await loadSnapshotAndSubscribe(token, sessionId);
+    if (!applied || !isCurrentSelection(token, sessionId)) {
       return;
     }
     await loadTaskPanel();
@@ -302,44 +308,79 @@ async function refreshSessionDetails() {
   renderHeader();
 }
 
-async function loadSnapshotAndSubscribe() {
-  if (!state.sessionId) {
-    return;
+async function loadSnapshotAndSubscribe(token = state.selectionToken, sessionId = state.sessionId) {
+  if (!sessionId || !isCurrentSelection(token, sessionId)) {
+    return false;
   }
   const preferredRun = state.selectedRunId;
   closeEventSource();
-  const snapshot = await request("GET", `/sessions/${encodeURIComponent(state.sessionId)}/snapshot`);
+  const snapshot = await request("GET", `/sessions/${encodeURIComponent(sessionId)}/snapshot`);
+  if (!isCurrentSelection(token, sessionId)) {
+    return false;
+  }
   state.history = snapshot.history || emptyHistory();
   state.cursor = snapshot.cursor.commitPosition;
-  state.selectedRunId = preferredRun && findRun(preferredRun) ? preferredRun : snapshot.latestRun?.runId ?? null;
+  const follow = state.followRun;
+  if (follow && follow.sessionId === sessionId && findRun(follow.runId)) {
+    state.selectedRunId = follow.runId;
+    state.followRun = null;
+  } else {
+    state.selectedRunId = preferredRun && findRun(preferredRun)
+      ? preferredRun : snapshot.latestRun?.runId ?? null;
+  }
   ensureSelectedRun();
   state.pendingApproval = null;
   state.reports = [];
   clearPreviews();
   renderAll();
-  await refreshSelectedRunRelated();
-  if (!state.sessionId) {
-    return;
+  await refreshSelectedRunRelated(token, sessionId);
+  if (!isCurrentSelection(token, sessionId)) {
+    return false;
   }
-  openUpdates();
+  openUpdates(token, sessionId);
+  return true;
 }
 
-function openUpdates() {
-  if (!state.sessionId) {
+/**
+ * 为当前连接加载最新 Session 详情。
+ *
+ * @param token 选择令牌
+ * @param sessionId 会话 ID
+ * @return 仍是当前选择并已应用时为 true
+ */
+async function loadSessionDetailsFor(token, sessionId) {
+  const details = await request("GET", `/sessions/${encodeURIComponent(sessionId)}`);
+  if (!isCurrentSelection(token, sessionId)) {
+    return false;
+  }
+  state.details = details;
+  renderHeader();
+  return true;
+}
+
+function openUpdates(token = state.selectionToken, sessionId = state.sessionId) {
+  if (!sessionId || !isCurrentSelection(token, sessionId)) {
     return;
   }
   closeEventSource();
   const source = new EventSource(
-    `/sessions/${encodeURIComponent(state.sessionId)}/updates?after=${state.cursor}`);
+    `/sessions/${encodeURIComponent(sessionId)}/updates?after=${state.cursor}`);
   state.eventSource = source;
   state.connection = "connecting";
   renderConnection();
+  const current = () => isCurrentSelection(token, sessionId) && state.eventSource === source;
   source.onopen = () => {
+    if (!current()) {
+      return;
+    }
     state.connection = "connected";
     state.reconnectDelay = 1000;
     renderConnection();
   };
   source.addEventListener("committed", (event) => {
+    if (!current()) {
+      return;
+    }
     try {
       applyCommitted(JSON.parse(event.data));
     } catch (error) {
@@ -347,6 +388,9 @@ function openUpdates() {
     }
   });
   source.addEventListener("preview", (event) => {
+    if (!current()) {
+      return;
+    }
     try {
       applyPreview(JSON.parse(event.data));
     } catch (error) {
@@ -354,6 +398,9 @@ function openUpdates() {
     }
   });
   source.addEventListener("error", (event) => {
+    if (!current()) {
+      return;
+    }
     if (event && event.data) {
       try {
         const payload = JSON.parse(event.data);
@@ -364,7 +411,7 @@ function openUpdates() {
         // 连接错误没有 data，交给重连处理。
       }
     }
-    handleDisconnect();
+    handleDisconnect(source, token, sessionId);
   });
 }
 
@@ -384,8 +431,8 @@ function stopUpdates() {
   state.connection = "idle";
 }
 
-function handleDisconnect() {
-  if (!state.sessionId) {
+function handleDisconnect(source, token, sessionId) {
+  if (!isCurrentSelection(token, sessionId) || state.eventSource !== source) {
     return;
   }
   closeEventSource();
@@ -393,25 +440,35 @@ function handleDisconnect() {
   state.connection = "reconnecting";
   renderConnection();
   renderPreviews();
-  scheduleReconnect();
+  scheduleReconnect(token, sessionId);
 }
 
-function scheduleReconnect() {
-  if (state.reconnectTimer || !state.sessionId) {
+function scheduleReconnect(token, sessionId) {
+  if (state.reconnectTimer || !isCurrentSelection(token, sessionId)) {
     return;
   }
   const delay = state.reconnectDelay;
   state.reconnectTimer = setTimeout(async () => {
     state.reconnectTimer = null;
-    if (!state.sessionId) {
+    if (!isCurrentSelection(token, sessionId)) {
       return;
     }
     try {
-      await refreshSessionDetails();
-      await loadSnapshotAndSubscribe();
+      if (!await loadSessionDetailsFor(token, sessionId)) {
+        return;
+      }
+      if (!await loadSnapshotAndSubscribe(token, sessionId)) {
+        return;
+      }
       await loadTaskPanel();
+      if (!isCurrentSelection(token, sessionId)) {
+        return;
+      }
       state.reconnectDelay = 1000;
     } catch (error) {
+      if (!isCurrentSelection(token, sessionId)) {
+        return;
+      }
       state.reconnectDelay = Math.min(state.reconnectDelay * 2, 5000);
       if (error instanceof ApiError && error.status === 404) {
         state.connection = "error";
@@ -420,7 +477,7 @@ function scheduleReconnect() {
         return;
       }
       showError(error);
-      scheduleReconnect();
+      scheduleReconnect(token, sessionId);
     }
   }, delay);
 }
@@ -435,6 +492,11 @@ function applyCommitted(event) {
   mergeChanges(event.changes || { runs: [], messages: [], turns: [] });
   state.cursor = event.cursor.commitPosition;
   removeCommittedPreviews(event.changes?.turns || []);
+  const follow = state.followRun;
+  if (follow && follow.sessionId === state.sessionId && findRun(follow.runId)) {
+    state.selectedRunId = follow.runId;
+    state.followRun = null;
+  }
   ensureSelectedRun();
   renderAll();
   if ((event.changes?.runs || []).length > 0) {
@@ -580,6 +642,7 @@ function runOfRequest() {
 }
 
 async function selectRun(runId) {
+  state.followRun = null;
   state.selectedRunId = runId;
   renderHistory();
   renderHeader();
@@ -587,7 +650,11 @@ async function selectRun(runId) {
   await refreshSelectedRunRelated();
 }
 
-async function refreshSelectedRunRelated() {
+async function refreshSelectedRunRelated(selectionToken = state.selectionToken,
+    selectionSessionId = state.sessionId) {
+  if (!isCurrentSelection(selectionToken, selectionSessionId)) {
+    return;
+  }
   const run = selectedRun();
   const token = ++state.runRefreshToken;
   if (!run) {
@@ -602,14 +669,15 @@ async function refreshSelectedRunRelated() {
       safeGet(`/runs/${runId}/approvals/pending`),
       safeGet(`/runs/${runId}/verification-reports`),
     ]);
-    if (token !== state.runRefreshToken || state.selectedRunId !== run.runId) {
+    if (token !== state.runRefreshToken || state.sessionId !== selectionSessionId
+        || selectionToken !== state.selectionToken || state.selectedRunId !== run.runId) {
       return;
     }
     state.pendingApproval = approval;
     state.reports = Array.isArray(reports) ? reports : [];
     renderInspector();
   } catch (error) {
-    if (token === state.runRefreshToken) {
+    if (token === state.runRefreshToken && isCurrentSelection(selectionToken, selectionSessionId)) {
       showError(error);
     }
   }
@@ -737,9 +805,10 @@ async function sendMessage(event) {
   if (!state.sessionId || state.sending) {
     return;
   }
+  const sessionId = state.sessionId;
   const input = $("#composer-input");
-  const body = input.value.trim();
-  if (!body) {
+  const body = input.value;
+  if (!body.trim()) {
     return;
   }
   let pending = state.composerRequest;
@@ -750,19 +819,33 @@ async function sendMessage(event) {
   state.sending = true;
   renderComposer();
   try {
-    await request("POST", `/sessions/${encodeURIComponent(state.sessionId)}/messages`,
+    const receipt = await request("POST", `/sessions/${encodeURIComponent(sessionId)}/messages`,
       { requestId: pending.requestId, body: pending.body });
+    if (state.sessionId !== sessionId) {
+      return;
+    }
     state.composerRequest = null;
     input.value = "";
+    state.followRun = { sessionId, runId: receipt.runId };
+    if (findRun(receipt.runId)) {
+      state.selectedRunId = receipt.runId;
+      state.followRun = null;
+      renderAll();
+      await refreshSelectedRunRelated();
+    }
     showToast("消息已受理", "success");
   } catch (error) {
-    if (error instanceof ApiError && error.status === 409) {
+    if (state.sessionId === sessionId && error instanceof ApiError && error.status === 409) {
       state.composerRequest = null;
     }
-    showError(error);
+    if (state.sessionId === sessionId) {
+      showError(error);
+    }
   } finally {
-    state.sending = false;
-    renderComposer();
+    if (state.sessionId === sessionId) {
+      state.sending = false;
+      renderComposer();
+    }
   }
 }
 
@@ -1133,7 +1216,7 @@ function renderMessage(evidence, run, requests) {
     },
   }, [
     header,
-    el("div", { className: "message-body", text: message.body }),
+    el("div", { className: "message-body", text: message.body, dataset: { testid: "message-body" } }),
     el("div", { className: "muted small", text: `证据序号 ${evidence.sequence}` }),
   ]);
   return wrapper;

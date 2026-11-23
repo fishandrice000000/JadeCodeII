@@ -8,7 +8,6 @@ import com.jadecode.harness.runtime.ToolAuthorizationStore.Decision;
 import com.jadecode.harness.session.Run;
 import com.jadecode.harness.session.Session;
 import com.jadecode.harness.storage.ExecutionStore;
-import com.jadecode.harness.storage.ExecutionStore.CompletionResult;
 import com.jadecode.harness.storage.ExecutionStore.MessageAcceptance;
 import com.jadecode.harness.storage.ExecutionStore.RunProgress;
 import com.jadecode.harness.storage.ExecutionStore.StartResult;
@@ -140,15 +139,16 @@ public final class StandardAgentRuntime implements AgentRuntime {
      *
      * @param runId 待中止的 run ID
      * @param reason 需要持久保存的中止原因
-     * @return 中止意图已登记时为 true，run 已终结时为 false
+     * @return 已登记意图时返回首次有效原因，run 已终结时为空
      * @throws NoSuchElementException 指定的 run 不存在
      */
     @Override
-    public boolean requestAbort(String runId, String reason) {
+    public Optional<String> requestAbort(String runId, String reason) {
         Objects.requireNonNull(runId, "runId");
         Objects.requireNonNull(reason, "reason");
-        if (!store.recordAbortIntent(runId, reason)) {
-            return false;
+        Optional<String> effective = store.recordAbortIntent(runId, reason);
+        if (effective.isEmpty()) {
+            return Optional.empty();
         }
         Thread task = taskThreads.get(runId);
         if (task != null) {
@@ -156,7 +156,7 @@ public final class StandardAgentRuntime implements AgentRuntime {
         } else {
             submitAbortCompletion(runId);
         }
-        return true;
+        return effective;
     }
 
     /**

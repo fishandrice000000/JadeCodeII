@@ -174,7 +174,7 @@ class VerificationContractTest {
                     fixture.store().tryStartRun(first.runId()));
             MessageReceipt appended = (MessageReceipt) fixture.store()
                     .acceptUserMessage(session.id(), "request-2", "旧 run 未处理的追加消息。", 20);
-            assertTrue(fixture.store().recordAbortIntent(first.runId(), "测试中止"));
+            assertTrue(fixture.store().recordAbortIntent(first.runId(), "测试中止").isPresent());
             fixture.store().commitAbortedRun(first.runId());
 
             MessageReceipt next = (MessageReceipt) fixture.store()

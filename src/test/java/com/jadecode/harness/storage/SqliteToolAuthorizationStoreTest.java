@@ -59,7 +59,7 @@ class SqliteToolAuthorizationStoreTest {
             assertEquals(StartResult.STARTED, store.tryStartRun(first.runId()));
             assertFalse(authorizations.setSessionMode(session.id(), Mode.NORMAL));
             // run 终结后可以切换，之后的新 run 沿用切换后的值
-            assertTrue(store.recordAbortIntent(first.runId(), "取消"));
+            assertTrue(store.recordAbortIntent(first.runId(), "取消").isPresent());
             store.commitAbortedRun(first.runId());
             assertTrue(authorizations.setSessionMode(session.id(), Mode.NORMAL));
             MessageReceipt second = receipt(store.acceptUserMessage(session.id(), "request-2", "继续处理。", 8));
@@ -135,7 +135,7 @@ class SqliteToolAuthorizationStoreTest {
             RunningBatch batch = runningBatch(database, store);
             Approval offline = authorizations.requestApproval(batch.firstCall(), List.of());
             // 登记中止意图后不再有可决定的请求，保存决定被拒绝
-            assertTrue(store.recordAbortIntent(batch.runId(), "用户取消"));
+            assertTrue(store.recordAbortIntent(batch.runId(), "用户取消").isPresent());
             assertTrue(authorizations.findPendingApproval(batch.runId()).isEmpty());
             assertThrows(IllegalStateException.class,
                     () -> authorizations.saveDecision(batch.firstCall(), Decision.APPROVED));
