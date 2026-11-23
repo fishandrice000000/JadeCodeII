@@ -1,6 +1,6 @@
 # JadeCode II
 
-JadeCode II 是面向长程 Coding 任务的 Java Agent Harness 学习项目。当前已实现 SPEC 01–08：SQLite 与 History、模型适配器、Sandbox 与工具、Agent Runtime、上下文压缩、Verifier、Task Maintainer，以及本地 HTTP/SSE 与 Web 工作台。SPEC 09 的统一接线和真实服务故障注入仍待完成。
+JadeCode II 是面向长程 Coding 任务的 Java Agent Harness 学习项目。当前已实现 SPEC 01–09：SQLite 与 History、模型适配器、Sandbox 与工具、Agent Runtime、上下文压缩、Verifier、Task Maintainer、本地 HTTP/SSE 与 Web 工作台，以及正式服务装配、确定性故障基线和真实模型评估入口。
 
 ## 项目入口
 
@@ -15,7 +15,36 @@ JadeCode II 是面向长程 Coding 任务的 Java Agent Harness 学习项目。�
 mvn -B clean verify
 ```
 
-测试覆盖持久化事务、模型协议转换、工具断点、Runtime 恢复、上下文压缩、Verifier、Task 记忆，以及 HTTP、SSE 和 Web 数据服务。测试包含需要本机 Docker 的 Sandbox 用例。
+测试覆盖持久化事务、模型协议转换、工具断点、Runtime 恢复、上下文压缩、Verifier、Task 记忆、HTTP/SSE、正式服务装配和进程故障注入。测试包含需要本机 Docker 的 Sandbox 与故障验收用例。真实模型评估只在设置对应凭据时执行。
+
+## 正式本地服务
+
+先构建 Sandbox 镜像：
+
+```sh
+scripts/build-sandbox-image.sh
+```
+
+复制 [local-service.example.json](local-service.example.json) 并填写实际配置。OpenCode Go 读取 `OPENCODE_GO_API_KEY`，DeepSeek 官方读取 `DEEPSEEK_API_KEY`。启动：
+
+```sh
+mvn -q -DskipTests package dependency:build-classpath -Dmdep.outputFile=target/test-classpath.txt
+java -cp "target/classes:$(cat target/test-classpath.txt)" com.jadecode.app.LocalServiceMain local-service.json
+```
+
+服务会打印实际回环地址。`stateDirectory` 下固定保存 `jadecodeii.db` 和 `verification-copies/`；重启使用同一目录。关闭使用 `Ctrl+C`，未结束的 run 保留断点供下次启动恢复。
+
+真实服务浏览器验收：
+
+```sh
+cd web-tests && npx playwright test -c playwright.real.config.js
+```
+
+真实模型评估需要设置 `OPENCODE_GO_API_KEY`：
+
+```sh
+mvn -B -Dtest=RealModelEvaluationTest test
+```
 
 ## Web 工作台
 
@@ -25,7 +54,7 @@ mvn -B clean verify
 scripts/run-web-fixture.sh
 ```
 
-服务启动后打开 `http://127.0.0.1:34567`。终止服务使用 `Ctrl+C`。正式 `LocalService` 装配和真实执行链在 SPEC 09 完成。
+服务启动后打开 `http://127.0.0.1:34567`。终止服务使用 `Ctrl+C`。该固定数据服务用于模块 08 的页面回归；正式执行链使用上面的 `LocalServiceMain`。
 
 浏览器验收使用独立的 Playwright 工程：
 

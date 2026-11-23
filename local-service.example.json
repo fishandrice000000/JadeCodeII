@@ -1,0 +1,10 @@
+{
+  "stateDirectory": "./data",
+  "port": 0,
+  "model": {
+    "type": "deepseek",
+    "provider": "opencode-go"
+  },
+  "defaultSandboxImage": "jadecodeii-sandbox:dev",
+  "workspaces": {}
+}
