@@ -1,0 +1,847 @@
+package com.jadecode.acceptance;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.json.JsonMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.jadecode.app.ExecutionSettings;
+import com.jadecode.app.LocalService.ScriptedModel;
+import com.jadecode.app.LocalService.Settings;
+import com.jadecode.harness.FaultHook.CrashPoint;
+import com.jadecode.harness.runtime.WorkspaceExecution;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+/**
+ * 首版确定性故障注入基线。每个用例使用真实服务进程、SQLite、Docker 和 Worker，
+ * 在可观察的提交或执行边界退出进程，再核对持久断点、容器状态和重启后的恢复结果。
+ */
+class FirstReleaseFaultBaselineTest {
+
+    /** 验收执行镜像。 */
+    private static final String IMAGE = "jadecodeii-sandbox:dev";
+
+    /** HTTP 响应解析器。 */
+    private static final JsonMapper JSON = new JsonMapper();
+
+    /** HTTP 客户端。 */
+    private static final HttpClient HTTP = HttpClient.newHttpClient();
+
+    /** 测试临时目录。 */
+    @TempDir
+    Path folder;
+
+    /**
+     * 确认 Docker 与镜像可用。
+     *
+     * @throws Exception Docker 检查失败
+     */
+    @BeforeAll
+    static void requireDockerImage() throws Exception {
+        Process check = new ProcessBuilder("docker", "image", "inspect", IMAGE).start();
+        assertTrue(check.waitFor(60, TimeUnit.SECONDS), "docker 命令不可用");
+        assertEquals(0, check.exitValue(), "缺少执行镜像 " + IMAGE);
+    }
+
+    /**
+     * 模型回复与工具引用提交前退出，重启沿用原输入和尝试计数后重新提交。
+     *
+     * @throws Exception 启动、崩溃或恢复失败
+     */
+    @Test
+    void modelReplyCommitRollsBackAndRetries() throws Exception {
+        Path workspace = workspace("model-reply");
+        ObjectNode root = baseScript();
+        ObjectNode requests = requests(root);
+        requests.set("delivery-run-1-t1", JSON.createArrayNode().add(decision(false)));
+        requests.set("mr-run-1-t1", JSON.createArrayNode()
+                .add(writeAttempt("provider-write-1", "notes.txt", "hello\n", null))
+                .add(writeAttempt("provider-write-2", "notes.txt", "hello\n", null)));
+        requests.set("mr-run-1-t2", JSON.createArrayNode().add(text("完成")));
+        Settings settings = settings("model-reply", workspace, writeScript(root, "model-reply"));
+        try (ProcessFirstReleaseFixture fixture = new ProcessFirstReleaseFixture()) {
+            URI address = fixture.start(settings);
+            String sessionId = createNewTaskSession(address, workspace);
+            fixture.armCrash(CrashPoint.BEFORE_MODEL_REPLY_COMMIT);
+            String runId = submit(address, sessionId, "request-1", "写文件");
+            FirstReleaseFixture.CrashHit hit = fixture.awaitCrash(Duration.ofSeconds(90));
+            assertEquals(CrashPoint.BEFORE_MODEL_REPLY_COMMIT, hit.point());
+            assertEquals("mr-run-1-t1", hit.subjectId());
+            assertEquals("RUNNING", runStatus(settings.databaseFile(), runId));
+            assertEquals(1, scalarInt(settings.databaseFile(),
+                    "SELECT attempt_count FROM model_requests WHERE id = ?", "mr-run-1-t1"));
+            assertEquals(0, scalarInt(settings.databaseFile(),
+                    "SELECT COUNT(*) FROM model_responses WHERE model_request_id = ?", "mr-run-1-t1"));
+            assertEquals(0, scalarInt(settings.databaseFile(),
+                    "SELECT COUNT(*) FROM tool_calls WHERE model_response_id = ?", "reply-run-1-t1"));
+            assertFalse(Files.exists(workspace.resolve("notes.txt")));
+
+            URI restarted = fixture.start(settings);
+            awaitStatus(restarted, runId, "COMPLETED");
+            assertEquals("hello\n", Files.readString(workspace.resolve("notes.txt")));
+            assertEquals(2, scalarInt(settings.databaseFile(),
+                    "SELECT attempt_count FROM model_requests WHERE id = ?", "mr-run-1-t1"));
+            assertEquals(1, scalarInt(settings.databaseFile(),
+                    "SELECT COUNT(*) FROM model_responses WHERE model_request_id = ?", "mr-run-1-t1"));
+            assertEquals(1, attempts(settings.databaseFile(), "call-run-1-t1-b0"));
+        }
+    }
+
+    /**
+     * 中止意图提交后、旧工具停止前退出；重启先收尾中止，再启动同 Workspace 的排队项。
+     *
+     * @throws Exception 启动、崩溃或恢复失败
+     */
+    @Test
+    void abortIntentIsSettledBeforeQueuedRunStarts() throws Exception {
+        Path workspace = workspace("abort");
+        ObjectNode root = baseScript();
+        ObjectNode requests = requests(root);
+        requests.set("delivery-run-1-t1", JSON.createArrayNode().add(decision(false)));
+        requests.set("mr-run-1-t1", JSON.createArrayNode().add(shellAttempt(
+                "provider-shell-1", "sleep 30", null)));
+        requests.set("delivery-run-2-t1", JSON.createArrayNode().add(decision(false)));
+        requests.set("mr-run-2-t1", JSON.createArrayNode().add(text("排队完成")));
+        Settings settings = settings("abort", workspace, writeScript(root, "abort"));
+        String runId;
+        String queuedRun;
+        String container;
+        try (ProcessFirstReleaseFixture fixture = new ProcessFirstReleaseFixture()) {
+            URI address = fixture.start(settings);
+            String sessionId = createNewTaskSession(address, workspace);
+            setMode(address, sessionId, "YOLO");
+            runId = submit(address, sessionId, "request-1", "执行长命令");
+            awaitAttempt(settings.databaseFile(), "call-run-1-t1-b0");
+            String secondSession = createExistingTaskSession(address, workspace, "task-1");
+            queuedRun = submit(address, secondSession, "request-2", "排队消息");
+            awaitStatus(address, queuedRun, "QUEUED");
+            container = containerName(settings.databaseFile(), runId);
+            assertTrue(dockerRunning(container));
+
+            fixture.armCrash(CrashPoint.AFTER_ABORT_INTENT_COMMIT_BEFORE_TOOL_STOP);
+            try {
+                send(address, "POST", "/runs/" + runId + "/abort", "{\"reason\":\"用户取消\"}", 202);
+            } catch (java.io.IOException expected) {
+                // 中止意图提交后进程立即退出，HTTP 回执可能来不及写出
+            }
+            FirstReleaseFixture.CrashHit hit = fixture.awaitCrash(Duration.ofSeconds(90));
+            assertEquals(CrashPoint.AFTER_ABORT_INTENT_COMMIT_BEFORE_TOOL_STOP, hit.point());
+            assertEquals(runId, hit.subjectId());
+            assertEquals("RUNNING", runStatus(settings.databaseFile(), runId));
+            assertTrue(abortIntent(settings.databaseFile(), runId).isPresent());
+            assertTrue(dockerRunning(container));
+
+            URI restarted = fixture.start(settings);
+            awaitStatus(restarted, runId, "ABORTED");
+            awaitStatus(restarted, queuedRun, "COMPLETED");
+            assertFalse(dockerRunning(container), "中止收尾应停止旧容器");
+            assertEquals("用户取消", runReason(settings.databaseFile(), runId).orElseThrow());
+        }
+    }
+
+    /**
+     * 工具超时后停止整个旧 Sandbox，延迟子进程没有写入；下一调用按原定义重建环境。
+     *
+     * @throws Exception 启动、执行或恢复失败
+     */
+    @Test
+    void timedOutToolStopsOldSandboxAndNextCallRebuildsEnvironment() throws Exception {
+        Path workspace = workspace("timeout");
+        ObjectNode root = baseScript();
+        ObjectNode requests = requests(root);
+        requests.set("delivery-run-1-t1", JSON.createArrayNode().add(decision(false)));
+        requests.set("mr-run-1-t1", JSON.createArrayNode().add(shellAttempt("provider-timeout",
+                "(sleep 3; echo late > late.txt) & sleep 10", 1)));
+        requests.set("mr-run-1-t2", JSON.createArrayNode()
+                .add(writeAttempt("provider-after", "after.txt", "after\n", null)));
+        requests.set("mr-run-1-t3", JSON.createArrayNode().add(text("超时后重建完成")));
+        Settings settings = settings("timeout", workspace, writeScript(root, "timeout"));
+        try (ProcessFirstReleaseFixture fixture = new ProcessFirstReleaseFixture()) {
+            URI address = fixture.start(settings);
+            String sessionId = createNewTaskSession(address, workspace);
+            setMode(address, sessionId, "YOLO");
+            String runId = submit(address, sessionId, "request-1", "执行超时命令");
+            awaitStatus(address, runId, "COMPLETED");
+            assertFalse(Files.exists(workspace.resolve("late.txt")), "超时子进程不应继续写入");
+            assertEquals("after\n", Files.readString(workspace.resolve("after.txt")));
+            assertEquals("OUTCOME_UNKNOWN", result(settings.databaseFile(), "call-run-1-t1-b0")
+                    .orElseThrow().status());
+            assertEquals("SUCCESS", result(settings.databaseFile(), "call-run-1-t2-b0")
+                    .orElseThrow().status());
+            assertTrue(scalarInt(settings.databaseFile(),
+                    "SELECT COUNT(*) FROM sandbox_instances WHERE run_id = ?", runId) >= 2,
+                    "后续调用应重建 Sandbox");
+        }
+    }
+
+    /**
+     * Task 发布提交前退出，旧版本和材料状态不变；下一次 Executor 触发维护后复用摘要并发布。
+     *
+     * @throws Exception 启动、崩溃或维护失败
+     */
+    @Test
+    void taskPublicationRollsBackThenRepublishesFromSavedSummary() throws Exception {
+        Path workspace = workspace("task");
+        ObjectNode root = baseScript();
+        ObjectNode requests = requests(root);
+        requests.set("delivery-run-1-t1", JSON.createArrayNode().add(decision(false)));
+        requests.set("mr-run-1-t1", JSON.createArrayNode().add(text("第一次完成")));
+        requests.set("delivery-run-2-t1", JSON.createArrayNode().add(decision(false)));
+        requests.set("mr-run-2-t1", JSON.createArrayNode().add(text("第二次完成")));
+        addTaskMaintenance(requests, root);
+        Settings settings = settings("task", workspace, writeScript(root, "task"));
+        String sessionId;
+        try (ProcessFirstReleaseFixture fixture = new ProcessFirstReleaseFixture()) {
+            URI address = fixture.start(settings);
+            sessionId = createNewTaskSession(address, workspace);
+            fixture.armCrash(CrashPoint.BEFORE_TASK_PUBLICATION_COMMIT);
+            String runId = submit(address, sessionId, "request-1", "触发 Task 维护");
+            FirstReleaseFixture.CrashHit hit = fixture.awaitCrash(Duration.ofSeconds(90));
+            assertEquals(CrashPoint.BEFORE_TASK_PUBLICATION_COMMIT, hit.point());
+            assertEquals("task-1", hit.subjectId());
+            assertEquals(1, taskVersion(settings.databaseFile(), "task-1"));
+            assertEquals(0, scalarInt(settings.databaseFile(),
+                    "SELECT completed FROM task_rollout_requests WHERE id = ?", "rollout-1"));
+            assertEquals(1, scalarInt(settings.databaseFile(),
+                    "SELECT COUNT(*) FROM task_rollout_summaries WHERE request_id = ?", "rollout-1"));
+
+            URI restarted = fixture.start(settings);
+            String secondRun = submit(restarted, sessionId, "request-2", "再次触发维护");
+            awaitStatus(restarted, secondRun, "COMPLETED");
+            awaitTaskVersion(restarted, "task-1", 2);
+            assertEquals(1, scalarInt(settings.databaseFile(),
+                    "SELECT completed FROM task_rollout_requests WHERE id = ?", "rollout-1"));
+            assertTrue(scalarInt(settings.databaseFile(),
+                    "SELECT COUNT(*) FROM task_versions WHERE task_id = ?", "task-1") >= 2);
+        }
+    }
+
+    /**
+     * Verifier 工具已有启动记录、结果未提交时退出；重启复用原验收、副本和额度继续。
+     *
+     * @throws Exception 启动、崩溃或恢复失败
+     */
+    @Test
+    void verifierToolBreakpointResumesSameCopyAndQuota() throws Exception {
+        Path workspace = workspace("verifier");
+        ObjectNode root = baseScript();
+        ObjectNode requests = requests(root);
+        requests.set("delivery-run-1-t1", JSON.createArrayNode().add(decision(true)));
+        requests.set("mr-run-1-t1", JSON.createArrayNode()
+                .add(writeAttempt("provider-app", "app.txt", "ok\n", null)));
+        requests.set("mr-run-1-t2", JSON.createArrayNode().add(submissionAttempt("app.txt")));
+        requests.set("vr-verification-call-run-1-t2-b0-t1", JSON.createArrayNode()
+                .add(toolAttempt("provider-verifier-read", "read_file",
+                        JSON.createObjectNode().put("path", "app.txt"))));
+        requests.set("vr-verification-call-run-1-t2-b0-t2", JSON.createArrayNode()
+                .add(reportAttempt()));
+        addTaskMaintenance(requests, root);
+        Settings settings = settings("verifier", workspace, writeScript(root, "verifier"));
+        String verificationId;
+        String copyPath;
+        try (ProcessFirstReleaseFixture fixture = new ProcessFirstReleaseFixture()) {
+            URI address = fixture.start(settings);
+            String sessionId = createNewTaskSession(address, workspace);
+            fixture.armCrash(CrashPoint.AFTER_VERIFIER_TOOL_START_BEFORE_RESULT_COMMIT);
+            String runId = submit(address, sessionId, "request-1", "提交验收");
+            FirstReleaseFixture.CrashHit hit = fixture.awaitCrash(Duration.ofSeconds(90));
+            assertEquals(CrashPoint.AFTER_VERIFIER_TOOL_START_BEFORE_RESULT_COMMIT, hit.point());
+            verificationId = scalarString(settings.databaseFile(),
+                    "SELECT id FROM verifications WHERE run_id = ?", runId);
+            copyPath = scalarString(settings.databaseFile(),
+                    "SELECT copy_path FROM verifications WHERE id = ?", verificationId);
+            assertTrue(Files.isDirectory(Path.of(copyPath)));
+            String callId = scalarString(settings.databaseFile(),
+                    "SELECT tool_call_id FROM tool_attempts WHERE tool_call_id LIKE 'vcall-%' LIMIT 1", null);
+            assertEquals(1, attempts(settings.databaseFile(), callId));
+            assertFalse(result(settings.databaseFile(), callId).isPresent());
+
+            URI restarted = fixture.start(settings);
+            awaitStatus(restarted, runId, "COMPLETED");
+            assertEquals(verificationId, scalarString(settings.databaseFile(),
+                    "SELECT id FROM verifications WHERE run_id = ?", runId));
+            assertEquals(copyPath, scalarString(settings.databaseFile(),
+                    "SELECT copy_path FROM verifications WHERE id = ?", verificationId));
+            assertEquals(2, attempts(settings.databaseFile(), callId));
+            assertEquals("SUCCESS", result(settings.databaseFile(), callId).orElseThrow().status());
+            JsonNode reports = json(send(restarted, "GET", "/runs/" + runId + "/verification-reports",
+                    null, 200));
+            assertEquals(1, reports.size());
+            assertTrue(reports.get(0).get("report").get("passed").asBoolean());
+        }
+    }
+
+    /**
+     * 创建测试 Workspace。
+     *
+     * @param name 目录名
+     * @return 实际路径
+     * @throws Exception 创建失败
+     */
+    private Path workspace(String name) throws Exception {
+        return Files.createDirectories(folder.resolve(name)).toRealPath();
+    }
+
+    /**
+     * 构造服务设置。
+     *
+     * @param name 状态目录名
+     * @param workspace Workspace
+     * @param script 脚本
+     * @return 设置
+     */
+    private Settings settings(String name, Path workspace, Path script) {
+        return new Settings(folder.resolve("state-" + name), 0, new ScriptedModel(script),
+                ExecutionSettings.defaults(), IMAGE,
+                Map.of(workspace, new WorkspaceExecution(IMAGE, List.of(), List.of())));
+    }
+
+    /**
+     * 写出脚本。
+     *
+     * @param root 脚本根对象
+     * @param name 文件名
+     * @return 脚本路径
+     * @throws Exception 写入失败
+     */
+    private Path writeScript(ObjectNode root, String name) throws Exception {
+        Path script = folder.resolve(name + "-script.json");
+        Files.writeString(script, root.toPrettyString(), StandardCharsets.UTF_8);
+        return script;
+    }
+
+    /**
+     * 创建带新 Task 的 Session。
+     *
+     * @param address 服务地址
+     * @param workspace Workspace
+     * @return Session ID
+     * @throws Exception 请求失败
+     */
+    private static String createNewTaskSession(URI address, Path workspace) throws Exception {
+        JsonNode created = json(send(address, "POST", "/sessions",
+                "{\"workspace\":" + JSON.writeValueAsString(workspace.toString())
+                        + ",\"newTask\":{\"goal\":\"故障基线\",\"constraints\":[]}}",
+                201));
+        return created.get("sessionId").asText();
+    }
+
+    /**
+     * 创建绑定已有 Task 的 Session。
+     *
+     * @param address 服务地址
+     * @param workspace Workspace
+     * @param taskId Task ID
+     * @return Session ID
+     * @throws Exception 请求失败
+     */
+    private static String createExistingTaskSession(URI address, Path workspace, String taskId) throws Exception {
+        JsonNode created = json(send(address, "POST", "/sessions",
+                "{\"workspace\":" + JSON.writeValueAsString(workspace.toString())
+                        + ",\"existingTaskId\":" + JSON.writeValueAsString(taskId) + "}",
+                201));
+        return created.get("sessionId").asText();
+    }
+
+    /**
+     * 提交用户消息。
+     *
+     * @param address 服务地址
+     * @param sessionId Session ID
+     * @param requestId 请求 ID
+     * @param body 正文
+     * @return run ID
+     * @throws Exception 请求失败
+     */
+    private static String submit(URI address, String sessionId, String requestId, String body) throws Exception {
+        JsonNode accepted = json(send(address, "POST", "/sessions/" + sessionId + "/messages",
+                "{\"requestId\":" + JSON.writeValueAsString(requestId) + ",\"body\":"
+                        + JSON.writeValueAsString(body) + "}",
+                202));
+        return accepted.get("runId").asText();
+    }
+
+    /**
+     * 切换 Session 模式。
+     *
+     * @param address 服务地址
+     * @param sessionId Session ID
+     * @param mode 模式
+     * @throws Exception 请求失败
+     */
+    private static void setMode(URI address, String sessionId, String mode) throws Exception {
+        send(address, "PUT", "/sessions/" + sessionId + "/mode", "{\"mode\":\"" + mode + "\"}", 200);
+    }
+
+    /**
+     * 轮询 run 状态。
+     *
+     * @param address 服务地址
+     * @param runId run ID
+     * @param expected 期望状态
+     * @throws Exception 请求或等待失败
+     */
+    private static void awaitStatus(URI address, String runId, String expected) throws Exception {
+        long deadline = System.nanoTime() + Duration.ofSeconds(90).toNanos();
+        while (System.nanoTime() < deadline) {
+            JsonNode run = json(send(address, "GET", "/runs/" + runId, null, 200));
+            if (expected.equals(run.get("status").asText())) {
+                return;
+            }
+            if ("ABORTED".equals(run.get("status").asText()) && !expected.equals("ABORTED")) {
+                throw new AssertionError("run 中止: " + run.get("reason"));
+            }
+            Thread.sleep(200);
+        }
+        throw new AssertionError("等待 run 状态超时: " + runId);
+    }
+
+    /**
+     * 轮询 Task 版本。
+     *
+     * @param address 服务地址
+     * @param taskId Task ID
+     * @param minimum 最小版本
+     * @throws Exception 请求或等待失败
+     */
+    private static void awaitTaskVersion(URI address, String taskId, long minimum) throws Exception {
+        long deadline = System.nanoTime() + Duration.ofSeconds(60).toNanos();
+        while (System.nanoTime() < deadline) {
+            JsonNode task = json(send(address, "GET", "/tasks/" + taskId, null, 200));
+            if (task.get("version").asLong() >= minimum) {
+                return;
+            }
+            Thread.sleep(200);
+        }
+        throw new AssertionError("等待 Task 版本超时");
+    }
+
+    /**
+     * 发送 HTTP 请求。
+     *
+     * @param address 服务地址
+     * @param method 方法
+     * @param path 路径
+     * @param body 正文
+     * @param status 期望状态码
+     * @return 响应
+     * @throws Exception 请求失败
+     */
+    private static HttpResponse<String> send(URI address, String method, String path, String body, int status)
+            throws Exception {
+        HttpRequest.Builder builder = HttpRequest.newBuilder(address.resolve(path))
+                .timeout(Duration.ofSeconds(30));
+        if (body == null) {
+            builder.GET();
+        } else {
+            builder.header("Content-Type", "application/json")
+                    .method(method, HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8));
+        }
+        HttpResponse<String> response = HTTP.send(builder.build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(status, response.statusCode(), response.body());
+        return response;
+    }
+
+    /**
+     * 解析 JSON 响应。
+     *
+     * @param response 响应
+     * @return JSON
+     * @throws Exception 解析失败
+     */
+    private static JsonNode json(HttpResponse<String> response) throws Exception {
+        return JSON.readTree(response.body());
+    }
+
+    /**
+     * 等待调用出现启动记录。
+     *
+     * @param database SQLite 文件
+     * @param callId 调用 ID
+     * @throws Exception 查询或等待失败
+     */
+    private static void awaitAttempt(Path database, String callId) throws Exception {
+        long deadline = System.nanoTime() + Duration.ofSeconds(60).toNanos();
+        while (System.nanoTime() < deadline) {
+            if (attempts(database, callId) > 0) {
+                return;
+            }
+            Thread.sleep(100);
+        }
+        throw new AssertionError("等待工具启动记录超时");
+    }
+
+    /**
+     * 查询整数标量。
+     *
+     * @param database SQLite 文件
+     * @param sql SQL
+     * @param parameter 可选参数
+     * @return 整数
+     * @throws Exception 查询失败
+     */
+    private static int scalarInt(Path database, String sql, String parameter) throws Exception {
+        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
+                PreparedStatement query = connection.prepareStatement(sql)) {
+            if (parameter != null) {
+                query.setString(1, parameter);
+            }
+            try (ResultSet rows = query.executeQuery()) {
+                rows.next();
+                return rows.getInt(1);
+            }
+        }
+    }
+
+    /**
+     * 查询字符串标量。
+     *
+     * @param database SQLite 文件
+     * @param sql SQL
+     * @param parameter 可选参数
+     * @return 字符串
+     * @throws Exception 查询失败
+     */
+    private static String scalarString(Path database, String sql, String parameter) throws Exception {
+        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
+                PreparedStatement query = connection.prepareStatement(sql)) {
+            if (parameter != null) {
+                query.setString(1, parameter);
+            }
+            try (ResultSet rows = query.executeQuery()) {
+                assertTrue(rows.next(), "缺少查询结果");
+                return rows.getString(1);
+            }
+        }
+    }
+
+    /**
+     * 查询 run 状态。
+     *
+     * @param database SQLite 文件
+     * @param runId run ID
+     * @return 状态
+     * @throws Exception 查询失败
+     */
+    private static String runStatus(Path database, String runId) throws Exception {
+        return scalarString(database, "SELECT status FROM runs WHERE id = ?", runId);
+    }
+
+    /**
+     * 查询 run 原因。
+     *
+     * @param database SQLite 文件
+     * @param runId run ID
+     * @return 原因
+     * @throws Exception 查询失败
+     */
+    private static Optional<String> runReason(Path database, String runId) throws Exception {
+        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
+                PreparedStatement query = connection.prepareStatement("SELECT status_reason FROM runs WHERE id = ?")) {
+            query.setString(1, runId);
+            try (ResultSet rows = query.executeQuery()) {
+                rows.next();
+                return Optional.ofNullable(rows.getString(1));
+            }
+        }
+    }
+
+    /**
+     * 查询中止意图。
+     *
+     * @param database SQLite 文件
+     * @param runId run ID
+     * @return 中止意图
+     * @throws Exception 查询失败
+     */
+    private static Optional<String> abortIntent(Path database, String runId) throws Exception {
+        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
+                PreparedStatement query = connection.prepareStatement("SELECT abort_intent FROM runs WHERE id = ?")) {
+            query.setString(1, runId);
+            try (ResultSet rows = query.executeQuery()) {
+                rows.next();
+                return Optional.ofNullable(rows.getString(1));
+            }
+        }
+    }
+
+    /**
+     * 查询启动记录数。
+     *
+     * @param database SQLite 文件
+     * @param callId 调用 ID
+     * @return 启动记录数
+     * @throws Exception 查询失败
+     */
+    private static int attempts(Path database, String callId) throws Exception {
+        return scalarInt(database, "SELECT COUNT(*) FROM tool_attempts WHERE tool_call_id = ?", callId);
+    }
+
+    /**
+     * 查询最终结果。
+     *
+     * @param database SQLite 文件
+     * @param callId 调用 ID
+     * @return 结果
+     * @throws Exception 查询失败
+     */
+    private static Optional<ResultRow> result(Path database, String callId) throws Exception {
+        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
+                PreparedStatement query = connection.prepareStatement(
+                        "SELECT status, source FROM tool_results WHERE tool_call_id = ?")) {
+            query.setString(1, callId);
+            try (ResultSet rows = query.executeQuery()) {
+                return rows.next() ? Optional.of(new ResultRow(rows.getString(1), rows.getString(2)))
+                        : Optional.empty();
+            }
+        }
+    }
+
+    /**
+     * 查询默认容器名。
+     *
+     * @param database SQLite 文件
+     * @param runId run ID
+     * @return 容器名
+     * @throws Exception 查询失败
+     */
+    private static String containerName(Path database, String runId) throws Exception {
+        return scalarString(database,
+                "SELECT container_name FROM sandbox_instances WHERE run_id = ? "
+                        + "AND network_tool_call_id IS NULL ORDER BY rowid LIMIT 1",
+                runId);
+    }
+
+    /**
+     * 查询 Task 当前版本。
+     *
+     * @param database SQLite 文件
+     * @param taskId Task ID
+     * @return 版本
+     * @throws Exception 查询失败
+     */
+    private static long taskVersion(Path database, String taskId) throws Exception {
+        return scalarInt(database, "SELECT current_version FROM tasks WHERE id = ?", taskId);
+    }
+
+    /**
+     * 检查 Docker 容器运行状态。
+     *
+     * @param container 容器名
+     * @return 存在且运行时为 true
+     * @throws Exception 检查失败
+     */
+    private static boolean dockerRunning(String container) throws Exception {
+        Process process = new ProcessBuilder("docker", "inspect", "--format", "{{.State.Running}}", container)
+                .redirectErrorStream(true).start();
+        String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8).strip();
+        process.waitFor(30, TimeUnit.SECONDS);
+        return process.exitValue() == 0 && output.equals("true");
+    }
+
+    /**
+     * 构造脚本根。
+     *
+     * @return 根对象
+     */
+    private static ObjectNode baseScript() {
+        ObjectNode root = JSON.createObjectNode();
+        root.putObject("requests");
+        return root;
+    }
+
+    /**
+     * 读取脚本请求对象。
+     *
+     * @param root 根对象
+     * @return 请求对象
+     */
+    private static ObjectNode requests(ObjectNode root) {
+        return (ObjectNode) root.get("requests");
+    }
+
+    /**
+     * 构造成功回复尝试。
+     *
+     * @param content 内容块
+     * @return 尝试
+     */
+    private static ObjectNode attempt(ArrayNode content) {
+        ObjectNode attempt = JSON.createObjectNode();
+        ObjectNode reply = attempt.putObject("reply");
+        reply.set("content", content);
+        reply.put("inputTokens", 12);
+        reply.put("stopReason", "end_turn");
+        return attempt;
+    }
+
+    /**
+     * 构造文本尝试。
+     *
+     * @param value 文本
+     * @return 尝试
+     */
+    private static ObjectNode text(String value) {
+        return attempt(JSON.createArrayNode().add(JSON.createObjectNode().put("type", "text").put("text", value)));
+    }
+
+    /**
+     * 构造结构化写入尝试。
+     *
+     * @param providerId 供应商 ID
+     * @param path 路径
+     * @param content 内容
+     * @param expected 旧内容
+     * @return 尝试
+     */
+    private static ObjectNode writeAttempt(String providerId, String path, String content, String expected) {
+        ObjectNode arguments = JSON.createObjectNode().put("path", path).put("content", content);
+        if (expected != null) {
+            arguments.put("expectedContent", expected);
+        }
+        return attempt(JSON.createArrayNode().add(tool(providerId, "write_file", arguments)));
+    }
+
+    /**
+     * 构造 Shell 尝试。
+     *
+     * @param providerId 供应商 ID
+     * @param command 命令
+     * @param timeoutSeconds 显式限时，空值表示省略
+     * @return 尝试
+     */
+    private static ObjectNode shellAttempt(String providerId, String command, Integer timeoutSeconds) {
+        ObjectNode arguments = JSON.createObjectNode().put("command", command);
+        if (timeoutSeconds != null) {
+            arguments.put("timeoutSeconds", timeoutSeconds);
+        }
+        return attempt(JSON.createArrayNode().add(tool(providerId, "shell", arguments)));
+    }
+
+    /**
+     * 构造提交验收尝试。
+     *
+     * @param path 目标文件
+     * @return 尝试
+     */
+    private static ObjectNode submissionAttempt(String path) {
+        ObjectNode arguments = JSON.createObjectNode().put("goal", "交付 " + path);
+        arguments.putArray("acceptanceCriteria").add(path + " 存在且内容正确");
+        return attempt(JSON.createArrayNode().add(tool("provider-submit", "submit_verification", arguments)));
+    }
+
+    /**
+     * 构造工具调用尝试。
+     *
+     * @param providerId 供应商 ID
+     * @param name 工具名
+     * @param arguments 参数
+     * @return 尝试
+     */
+    private static ObjectNode toolAttempt(String providerId, String name, ObjectNode arguments) {
+        return attempt(JSON.createArrayNode().add(tool(providerId, name, arguments)));
+    }
+
+    /**
+     * 构造 Verifier 报告尝试。
+     *
+     * @return 尝试
+     */
+    private static ObjectNode reportAttempt() {
+        ObjectNode arguments = JSON.createObjectNode().put("passed", true).put("summary", "验收通过");
+        arguments.putArray("evidence").add("read_file 成功");
+        return attempt(JSON.createArrayNode().add(tool("provider-report",
+                "submit_verification_report", arguments)));
+    }
+
+    /**
+     * 构造工具调用块。
+     *
+     * @param providerId 供应商 ID
+     * @param name 工具名
+     * @param arguments 参数
+     * @return 内容块
+     */
+    private static ObjectNode tool(String providerId, String name, ObjectNode arguments) {
+        ObjectNode block = JSON.createObjectNode().put("type", "toolCall").put("providerCallId", providerId)
+                .put("name", name);
+        block.set("arguments", arguments);
+        return block;
+    }
+
+    /**
+     * 构造交付判定尝试。
+     *
+     * @param required 是否要求交付
+     * @return 尝试
+     */
+    private static ObjectNode decision(boolean required) {
+        ObjectNode block = JSON.createObjectNode().put("type", "toolCall").put("providerCallId", "provider-decision")
+                .put("name", "record_delivery_decision");
+        block.set("arguments", JSON.createObjectNode().put("requiresDelivery", required).put("reason", "固定判定"));
+        return attempt(JSON.createArrayNode().add(block));
+    }
+
+    /**
+     * 添加空 Task 摘要和 Curator 覆盖提交。
+     *
+     * @param requests 请求对象
+     * @param root 根对象
+     */
+    private static void addTaskMaintenance(ObjectNode requests, ObjectNode root) {
+        ArrayNode extraction = JSON.createArrayNode();
+        ObjectNode record = JSON.createObjectNode().put("type", "toolCall").put("providerCallId", "provider-task")
+                .put("name", "record_task_memory");
+        record.set("arguments", JSON.createObjectNode().set("items", JSON.createArrayNode()));
+        extraction.add(record);
+        requests.set("task-rollout-1", JSON.createArrayNode().add(attempt(extraction)));
+        ArrayNode curator = root.putArray("curator");
+        ObjectNode read = curator.addObject().put("taskId", "task-1").put("turn", 1);
+        ArrayNode readContent = JSON.createArrayNode();
+        ObjectNode readCall = JSON.createObjectNode().put("type", "toolCall").put("providerCallId", "provider-read")
+                .put("name", "read_material");
+        readCall.set("arguments", JSON.createObjectNode().put("materialId", "rollout:rollout-1"));
+        readContent.add(readCall);
+        read.set("attempts", JSON.createArrayNode().add(attempt(readContent)));
+        ObjectNode submit = curator.addObject().put("taskId", "task-1").put("turn", 2);
+        ArrayNode submitContent = JSON.createArrayNode();
+        ObjectNode submitCall = JSON.createObjectNode().put("type", "toolCall")
+                .put("providerCallId", "provider-submit").put("name", "submit_task_memory");
+        ObjectNode submitArguments = JSON.createObjectNode().put("baselineVersion", 1);
+        submitArguments.putArray("reviewedMaterials").add("rollout:rollout-1");
+        submitArguments.putArray("changes");
+        submitCall.set("arguments", submitArguments);
+        submitContent.add(submitCall);
+        submit.set("attempts", JSON.createArrayNode().add(attempt(submitContent)));
+    }
+
+    /**
+     * 保存结果摘要。
+     *
+     * @param status 状态
+     * @param source 来源
+     */
+    private record ResultRow(String status, String source) {
+    }
+}
