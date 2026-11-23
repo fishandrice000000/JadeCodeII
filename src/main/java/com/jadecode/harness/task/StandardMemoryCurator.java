@@ -80,7 +80,8 @@ public final class StandardMemoryCurator implements MemoryCurator {
             tools.promotePendingReads();
             ModelInput input = new ModelInput(options, TaskCurationPrompts.systemInstructions(settings),
                     List.copyOf(messages), definitions);
-            ModelRequest request = new ModelRequest("curation-" + taskId + "-" + roundId + "-t" + turn,
+            // 请求身份按 Task 与 turn 稳定，脚本不需要知道每轮随机生成的会话标识
+            ModelRequest request = new ModelRequest("curation-" + taskId + "-t" + turn,
                     "task-" + taskId, Optional.empty(), turn, input);
             SuccessWithCalls outcome = driveAttempt(request, calls);
             if (outcome == null) {

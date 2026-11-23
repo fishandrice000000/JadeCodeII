@@ -1,0 +1,433 @@
+package com.jadecode.app;
+
+import com.jadecode.app.LocalService.Settings;
+import com.jadecode.app.web.http.LocalWebServer;
+import com.jadecode.app.web.service.StandardSessionApi;
+import com.jadecode.app.web.service.StandardSessionUpdates;
+import com.jadecode.coding.tool.CodingToolAuthorizationPolicy;
+import com.jadecode.coding.tool.StandardCodingTools;
+import com.jadecode.coding.tool.StandardToolCatalogs;
+import com.jadecode.harness.FaultHook;
+import com.jadecode.harness.context.ContextAssembler;
+import com.jadecode.harness.context.HarnessContextTools;
+import com.jadecode.harness.context.StandardContextAssembler;
+import com.jadecode.harness.context.StandardContextCompactor;
+import com.jadecode.harness.model.ExecutionModelOptions;
+import com.jadecode.harness.model.ModelInput;
+import com.jadecode.harness.runtime.AgentRole;
+import com.jadecode.harness.runtime.AgentRuntimeSettings;
+import com.jadecode.harness.runtime.EnvironmentStopper;
+import com.jadecode.harness.runtime.StandardAgentLoop;
+import com.jadecode.harness.runtime.StandardAgentRuntime;
+import com.jadecode.harness.runtime.WorkspaceExecution;
+import com.jadecode.harness.storage.SqliteDatabase;
+import com.jadecode.harness.task.StandardMemoryCurator;
+import com.jadecode.harness.task.StandardTaskMaintainer;
+import com.jadecode.harness.task.StandardTaskMemoryExtractor;
+import com.jadecode.harness.task.TaskMaintenanceSettings;
+import com.jadecode.harness.task.TaskMaintenanceSettings.CurationSettings;
+import com.jadecode.harness.task.TaskMaintenanceSettings.ExtractionSettings;
+import com.jadecode.harness.task.TaskTools;
+import com.jadecode.harness.tool.DockerSandbox;
+import com.jadecode.harness.tool.Sandbox.CacheMount;
+import com.jadecode.harness.tool.ToolCatalog;
+import com.jadecode.harness.verifier.FileSystemVerificationWorkspace;
+import com.jadecode.harness.verifier.StandardVerificationCoordinator;
+import java.io.IOException;
+import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * 首版本地服务的正式装配。
+ * 使用同一状态目录中的 SQLite、真实 Docker Sandbox 和按次 Worker 创建 Agent Runtime，
+ * 在开放 HTTP 前绑定模型来源并完成启动恢复。关闭时先停止接入，再中断并等待后台执行，
+ * 最后关闭数据库；未结束的 run 保留持久断点供下一次启动恢复。
+ */
+public final class StandardLocalService implements LocalService {
+
+    /** 工具结果进入模型输入的片段字符数。 */
+    private static final int TOOL_RESULT_EXCERPT_CHARS = 4000;
+
+    /** 摘要请求的输出上限。 */
+    private static final int SUMMARY_OUTPUT_TOKENS = 2048;
+
+    /** Task 提炼请求的输出上限。 */
+    private static final int EXTRACTION_OUTPUT_TOKENS = 2048;
+
+    /** Memory Curator 请求的输出上限。 */
+    private static final int CURATION_OUTPUT_TOKENS = 4096;
+
+    /** 每次压缩保留的最近完整 turn 数。 */
+    private static final int RETAINED_COMPLETE_TURNS = 2;
+
+    /** Task 提炼单条工具结果进入输入的字符上限。 */
+    private static final int EXTRACTION_TOOL_RESULT_EXCERPT_CHARS = 4000;
+
+    /** 关闭时等待后台任务退出的上限。 */
+    private static final Duration SHUTDOWN_TIMEOUT = Duration.ofSeconds(60);
+
+    /** Executor 系统指令。 */
+    private static final String EXECUTOR_INSTRUCTIONS = """
+            你是 JadeCode II 的 Coding Executor。直接在给定 Workspace 的 Sandbox 中完成用户请求。
+            先读取必要文件，再进行修改；只在需要时执行 Shell。所有写入、执行和恢复由 Harness 记录。
+            完成交付前调用 submit_verification，说明交付目标和可独立检查的验收条件。
+            """;
+
+    /** Verifier 系统指令。 */
+    private static final String VERIFIER_INSTRUCTIONS = """
+            你是 JadeCode II 的独立 Verifier。只检查本次验收副本中的代码、Diff、构建和测试证据。
+            不得修改业务文件；可以使用只读工具和 Shell 运行构建、测试和检查。
+            完成检查后调用 submit_verification_report，给出是否通过、结论摘要和实际依据。
+            """;
+
+    /** 压缩摘要系统指令。 */
+    private static final String SUMMARY_INSTRUCTIONS = """
+            压缩给定的会话历史。保留用户目标、已确认约束、已完成工作、关键工具结果和未解决问题，
+            删除重复过程。不要编造未出现的事实。
+            """;
+
+    /** Task rollout 提炼系统指令。 */
+    private static final String EXTRACTION_INSTRUCTIONS = """
+            从给定的 rollout 历史区间提炼可跨 Session 复用的 Task 事实。
+            只记录有原始证据支撑的结论；局部事实默认使用 workspace 适用范围。
+            必须调用 record_task_memory 返回结构化结果。
+            """;
+
+    /** Memory Curator 系统指令。 */
+    private static final String CURATION_INSTRUCTIONS = """
+            整理当前 Task 的记忆。先读取基线、材料索引和需要审阅的材料，再提交显式的增删改。
+            不要修改用户设定的共享目标和约束；没有可记录内容时提交空改动并列出已审阅材料。
+            """;
+
+    /** 同步接收故障边界的处理器。 */
+    private final FaultHook faultHook;
+
+    /** 服务是否已经成功启动。 */
+    private boolean started;
+
+    /** 服务是否已经关闭。 */
+    private boolean closed;
+
+    /** 本次启动打开的数据库。 */
+    private SqliteDatabase database;
+
+    /** Web 入口。 */
+    private LocalWebServer webServer;
+
+    /** 实时更新组件。 */
+    private StandardSessionUpdates updates;
+
+    /** 承载 run 推进任务的执行器。 */
+    private ExecutorService runtimeExecutor;
+
+    /** 承载 Task 维护任务的执行器。 */
+    private ExecutorService maintenanceExecutor;
+
+    /**
+     * 创建使用空故障处理器的正式服务。
+     */
+    public StandardLocalService() {
+        this(FaultHook.NONE);
+    }
+
+    /**
+     * 创建正式服务，并允许验收子进程注入同步故障处理器。
+     *
+     * @param faultHook 故障边界处理器，正式服务使用 {@link FaultHook#NONE}
+     */
+    public StandardLocalService(FaultHook faultHook) {
+        this.faultHook = Objects.requireNonNull(faultHook, "faultHook");
+    }
+
+    /**
+     * 装配真实 SQLite、模型、Docker、Runtime、Verifier、Task Maintainer 和 HTTP。
+     * 模型来源在恢复前绑定到数据库；恢复完成后才开放 HTTP。
+     *
+     * @param settings 本次服务的本地设置
+     * @return 服务实际监听的本地 HTTP 地址
+     * @throws IOException 初始化失败、启动恢复被中断或模型来源与未结束 run 冲突
+     * @throws IllegalArgumentException 模型设置、Workspace 路径或工具配置无效
+     * @throws IllegalStateException 此服务实例已经启动或已经关闭
+     */
+    @Override
+    public synchronized URI start(Settings settings) throws IOException {
+        Objects.requireNonNull(settings, "settings");
+        if (closed) {
+            throw new IllegalStateException("服务实例已经关闭");
+        }
+        if (started) {
+            throw new IllegalStateException("服务实例已经启动");
+        }
+        try {
+            Files.createDirectories(settings.stateDirectory());
+            Files.createDirectories(settings.verificationCopies());
+            ServiceModel model = ServiceModel.create(settings.modelSource());
+            Map<Path, WorkspaceExecution> workspaces = normalizeWorkspaces(settings.workspaces());
+            runtimeExecutor = Executors.newVirtualThreadPerTaskExecutor();
+            maintenanceExecutor = Executors.newVirtualThreadPerTaskExecutor();
+            database = SqliteDatabase.open(settings.databaseFile(), faultHook);
+            try {
+                database.bindModelSource(model.sourceId());
+            } catch (IllegalStateException conflict) {
+                throw new IOException("模型来源与未结束的 run 冲突", conflict);
+            }
+            StandardCodingTools coding = new StandardCodingTools(settings.execution().maxShellTimeoutSeconds());
+            HarnessContextTools contextTools = new HarnessContextTools(database.historyReader());
+            StandardTaskMaintainer maintainer = taskMaintainer(database, model,
+                    taskSettings(model.baseOptions(), settings.execution()));
+            TaskTools taskTools = new TaskTools(database.taskStore(), maintainer);
+            ToolCatalog executorCatalog = StandardToolCatalogs.executor(coding, contextTools, taskTools);
+            ToolCatalog verifierCatalog = StandardToolCatalogs.verifier(coding, contextTools);
+            AgentRuntimeSettings wiredSettings = runtimeSettings(settings, model, database.databaseId(), workspaces,
+                    Map.of(AgentRole.EXECUTOR, executorCatalog, AgentRole.VERIFIER, verifierCatalog));
+            DockerSandbox sandbox = new DockerSandbox();
+            EnvironmentStopper stopper = new EnvironmentStopper(sandbox,
+                    settings.execution().stopAttemptTimeout(), settings.execution().stopRetryDelays(),
+                    EnvironmentStopper.Delayer::sleep);
+            StandardContextAssembler assembler = new StandardContextAssembler(
+                    database.historyReader(), database.contextSummaryStore());
+            StandardContextCompactor compactor = new StandardContextCompactor(
+                    database.historyReader(), database.contextSummaryStore(), model.adapter(),
+                    wiredSettings.modelOptions(), SUMMARY_OUTPUT_TOKENS, SUMMARY_INSTRUCTIONS,
+                    wiredSettings.contextLimits(), RETAINED_COMPLETE_TURNS);
+            StandardVerificationCoordinator coordinator = new StandardVerificationCoordinator(
+                    database.executionStore(), database.verificationStore(), database.historyReader(),
+                    new FileSystemVerificationWorkspace(settings.verificationCopies(), databaseExclusions(settings)),
+                    wiredSettings);
+            StandardAgentLoop loop = new StandardAgentLoop(database.executionStore(),
+                    database.toolAuthorizationStore(), model.adapter(), assembler, compactor, contextTools, sandbox,
+                    new CodingToolAuthorizationPolicy(coding, wiredSettings.preapprovedShellCommands()), coding,
+                    coding, stopper, wiredSettings, database.historyReader(), database.verificationStore(),
+                    coordinator, maintainer, taskTools, taskSettings(model.baseOptions(), settings.execution()),
+                    faultHook);
+            StandardAgentRuntime runtime = new StandardAgentRuntime(database.executionStore(),
+                    database.toolAuthorizationStore(), loop, stopper, coordinator, database.verificationStore(),
+                    wiredSettings, maintainer, runtimeExecutor, faultHook);
+            updates = new StandardSessionUpdates(database.historyReader(), database.executionStore(),
+                    runtime::addUpdateListener);
+            webServer = new LocalWebServer(new StandardSessionApi(database.executionStore(), database.taskStore(),
+                    database.toolAuthorizationStore(), database.historyReader(), database.verificationStore(),
+                    runtime), updates);
+            runtime.recoverAfterRestart();
+            URI address = webServer.start(settings.port());
+            started = true;
+            return address;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            cleanup();
+            throw new IOException("服务启动恢复被中断", interrupted);
+        } catch (IOException | RuntimeException failure) {
+            cleanup();
+            throw failure;
+        }
+    }
+
+    /**
+     * 停止 HTTP/SSE、中断并等待后台执行，最后关闭数据库。
+     * 已提交的 run 断点保留在数据库中，供同一状态目录的下一次启动恢复。
+     *
+     * @throws IOException 等待后台任务退出超时或关闭资源失败
+     */
+    @Override
+    public synchronized void close() throws IOException {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        IOException failure = cleanup();
+        if (failure != null) {
+            throw failure;
+        }
+    }
+
+    /**
+     * 按相反顺序释放本次启动创建的组件。启动失败和正式关闭共用该流程。
+     *
+     * @return 关闭过程中的聚合异常，全部成功时为空
+     */
+    private IOException cleanup() {
+        IOException failure = null;
+        if (webServer != null) {
+            try {
+                webServer.close();
+            } catch (RuntimeException closeFailure) {
+                failure = append(failure, new IOException("关闭 HTTP 入口失败", closeFailure));
+            }
+            webServer = null;
+        }
+        if (updates != null) {
+            try {
+                updates.close();
+            } catch (RuntimeException closeFailure) {
+                failure = append(failure, new IOException("关闭会话更新失败", closeFailure));
+            }
+            updates = null;
+        }
+        failure = shutdown(runtimeExecutor, "run 执行器", failure);
+        failure = shutdown(maintenanceExecutor, "Task 维护执行器", failure);
+        runtimeExecutor = null;
+        maintenanceExecutor = null;
+        if (database != null) {
+            try {
+                database.close();
+            } catch (RuntimeException closeFailure) {
+                failure = append(failure, new IOException("关闭 SQLite 失败", closeFailure));
+            }
+            database = null;
+        }
+        started = false;
+        return failure;
+    }
+
+    /**
+     * 关闭执行器并等待其任务退出。
+     *
+     * @param executor 待关闭的执行器
+     * @param label 错误说明中的执行器名称
+     * @param failure 已有聚合异常
+     * @return 聚合异常
+     */
+    private static IOException shutdown(ExecutorService executor, String label, IOException failure) {
+        IOException result = failure;
+        if (executor == null) {
+            return result;
+        }
+        executor.shutdownNow();
+        try {
+            if (!executor.awaitTermination(SHUTDOWN_TIMEOUT.toSeconds(), TimeUnit.SECONDS)) {
+                result = append(result, new IOException(label + "在关闭时限内未退出"));
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            result = append(result, new IOException("等待" + label + "退出时被中断", interrupted));
+        }
+        return result;
+    }
+
+    /**
+     * 合并两个异常，保留首个异常。
+     *
+     * @param first 已有异常
+     * @param next 新异常
+     * @return 合并后的异常
+     */
+    private static IOException append(IOException first, IOException next) {
+        if (first == null) {
+            return next;
+        }
+        first.addSuppressed(next);
+        return first;
+    }
+
+    /**
+     * 将配置中的 Workspace 和缓存挂载解析为实际路径。
+     *
+     * @param configured 按路径登记的执行配置
+     * @return 使用真实 Workspace 路径的配置
+     * @throws IOException Workspace 不存在或无法解析
+     */
+    private static Map<Path, WorkspaceExecution> normalizeWorkspaces(Map<Path, WorkspaceExecution> configured)
+            throws IOException {
+        Map<Path, WorkspaceExecution> normalized = new LinkedHashMap<>();
+        for (Map.Entry<Path, WorkspaceExecution> entry : configured.entrySet()) {
+            Path workspace = entry.getKey().toRealPath();
+            WorkspaceExecution project = entry.getValue();
+            List<CacheMount> mounts = new ArrayList<>();
+            for (CacheMount mount : project.cacheMounts()) {
+                Path source = mount.source().isAbsolute()
+                        ? mount.source()
+                        : workspace.resolve(mount.source());
+                Path real = Files.exists(source) ? source.toRealPath() : source.toAbsolutePath().normalize();
+                mounts.add(new CacheMount(real, mount.destination()));
+            }
+            WorkspaceExecution normalizedProject = new WorkspaceExecution(project.image(), mounts,
+                    project.preapprovedShellCommands());
+            if (normalized.put(workspace, normalizedProject) != null) {
+                throw new IOException("Workspace 配置解析后重复: " + workspace);
+            }
+        }
+        return Map.copyOf(normalized);
+    }
+
+    /**
+     * 构造 Runtime 数值和执行配置。
+     *
+     * @param settings 服务设置
+     * @param model 已创建的模型来源
+     * @param databaseId 数据库持久身份
+     * @param workspaces 已解析的 Workspace 配置
+     * @param catalogs 角色工具目录
+     * @return 正式 Runtime 设置
+     */
+    private static AgentRuntimeSettings runtimeSettings(Settings settings, ServiceModel model, String databaseId,
+            Map<Path, WorkspaceExecution> workspaces, Map<AgentRole, ToolCatalog> catalogs) {
+        ExecutionSettings execution = settings.execution();
+        return new AgentRuntimeSettings(execution.executorReplyLimit(), execution.modelAttempts(),
+                execution.compactionAttempts(),
+                new ExecutionModelOptions(model.baseOptions(), databaseId),
+                EXECUTOR_INSTRUCTIONS,
+                new ContextAssembler.Limits(execution.inputWindowTokens(), execution.compactionThresholdTokens(),
+                        TOOL_RESULT_EXCERPT_CHARS),
+                settings.defaultSandboxImage(), workspaces, execution.toolTimeout(),
+                execution.verifierReplyMinimum(), execution.verifierReplyRatio(), VERIFIER_INSTRUCTIONS,
+                catalogs);
+    }
+
+    /**
+     * 构造 Task 提炼与 Curator 配置。
+     *
+     * @param base 服务模型基础配置
+     * @param execution 执行数值配置
+     * @return Task 维护配置
+     */
+    private static TaskMaintenanceSettings taskSettings(ModelInput.Options base, ExecutionSettings execution) {
+        ModelInput.Options extractionOptions = new ModelInput.Options(base.provider(), base.model(),
+                Optional.empty(), EXTRACTION_OUTPUT_TOKENS);
+        ModelInput.Options curationOptions = new ModelInput.Options(base.provider(), base.model(),
+                Optional.empty(), CURATION_OUTPUT_TOKENS);
+        ExtractionSettings extraction = new ExtractionSettings(execution.modelAttempts(),
+                execution.inputWindowTokens(), EXTRACTION_TOOL_RESULT_EXCERPT_CHARS, 2000, 50,
+                EXTRACTION_OUTPUT_TOKENS, EXTRACTION_INSTRUCTIONS, extractionOptions);
+        CurationSettings curation = new CurationSettings(12, 0, 0, 0, CURATION_INSTRUCTIONS, curationOptions);
+        return new TaskMaintenanceSettings(Duration.ofSeconds(30), extraction, curation);
+    }
+
+    /**
+     * 创建 Task 维护器。
+     *
+     * @param database 数据库
+     * @param model 模型来源
+     * @param settings Task 配置
+     * @return Task 维护器
+     */
+    private StandardTaskMaintainer taskMaintainer(SqliteDatabase database, ServiceModel model,
+            TaskMaintenanceSettings settings) {
+        return new StandardTaskMaintainer(database.taskStore(), database.executionStore(),
+                database.historyReader(), database.verificationStore(),
+                new StandardTaskMemoryExtractor(model.adapter(), settings.extraction()),
+                new StandardMemoryCurator(model.adapter(), settings.curation()), settings, maintenanceExecutor);
+    }
+
+    /**
+     * 生成验收副本复制时排除的数据库文件。
+     *
+     * @param settings 服务设置
+     * @return 需要排除的绝对路径
+     */
+    private static List<Path> databaseExclusions(Settings settings) {
+        Path database = settings.databaseFile().toAbsolutePath().normalize();
+        return List.of(database, Path.of(database + "-wal"), Path.of(database + "-shm"),
+                Path.of(database + "-journal"));
+    }
+}
