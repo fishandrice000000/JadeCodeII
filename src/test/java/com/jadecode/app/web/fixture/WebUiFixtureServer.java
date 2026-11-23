@@ -129,6 +129,64 @@ public final class WebUiFixtureServer {
             api.deferNextMessageCommit();
             respond(exchange, 204);
         });
+        control.createContext("/gate-mode", exchange -> {
+            String sessionId = controlSession(exchange);
+            if (!exchange.getRequestMethod().equalsIgnoreCase("POST") || sessionId == null) {
+                respond(exchange, 400);
+                return;
+            }
+            api.gateMode(sessionId);
+            respond(exchange, 204);
+        });
+        control.createContext("/release-mode", exchange -> {
+            if (!exchange.getRequestMethod().equalsIgnoreCase("POST")) {
+                respond(exchange, 405);
+                return;
+            }
+            api.releaseMode();
+            respond(exchange, 204);
+        });
+        control.createContext("/conflict-next-mode", exchange -> {
+            if (!exchange.getRequestMethod().equalsIgnoreCase("POST")) {
+                respond(exchange, 405);
+                return;
+            }
+            api.forceNextModeConflict();
+            respond(exchange, 204);
+        });
+        control.createContext("/gate-details", exchange -> {
+            String sessionId = controlSession(exchange);
+            if (!exchange.getRequestMethod().equalsIgnoreCase("POST") || sessionId == null) {
+                respond(exchange, 400);
+                return;
+            }
+            api.gateDetails(sessionId);
+            respond(exchange, 204);
+        });
+        control.createContext("/release-details", exchange -> {
+            if (!exchange.getRequestMethod().equalsIgnoreCase("POST")) {
+                respond(exchange, 405);
+                return;
+            }
+            api.releaseDetails();
+            respond(exchange, 204);
+        });
+        control.createContext("/gate-message-response", exchange -> {
+            if (!exchange.getRequestMethod().equalsIgnoreCase("POST")) {
+                respond(exchange, 405);
+                return;
+            }
+            api.gateNextMessageResponse();
+            respond(exchange, 204);
+        });
+        control.createContext("/release-message-response", exchange -> {
+            if (!exchange.getRequestMethod().equalsIgnoreCase("POST")) {
+                respond(exchange, 405);
+                return;
+            }
+            api.releaseMessageResponse();
+            respond(exchange, 204);
+        });
         control.setExecutor(java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor());
         URI uri = web.start(port);
         control.start();
@@ -140,6 +198,27 @@ public final class WebUiFixtureServer {
         System.out.println("READY " + uri);
         System.out.flush();
         new CountDownLatch(1).await();
+    }
+
+    /**
+     * 读取控制请求中的 Session 查询参数。
+     *
+     * @param exchange 当前控制交换
+     * @return Session ID，没有该参数时为空
+     */
+    private static String controlSession(HttpExchange exchange) {
+        String query = exchange.getRequestURI().getRawQuery();
+        if (query == null) {
+            return null;
+        }
+        for (String part : query.split("&")) {
+            int separator = part.indexOf('=');
+            String key = separator >= 0 ? part.substring(0, separator) : part;
+            if ("session".equals(key)) {
+                return separator >= 0 ? part.substring(separator + 1) : "";
+            }
+        }
+        return null;
     }
 
     /**
@@ -213,6 +292,36 @@ public final class WebUiFixtureServer {
 
         /** 是否推迟下一次消息提交。 */
         private boolean deferNextMessageCommit;
+
+        /** 控制模式响应阻塞的锁。 */
+        private final Object modeGateLock = new Object();
+
+        /** 下一次要阻塞模式响应的 Session。 */
+        private String gatedModeSession;
+
+        /** 阻塞模式响应的闩锁。 */
+        private CountDownLatch modeGate;
+
+        /** 是否让下一次模式切换返回冲突。 */
+        private boolean forceModeConflict;
+
+        /** 控制详情响应阻塞的锁。 */
+        private final Object detailsGateLock = new Object();
+
+        /** 下一次要阻塞详情响应的 Session。 */
+        private String gatedDetailsSession;
+
+        /** 阻塞详情响应的闩锁。 */
+        private CountDownLatch detailsGate;
+
+        /** 控制消息响应阻塞的锁。 */
+        private final Object messageGateLock = new Object();
+
+        /** 是否阻塞下一次消息回执。 */
+        private boolean gateNextMessageResponse;
+
+        /** 阻塞消息回执的闩锁。 */
+        private CountDownLatch messageGate;
 
         /**
          * 构造固定的三个 Session、Task、审批和报告。
@@ -399,6 +508,84 @@ public final class WebUiFixtureServer {
             deferNextMessageCommit = true;
         }
 
+        /**
+         * 阻塞指定 Session 的下一次模式切换成功响应。
+         *
+         * @param sessionId 要阻塞的 Session ID
+         */
+        void gateMode(String sessionId) {
+            synchronized (modeGateLock) {
+                gatedModeSession = sessionId;
+                modeGate = new CountDownLatch(1);
+            }
+        }
+
+        /**
+         * 放行当前被阻塞的模式切换响应。
+         */
+        void releaseMode() {
+            CountDownLatch gate;
+            synchronized (modeGateLock) {
+                gate = modeGate;
+            }
+            if (gate != null) {
+                gate.countDown();
+            }
+        }
+
+        /**
+         * 让下一次模式切换返回冲突。
+         */
+        synchronized void forceNextModeConflict() {
+            forceModeConflict = true;
+        }
+
+        /**
+         * 阻塞指定 Session 的下一次详情响应。
+         *
+         * @param sessionId 要阻塞的 Session ID
+         */
+        void gateDetails(String sessionId) {
+            synchronized (detailsGateLock) {
+                gatedDetailsSession = sessionId;
+                detailsGate = new CountDownLatch(1);
+            }
+        }
+
+        /**
+         * 放行当前被阻塞的详情响应。
+         */
+        void releaseDetails() {
+            CountDownLatch gate;
+            synchronized (detailsGateLock) {
+                gate = detailsGate;
+            }
+            if (gate != null) {
+                gate.countDown();
+            }
+        }
+
+        /**
+         * 阻塞下一次消息提交的成功回执。
+         */
+        synchronized void gateNextMessageResponse() {
+            gateNextMessageResponse = true;
+            messageGate = new CountDownLatch(1);
+        }
+
+        /**
+         * 放行当前被阻塞的消息回执。
+         */
+        void releaseMessageResponse() {
+            CountDownLatch gate;
+            synchronized (messageGateLock) {
+                gate = messageGate;
+            }
+            if (gate != null) {
+                gate.countDown();
+            }
+        }
+
         @Override
         public synchronized Session createSession(Path workspace, BindingTarget target) {
             String taskId;
@@ -444,14 +631,66 @@ public final class WebUiFixtureServer {
         }
 
         @Override
-        public synchronized Optional<SessionDetails> findSession(String sessionId) {
-            Session session = sessions.get(sessionId);
-            return session == null ? Optional.empty()
-                    : Optional.of(new SessionDetails(session, modes.getOrDefault(sessionId, Mode.NORMAL)));
+        public Optional<SessionDetails> findSession(String sessionId) {
+            CountDownLatch gate;
+            synchronized (detailsGateLock) {
+                gate = sessionId.equals(gatedDetailsSession) ? detailsGate : null;
+            }
+            if (gate != null) {
+                try {
+                    gate.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+                synchronized (detailsGateLock) {
+                    if (detailsGate == gate) {
+                        detailsGate = null;
+                        gatedDetailsSession = null;
+                    }
+                }
+            }
+            synchronized (this) {
+                Session session = sessions.get(sessionId);
+                return session == null ? Optional.empty()
+                        : Optional.of(new SessionDetails(session, modes.getOrDefault(sessionId, Mode.NORMAL)));
+            }
         }
 
         @Override
-        public synchronized MessageAcceptance submitMessage(String sessionId, String requestId, String body) {
+        public MessageAcceptance submitMessage(String sessionId, String requestId, String body) {
+            CountDownLatch gate;
+            MessageReceipt receipt;
+            synchronized (this) {
+                receipt = submitMessageLocked(sessionId, requestId, body);
+                synchronized (messageGateLock) {
+                    gate = gateNextMessageResponse ? messageGate : null;
+                    gateNextMessageResponse = false;
+                }
+            }
+            if (gate != null) {
+                try {
+                    gate.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+                synchronized (messageGateLock) {
+                    if (messageGate == gate) {
+                        messageGate = null;
+                    }
+                }
+            }
+            return receipt;
+        }
+
+        /**
+         * 在 API 锁内保存消息和 run，并启动脚本回复。
+         *
+         * @param sessionId 接收消息的 Session ID
+         * @param requestId 客户端请求 ID
+         * @param body 消息正文
+         * @return 已受理回执
+         */
+        private MessageReceipt submitMessageLocked(String sessionId, String requestId, String body) {
             if (!sessions.containsKey(sessionId)) {
                 throw new NoSuchElementException("Session " + sessionId);
             }
@@ -731,16 +970,39 @@ public final class WebUiFixtureServer {
         }
 
         @Override
-        public synchronized boolean setSessionMode(String sessionId, Mode mode) {
-            if (!sessions.containsKey(sessionId)) {
-                throw new NoSuchElementException("Session " + sessionId);
+        public boolean setSessionMode(String sessionId, Mode mode) {
+            CountDownLatch gate;
+            synchronized (this) {
+                if (!sessions.containsKey(sessionId)) {
+                    throw new NoSuchElementException("Session " + sessionId);
+                }
+                if (forceModeConflict) {
+                    forceModeConflict = false;
+                    return false;
+                }
+                boolean busy = runs.getOrDefault(sessionId, List.of()).stream()
+                        .anyMatch(run -> run.status() == Run.Status.QUEUED || run.status() == Run.Status.RUNNING);
+                if (busy) {
+                    return false;
+                }
+                modes.put(sessionId, mode);
+                synchronized (modeGateLock) {
+                    gate = sessionId.equals(gatedModeSession) ? modeGate : null;
+                }
             }
-            boolean busy = runs.getOrDefault(sessionId, List.of()).stream()
-                    .anyMatch(run -> run.status() == Run.Status.QUEUED || run.status() == Run.Status.RUNNING);
-            if (busy) {
-                return false;
+            if (gate != null) {
+                try {
+                    gate.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+                synchronized (modeGateLock) {
+                    if (modeGate == gate) {
+                        modeGate = null;
+                        gatedModeSession = null;
+                    }
+                }
             }
-            modes.put(sessionId, mode);
             return true;
         }
 

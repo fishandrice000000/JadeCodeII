@@ -258,3 +258,126 @@ test("排队状态和忙碌 Session 的模式切换限制", async ({ page }) => 
   await expect(page.locator('[data-testid="mode-toggle"]')).toBeEnabled();
   await expect(page.locator('[data-testid="mode-toggle"]')).toHaveText("模式：YOLO");
 });
+
+test("迟到的模式成功回执不覆盖当前 Session", async ({ page, request }) => {
+  await page.goto("/");
+  await page.locator('[data-session-id="session-2"]').click();
+  if ((await page.locator('[data-testid="mode-toggle"]').textContent()).includes("普通")) {
+    await page.locator('[data-testid="mode-toggle"]').click();
+  }
+  await expect(page.locator('[data-testid="mode-toggle"]')).toHaveText("模式：YOLO");
+
+  await page.locator('[data-session-id="session-1"]').click();
+  if ((await page.locator('[data-testid="mode-toggle"]').textContent()).includes("普通")) {
+    await page.locator('[data-testid="mode-toggle"]').click();
+  }
+  await expect(page.locator('[data-testid="mode-toggle"]')).toHaveText("模式：YOLO");
+
+  await request.post(`${control}/gate-mode?session=session-1`);
+  try {
+    const sent = page.waitForRequest((candidate) =>
+      candidate.url().includes("/sessions/session-1/mode")
+        && candidate.method() === "PUT");
+    await page.locator('[data-testid="mode-toggle"]').click();
+    await sent;
+    await page.locator('[data-session-id="session-2"]').click();
+    await expect(page.locator('[data-testid="session-title"]')).toHaveText("session-2");
+    await expect(page.locator('[data-testid="mode-toggle"]')).toHaveText("模式：YOLO");
+    await request.post(`${control}/release-mode`);
+    await page.waitForTimeout(300);
+    await expect(page.locator('[data-testid="session-title"]')).toHaveText("session-2");
+    await expect(page.locator('[data-testid="mode-toggle"]')).toHaveText("模式：YOLO");
+    const server = await (await request.get("/sessions/session-2")).json();
+    expect(server.mode).toBe("YOLO");
+  } finally {
+    await request.post(`${control}/release-mode`);
+  }
+});
+
+test("迟到的 409 详情刷新不覆盖当前 Session", async ({ page, request }) => {
+  await page.goto("/");
+  await page.locator('[data-session-id="session-2"]').click();
+  await expect(page.locator('[data-testid="mode-toggle"]')).toHaveText("模式：YOLO");
+  await request.post(`${control}/conflict-next-mode`);
+  await request.post(`${control}/gate-details?session=session-2`);
+  try {
+    const conflict = page.waitForResponse((candidate) =>
+      candidate.url().includes("/sessions/session-2/mode") && candidate.status() === 409);
+    const details = page.waitForRequest((candidate) =>
+      candidate.url().endsWith("/sessions/session-2") && candidate.method() === "GET");
+    await page.locator('[data-testid="mode-toggle"]').click();
+    await conflict;
+    await details;
+    await page.locator('[data-session-id="session-1"]').click();
+    await expect(page.locator('[data-testid="session-title"]')).toHaveText("session-1");
+    await expect(page.locator('[data-testid="mode-toggle"]')).toHaveText("模式：普通");
+    await request.post(`${control}/release-details`);
+    await page.waitForTimeout(300);
+    await expect(page.locator('[data-testid="session-title"]')).toHaveText("session-1");
+    await expect(page.locator('[data-testid="mode-toggle"]')).toHaveText("模式：普通");
+    const server = await (await request.get("/sessions/session-2")).json();
+    expect(server.mode).toBe("YOLO");
+  } finally {
+    await request.post(`${control}/release-details`);
+  }
+});
+
+test("旧消息回执不清空返回会话后输入的新草稿", async ({ page, request }) => {
+  await page.goto("/");
+  await page.locator('[data-session-id="session-2"]').click();
+  const oldBody = "旧消息回执";
+  await request.post(`${control}/gate-message-response`);
+  const response = page.waitForResponse((candidate) =>
+    candidate.url().includes("/sessions/session-2/messages")
+      && candidate.request().method() === "POST");
+  try {
+    const sent = page.waitForRequest((candidate) =>
+      candidate.url().includes("/sessions/session-2/messages")
+        && candidate.method() === "POST");
+    await page.locator('[data-testid="composer-input"]').fill(oldBody);
+    await page.locator('[data-testid="send-message"]').click();
+    await sent;
+    await page.locator('[data-session-id="session-3"]').click();
+    await expect(page.locator('[data-testid="session-title"]')).toHaveText("session-3");
+    await page.locator('[data-session-id="session-2"]').click();
+    await expect(page.locator('[data-testid="session-title"]')).toHaveText("session-2");
+    await page.locator('[data-testid="composer-input"]').fill("新的草稿");
+    await request.post(`${control}/release-message-response`);
+    await response;
+    await page.waitForTimeout(300);
+    await expect(page.locator('[data-testid="composer-input"]')).toHaveValue("新的草稿");
+    await expect(page.locator('[data-testid="history"]')).toContainText(oldBody);
+  } finally {
+    await request.post(`${control}/release-message-response`);
+  }
+});
+
+test("晚到 202 不覆盖用户手动选中的历史 run", async ({ page, request }) => {
+  await page.goto("/");
+  await page.locator('[data-session-id="session-2"]').click();
+  const headers = page.locator('[data-testid="run-header"]');
+  await expect(headers.first()).toBeVisible();
+  const historicalId = await headers.first().getAttribute("data-run-id");
+  await request.post(`${control}/gate-message-response`);
+  const response = page.waitForResponse((candidate) =>
+    candidate.url().includes("/sessions/session-2/messages")
+      && candidate.request().method() === "POST");
+  try {
+    const sent = page.waitForRequest((candidate) =>
+      candidate.url().includes("/sessions/session-2/messages")
+        && candidate.method() === "POST");
+    await page.locator('[data-testid="composer-input"]').fill("晚到跟随");
+    await page.locator('[data-testid="send-message"]').click();
+    await sent;
+    await expect(page.locator('[data-testid="history"]')).toContainText("晚到跟随");
+    await headers.first().click();
+    await expect(page.locator('[data-testid="run-id"]')).toHaveText(historicalId);
+    await request.post(`${control}/release-message-response`);
+    await response;
+    await page.waitForTimeout(300);
+    await expect(page.locator('[data-testid="run-id"]')).toHaveText(historicalId);
+    await expect(page.locator('[data-testid="history"]')).toContainText("晚到跟随");
+  } finally {
+    await request.post(`${control}/release-message-response`);
+  }
+});

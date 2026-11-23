@@ -63,6 +63,8 @@ const state = {
   runRefreshToken: 0,
   composerRequest: null,
   followRun: null,
+  runSelectionEpoch: 0,
+  sendSequence: 0,
   sending: false,
   previewFrame: null,
   toastTimer: null,
@@ -298,14 +300,6 @@ async function selectSession(sessionId) {
       showError(error);
     }
   }
-}
-
-async function refreshSessionDetails() {
-  if (!state.sessionId) {
-    return;
-  }
-  state.details = await request("GET", `/sessions/${encodeURIComponent(state.sessionId)}`);
-  renderHeader();
 }
 
 async function loadSnapshotAndSubscribe(token = state.selectionToken, sessionId = state.sessionId) {
@@ -642,6 +636,7 @@ function runOfRequest() {
 }
 
 async function selectRun(runId) {
+  state.runSelectionEpoch += 1;
   state.followRun = null;
   state.selectedRunId = runId;
   renderHistory();
@@ -750,17 +745,29 @@ async function toggleMode() {
   if (!state.details || hasUnfinishedRun()) {
     return;
   }
+  const selectionToken = state.selectionToken;
+  const sessionId = state.sessionId;
   const target = state.details.mode === "YOLO" ? "NORMAL" : "YOLO";
   try {
-    const result = await request("PUT", `/sessions/${encodeURIComponent(state.sessionId)}/mode`,
+    const result = await request("PUT", `/sessions/${encodeURIComponent(sessionId)}/mode`,
       { mode: target });
+    if (!isCurrentSelection(selectionToken, sessionId)) {
+      return;
+    }
     state.details = { ...state.details, mode: result.mode };
     renderHeader();
     showToast(`已切换为${MODE_LABELS[result.mode] || result.mode}模式`, "success");
   } catch (error) {
+    if (!isCurrentSelection(selectionToken, sessionId)) {
+      return;
+    }
     showError(error);
     if (error instanceof ApiError && error.status === 409) {
-      await refreshSessionDetails().catch(showError);
+      await loadSessionDetailsFor(selectionToken, sessionId).catch((refreshError) => {
+        if (isCurrentSelection(selectionToken, sessionId)) {
+          showError(refreshError);
+        }
+      });
     }
   }
 }
@@ -805,44 +812,52 @@ async function sendMessage(event) {
   if (!state.sessionId || state.sending) {
     return;
   }
+  const selectionToken = state.selectionToken;
   const sessionId = state.sessionId;
+  const runSelectionEpoch = state.runSelectionEpoch;
   const input = $("#composer-input");
   const body = input.value;
   if (!body.trim()) {
     return;
   }
   let pending = state.composerRequest;
-  if (!pending || pending.body !== body) {
-    pending = { requestId: newRequestId(), body };
+  if (!pending || pending.body !== body || pending.sessionId !== sessionId) {
+    pending = { requestId: newRequestId(), body, sessionId };
   }
+  const sendSequence = ++state.sendSequence;
   state.composerRequest = pending;
   state.sending = true;
   renderComposer();
+  const isCurrentSend = () => state.sendSequence === sendSequence
+    && isCurrentSelection(selectionToken, sessionId);
   try {
     const receipt = await request("POST", `/sessions/${encodeURIComponent(sessionId)}/messages`,
       { requestId: pending.requestId, body: pending.body });
-    if (state.sessionId !== sessionId) {
+    if (!isCurrentSend()) {
       return;
     }
     state.composerRequest = null;
     input.value = "";
-    state.followRun = { sessionId, runId: receipt.runId };
-    if (findRun(receipt.runId)) {
-      state.selectedRunId = receipt.runId;
-      state.followRun = null;
-      renderAll();
-      await refreshSelectedRunRelated();
+    if (runSelectionEpoch === state.runSelectionEpoch) {
+      state.followRun = { sessionId, runId: receipt.runId };
+      if (findRun(receipt.runId)) {
+        state.selectedRunId = receipt.runId;
+        state.followRun = null;
+        renderAll();
+        await refreshSelectedRunRelated();
+      }
     }
     showToast("消息已受理", "success");
   } catch (error) {
-    if (state.sessionId === sessionId && error instanceof ApiError && error.status === 409) {
+    if (!isCurrentSend()) {
+      return;
+    }
+    if (error instanceof ApiError && error.status === 409) {
       state.composerRequest = null;
     }
-    if (state.sessionId === sessionId) {
-      showError(error);
-    }
+    showError(error);
   } finally {
-    if (state.sessionId === sessionId) {
+    if (isCurrentSend()) {
       state.sending = false;
       renderComposer();
     }
