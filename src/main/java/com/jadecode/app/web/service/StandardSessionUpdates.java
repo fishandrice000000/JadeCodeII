@@ -162,6 +162,24 @@ public final class StandardSessionUpdates implements SessionUpdates, AutoCloseab
         connections.clear();
         scheduler.shutdownNow();
         writerExecutor.shutdownNow();
+        awaitTermination(scheduler, "会话提交补读");
+        awaitTermination(writerExecutor, "会话实时写出");
+    }
+
+    /**
+     * 等待执行器退出，避免关闭 SQLite 后仍有后台线程访问数据库。
+     *
+     * @param executor 已请求停止的执行器
+     * @param label 日志说明
+     */
+    private static void awaitTermination(java.util.concurrent.ExecutorService executor, String label) {
+        try {
+            if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
+                LOGGER.log(System.Logger.Level.WARNING, label + "执行器未在关闭时限内退出");
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     /**

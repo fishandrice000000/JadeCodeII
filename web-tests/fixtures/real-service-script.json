@@ -1,0 +1,127 @@
+{
+  "requests": {
+    "delivery-run-1-t1": [
+      {
+        "reply": {
+          "content": [
+            {
+              "type": "toolCall",
+              "providerCallId": "provider-delivery-1",
+              "name": "record_delivery_decision",
+              "arguments": {
+                "requiresDelivery": false,
+                "reason": "真实服务页面验收"
+              }
+            }
+          ]
+        }
+      }
+    ],
+    "mr-run-1-t1": [
+      {
+        "reply": {
+          "content": [
+            {
+              "type": "toolCall",
+              "providerCallId": "provider-shell-1",
+              "name": "shell",
+              "arguments": {
+                "command": "echo approved"
+              }
+            }
+          ]
+        }
+      }
+    ],
+    "mr-run-1-t2": [
+      {
+        "reply": {
+          "content": [
+            {
+              "type": "text",
+              "text": "已完成审批测试"
+            }
+          ]
+        }
+      }
+    ],
+    "delivery-run-2-t1": [
+      {
+        "reply": {
+          "content": [
+            {
+              "type": "toolCall",
+              "providerCallId": "provider-delivery-2",
+              "name": "record_delivery_decision",
+              "arguments": {
+                "requiresDelivery": false,
+                "reason": "真实服务页面验收"
+              }
+            }
+          ]
+        }
+      }
+    ],
+    "mr-run-2-t1": [
+      {
+        "reply": {
+          "content": [
+            {
+              "type": "toolCall",
+              "providerCallId": "provider-shell-2",
+              "name": "shell",
+              "arguments": {
+                "command": "sleep 30"
+              }
+            }
+          ]
+        }
+      }
+    ],
+    "delivery-run-3-t1": [
+      {
+        "reply": {
+          "content": [
+            {
+              "type": "toolCall",
+              "providerCallId": "provider-delivery-3",
+              "name": "record_delivery_decision",
+              "arguments": {
+                "requiresDelivery": false,
+                "reason": "真实服务页面验收"
+              }
+            }
+          ]
+        }
+      }
+    ],
+    "mr-run-3-t1": [
+      {
+        "reply": {
+          "content": [
+            {
+              "type": "toolCall",
+              "providerCallId": "provider-shell-3",
+              "name": "shell",
+              "arguments": {
+                "command": "sleep 8"
+              }
+            }
+          ]
+        }
+      }
+    ],
+    "mr-run-3-t2": [
+      {
+        "reply": {
+          "content": [
+            {
+              "type": "text",
+              "text": "后台执行完成"
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

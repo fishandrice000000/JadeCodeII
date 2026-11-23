@@ -39,6 +39,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Flow;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 提供本地回环地址上的 HTTP 入口，把请求路由到 {@link SessionApi} 和静态 Web 资源。
@@ -141,6 +142,13 @@ public final class LocalWebServer implements AutoCloseable {
         }
         if (executor != null) {
             executor.shutdownNow();
+            try {
+                if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
+                    LOGGER.log(System.Logger.Level.WARNING, "HTTP 请求执行器未在关闭时限内退出");
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
             executor = null;
         }
         security = null;
