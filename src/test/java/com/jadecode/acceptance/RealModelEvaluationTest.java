@@ -137,20 +137,21 @@ class RealModelEvaluationTest {
                 System.out.println(report);
             }
         } finally {
-            cleanRootOwned(workspace);
+            cleanRootOwned(folder);
         }
     }
 
     /**
      * 清理 Sandbox 容器以 root 写入的 Python 缓存，避免 JUnit 临时目录无法删除。
      *
-     * @param workspace 工作目录
+     * @param root 测试临时根目录
      * @throws Exception 清理命令失败
      */
-    private static void cleanRootOwned(Path workspace) throws Exception {
+    private static void cleanRootOwned(Path root) throws Exception {
         Process process = new ProcessBuilder("docker", "run", "--rm", "-v",
-                workspace + ":/workspace", "--entrypoint", "/bin/sh", IMAGE,
-                "-c", "rm -rf /workspace/__pycache__").redirectErrorStream(true).start();
+                root + ":/workspace", "--entrypoint", "/bin/sh", IMAGE,
+                "-c", "find /workspace -name __pycache__ -type d -prune -exec rm -rf {} +")
+                .redirectErrorStream(true).start();
         assertTrue(process.waitFor(60, TimeUnit.SECONDS), "清理 Python 缓存超时");
     }
 
@@ -257,7 +258,7 @@ class RealModelEvaluationTest {
                 System.out.println(report);
             }
         } finally {
-            cleanRootOwned(workspace);
+            cleanRootOwned(folder);
         }
     }
 
