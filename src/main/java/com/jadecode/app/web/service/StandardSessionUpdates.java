@@ -15,8 +15,11 @@ import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Queue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Flow;
 import java.util.concurrent.RejectedExecutionException;
@@ -56,6 +59,15 @@ public final class StandardSessionUpdates implements SessionUpdates, AutoCloseab
 
     /** 执行提交补读的调度器。 */
     private final ScheduledExecutorService scheduler;
+
+    /** 执行预览交接和网络写出的执行器。 */
+    private final ExecutorService writerExecutor;
+
+    /** Runtime 片段交接队列，避免在模型回调线程上查询 SQLite 或写网络。 */
+    private final Queue<ModelUpdate> previewHandoff = new ConcurrentLinkedQueue<>();
+
+    /** 预览交接的串行化计数。 */
+    private final AtomicInteger previewWip = new AtomicInteger();
 
     /** 当前活跃订阅。 */
     private final CopyOnWriteArraySet<Connection> connections = new CopyOnWriteArraySet<>();
@@ -106,6 +118,7 @@ public final class StandardSessionUpdates implements SessionUpdates, AutoCloseab
             thread.setDaemon(true);
             return thread;
         });
+        this.writerExecutor = Executors.newVirtualThreadPerTaskExecutor();
         source.addListener(this::onModelUpdate);
     }
 
@@ -148,10 +161,12 @@ public final class StandardSessionUpdates implements SessionUpdates, AutoCloseab
         }
         connections.clear();
         scheduler.shutdownNow();
+        writerExecutor.shutdownNow();
     }
 
     /**
-     * 接收 Runtime 片段并按 Session 分发给活跃订阅。
+     * 接收 Runtime 片段并交接给 Web 侧执行器。
+     * 本方法不查询 SQLite，也不等待任何订阅者写出。
      *
      * @param update 当前模型片段
      */
@@ -159,13 +174,69 @@ public final class StandardSessionUpdates implements SessionUpdates, AutoCloseab
         if (closed || connections.isEmpty()) {
             return;
         }
-        String sessionId = sessionOf(update.runId());
-        if (sessionId == null) {
+        previewHandoff.add(update);
+        schedulePreviewDispatch();
+    }
+
+    /**
+     * 安排一次预览交接任务。
+     * Runtime 回调只负责入队和安排，实际 Session 查询与订阅分发在 Web 侧执行。
+     */
+    private void schedulePreviewDispatch() {
+        if (previewWip.getAndIncrement() != 0) {
             return;
         }
-        for (Connection connection : connections) {
-            connection.offerPreview(update, sessionId);
+        try {
+            writerExecutor.execute(this::drainPreviewHandoff);
+        } catch (RejectedExecutionException closedExecutor) {
+            previewWip.decrementAndGet();
         }
+    }
+
+    /**
+     * 串行交接队列中的模型片段，直到队列暂时为空。
+     */
+    private void drainPreviewHandoff() {
+        int missed = 1;
+        for (;;) {
+            ModelUpdate update;
+            while ((update = previewHandoff.poll()) != null) {
+                dispatchPreview(update);
+            }
+            missed = previewWip.addAndGet(-missed);
+            if (missed == 0) {
+                return;
+            }
+        }
+    }
+
+    /**
+     * 查询片段所属 Session 并交给各订阅入队。
+     *
+     * @param update 当前模型片段
+     */
+    private void dispatchPreview(ModelUpdate update) {
+        try {
+            String sessionId = sessionOf(update.runId());
+            if (sessionId == null) {
+                return;
+            }
+            for (Connection connection : connections) {
+                connection.offerPreview(update, sessionId);
+            }
+        } catch (RuntimeException failure) {
+            LOGGER.log(System.Logger.Level.WARNING, "分发模型片段失败", failure);
+        }
+    }
+
+    /**
+     * 判断片段交接队列是否已经空闲。
+     * 供同包测试在请求下游事件前确认所有预览已入队。
+     *
+     * @return 没有待交接片段且没有正在执行的交接任务时为 true
+     */
+    boolean previewHandoffIdle() {
+        return previewHandoff.isEmpty() && previewWip.get() == 0;
     }
 
     /**
@@ -261,7 +332,7 @@ public final class StandardSessionUpdates implements SessionUpdates, AutoCloseab
                 fail(closedScheduler);
                 return;
             }
-            drain();
+            scheduleDrain();
         }
 
         /**
@@ -279,7 +350,7 @@ public final class StandardSessionUpdates implements SessionUpdates, AutoCloseab
                 return;
             }
             demand.getAndUpdate(current -> current > Long.MAX_VALUE - count ? Long.MAX_VALUE : current + count);
-            drain();
+            scheduleDrain();
         }
 
         /**
@@ -312,7 +383,7 @@ public final class StandardSessionUpdates implements SessionUpdates, AutoCloseab
                         committed.addLast(new Committed(update));
                     }
                 }
-                drain();
+                scheduleDrain();
             } catch (NoSuchElementException | IllegalArgumentException terminal) {
                 fail(terminal);
             } catch (RuntimeException failure) {
@@ -335,23 +406,53 @@ public final class StandardSessionUpdates implements SessionUpdates, AutoCloseab
                 if (cancelled) {
                     return;
                 }
-                previewQueue.removeIf(event -> event.update().runId().equals(update.runId())
-                        && event.update().modelRequestId().equals(update.modelRequestId()));
+                int attempt = update.attemptNumber();
+                previewQueue.removeIf(event -> samePreviewRequest(event.update(), update)
+                        && event.update().attemptNumber() < attempt);
+                for (Preview event : previewQueue) {
+                    if (samePreviewRequest(event.update(), update)
+                            && event.update().attemptNumber() > attempt) {
+                        return;
+                    }
+                }
                 while (previewQueue.size() >= previewQueueLimit) {
                     previewQueue.removeFirst();
                 }
                 previewQueue.addLast(new Preview(update));
             }
-            drain();
+            scheduleDrain();
+        }
+
+        /**
+         * 判断两个片段是否属于同一 run 和逻辑模型请求。
+         *
+         * @param existing 已入队的片段
+         * @param incoming 新片段
+         * @return 属于同一预览序列时为 true
+         */
+        private boolean samePreviewRequest(ModelUpdate existing, ModelUpdate incoming) {
+            return existing.runId().equals(incoming.runId())
+                    && existing.modelRequestId().equals(incoming.modelRequestId());
+        }
+
+        /**
+         * 安排一次下游写出。网络写出不在 Runtime 回调或补读调度线程上执行。
+         */
+        private void scheduleDrain() {
+            if (wip.getAndIncrement() != 0) {
+                return;
+            }
+            try {
+                writerExecutor.execute(this::drain);
+            } catch (RejectedExecutionException closedExecutor) {
+                fail(closedExecutor);
+            }
         }
 
         /**
          * 向下游发送可交付的事件。已提交更新优先于预览。
          */
         private void drain() {
-            if (wip.getAndIncrement() != 0) {
-                return;
-            }
             int missed = 1;
             for (;;) {
                 if (isCancelled()) {
