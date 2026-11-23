@@ -48,7 +48,7 @@ class DockerSandboxTest {
     private static final JsonNodeFactory NODES = JsonNodeFactory.instance;
 
     /** 供验收中宿主摘要核对的工具集。 */
-    private static final StandardCodingTools DIGEST = new StandardCodingTools();
+    private static final StandardCodingTools DIGEST = new StandardCodingTools(3600);
 
     /** 每个测试独立的临时目录，存放工作目录。 */
     @TempDir

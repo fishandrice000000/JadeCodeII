@@ -112,6 +112,43 @@ class LocalServiceAcceptanceTest {
     }
 
     /**
+     * 通过正式服务走完 Executor 提交验收、Verifier 读取副本并提交报告，以及 Task 维护发布覆盖。
+     *
+     * @throws Exception 启动、HTTP 或轮询失败
+     */
+    @Test
+    void verifiesDeliveryAndPublishesTaskCoverage() throws Exception {
+        Path workspace = Files.createDirectories(folder.resolve("workspace")).toRealPath();
+        Path scriptFile = folder.resolve("verification-script.json");
+        Files.writeString(scriptFile, verificationScript().toPrettyString(), StandardCharsets.UTF_8);
+        Settings settings = new Settings(folder.resolve("verification-state"), 0, new ScriptedModel(scriptFile),
+                ExecutionSettings.defaults(), IMAGE,
+                Map.of(workspace, new WorkspaceExecution(IMAGE, List.of(), List.of())));
+        try (StandardLocalService service = new StandardLocalService()) {
+            URI address = service.start(settings);
+            JsonNode session = json(send(HTTP, address, "POST", "/sessions",
+                    """
+                            {"workspace":%s,"newTask":{"goal":"验收文件","constraints":[]}}
+                            """.formatted(JSON.writeValueAsString(workspace.toString())), 201));
+            String sessionId = session.get("sessionId").asText();
+            JsonNode accepted = json(send(HTTP, address, "POST", "/sessions/" + sessionId + "/messages",
+                    """
+                            {"requestId":"request-1","body":"创建 app.txt 并提交验收。"}
+                            """, 202));
+            String runId = accepted.get("runId").asText();
+            awaitCompleted(HTTP, address, runId);
+            JsonNode reports = json(send(HTTP, address, "GET", "/runs/" + runId + "/verification-reports",
+                    null, 200));
+            assertEquals(1, reports.size());
+            assertTrue(reports.get(0).get("report").get("passed").asBoolean());
+            assertTrue(reports.get(0).get("report").get("summary").asText().contains("app.txt"));
+            assertEquals("ok\n", Files.readString(workspace.resolve("app.txt")));
+            JsonNode task = awaitTaskVersion(address, 2);
+            assertTrue(task.get("coveredHistory").size() > 0);
+        }
+    }
+
+    /**
      * 构造成功回复。
      *
      * @param blocks 有序内容块
@@ -179,6 +216,112 @@ class LocalServiceAcceptanceTest {
         ArrayNode blocks = JSON.createArrayNode();
         blocks.add(tool(providerCallId, "write_file", arguments));
         return attempt(blocks);
+    }
+
+    /**
+     * 构造提交验收、Verifier 报告和 Task 覆盖发布脚本。
+     *
+     * @return 脚本根对象
+     */
+    private static ObjectNode verificationScript() {
+        ObjectNode root = JSON.createObjectNode();
+        ObjectNode requests = root.putObject("requests");
+        requests.set("delivery-run-1-t1", JSON.createArrayNode().add(decision(true)));
+        requests.set("mr-run-1-t1", JSON.createArrayNode()
+                .add(writeAttempt("provider-create", "app.txt", "ok\n", null)));
+        ArrayNode submission = JSON.createArrayNode();
+        ObjectNode submitCall = JSON.createObjectNode().put("type", "toolCall")
+                .put("providerCallId", "provider-submit").put("name", "submit_verification");
+        ObjectNode submitArguments = JSON.createObjectNode().put("goal", "交付 app.txt");
+        submitArguments.putArray("acceptanceCriteria").add("app.txt 存在且内容为 ok");
+        submitCall.set("arguments", submitArguments);
+        submission.add(submitCall);
+        requests.set("mr-run-1-t2", JSON.createArrayNode().add(attempt(submission)));
+        ArrayNode verifierRead = JSON.createArrayNode();
+        verifierRead.add(tool("provider-verifier-read", "read_file",
+                JSON.createObjectNode().put("path", "app.txt")));
+        requests.set("vr-verification-call-run-1-t2-b0-t1", JSON.createArrayNode()
+                .add(attempt(verifierRead)));
+        ArrayNode verifierReport = JSON.createArrayNode();
+        ObjectNode report = JSON.createObjectNode().put("type", "toolCall")
+                .put("providerCallId", "provider-verifier-report").put("name", "submit_verification_report");
+        ObjectNode reportArguments = JSON.createObjectNode().put("passed", true)
+                .put("summary", "app.txt 已读取且内容正确");
+        reportArguments.putArray("evidence").add("read_file 返回 ok");
+        report.set("arguments", reportArguments);
+        verifierReport.add(report);
+        requests.set("vr-verification-call-run-1-t2-b0-t2", JSON.createArrayNode()
+                .add(attempt(verifierReport)));
+        addTaskMaintenance(requests, root);
+        return root;
+    }
+
+    /**
+     * 添加空 Task 摘要和 Curator 提交，驱动 Task 维护发布覆盖。
+     *
+     * @param requests 普通请求对象
+     * @param root 脚本根对象
+     */
+    private static void addTaskMaintenance(ObjectNode requests, ObjectNode root) {
+        ArrayNode extraction = JSON.createArrayNode();
+        ObjectNode record = JSON.createObjectNode().put("type", "toolCall").put("providerCallId", "provider-task")
+                .put("name", "record_task_memory");
+        record.set("arguments", JSON.createObjectNode().set("items", JSON.createArrayNode()));
+        extraction.add(record);
+        requests.set("task-rollout-1", JSON.createArrayNode().add(attempt(extraction)));
+        ArrayNode curator = root.putArray("curator");
+        ObjectNode read = curator.addObject().put("taskId", "task-1").put("turn", 1);
+        ArrayNode readContent = JSON.createArrayNode();
+        ObjectNode readCall = JSON.createObjectNode().put("type", "toolCall").put("providerCallId", "provider-read")
+                .put("name", "read_material");
+        readCall.set("arguments", JSON.createObjectNode().put("materialId", "rollout:rollout-1"));
+        readContent.add(readCall);
+        read.set("attempts", JSON.createArrayNode().add(attempt(readContent)));
+        ObjectNode submit = curator.addObject().put("taskId", "task-1").put("turn", 2);
+        ArrayNode submitContent = JSON.createArrayNode();
+        ObjectNode submitCall = JSON.createObjectNode().put("type", "toolCall")
+                .put("providerCallId", "provider-submit-memory").put("name", "submit_task_memory");
+        ObjectNode submitArguments = JSON.createObjectNode().put("baselineVersion", 1);
+        submitArguments.putArray("reviewedMaterials").add("rollout:rollout-1");
+        submitArguments.putArray("changes");
+        submitCall.set("arguments", submitArguments);
+        submitContent.add(submitCall);
+        submit.set("attempts", JSON.createArrayNode().add(attempt(submitContent)));
+    }
+
+    /**
+     * 构造交付判定尝试。
+     *
+     * @param required 是否要求交付
+     * @return 尝试对象
+     */
+    private static ObjectNode decision(boolean required) {
+        ArrayNode content = JSON.createArrayNode();
+        ObjectNode block = JSON.createObjectNode().put("type", "toolCall")
+                .put("providerCallId", "provider-decision").put("name", "record_delivery_decision");
+        block.set("arguments", JSON.createObjectNode().put("requiresDelivery", required).put("reason", "固定判定"));
+        content.add(block);
+        return attempt(content);
+    }
+
+    /**
+     * 轮询 Task 最新版本。
+     *
+     * @param address 服务地址
+     * @param minimum 最小版本
+     * @return Task 快照
+     * @throws Exception 请求或等待失败
+     */
+    private static JsonNode awaitTaskVersion(URI address, long minimum) throws Exception {
+        long deadline = System.nanoTime() + Duration.ofSeconds(60).toNanos();
+        while (System.nanoTime() < deadline) {
+            JsonNode task = json(send(HTTP, address, "GET", "/tasks/task-1", null, 200));
+            if (task.get("version").asLong() >= minimum) {
+                return task;
+            }
+            Thread.sleep(200);
+        }
+        throw new AssertionError("等待 Task 版本超时");
     }
 
     /**

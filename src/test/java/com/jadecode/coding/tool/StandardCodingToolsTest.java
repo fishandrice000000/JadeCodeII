@@ -35,7 +35,7 @@ class StandardCodingToolsTest {
     private static final JsonNodeFactory NODES = JsonNodeFactory.instance;
 
     /** 待验收的工具集实例。 */
-    private final StandardCodingTools tools = new StandardCodingTools();
+    private final StandardCodingTools tools = new StandardCodingTools(3600);
 
     /** 宿主侧核对使用的临时工作目录。 */
     @TempDir

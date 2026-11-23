@@ -47,9 +47,6 @@ public final class StandardCodingTools implements CodingTools {
     /** shell 中出现管道、重定向、命令串接、替换或换行时不允许自动重试。 */
     private static final Pattern SHELL_OPERATORS = Pattern.compile("[;&|<>`$(\\)\r\n]");
 
-    /** 未显式配置时允许的 Shell 单次最长时限（秒），接线时按应用配置校准。 */
-    public static final int DEFAULT_MAX_SHELL_TIMEOUT_SECONDS = 3600;
-
     /** 与实例上限无关的三个工具定义，名称和参数结构与 Worker 的输入契约一致。 */
     private static final List<ModelInput.ToolDefinition> FIXED_DEFINITIONS = List.of(
             new ModelInput.ToolDefinition("read_file", "读取工作目录内一个文本文件的完整内容",
@@ -69,13 +66,6 @@ public final class StandardCodingTools implements CodingTools {
 
     /** 按实例上限生成的四个工具定义，Shell 的 Schema 声明 timeoutSeconds 的取值范围。 */
     private final List<ModelInput.ToolDefinition> definitions;
-
-    /**
-     * 创建使用默认 Shell 限时上限的 Coding 工具集。
-     */
-    public StandardCodingTools() {
-        this(DEFAULT_MAX_SHELL_TIMEOUT_SECONDS);
-    }
 
     /**
      * 创建 Coding 工具集。恢复策略与核对无状态，可由多个角色共用。

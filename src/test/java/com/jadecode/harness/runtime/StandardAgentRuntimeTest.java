@@ -601,7 +601,7 @@ class StandardAgentRuntimeTest {
             stopper = new EnvironmentStopper(sandbox, Duration.ofSeconds(5), List.of(Duration.ofMillis(1)),
                     wait -> {
                     });
-            StandardCodingTools tools = new StandardCodingTools();
+            StandardCodingTools tools = new StandardCodingTools(3600);
             AgentRuntimeSettings settings = new AgentRuntimeSettings(replyLimit, 2, 2,
                     new ExecutionModelOptions(
                             new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),

@@ -999,7 +999,7 @@ class AgentRuntimeReviewRegressionTest {
             stopper = new EnvironmentStopper(sandbox, Duration.ofMillis(1000),
                     java.util.Collections.nCopies(stopRetryWaits, Duration.ofMillis(1)), wait -> {
                     });
-            StandardCodingTools tools = new StandardCodingTools();
+            StandardCodingTools tools = new StandardCodingTools(3600);
             settings = new AgentRuntimeSettings(replyLimit, 2, 2,
                     new ExecutionModelOptions(
                             new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),

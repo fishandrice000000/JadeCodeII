@@ -154,7 +154,7 @@ final class VerificationFixture implements AutoCloseable {
         this.stopper = new EnvironmentStopper(sandbox, Duration.ofSeconds(2), List.of(Duration.ofMillis(1)),
                 wait -> {
                 });
-        StandardCodingTools coding = new StandardCodingTools();
+        StandardCodingTools coding = new StandardCodingTools(3600);
         HarnessContextTools harness = new HarnessContextTools(history);
         List<ModelInput.ToolDefinition> verifierTools = new ArrayList<>(coding.definitions());
         verifierTools.addAll(harness.definitions());

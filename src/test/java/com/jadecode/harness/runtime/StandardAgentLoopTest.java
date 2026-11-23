@@ -430,7 +430,7 @@ class StandardAgentLoopTest {
         private final EnvironmentStopper stopper;
 
         /** 提供恢复策略占位，模型请求推进不应触碰工具。 */
-        private final StandardCodingTools tools = new StandardCodingTools();
+        private final StandardCodingTools tools = new StandardCodingTools(3600);
 
         /**
          * 为指定适配器建立测试设施。

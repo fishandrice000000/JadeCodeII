@@ -687,7 +687,7 @@ class StandardAgentLoopBatchTest {
                     wait -> {
                     });
             preapproved = preapprovedCommands;
-            StandardCodingTools tools = new StandardCodingTools();
+            StandardCodingTools tools = new StandardCodingTools(3600);
             settings = new AgentRuntimeSettings(8, 2, 2,
                     new ExecutionModelOptions(
                             new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),

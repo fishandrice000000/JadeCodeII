@@ -21,13 +21,6 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class EnvironmentStopper {
 
-    /** 单次停止尝试的默认超时。 */
-    private static final Duration DEFAULT_ATTEMPT_TIMEOUT = Duration.ofSeconds(15);
-
-    /** 默认的重试等待序列：5、10、20、40、80 秒。 */
-    private static final List<Duration> DEFAULT_RETRY_WAITS = List.of(Duration.ofSeconds(5), Duration.ofSeconds(10),
-            Duration.ofSeconds(20), Duration.ofSeconds(40), Duration.ofSeconds(80));
-
     /** 停止与清理使用的 Sandbox。 */
     private final Sandbox sandbox;
 
@@ -48,15 +41,6 @@ public final class EnvironmentStopper {
 
     /** 每个登记的独占监视器，使占位检查与发起操作在同一临界区内完成。 */
     private final java.util.Map<String, Object> registrationMonitors = new java.util.concurrent.ConcurrentHashMap<>();
-
-    /**
-     * 以默认退避参数创建停止确认器。
-     *
-     * @param sandbox 停止与清理使用的 Sandbox
-     */
-    public EnvironmentStopper(Sandbox sandbox) {
-        this(sandbox, DEFAULT_ATTEMPT_TIMEOUT, DEFAULT_RETRY_WAITS, Delayer::sleep);
-    }
 
     /**
      * 以指定参数创建停止确认器。
