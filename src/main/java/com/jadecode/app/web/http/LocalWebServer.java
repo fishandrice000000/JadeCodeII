@@ -174,6 +174,13 @@ public final class LocalWebServer implements AutoCloseable {
         } catch (IllegalStateException failure) {
             LOGGER.log(System.Logger.Level.ERROR, "HTTP 请求遇到内部状态异常", failure);
             writeError(exchange, ApiException.internalError("服务内部状态异常"));
+        } catch (IOException failure) {
+            if (exchange.getResponseCode() == -1) {
+                LOGGER.log(System.Logger.Level.ERROR, "HTTP 响应写出失败", failure);
+                writeError(exchange, ApiException.internalError("服务内部错误"));
+            } else {
+                LOGGER.log(System.Logger.Level.DEBUG, "HTTP 连接在写出响应时断开");
+            }
         } catch (Exception failure) {
             LOGGER.log(System.Logger.Level.ERROR, "HTTP 请求处理失败", failure);
             writeError(exchange, ApiException.internalError("服务内部错误"));
