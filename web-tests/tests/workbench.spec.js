@@ -381,3 +381,98 @@ test("晚到 202 不覆盖用户手动选中的历史 run", async ({ page, reque
     await request.post(`${control}/release-message-response`);
   }
 });
+
+test("同一 Session 连续切换只允许一条在途请求", async ({ page, request }) => {
+  await page.goto("/");
+  await page.locator('[data-session-id="session-1"]').click();
+  await expect(page.locator('[data-testid="mode-toggle"]')).toHaveText("模式：普通");
+  let putCount = 0;
+  const countPut = (candidate) => {
+    if (candidate.url().includes("/sessions/session-1/mode")
+      && candidate.method() === "PUT") {
+      putCount += 1;
+    }
+  };
+  page.on("request", countPut);
+  await request.post(`${control}/gate-mode?session=session-1`);
+  try {
+    const sent = page.waitForRequest((candidate) =>
+      candidate.url().includes("/sessions/session-1/mode")
+        && candidate.method() === "PUT");
+    const response = page.waitForResponse((candidate) =>
+      candidate.url().includes("/sessions/session-1/mode")
+        && candidate.status() === 200);
+    await page.locator('[data-testid="mode-toggle"]').click();
+    await sent;
+    await expect(page.locator('[data-testid="mode-toggle"]')).toHaveText("切换中…");
+    await expect(page.locator('[data-testid="mode-toggle"]')).toBeDisabled();
+    await page.locator('[data-testid="mode-toggle"]').dispatchEvent("click");
+    await page.waitForTimeout(200);
+    expect(putCount).toBe(1);
+
+    await request.post(`${control}/release-mode`);
+    await response;
+    await expect(page.locator('[data-testid="mode-toggle"]')).toHaveText("模式：YOLO");
+    await expect(page.locator('[data-testid="mode-toggle"]')).toBeEnabled();
+
+    const reverse = page.waitForResponse((candidate) =>
+      candidate.url().includes("/sessions/session-1/mode")
+        && candidate.status() === 200);
+    await page.locator('[data-testid="mode-toggle"]').click();
+    await reverse;
+    await expect(page.locator('[data-testid="mode-toggle"]')).toHaveText("模式：普通");
+    const server = await (await request.get("/sessions/session-1")).json();
+    expect(server.mode).toBe("NORMAL");
+  } finally {
+    page.off("request", countPut);
+    await request.post(`${control}/release-mode`);
+  }
+});
+
+test("模式请求写入前切走再返回会重新读取服务端模式", async ({ page, request }) => {
+  await page.goto("/");
+  await page.locator('[data-session-id="session-1"]').click();
+  await expect(page.locator('[data-testid="mode-toggle"]')).toHaveText("模式：普通");
+  await request.post(`${control}/hold-mode?session=session-1`);
+  try {
+    const sent = page.waitForRequest((candidate) =>
+      candidate.url().includes("/sessions/session-1/mode")
+        && candidate.method() === "PUT");
+    const response = page.waitForResponse((candidate) =>
+      candidate.url().includes("/sessions/session-1/mode")
+        && candidate.status() === 200);
+    await page.locator('[data-testid="mode-toggle"]').click();
+    await sent;
+    await expect(page.locator('[data-testid="mode-toggle"]')).toHaveText("切换中…");
+    await expect(page.locator('[data-testid="mode-toggle"]')).toBeDisabled();
+
+    await page.locator('[data-session-id="session-2"]').click();
+    await expect(page.locator('[data-testid="session-title"]')).toHaveText("session-2");
+    await expect(page.locator('[data-testid="mode-toggle"]')).toHaveText("模式：YOLO");
+    await expect(page.locator('[data-testid="mode-toggle"]')).toBeEnabled();
+
+    const bResponse = page.waitForResponse((candidate) =>
+      candidate.url().includes("/sessions/session-2/mode")
+        && candidate.status() === 200);
+    await page.locator('[data-testid="mode-toggle"]').click();
+    await bResponse;
+    await expect(page.locator('[data-testid="mode-toggle"]')).toHaveText("模式：普通");
+
+    await page.locator('[data-session-id="session-1"]').click();
+    await expect(page.locator('[data-testid="session-title"]')).toHaveText("session-1");
+    await expect(page.locator('[data-testid="mode-toggle"]')).toHaveText("切换中…");
+    await expect(page.locator('[data-testid="mode-toggle"]')).toBeDisabled();
+
+    await request.post(`${control}/release-mode`);
+    await response;
+    await expect(page.locator('[data-testid="mode-toggle"]')).toHaveText("模式：YOLO", {
+      timeout: 5_000,
+    });
+    const serverA = await (await request.get("/sessions/session-1")).json();
+    const serverB = await (await request.get("/sessions/session-2")).json();
+    expect(serverA.mode).toBe("YOLO");
+    expect(serverB.mode).toBe("NORMAL");
+  } finally {
+    await request.post(`${control}/release-mode`);
+  }
+});

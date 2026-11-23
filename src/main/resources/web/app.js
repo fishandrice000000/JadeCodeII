@@ -65,6 +65,7 @@ const state = {
   followRun: null,
   runSelectionEpoch: 0,
   sendSequence: 0,
+  modeRequests: new Map(),
   sending: false,
   previewFrame: null,
   toastTimer: null,
@@ -745,30 +746,51 @@ async function toggleMode() {
   if (!state.details || hasUnfinishedRun()) {
     return;
   }
-  const selectionToken = state.selectionToken;
   const sessionId = state.sessionId;
+  if (state.modeRequests.has(sessionId)) {
+    return;
+  }
+  const selectionToken = state.selectionToken;
   const target = state.details.mode === "YOLO" ? "NORMAL" : "YOLO";
+  state.modeRequests.set(sessionId, { selectionToken, target });
+  renderHeader();
   try {
     const result = await request("PUT", `/sessions/${encodeURIComponent(sessionId)}/mode`,
       { mode: target });
-    if (!isCurrentSelection(selectionToken, sessionId)) {
+    if (state.sessionId !== sessionId) {
       return;
     }
-    state.details = { ...state.details, mode: result.mode };
-    renderHeader();
-    showToast(`已切换为${MODE_LABELS[result.mode] || result.mode}模式`, "success");
+    if (state.selectionToken === selectionToken) {
+      state.details = { ...state.details, mode: result.mode };
+      renderHeader();
+      showToast(`已切换为${MODE_LABELS[result.mode] || result.mode}模式`, "success");
+      return;
+    }
+    // 用户切走再回到同一 Session：当前页面读到的是写入前状态，按当前选择重新查询。
+    try {
+      await loadSessionDetailsFor(state.selectionToken, sessionId);
+    } catch (refreshError) {
+      if (state.sessionId === sessionId) {
+        showError(refreshError);
+      }
+    }
   } catch (error) {
-    if (!isCurrentSelection(selectionToken, sessionId)) {
+    if (state.sessionId !== sessionId) {
       return;
     }
     showError(error);
     if (error instanceof ApiError && error.status === 409) {
-      await loadSessionDetailsFor(selectionToken, sessionId).catch((refreshError) => {
-        if (isCurrentSelection(selectionToken, sessionId)) {
+      try {
+        await loadSessionDetailsFor(state.selectionToken, sessionId);
+      } catch (refreshError) {
+        if (state.sessionId === sessionId) {
           showError(refreshError);
         }
-      });
+      }
     }
+  } finally {
+    state.modeRequests.delete(sessionId);
+    renderHeader();
   }
 }
 
@@ -1103,12 +1125,14 @@ function renderHeader() {
   }
 
   const busy = hasUnfinishedRun();
+  const modeSwitching = state.modeRequests.has(state.details.session.sessionId);
   actions.append(el("button", {
     type: "button",
     className: "secondary-button",
-    text: `模式：${MODE_LABELS[state.details.mode] || state.details.mode}`,
-    title: busy ? "Session 仍有排队或进行中的 run，不能切换模式" : "切换普通 / YOLO 模式",
-    disabled: busy,
+    text: modeSwitching ? "切换中…" : `模式：${MODE_LABELS[state.details.mode] || state.details.mode}`,
+    title: modeSwitching ? "模式切换正在等待服务端响应"
+        : busy ? "Session 仍有排队或进行中的 run，不能切换模式" : "切换普通 / YOLO 模式",
+    disabled: busy || modeSwitching,
     dataset: { testid: "mode-toggle" },
     onClick: toggleMode,
   }));

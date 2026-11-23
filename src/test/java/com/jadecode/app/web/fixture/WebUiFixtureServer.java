@@ -138,6 +138,15 @@ public final class WebUiFixtureServer {
             api.gateMode(sessionId);
             respond(exchange, 204);
         });
+        control.createContext("/hold-mode", exchange -> {
+            String sessionId = controlSession(exchange);
+            if (!exchange.getRequestMethod().equalsIgnoreCase("POST") || sessionId == null) {
+                respond(exchange, 400);
+                return;
+            }
+            api.holdModeBeforeApply(sessionId);
+            respond(exchange, 204);
+        });
         control.createContext("/release-mode", exchange -> {
             if (!exchange.getRequestMethod().equalsIgnoreCase("POST")) {
                 respond(exchange, 405);
@@ -301,6 +310,15 @@ public final class WebUiFixtureServer {
 
         /** 阻塞模式响应的闩锁。 */
         private CountDownLatch modeGate;
+
+        /** 控制模式写入前阻塞的锁。 */
+        private final Object modeApplyGateLock = new Object();
+
+        /** 下一次要在写入前阻塞的 Session。 */
+        private String gatedModeApplySession;
+
+        /** 写入前阻塞模式切换的闩锁。 */
+        private CountDownLatch modeApplyGate;
 
         /** 是否让下一次模式切换返回冲突。 */
         private boolean forceModeConflict;
@@ -521,7 +539,19 @@ public final class WebUiFixtureServer {
         }
 
         /**
-         * 放行当前被阻塞的模式切换响应。
+         * 在写入前阻塞指定 Session 的下一次模式切换请求。
+         *
+         * @param sessionId 要阻塞的 Session ID
+         */
+        void holdModeBeforeApply(String sessionId) {
+            synchronized (modeApplyGateLock) {
+                gatedModeApplySession = sessionId;
+                modeApplyGate = new CountDownLatch(1);
+            }
+        }
+
+        /**
+         * 放行当前被阻塞的模式切换响应和写入前请求。
          */
         void releaseMode() {
             CountDownLatch gate;
@@ -530,6 +560,13 @@ public final class WebUiFixtureServer {
             }
             if (gate != null) {
                 gate.countDown();
+            }
+            CountDownLatch applyGate;
+            synchronized (modeApplyGateLock) {
+                applyGate = modeApplyGate;
+            }
+            if (applyGate != null) {
+                applyGate.countDown();
             }
         }
 
@@ -971,6 +1008,23 @@ public final class WebUiFixtureServer {
 
         @Override
         public boolean setSessionMode(String sessionId, Mode mode) {
+            CountDownLatch applyGate;
+            synchronized (modeApplyGateLock) {
+                applyGate = sessionId.equals(gatedModeApplySession) ? modeApplyGate : null;
+            }
+            if (applyGate != null) {
+                try {
+                    applyGate.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+                synchronized (modeApplyGateLock) {
+                    if (modeApplyGate == applyGate) {
+                        modeApplyGate = null;
+                        gatedModeApplySession = null;
+                    }
+                }
+            }
             CountDownLatch gate;
             synchronized (this) {
                 if (!sessions.containsKey(sessionId)) {
