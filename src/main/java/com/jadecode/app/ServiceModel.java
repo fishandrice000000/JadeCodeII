@@ -20,7 +20,7 @@ import java.util.Optional;
  * 脚本来源读取 JSON 文件并以内容摘要作为来源身份；真实来源只接受 DeepSeek 官方或 OpenCode Go，
  * 认证凭据从环境变量读取，不写入数据库或日志。
  */
-final class ServiceModel {
+public final class ServiceModel {
 
     /** DeepSeek 官方 Anthropic 兼容接口地址。 */
     private static final String DEEPSEEK_BASE_URL = "https://api.deepseek.com/anthropic";
@@ -80,10 +80,10 @@ final class ServiceModel {
         }
         DeepSeekModel deepSeek = (DeepSeekModel) source;
         Provider provider = deepSeek.provider();
-        String providerId = provider == Provider.DEEPSEEK_OFFICIAL ? "deepseek" : "opencode-go";
-        String modelId = provider == Provider.DEEPSEEK_OFFICIAL ? DEEPSEEK_MODEL : OPENCODE_GO_MODEL;
+        String providerId = providerId(provider);
+        String modelId = modelId(provider);
         String baseUrl = provider == Provider.DEEPSEEK_OFFICIAL ? DEEPSEEK_BASE_URL : OPENCODE_GO_BASE_URL;
-        String keyName = provider == Provider.DEEPSEEK_OFFICIAL ? "DEEPSEEK_API_KEY" : "OPENCODE_GO_API_KEY";
+        String keyName = credentialName(provider);
         String apiKey = System.getenv(keyName);
         if (apiKey == null || apiKey.isBlank()) {
             throw new IllegalArgumentException("缺少模型凭据环境变量: " + keyName);
@@ -94,6 +94,46 @@ final class ServiceModel {
         ModelInput.Options options = new ModelInput.Options(providerId, modelId, Optional.empty(),
                 DEFAULT_MAX_OUTPUT_TOKENS);
         return new ServiceModel("deepseek:" + providerId + ":" + modelId, adapter, options);
+    }
+
+    /**
+     * 返回供应商在模型请求中使用的稳定标识。
+     *
+     * @param provider 供应商
+     * @return 请求路由标识
+     */
+    public static String providerId(Provider provider) {
+        return provider == Provider.DEEPSEEK_OFFICIAL ? "deepseek" : "opencode-go";
+    }
+
+    /**
+     * 返回供应商实际调用的模型 ID。
+     *
+     * @param provider 供应商
+     * @return 模型 ID
+     */
+    public static String modelId(Provider provider) {
+        return provider == Provider.DEEPSEEK_OFFICIAL ? DEEPSEEK_MODEL : OPENCODE_GO_MODEL;
+    }
+
+    /**
+     * 返回供应商读取认证凭据的环境变量名。
+     *
+     * @param provider 供应商
+     * @return 环境变量名
+     */
+    public static String credentialName(Provider provider) {
+        return provider == Provider.DEEPSEEK_OFFICIAL ? "DEEPSEEK_API_KEY" : "OPENCODE_GO_API_KEY";
+    }
+
+    /**
+     * 返回供报告和错误信息使用的供应商名称。
+     *
+     * @param provider 供应商
+     * @return 展示名称
+     */
+    public static String displayName(Provider provider) {
+        return provider == Provider.DEEPSEEK_OFFICIAL ? "DeepSeek 官方" : "OpenCode Go";
     }
 
     /**

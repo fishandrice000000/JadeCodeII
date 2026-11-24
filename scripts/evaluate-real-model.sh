@@ -2,5 +2,18 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-: "${OPENCODE_GO_API_KEY:?请显式设置 OPENCODE_GO_API_KEY 后再运行真实模型评估}"
-exec mvn -B -Dtest=RealModelEvaluationTest test
+if [[ $# -ne 1 ]]; then
+  echo "用法: scripts/evaluate-real-model.sh <service.json>" >&2
+  exit 2
+fi
+config="$1"
+if [[ ! -f "$config" ]]; then
+  echo "在线评估配置不存在: $config" >&2
+  exit 2
+fi
+
+exec mvn -B \
+  -Dtest=RealModelEvaluationTest \
+  -Djadecodeii.realModelEvaluation=true \
+  -Djadecodeii.realModelConfig="$config" \
+  test

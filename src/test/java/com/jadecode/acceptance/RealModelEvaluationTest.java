@@ -6,12 +6,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.json.JsonMapper;
-import com.jadecode.app.ExecutionSettings;
-import com.jadecode.app.LocalService.DeepSeekModel;
-import com.jadecode.app.LocalService.Provider;
 import com.jadecode.app.LocalService.Settings;
 import com.jadecode.app.StandardLocalService;
-import com.jadecode.harness.runtime.WorkspaceExecution;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -35,7 +31,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
- * 真实模型代表性任务评估。仅在设置了 OPENCODE_GO_API_KEY 时执行；
+ * 真实模型代表性任务评估。仅在显式设置 {@code jadecodeii.realModelEvaluation=true} 和
+ * {@code jadecodeii.realModelConfig=<service.json>} 时执行；普通 Maven 即使继承 Provider 凭据也会跳过。
  * 每个验收按 verificationId 记录回复数、报告结果和轮询观察耗时，并单列 Executor 工作阶段。
  */
 class RealModelEvaluationTest {
@@ -63,9 +60,12 @@ class RealModelEvaluationTest {
      */
     @Test
     void evaluatePythonRepairDelivery() throws Exception {
-        Assumptions.assumeTrue(hasCredential(), "未设置 OpenCode Go 凭据");
-        ensureImage();
+        Assumptions.assumeTrue(OnlineEvaluationConfig.enabled(),
+                "未显式启用在线评估；使用 scripts/evaluate-real-model.sh <service.json>");
         Path workspace = Files.createDirectories(folder.resolve("workspace")).toRealPath();
+        OnlineEvaluationConfig.Loaded online = OnlineEvaluationConfig.load(OnlineEvaluationConfig.configPath(),
+                folder.resolve("state"), workspace);
+        ensureImage();
         Files.writeString(workspace.resolve("app.py"), """
                 def add(left, right):
                     return left - right
@@ -91,7 +91,7 @@ class RealModelEvaluationTest {
                 if __name__ == "__main__":
                     unittest.main()
                 """, StandardCharsets.UTF_8);
-        Settings settings = settings("state", workspace);
+        Settings settings = online.settings();
         try (StandardLocalService service = new StandardLocalService()) {
             URI address = service.start(settings);
             JsonNode session = createSession(address, workspace, "修复 Python 计算器并提交验收");
@@ -109,7 +109,8 @@ class RealModelEvaluationTest {
                 assertTrue(reports.getLast(), "直接交付应有通过报告");
                 assertEquals(0, verifyPython(workspace));
                 EvaluationDetails details = details(connection, runId, evaluation);
-                String report = textReport(runId, sessionId, evaluation, details, workspace, "直接交付");
+                String report = textReport(runId, sessionId, evaluation, details, workspace, "直接交付",
+                        online.providerLabel(), online.modelId());
                 writeArchive("docs/specs/implementations/09-real-model-evaluation.md", report);
             }
         } finally {
@@ -124,9 +125,12 @@ class RealModelEvaluationTest {
      */
     @Test
     void evaluateRepairAfterVerifierRejection() throws Exception {
-        Assumptions.assumeTrue(hasCredential(), "未设置 OpenCode Go 凭据");
-        ensureImage();
+        Assumptions.assumeTrue(OnlineEvaluationConfig.enabled(),
+                "未显式启用在线评估；使用 scripts/evaluate-real-model.sh <service.json>");
         Path workspace = Files.createDirectories(folder.resolve("repair-workspace")).toRealPath();
+        OnlineEvaluationConfig.Loaded online = OnlineEvaluationConfig.load(OnlineEvaluationConfig.configPath(),
+                folder.resolve("repair-state"), workspace);
+        ensureImage();
         Files.writeString(workspace.resolve("app.py"), """
                 def add(left, right):
                     return left - right
@@ -147,7 +151,7 @@ class RealModelEvaluationTest {
                     unittest.main()
                 """, StandardCharsets.UTF_8);
         byte[] originalTest = Files.readAllBytes(testFile);
-        Settings settings = settings("repair-state", workspace);
+        Settings settings = online.settings();
         try (StandardLocalService service = new StandardLocalService()) {
             URI address = service.start(settings);
             JsonNode session = createSession(address, workspace, "修复计算器并按验收条件补充说明文件");
@@ -171,35 +175,13 @@ class RealModelEvaluationTest {
                 assertTrue(java.util.Arrays.equals(originalTest, Files.readAllBytes(testFile)),
                         "测试文件字节内容不应改变");
                 EvaluationDetails details = details(connection, runId, evaluation);
-                String report = textReport(runId, sessionId, evaluation, details, workspace, "退回修复");
+                String report = textReport(runId, sessionId, evaluation, details, workspace, "退回修复",
+                        online.providerLabel(), online.modelId());
                 writeArchive("docs/specs/implementations/09-real-model-repair-evaluation.md", report);
             }
         } finally {
             cleanRootOwned(folder);
         }
-    }
-
-    /**
-     * 检查评估凭据。
-     *
-     * @return 已设置 OpenCode Go 凭据时为 true
-     */
-    private static boolean hasCredential() {
-        return System.getenv("OPENCODE_GO_API_KEY") != null
-                && !System.getenv("OPENCODE_GO_API_KEY").isBlank();
-    }
-
-    /**
-     * 构造评估设置。
-     *
-     * @param stateName 状态目录名
-     * @param workspace Workspace
-     * @return 服务设置
-     */
-    private Settings settings(String stateName, Path workspace) {
-        return new Settings(folder.resolve(stateName), 0, new DeepSeekModel(Provider.OPENCODE_GO),
-                ExecutionSettings.defaults(), IMAGE,
-                Map.of(workspace, new WorkspaceExecution(IMAGE, List.of(), List.of())));
     }
 
     /**
@@ -339,16 +321,18 @@ class RealModelEvaluationTest {
      * @param details 数据库细节
      * @param workspace Workspace
      * @param kind 场景类型
+     * @param provider 本次实际选择的供应商
+     * @param model 本次实际请求的模型 ID
      * @return Markdown 文本
      * @throws Exception 镜像或提交查询失败
      */
     private static String textReport(String runId, String sessionId, Evaluation evaluation,
-            EvaluationDetails details, Path workspace, String kind) throws Exception {
+            EvaluationDetails details, Path workspace, String kind, String provider, String model) throws Exception {
         StringBuilder report = new StringBuilder();
         report.append("# 09 真实模型评估：").append(kind).append("\n\n")
                 .append("- 运行时间：").append(java.time.Instant.now()).append('\n')
                 .append("- Commit：").append(gitHead()).append('\n')
-                .append("- Provider / 模型：OpenCode Go / deepseek-v4.1-flash\n")
+                .append("- Provider / 模型：").append(provider).append(" / ").append(model).append('\n')
                 .append("- 实际镜像 ID：").append(imageId()).append('\n')
                 .append("- Workspace：").append(workspace).append('\n')
                 .append("- Session：").append(sessionId).append('\n')
