@@ -49,6 +49,9 @@ public final class DockerSandbox implements Sandbox {
     /** 代理容器监听端口。 */
     private static final int PROXY_PORT = 8080;
 
+    /** 每次联网调用专属内部网络上的代理短别名。 */
+    private static final String PROXY_ALIAS = "jcii-proxy";
+
     /** Harness 固定的可信代理镜像，与项目选定的执行镜像分离。 */
     private static final String PROXY_IMAGE = "jadecodeii-gatekeeper:dev";
 
@@ -313,8 +316,8 @@ public final class DockerSandbox implements Sandbox {
         } else {
             arguments.add("--network");
             arguments.add(networkName);
-            // 沙箱只能经内部网络上的代理容器出网，代理地址用容器名经 Docker DNS 解析。
-            String proxy = "http://" + registration.containerName() + PROXY_SUFFIX + ":" + PROXY_PORT;
+            // 代理容器全名可能超过容器内 DNS 解析上限，内部网络上使用固定短别名。
+            String proxy = "http://" + PROXY_ALIAS + ":" + PROXY_PORT;
             for (String variable : List.of("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy")) {
                 arguments.add("-e");
                 arguments.add(variable + "=" + proxy);
@@ -380,6 +383,8 @@ public final class DockerSandbox implements Sandbox {
         arguments.add(proxyName);
         arguments.add("--network");
         arguments.add(internalNetwork);
+        arguments.add("--network-alias");
+        arguments.add(PROXY_ALIAS);
         // 代理只运行 Harness 固定的可信镜像，只读文件系统且不保留任何附加能力。
         arguments.add("--read-only");
         arguments.add("--cap-drop");
@@ -464,8 +469,12 @@ public final class DockerSandbox implements Sandbox {
             Thread.currentThread().interrupt();
         }
         try {
-            removeNetworkQuietly(internalNetwork);
-            removeNetworkQuietly(egressNetwork);
+            if (internalNetwork != null) {
+                removeNetworkQuietly(internalNetwork);
+            }
+            if (egressNetwork != null) {
+                removeNetworkQuietly(egressNetwork);
+            }
         } catch (InterruptedException failure) {
             Thread.currentThread().interrupt();
         }
