@@ -393,7 +393,7 @@ public final class StandardLocalService implements LocalService {
                 EXECUTOR_INSTRUCTIONS,
                 contextLimits(execution, execution.maxOutputTokens().get(RequestRole.EXECUTOR)),
                 contextLimits(execution, execution.maxOutputTokens().get(RequestRole.VERIFIER)),
-                ServiceModel.TOKEN_LIMITS.inputWindow(execution.inputWindowTokens(),
+                inputWindow(execution, execution.inputWindowTokens(),
                         execution.maxOutputTokens().get(RequestRole.DELIVERY)),
                 defaultImage, workspaces, execution.toolTimeout(),
                 execution.verifierReplyMinimum(), execution.verifierReplyRatio(), VERIFIER_INSTRUCTIONS,
@@ -409,10 +409,24 @@ public final class StandardLocalService implements LocalService {
      * @throws IllegalArgumentException 输出上限超出模型能力或无法为输入保留空间
      */
     private static ContextAssembler.Limits contextLimits(ExecutionSettings execution, int outputTokens) {
-        int window = ServiceModel.TOKEN_LIMITS.inputWindow(execution.inputWindowTokens(), outputTokens);
+        int window = inputWindow(execution, execution.inputWindowTokens(), outputTokens);
         int threshold = execution.compactionThresholdTokens()
-                .orElseGet(ServiceModel.TOKEN_LIMITS::defaultCompactionThreshold);
+                .orElseGet(() -> ServiceModel.TOKEN_LIMITS.compactionThreshold(execution.compactionThresholdPercent()));
         return new ContextAssembler.Limits(window, Math.min(window, threshold), execution.toolResultExcerptChars());
+    }
+
+    /**
+     * 使用服务配置的预留比例为一类请求计算有效输入上限。
+     *
+     * @param execution 服务配置的输出预留与估算余量比例
+     * @param configuredInputTokens 当前请求类别配置的输入上限
+     * @param outputTokens 当前请求类别配置的输出上限
+     * @return 当前请求类别可用的输入 token 数
+     * @throws IllegalArgumentException 输出超出模型上限或模型窗口不足以容纳输入
+     */
+    private static int inputWindow(ExecutionSettings execution, int configuredInputTokens, int outputTokens) {
+        return ServiceModel.TOKEN_LIMITS.inputWindow(configuredInputTokens, outputTokens,
+                execution.outputReservePercent(), execution.estimationMarginPercent());
     }
 
     /**
@@ -431,10 +445,10 @@ public final class StandardLocalService implements LocalService {
                 Optional.empty(), maintenance.extractionOutputTokens());
         ModelInput.Options curationOptions = new ModelInput.Options(base.provider(), base.model(),
                 Optional.empty(), maintenance.curationOutputTokens());
-        int extractionWindow = ServiceModel.TOKEN_LIMITS.inputWindow(
+        int extractionWindow = inputWindow(execution,
                 maintenance.extractionInputWindowTokens().orElse(execution.inputWindowTokens()),
                 maintenance.extractionOutputTokens());
-        int curationWindow = ServiceModel.TOKEN_LIMITS.inputWindow(
+        int curationWindow = inputWindow(execution,
                 maintenance.curationInputWindowTokens().orElse(execution.inputWindowTokens()),
                 maintenance.curationOutputTokens());
         ExtractionSettings extraction = new ExtractionSettings(execution.modelAttempts(),

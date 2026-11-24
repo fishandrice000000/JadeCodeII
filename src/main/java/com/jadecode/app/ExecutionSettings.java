@@ -17,7 +17,10 @@ import com.jadecode.harness.model.ExecutionModelOptions.RequestRole;
  * @param verifierReplyRatio 按 Executor 已获准额度计算 Verifier 额度的比例
  * @param modelAttempts 同一模型请求的总尝试上限，含首次尝试
  * @param inputWindowTokens 上下文输入窗口
- * @param compactionThresholdTokens 触发自动压缩的输入 token 数，缺省时按模型总窗口计算
+ * @param outputReservePercent 为模型输出预留的最低窗口百分比
+ * @param estimationMarginPercent 为输入估算误差预留的窗口百分比
+ * @param compactionThresholdPercent 缺省压缩阈值占模型总窗口的百分比
+ * @param compactionThresholdTokens 显式指定的压缩阈值，缺省时使用 compactionThresholdPercent
  * @param toolTimeout 未显式指定时的单次工具限时
  * @param maxShellTimeoutSeconds Shell 可显式指定的单次限时上限
  * @param stopAttemptTimeout 单次 Sandbox 停止确认限时
@@ -28,7 +31,8 @@ import com.jadecode.harness.model.ExecutionModelOptions.RequestRole;
  * @param retainedCompleteTurns 压缩时保留在摘要之外的最近完整 turn 数
  */
 public record ExecutionSettings(int executorReplyLimit, int verifierReplyMinimum, double verifierReplyRatio,
-        int modelAttempts, int inputWindowTokens, OptionalInt compactionThresholdTokens,
+        int modelAttempts, int inputWindowTokens, int outputReservePercent, int estimationMarginPercent,
+        int compactionThresholdPercent, OptionalInt compactionThresholdTokens,
         Duration toolTimeout, int maxShellTimeoutSeconds, Duration stopAttemptTimeout,
         List<Duration> stopRetryDelays, Map<RequestRole, Integer> maxOutputTokens, int summaryOutputTokens,
         int toolResultExcerptChars, int retainedCompleteTurns) {
@@ -41,7 +45,10 @@ public record ExecutionSettings(int executorReplyLimit, int verifierReplyMinimum
      * @param verifierReplyRatio Verifier 按 Executor 额度取值的比例
      * @param modelAttempts 同一模型请求的总尝试上限
      * @param inputWindowTokens 上下文输入窗口
-     * @param compactionThresholdTokens 触发自动压缩的输入 token 数，缺省时按模型总窗口计算
+     * @param outputReservePercent 为模型输出预留的最低窗口百分比
+     * @param estimationMarginPercent 为输入估算误差预留的窗口百分比
+     * @param compactionThresholdPercent 缺省压缩阈值占模型总窗口的百分比
+     * @param compactionThresholdTokens 显式指定的压缩阈值，缺省时使用 compactionThresholdPercent
      * @param toolTimeout 默认工具限时
      * @param maxShellTimeoutSeconds Shell 显式限时上限
      * @param stopAttemptTimeout 单次停止确认限时
@@ -65,6 +72,13 @@ public record ExecutionSettings(int executorReplyLimit, int verifierReplyMinimum
         if (threshold < 1 || inputWindowTokens < threshold) {
             throw new IllegalArgumentException("压缩阈值必须位于输入窗口内");
         }
+        if (outputReservePercent < 0 || outputReservePercent >= 100 || estimationMarginPercent < 0
+                || estimationMarginPercent >= 100 || outputReservePercent + estimationMarginPercent >= 100) {
+            throw new IllegalArgumentException("outputReservePercent 和 estimationMarginPercent 必须非负且合计小于 100");
+        }
+        if (compactionThresholdPercent < 1 || compactionThresholdPercent > 100) {
+            throw new IllegalArgumentException("compactionThresholdPercent 必须在 1 至 100 之间");
+        }
         if (maxShellTimeoutSeconds < 1 || toolTimeout.isZero() || toolTimeout.isNegative()
                 || stopAttemptTimeout.isZero() || stopAttemptTimeout.isNegative()
                 || stopRetryDelays.stream().anyMatch(delay -> delay.isZero() || delay.isNegative())) {
@@ -85,7 +99,8 @@ public record ExecutionSettings(int executorReplyLimit, int verifierReplyMinimum
      * @return 一份可由启动配置覆盖的运行参数
      */
     public static ExecutionSettings defaults() {
-        return new ExecutionSettings(40, 10, 0.5, 3, 1_000_000, OptionalInt.empty(), Duration.ofSeconds(120), 3600,
+        return new ExecutionSettings(40, 10, 0.5, 3, 1_000_000, 5, 3, 90, OptionalInt.empty(),
+                Duration.ofSeconds(120), 3600,
                 Duration.ofSeconds(5), List.of(Duration.ofSeconds(5), Duration.ofSeconds(10),
                         Duration.ofSeconds(20), Duration.ofSeconds(40), Duration.ofSeconds(80)),
                 ExecutionModelOptions.uniformOutputLimits(32_768), 32_768, 4000, 2);

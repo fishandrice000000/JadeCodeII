@@ -43,7 +43,10 @@ java -cp "target/classes:$(cat target/test-classpath.txt)" com.jadecode.app.Loca
 | `verifierReplyRatio` | 0.5 | 单次验收按 Executor 额度乘以比例后向下取整，再和 Verifier 下限取较大值。结果与 Executor 额度相同时调整一个单位 |
 | `modelAttempts` | 3 | 单个逻辑模型请求的尝试次数上限，含首次。Executor、Verifier、交付判定、上下文摘要、Task 提炼和 Curator 共用该上限 |
 | `inputWindowTokens` | 1000000 | 请求配置的输入 token 上限，实际窗口还受模型额度约束 |
-| `compactionThresholdTokens` | 模型总窗口的 90% | 自动压缩的输入估算门限，实际值至多等于该角色的有效输入窗口 |
+| `outputReservePercent` | 5 | 模型总窗口为输出预留的最低整数百分比，取值 0 至 99 |
+| `estimationMarginPercent` | 3 | 模型总窗口为输入估算误差预留的整数百分比，取值 0 至 99，与输出预留比例合计须小于 100 |
+| `compactionThresholdPercent` | 90 | 缺省压缩门限占模型总窗口的整数百分比，取值 1 至 100 |
+| `compactionThresholdTokens` | 由 `compactionThresholdPercent` 计算 | 显式填写时覆盖比例门限，实际值至多等于该角色的有效输入窗口 |
 | `maxOutputTokens` | 各键 32768 | 按 `executor`、`verifier` 和 `delivery` 设置单请求输出 token 上限 |
 | `summaryOutputTokens` | 32768 | 每次上下文摘要请求的输出 token 上限 |
 | `toolResultExcerptChars` | 4000 | 工具结果正文片段和按需回读的回执字符额度，回执页头也占用额度 |
@@ -70,9 +73,9 @@ java -cp "target/classes:$(cat target/test-classpath.txt)" com.jadecode.app.Loca
 | `curationReadChars` | 0 | 单次成功读取回执的字符上限，含续读提示，0 表示无额外上限 |
 | `curationMaxEdits` | 0 | 单次整理提交的最大记忆改动条数，0 表示无额外上限 |
 
-`execution.maxOutputTokens` 是按请求用途填写的 JSON 对象，省略的键各自使用默认值。计算有效输入窗口时，从模型总窗口中扣除输出预留和 3% 的估算余量。输出预留取模型总窗口的 5% 和该类请求输出上限两者中较大的值。服务重启后，新组装的请求使用当前配置，重试已保存的请求时沿用原输入快照。
+`execution.maxOutputTokens` 是按请求用途填写的 JSON 对象，省略的键各自使用默认值。计算有效输入窗口时，从模型总窗口中扣除输出预留和估算余量。输出预留取 `outputReservePercent` 算出的 token 数与该类请求输出上限两者中较大的值。估算余量按 `estimationMarginPercent` 计算，两项预留均向上取整。服务重启后，新组装的请求使用当前配置，重试已保存的请求时沿用原输入快照。
 
-例如模型总窗口和配置输入上限均为 `1,000,000` token 时，输出上限从 `32,768` 调到 `50,000`，有效输入上限仍为 `920,000`。输出上限超过 `50,000` 后，每增加 1 token，输入空间减少 1 token。若输出上限设为 `131,072`，有效输入上限为 `838,928`，默认压缩门限也随之降至 `838,928`。
+例如使用默认比例，模型总窗口和配置输入上限均为 `1,000,000` token 时，输出上限从 `32,768` 调到 `50,000`，有效输入上限仍为 `920,000`。输出上限超过 `50,000` 后，每增加 1 token，输入空间减少 1 token。若输出上限设为 `131,072`，有效输入上限为 `838,928`，默认压缩门限也随之降至 `838,928`。
 
 运行历史显示 Executor 实际等待 Task 的时长、结束原因和采用的版本，也显示验收受理和验收结果。Verifier 内部 turn 仍按对应验收保留。
 

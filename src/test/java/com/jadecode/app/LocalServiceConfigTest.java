@@ -39,7 +39,8 @@ class LocalServiceConfigTest {
         Path workspace = Files.createDirectories(folder.resolve("workspace")).toRealPath();
         Path script = Files.writeString(folder.resolve("script.json"), "{}", StandardCharsets.UTF_8);
         Settings original = new Settings(folder.resolve("state"), 0, new LocalService.ScriptedModel(script),
-                new ExecutionSettings(12, 5, 0.4, 4, 200_000, OptionalInt.of(150_000), Duration.ofSeconds(30), 120,
+                new ExecutionSettings(12, 5, 0.4, 4, 200_000, 10, 4, 75, OptionalInt.of(150_000),
+                        Duration.ofSeconds(30), 120,
                         Duration.ofSeconds(3), List.of(Duration.ofSeconds(1), Duration.ofSeconds(2)),
                         Map.of(RequestRole.EXECUTOR, 6144, RequestRole.VERIFIER, 4096, RequestRole.DELIVERY, 3072),
                         1024, 256, 0),
@@ -92,7 +93,9 @@ class LocalServiceConfigTest {
                 {
                   "stateDirectory": "state",
                   "model": {"type": "scripted", "scriptFile": "script.json"},
-                  "execution": {"maxOutputTokens": {"verifier": 6000}, "retainedCompleteTurns": 0},
+                  "execution": {"maxOutputTokens": {"verifier": 6000}, "retainedCompleteTurns": 0,
+                                "outputReservePercent": 0, "estimationMarginPercent": 0,
+                                "compactionThresholdPercent": 100},
                   "taskMaintenance": {"contextWaitSeconds": 0, "curationOutputTokens": 3000, "curationMaxEdits": 9}
                 }
                 """, StandardCharsets.UTF_8);
@@ -102,6 +105,9 @@ class LocalServiceConfigTest {
         assertEquals(32_768, settings.execution().summaryOutputTokens());
         assertEquals(4000, settings.execution().toolResultExcerptChars());
         assertEquals(0, settings.execution().retainedCompleteTurns());
+        assertEquals(0, settings.execution().outputReservePercent());
+        assertEquals(0, settings.execution().estimationMarginPercent());
+        assertEquals(100, settings.execution().compactionThresholdPercent());
         assertEquals(new TaskMaintenanceConfig(0, OptionalInt.empty(), 32_768, 16_000, 8_000, 50,
                 OptionalInt.empty(), 3000, 12, 0, 0, 9), settings.taskMaintenance());
         LocalServiceConfig.write(config, settings);
@@ -111,7 +117,7 @@ class LocalServiceConfigTest {
     }
 
     /**
-     * 拒绝无效预算和未知的 Task 维护字段。
+     * 拒绝无效的窗口比例、预算和未知的 Task 维护字段。
      *
      * @throws Exception 文件写入失败
      */
@@ -127,6 +133,12 @@ class LocalServiceConfigTest {
                 "\"execution\": {\"summaryOutputTokens\": 0}",
                 "\"execution\": {\"toolResultExcerptChars\": 0}",
                 "\"execution\": {\"retainedCompleteTurns\": -1}",
+                "\"execution\": {\"outputReservePercent\": -1}",
+                "\"execution\": {\"outputReservePercent\": 2.5}",
+                "\"execution\": {\"estimationMarginPercent\": -1}",
+                "\"execution\": {\"outputReservePercent\": 99, \"estimationMarginPercent\": 1}",
+                "\"execution\": {\"compactionThresholdPercent\": 0}",
+                "\"execution\": {\"compactionThresholdPercent\": 101}",
                 "\"taskMaintenance\": {\"contextWaitSeconds\": -1}",
                 "\"taskMaintenance\": {\"curationTurnLimit\": 0}",
                 "\"taskMaintenance\": {\"extractionOutputTokens\": 0}",
@@ -147,16 +159,22 @@ class LocalServiceConfigTest {
     }
 
     /**
-     * 有效窗口应用模型输出预留、估算余量和显式输入上限。
+     * 缺省比例保持原有窗口。配置的比例参与预算，预留向上取整，压缩门限向下取整。
      */
     @Test
     void derivesInputBudgetFromRequestedOutput() {
         ModelTokenLimits limits = ServiceModel.TOKEN_LIMITS;
-        assertEquals(900_000, limits.defaultCompactionThreshold());
-        assertEquals(920_000, limits.inputWindow(1_000_000, 32_768));
-        assertEquals(890_000, limits.inputWindow(1_000_000, 80_000));
-        assertEquals(100_000, limits.inputWindow(100_000, 80_000));
-        assertThrows(IllegalArgumentException.class, () -> limits.inputWindow(1_000_000, 384_001));
+        ExecutionSettings defaults = ExecutionSettings.defaults();
+        assertEquals(900_000, limits.compactionThreshold(defaults.compactionThresholdPercent()));
+        assertEquals(920_000, limits.inputWindow(1_000_000, 32_768,
+                defaults.outputReservePercent(), defaults.estimationMarginPercent()));
+        assertEquals(890_000, limits.inputWindow(1_000_000, 80_000, 5, 3));
+        assertEquals(100_000, limits.inputWindow(100_000, 80_000, 5, 3));
+        assertEquals(967_232, limits.inputWindow(1_000_000, 32_768, 0, 0));
+        assertEquals(860_001, new ModelTokenLimits(1_000_003, 384_000).inputWindow(1_000_003, 32_768, 10, 4));
+        assertEquals(750_002, new ModelTokenLimits(1_000_003, 384_000).compactionThreshold(75));
+        assertThrows(IllegalArgumentException.class, () -> limits.inputWindow(1_000_000, 384_001, 5, 3));
+        assertThrows(IllegalArgumentException.class, () -> limits.inputWindow(1_000_000, 32_768, 0, 99));
     }
 
     /**

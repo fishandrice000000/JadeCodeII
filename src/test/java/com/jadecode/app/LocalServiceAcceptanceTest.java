@@ -187,6 +187,37 @@ class LocalServiceAcceptanceTest {
     }
 
     /**
+     * 通过服务 JSON 调整两项预留比例，核对 Executor 发生输入超限时报告的实际窗口。
+     *
+     * @throws Exception 启动、HTTP 请求或轮询失败
+     */
+    @Test
+    void configuredReserveAndMarginChangeTheExecutorWindow() throws Exception {
+        Path workspace = Files.createDirectories(folder.resolve("workspace")).toRealPath();
+        Files.writeString(folder.resolve("script.json"), script().toPrettyString(), StandardCharsets.UTF_8);
+        Path config = Files.writeString(folder.resolve("service.json"), """
+                {
+                  "stateDirectory": "state",
+                  "model": {"type": "scripted", "scriptFile": "script.json"},
+                  "execution": {"outputReservePercent": 97, "estimationMarginPercent": 2},
+                  "taskMaintenance": {"contextWaitSeconds": 0}
+                }
+                """, StandardCharsets.UTF_8);
+        try (StandardLocalService service = new StandardLocalService()) {
+            URI address = service.start(LocalServiceConfig.load(config));
+            JsonNode session = json(send(HTTP, address, "POST", "/sessions", """
+                    {"workspace":%s,"newTask":{"goal":"验证输入预算","constraints":[]}}
+                    """.formatted(JSON.writeValueAsString(workspace.toString())), 201));
+            ObjectNode message = JSON.createObjectNode().put("requestId", "long-input").put("body", "数".repeat(44_000));
+            JsonNode accepted = json(send(HTTP, address, "POST", "/sessions/" + session.get("sessionId").asText()
+                    + "/messages", message.toString(), 202));
+            JsonNode run = awaitTerminal(HTTP, address, accepted.get("runId").asText());
+            assertEquals("ABORTED", run.path("status").asText());
+            assertTrue(run.path("reason").asText().contains("窗口 10000 tokens"), run.toString());
+        }
+    }
+
+    /**
      * 构造成功回复。
      *
      * @param blocks 有序内容块
@@ -454,7 +485,7 @@ class LocalServiceAcceptanceTest {
     }
 
     /**
-     * 轮询 run 直到完成或中止。
+     * 轮询 run 并验证其进入完成终态。
      *
      * @param client HTTP 客户端
      * @param address 服务地址
@@ -462,15 +493,26 @@ class LocalServiceAcceptanceTest {
      * @throws Exception 请求或等待失败
      */
     private static void awaitCompleted(HttpClient client, URI address, String runId) throws Exception {
+        JsonNode run = awaitTerminal(client, address, runId);
+        assertEquals("COMPLETED", run.path("status").asText(), run.toString());
+    }
+
+    /**
+     * 轮询直至 run 进入完成或中止终态。
+     *
+     * @param client HTTP 客户端
+     * @param address 服务地址
+     * @param runId run ID
+     * @return 终态 run 的 HTTP 响应体
+     * @throws Exception 请求或等待失败
+     */
+    private static JsonNode awaitTerminal(HttpClient client, URI address, String runId) throws Exception {
         long deadline = System.nanoTime() + Duration.ofSeconds(60).toNanos();
         while (System.nanoTime() < deadline) {
             JsonNode run = json(send(client, address, "GET", "/runs/" + runId, null, 200));
             String status = run.get("status").asText();
-            if (status.equals("COMPLETED")) {
-                return;
-            }
-            if (status.equals("ABORTED")) {
-                throw new AssertionError("run 中止: " + run.get("reason"));
+            if (status.equals("COMPLETED") || status.equals("ABORTED")) {
+                return run;
             }
             Thread.sleep(200);
         }

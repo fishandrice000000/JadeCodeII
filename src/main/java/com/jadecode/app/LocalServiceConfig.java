@@ -158,6 +158,9 @@ public final class LocalServiceConfig {
         node.put("verifierReplyRatio", execution.verifierReplyRatio());
         node.put("modelAttempts", execution.modelAttempts());
         node.put("inputWindowTokens", execution.inputWindowTokens());
+        node.put("outputReservePercent", execution.outputReservePercent());
+        node.put("estimationMarginPercent", execution.estimationMarginPercent());
+        node.put("compactionThresholdPercent", execution.compactionThresholdPercent());
         execution.compactionThresholdTokens().ifPresent(value -> node.put("compactionThresholdTokens", value));
         node.put("toolTimeoutSeconds", execution.toolTimeout().toSeconds());
         node.put("maxShellTimeoutSeconds", execution.maxShellTimeoutSeconds());
@@ -271,6 +274,7 @@ public final class LocalServiceConfig {
         }
         requireAllowed(node, Set.of("executorReplyLimit", "verifierReplyMinimum", "verifierReplyRatio",
                 "modelAttempts", "inputWindowTokens", "compactionThresholdTokens",
+                "outputReservePercent", "estimationMarginPercent", "compactionThresholdPercent",
                 "toolTimeoutSeconds", "maxShellTimeoutSeconds", "stopAttemptTimeoutSeconds",
                 "stopRetryDelaysSeconds", "maxOutputTokens",
                 "summaryOutputTokens", "toolResultExcerptChars",
@@ -295,6 +299,9 @@ public final class LocalServiceConfig {
                 optionalDouble(node, "verifierReplyRatio", defaults.verifierReplyRatio()),
                 optionalInt(node, "modelAttempts", defaults.modelAttempts()),
                 optionalInt(node, "inputWindowTokens", defaults.inputWindowTokens()),
+                optionalInt(node, "outputReservePercent", defaults.outputReservePercent()),
+                optionalInt(node, "estimationMarginPercent", defaults.estimationMarginPercent()),
+                optionalInt(node, "compactionThresholdPercent", defaults.compactionThresholdPercent()),
                 optionalPositiveInt(node, "compactionThresholdTokens"),
                 Duration.ofSeconds(optionalLong(node, "toolTimeoutSeconds", defaults.toolTimeout().toSeconds())),
                 optionalInt(node, "maxShellTimeoutSeconds", defaults.maxShellTimeoutSeconds()),
