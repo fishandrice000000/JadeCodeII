@@ -235,7 +235,7 @@ public final class ProcessFirstReleaseFixture implements FirstReleaseFixture {
         List<String> containers = new ArrayList<>();
         try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
                 Statement statement = connection.createStatement();
-                ResultSet rows = statement.executeQuery("SELECT container_name FROM sandbox_instances")) {
+                ResultSet rows = statement.executeQuery("SELECT container_name FROM sandbox_registrations")) {
             while (rows.next()) {
                 containers.add(rows.getString(1));
             }

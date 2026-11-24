@@ -241,10 +241,10 @@ class SqliteHistoryReaderTest {
     }
 
     /**
-     * 核对 Verifier 的断点能够恢复，同时该次验收的内部 turn 不进入会话回放和证据区间。
+     * 核对 Verifier 的断点可恢复，增量回放携带验收身份，证据提炼范围保持独立。
      */
     @Test
-    void keepsVerifierTurnsOutOfSessionHistoryAndReplay() {
+    void replaysVerifierTurnsWithVerificationIdentity() {
         try (SqliteDatabase database = SqliteDatabase.open(folder.resolve("store.db"))) {
             SqliteExecutionStore store = database.executionStore();
             SqliteHistoryReader reader = database.historyReader();
@@ -253,40 +253,44 @@ class SqliteHistoryReaderTest {
             String runId = first.runId();
             assertEquals(StartResult.STARTED, store.tryStartRun(runId));
             ModelRequest executor = StorageStory.request("executor-request", runId, scenario);
-            store.saveExecutorModelRequest(executor, List.of(first.messageId()), Optional.empty());
-            Message submitted = new Message(Message.Role.ASSISTANT, List.of(new TextBlock("提交交付。")),
-                    Optional.empty());
-            store.saveModelReply(new StoredModelReply("executor-reply", executor.id(), submitted, List.of()),
-                    Optional.empty());
+            store.saveExecutorTurn(executor, List.of(first.messageId()), Optional.empty());
+            StorageStory.acceptVerification(database, runId, executor.id(), folder.resolve("copy"));
             HistorySnapshot beforeVerification = reader.readSnapshot(session.id()).orElseThrow();
-            long lastExecutorEvidence = beforeVerification.timelineEvents().turns().getLast().reply().orElseThrow()
-                    .sequence();
+            long lastExecutorEvidence = beforeVerification.timelineEvents().turns().getLast().results()
+                    .getLast().sequence();
 
             ModelRequest verifier = new ModelRequest("verifier-request", runId, Optional.of("verification-1"), 1,
                     executor.input());
-            store.saveVerifierModelRequest(verifier);
-            assertEquals(1, store.recordModelAttempt(verifier.id()));
+            store.saveVerifierTurn(verifier);
+            assertEquals(1, store.incrementTurnAttemptCount(verifier.id()));
             StoredModelReply reply = StorageStory.reply("verifier-reply", verifier.id(), scenario);
             store.saveModelReply(reply, Optional.empty());
-            store.registerSandbox(StorageStory.environment("verifier-sandbox", runId, folder.resolve("copy")));
+            store.saveSandboxRegistration(StorageStory.environment("verifier-sandbox", runId, folder.resolve("copy")));
             String firstCallId = reply.toolCalls().getFirst().id();
-            store.recordToolStart(
-                    new ToolAttempt(firstCallId, "verifier-sandbox", 1, Instant.parse("2026-01-01T00:00:00Z")));
+            store.recordToolAttempt(
+                    new ToolAttempt(firstCallId, Optional.of("verifier-sandbox"), 1,
+                            Instant.parse("2026-01-01T00:00:00Z")));
             ToolResult success = new ToolResult(firstCallId, ToolResult.Status.SUCCESS, "已验证。",
                     ToolResult.Source.WORKER, Optional.empty());
             store.saveToolResult(success);
             String lastCallId = reply.toolCalls().getLast().id();
-            store.recordToolStart(
-                    new ToolAttempt(lastCallId, "verifier-sandbox", 1, Instant.parse("2026-01-01T00:00:01Z")));
+            store.recordToolAttempt(
+                    new ToolAttempt(lastCallId, Optional.of("verifier-sandbox"), 1,
+                            Instant.parse("2026-01-01T00:00:01Z")));
             ToolResult unknown = new ToolResult(lastCallId, ToolResult.Status.OUTCOME_UNKNOWN, "结果待核对。",
                     ToolResult.Source.HARNESS, Optional.empty());
             store.saveUnknownToolBatch(unknown, List.of());
 
-            assertEquals(Optional.of(reply), store.readModelProgress(verifier.id()).orElseThrow().reply());
+            assertEquals(Optional.of(reply), store.readTurnProgress(verifier.id()).orElseThrow().reply());
             assertEquals(Optional.of(success), store.readToolProgress(reply.id()).getFirst().result());
             assertEquals(Optional.of(unknown), store.readToolProgress(reply.id()).getLast().result());
-            assertEquals(beforeVerification, reader.readSnapshot(session.id()).orElseThrow());
-            assertTrue(reader.readUpdatesAfter(beforeVerification.cursor()).isEmpty());
+            assertEquals(beforeVerification.timelineEvents(), reader.readSnapshot(session.id()).orElseThrow()
+                    .timelineEvents());
+            List<ModelTurn> replayed = reader.readUpdatesAfter(beforeVerification.cursor()).stream()
+                    .flatMap(update -> update.changes().turns().stream()).toList();
+            assertEquals(4, replayed.size());
+            assertTrue(replayed.stream().allMatch(turn -> turn.verificationId().equals(Optional.of("verification-1"))));
+            assertEquals(Optional.of(reply), replayed.get(1).reply().map(Evidence::value));
             assertEquals(new SessionHistory(List.of(), List.of(), List.of()),
                     reader.readHistoryRange(session.id(), lastExecutorEvidence, Long.MAX_VALUE).orElseThrow());
         }
@@ -309,28 +313,28 @@ class SqliteHistoryReaderTest {
                 scenario.active().firstMessage().body(), 16));
         String runA = first.runId();
         assertEquals(StartResult.STARTED, store.tryStartRun(runA));
-        store.saveExecutorModelRequest(StorageStory.request("model-request-1", runA, scenario),
+        store.saveExecutorTurn(StorageStory.request("model-request-1", runA, scenario),
                 List.of(first.messageId()), Optional.empty());
-        store.recordModelAttempt("model-request-1");
+        store.incrementTurnAttemptCount("model-request-1");
         store.saveModelReply(StorageStory.reply("model-reply-1", "model-request-1", scenario), Optional.empty());
-        store.registerSandbox(StorageStory.environment("sandbox-1", runA, workspace));
-        store.recordToolStart(
-                new ToolAttempt("tool-call-a1", "sandbox-1", 1, Instant.parse("2026-01-01T00:00:00Z")));
+        store.saveSandboxRegistration(StorageStory.environment("sandbox-1", runA, workspace));
+        store.recordToolAttempt(
+                new ToolAttempt("tool-call-a1", Optional.of("sandbox-1"), 1, Instant.parse("2026-01-01T00:00:00Z")));
         store.saveToolResult(
                 new ToolResult("tool-call-a1", ToolResult.Status.SUCCESS, "写入完成。", ToolResult.Source.WORKER,
                         Optional.empty()));
-        store.recordToolStart(
-                new ToolAttempt("tool-call-a2", "sandbox-1", 1, Instant.parse("2026-01-01T00:00:01Z")));
+        store.recordToolAttempt(
+                new ToolAttempt("tool-call-a2", Optional.of("sandbox-1"), 1, Instant.parse("2026-01-01T00:00:01Z")));
         store.saveToolResult(
                 new ToolResult("tool-call-a2", ToolResult.Status.SUCCESS, "读取到 hello。", ToolResult.Source.WORKER,
                         Optional.empty()));
         MessageReceipt appended = receipt(store.acceptUserMessage(sessionA.id(), "request-2",
                 scenario.appendedMessage().body(), 16));
-        store.saveExecutorModelRequest(
+        store.saveExecutorTurn(
                 new ModelRequest("model-request-2", runA, Optional.empty(), 2,
                         scenario.modelProgress().request().input()),
                 List.of(appended.messageId()), Optional.empty());
-        store.recordModelAttempt("model-request-2");
+        store.incrementTurnAttemptCount("model-request-2");
         Message textOnly = new Message(Message.Role.ASSISTANT, List.of(new TextBlock("写入完成，内容已核对。")),
                 Optional.empty());
         store.saveModelReply(new StoredModelReply("model-reply-2", "model-request-2", textOnly, List.of()),

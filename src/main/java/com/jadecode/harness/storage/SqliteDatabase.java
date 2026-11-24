@@ -8,6 +8,8 @@ import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.jadecode.harness.FaultHook;
 import com.jadecode.harness.FaultHook.CrashPoint;
+import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
+import com.jadecode.harness.model.Message;
 import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.model.StoredModelReply;
 import com.jadecode.harness.session.Run;
@@ -47,185 +49,27 @@ import java.util.concurrent.locks.ReentrantLock;
  */
 public final class SqliteDatabase implements AutoCloseable {
 
-    /** 首版基础表和补充列的建表语句，按外键依赖排列。 */
-    private static final String[] SCHEMA = {
-            "CREATE TABLE IF NOT EXISTS service_state ("
-                    + "singleton INTEGER PRIMARY KEY CHECK (singleton = 1), "
-                    + "database_id TEXT NOT NULL, model_source TEXT)",
-            "CREATE TABLE IF NOT EXISTS store_counters ("
-                    + "name TEXT PRIMARY KEY, "
-                    + "value INTEGER NOT NULL)",
-            "CREATE TABLE IF NOT EXISTS tasks ("
-                    + "id TEXT PRIMARY KEY, "
-                    + "current_version INTEGER NOT NULL, "
-                    + "created_order INTEGER NOT NULL)",
-            "CREATE TABLE IF NOT EXISTS task_versions ("
-                    + "task_id TEXT NOT NULL REFERENCES tasks(id), "
-                    + "version INTEGER NOT NULL, "
-                    + "content_version INTEGER NOT NULL, "
-                    + "goal TEXT NOT NULL, "
-                    + "constraints TEXT NOT NULL, "
-                    + "memory TEXT NOT NULL, "
-                    + "covered_history TEXT NOT NULL, "
-                    + "description TEXT NOT NULL, "
-                    + "edits TEXT NOT NULL, "
-                    + "definition_changed INTEGER NOT NULL, "
-                    + "content_changed INTEGER NOT NULL, "
-                    + "created_order INTEGER NOT NULL, "
-                    + "PRIMARY KEY(task_id, version))",
-            "CREATE TABLE IF NOT EXISTS sessions ("
-                    + "id TEXT PRIMARY KEY, "
-                    + "workspace_path TEXT NOT NULL, "
-                    + "task_id TEXT NOT NULL REFERENCES tasks(id), "
-                    + "rollout_registered_through INTEGER NOT NULL DEFAULT 0, "
-                    + "authorization_mode TEXT NOT NULL DEFAULT 'NORMAL')",
-            "CREATE TABLE IF NOT EXISTS runs ("
-                    + "id TEXT PRIMARY KEY, "
-                    + "session_id TEXT NOT NULL REFERENCES sessions(id), "
-                    + "run_no INTEGER NOT NULL, "
-                    + "accepted_order INTEGER NOT NULL, "
-                    + "status TEXT NOT NULL, "
-                    + "phase TEXT, "
-                    + "status_reason TEXT, "
-                    + "reply_limit INTEGER NOT NULL, "
-                    + "authorization_mode TEXT NOT NULL, "
-                    + "abort_intent TEXT, "
-                    + "delivery_required INTEGER NOT NULL DEFAULT 0, "
-                    + "delivery_generation INTEGER NOT NULL DEFAULT 0, "
-                    + "UNIQUE(session_id, run_no))",
-            "CREATE UNIQUE INDEX IF NOT EXISTS runs_accepted_order ON runs(accepted_order)",
-            "CREATE TABLE IF NOT EXISTS session_messages ("
-                    + "id TEXT PRIMARY KEY, "
-                    + "session_id TEXT NOT NULL REFERENCES sessions(id), "
-                    + "original_run_id TEXT NOT NULL REFERENCES runs(id), "
-                    + "message_no INTEGER NOT NULL, "
-                    + "source TEXT NOT NULL, "
-                    + "body TEXT NOT NULL, "
-                    + "client_request_id TEXT, "
-                    + "included_model_request_id TEXT REFERENCES model_requests(id), "
-                    + "evidence_sequence INTEGER NOT NULL, "
-                    + "UNIQUE(session_id, message_no))",
-            "CREATE UNIQUE INDEX IF NOT EXISTS session_messages_client_request"
-                    + " ON session_messages(session_id, client_request_id) WHERE client_request_id IS NOT NULL",
-            "CREATE TABLE IF NOT EXISTS model_requests ("
-                    + "id TEXT PRIMARY KEY, "
-                    + "run_id TEXT NOT NULL REFERENCES runs(id), "
-                    + "verification_id TEXT, "
-                    + "turn_no INTEGER NOT NULL, "
-                    + "attempt_count INTEGER NOT NULL DEFAULT 0, "
-                    + "input_snapshot TEXT NOT NULL)",
-            "CREATE UNIQUE INDEX IF NOT EXISTS model_requests_executor_turn"
-                    + " ON model_requests(run_id, turn_no) WHERE verification_id IS NULL",
-            "CREATE UNIQUE INDEX IF NOT EXISTS model_requests_verification_turn"
-                    + " ON model_requests(verification_id, turn_no) WHERE verification_id IS NOT NULL",
-            "CREATE TABLE IF NOT EXISTS model_responses ("
-                    + "id TEXT PRIMARY KEY, "
-                    + "model_request_id TEXT NOT NULL UNIQUE REFERENCES model_requests(id), "
-                    + "payload TEXT NOT NULL, "
-                    + "evidence_sequence INTEGER NOT NULL, "
-                    + "input_tokens INTEGER)",
-            "CREATE TABLE IF NOT EXISTS tool_calls ("
-                    + "id TEXT PRIMARY KEY, "
-                    + "model_response_id TEXT NOT NULL REFERENCES model_responses(id), "
-                    + "block_index INTEGER NOT NULL, "
-                    + "UNIQUE(model_response_id, block_index))",
-            "CREATE TABLE IF NOT EXISTS tool_results ("
-                    + "tool_call_id TEXT PRIMARY KEY REFERENCES tool_calls(id), "
-                    + "status TEXT NOT NULL, "
-                    + "payload TEXT NOT NULL, "
-                    + "source TEXT NOT NULL, "
-                    + "evidence TEXT, "
-                    + "evidence_sequence INTEGER NOT NULL)",
-            "CREATE TABLE IF NOT EXISTS sandbox_instances ("
-                    + "id TEXT PRIMARY KEY, "
-                    + "run_id TEXT NOT NULL REFERENCES runs(id), "
-                    + "execution_id TEXT NOT NULL, "
-                    + "container_name TEXT NOT NULL UNIQUE, "
-                    + "image_identity TEXT NOT NULL, "
-                    + "network_tool_call_id TEXT REFERENCES tool_calls(id), "
-                    + "working_directory TEXT NOT NULL, "
-                    + "cache_mounts TEXT NOT NULL, "
-                    + "network_targets TEXT NOT NULL, "
-                    + "verification_id TEXT)",
-            "CREATE TABLE IF NOT EXISTS tool_attempts ("
-                    + "tool_call_id TEXT NOT NULL REFERENCES tool_calls(id), "
-                    + "sandbox_id TEXT NOT NULL REFERENCES sandbox_instances(id), "
-                    + "attempt_no INTEGER NOT NULL, "
-                    + "started_at TEXT NOT NULL, "
-                    + "PRIMARY KEY(tool_call_id, attempt_no))",
-            "CREATE TABLE IF NOT EXISTS delivery_judgements ("
-                    + "model_request_id TEXT PRIMARY KEY REFERENCES model_requests(id), "
-                    + "required INTEGER NOT NULL, "
-                    + "reason TEXT NOT NULL, "
-                    + "attempt_count INTEGER NOT NULL)",
-            "CREATE TABLE IF NOT EXISTS verifications ("
-                    + "id TEXT PRIMARY KEY, "
-                    + "run_id TEXT NOT NULL REFERENCES runs(id), "
-                    + "submission_tool_call_id TEXT NOT NULL UNIQUE REFERENCES tool_calls(id), "
-                    + "delivery_goal TEXT NOT NULL, "
-                    + "acceptance_criteria TEXT NOT NULL, "
-                    + "requirement_message_ids TEXT NOT NULL, "
-                    + "copy_id TEXT NOT NULL, "
-                    + "copy_path TEXT NOT NULL, "
-                    + "reply_limit INTEGER NOT NULL, "
-                    + "delivery_generation INTEGER NOT NULL, "
-                    + "created_order INTEGER NOT NULL, "
-                    + "report_submitted INTEGER NOT NULL DEFAULT 0, "
-                    + "copy_state TEXT NOT NULL)",
-            "CREATE UNIQUE INDEX IF NOT EXISTS verifications_active_run"
-                    + " ON verifications(run_id) WHERE report_submitted = 0 AND copy_state = 'ACTIVE'",
-            "CREATE TABLE IF NOT EXISTS verification_reports ("
-                    + "verification_id TEXT PRIMARY KEY REFERENCES verifications(id), "
-                    + "passed INTEGER NOT NULL, "
-                    + "summary TEXT NOT NULL, "
-                    + "evidence TEXT NOT NULL, "
-                    + "evidence_sequence INTEGER NOT NULL)",
-            "CREATE TABLE IF NOT EXISTS tool_authorizations ("
-                    + "tool_call_id TEXT PRIMARY KEY REFERENCES tool_calls(id), "
-                    + "network_targets TEXT NOT NULL, "
-                    + "decision TEXT)",
-            "CREATE TABLE IF NOT EXISTS context_summaries ("
-                    + "session_id TEXT NOT NULL REFERENCES sessions(id), "
-                    + "scope TEXT NOT NULL, "
-                    + "covered_through_request_id TEXT NOT NULL REFERENCES model_requests(id), "
-                    + "summary_text TEXT NOT NULL, "
-                    + "PRIMARY KEY(session_id, scope))",
-            "CREATE TABLE IF NOT EXISTS task_rollout_requests ("
-                    + "id TEXT PRIMARY KEY, "
-                    + "task_id TEXT NOT NULL REFERENCES tasks(id), "
-                    + "session_id TEXT NOT NULL REFERENCES sessions(id), "
-                    + "after_evidence_sequence INTEGER NOT NULL, "
-                    + "through_evidence_sequence INTEGER NOT NULL, "
-                    + "completed INTEGER NOT NULL DEFAULT 0, "
-                    + "completed_version INTEGER, "
-                    + "created_order INTEGER NOT NULL, "
-                    + "UNIQUE(session_id, after_evidence_sequence, through_evidence_sequence))",
-            "CREATE INDEX IF NOT EXISTS task_rollout_requests_pending"
-                    + " ON task_rollout_requests(task_id, completed, created_order)",
-            "CREATE TABLE IF NOT EXISTS task_rollout_summaries ("
-                    + "request_id TEXT PRIMARY KEY REFERENCES task_rollout_requests(id), "
-                    + "items TEXT NOT NULL)",
-            "CREATE TABLE IF NOT EXISTS task_memory_notes ("
-                    + "tool_call_id TEXT PRIMARY KEY REFERENCES tool_calls(id), "
-                    + "task_id TEXT NOT NULL REFERENCES tasks(id), "
-                    + "session_id TEXT NOT NULL REFERENCES sessions(id), "
-                    + "topic TEXT NOT NULL, "
-                    + "workspace_path TEXT, "
-                    + "text TEXT NOT NULL, "
-                    + "evidence_sequences TEXT NOT NULL, "
-                    + "source_evidence_sequence INTEGER NOT NULL, "
-                    + "status TEXT NOT NULL, "
-                    + "reviewed_version INTEGER, "
-                    + "created_order INTEGER NOT NULL)",
-            "CREATE INDEX IF NOT EXISTS task_memory_notes_pending"
-                    + " ON task_memory_notes(task_id, status, created_order)",
-            "CREATE TABLE IF NOT EXISTS session_commit_log ("
-                    + "session_id TEXT NOT NULL, "
-                    + "commit_position INTEGER NOT NULL, "
-                    + "record_kind TEXT NOT NULL, "
-                    + "record_id TEXT NOT NULL, "
-                    + "record_json TEXT NOT NULL, "
-                    + "PRIMARY KEY(session_id, commit_position, record_kind, record_id))", };
+    /** 当前 SQLite 表结构的版本，用于识别数据库是否属于当前版本。 */
+    private static final int SCHEMA_VERSION = 1;
+
+    /** 将 Executor 和 Verifier 的 Turn 投影到会话历史所用的统一位置。 */
+    static final String SESSION_TURNS = """
+            (SELECT id, executor_run_id AS run_id, NULL AS verification_id, turn_no, attempt_count, input_snapshot
+             FROM executor_turns
+             UNION ALL
+             SELECT t.id, r.executor_run_id, t.verifier_run_id, t.turn_no, t.attempt_count, t.input_snapshot
+             FROM verifier_turns t JOIN verifier_runs r ON t.verifier_run_id = r.id)
+            """;
+
+    /** 回复行所引用的逻辑请求位置列，用于查询共享回复表。 */
+    static final String REPLY_TURN_ID = "COALESCE(v.executor_turn_id, v.verifier_turn_id, v.curator_turn_id)";
+
+    /** 将两类 Sandbox 的所有者映射为 Runtime 使用的原执行和验收身份。 */
+    static final String SANDBOX_ENVIRONMENTS = """
+            (SELECT s.*, COALESCE(s.executor_run_id, v.executor_run_id) AS run_id,
+                    s.verifier_run_id AS verification_id, s.rowid AS registration_order
+             FROM sandbox_registrations s LEFT JOIN verifier_runs v ON s.verifier_run_id = v.id)
+            """;
 
     /** 解析已保存 JSON 文本使用的映射器。 */
     private static final JsonMapper JSON = new JsonMapper();
@@ -307,19 +151,60 @@ public final class SqliteDatabase implements AutoCloseable {
             setup.execute("PRAGMA foreign_keys = ON");
             setup.execute("PRAGMA busy_timeout = 10000");
         }
-        for (String statement : SCHEMA) {
-            try (Statement ddl = connection.createStatement()) {
-                ddl.execute(statement);
-            }
-        }
-        try (Statement ddl = connection.createStatement()) {
-            ddl.execute("CREATE INDEX IF NOT EXISTS sandbox_instances_verification"
-                    + " ON sandbox_instances(run_id, verification_id)");
-        }
+        initializeSchema();
         try (PreparedStatement identity = connection.prepareStatement(
                 "INSERT INTO service_state(singleton, database_id) VALUES(1, ?) ON CONFLICT(singleton) DO NOTHING")) {
             identity.setString(1, UUID.randomUUID().toString());
             identity.executeUpdate();
+        }
+    }
+
+    /**
+     * 在空数据库中原子建立当前表结构。重启时校验结构版本，旧数据库留给调用方选择其他路径。
+     *
+     * @throws SQLException 数据库结构过旧、版本未知或初始化失败
+     */
+    private void initializeSchema() throws SQLException {
+        try (Statement setup = connection.createStatement()) {
+            try (ResultSet version = setup.executeQuery("PRAGMA user_version")) {
+                if (version.next()) {
+                    int existing = version.getInt(1);
+                    if (existing == SCHEMA_VERSION) {
+                        return;
+                    }
+                    if (existing != 0) {
+                        throw new SQLException("未知 SQLite 表结构版本: " + existing);
+                    }
+                }
+            }
+            try (ResultSet tables = setup.executeQuery(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' LIMIT 1")) {
+                if (tables.next()) {
+                    throw new SQLException("数据库表结构版本不匹配，请为当前版本配置新的 SQLite 路径");
+                }
+            }
+            String schema;
+            try (var resource = SqliteDatabase.class.getResourceAsStream("/sqlite-schema.sql")) {
+                if (resource == null) {
+                    throw new SQLException("缺少 SQLite 表结构资源");
+                }
+                schema = new String(resource.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+            } catch (java.io.IOException failure) {
+                throw new SQLException("无法读取 SQLite 表结构资源", failure);
+            }
+            setup.execute("BEGIN IMMEDIATE");
+            try {
+                for (String declaration : schema.split(";")) {
+                    if (!declaration.isBlank()) {
+                        setup.execute(declaration);
+                    }
+                }
+                setup.execute("PRAGMA user_version = " + SCHEMA_VERSION);
+                setup.execute("COMMIT");
+            } catch (SQLException failure) {
+                rollbackQuietly(failure);
+                throw failure;
+            }
         }
     }
 
@@ -364,7 +249,8 @@ public final class SqliteDatabase implements AutoCloseable {
             if (previous != null) {
                 try (Statement query = jdbc.createStatement();
                         ResultSet active = query.executeQuery(
-                                "SELECT 1 FROM runs WHERE status IN ('RUNNING', 'QUEUED') LIMIT 1")) {
+                                "SELECT 1 FROM executor_runs WHERE status IN ('RUNNING', 'QUEUED') UNION ALL "
+                                        + "SELECT 1 FROM curator_runs WHERE status = 'RUNNING' LIMIT 1")) {
                     if (active.next()) {
                         throw new IllegalStateException("未结束的 run 仍使用模型来源 " + previous
                                 + "，启动配置选择了 " + sourceId);
@@ -442,6 +328,15 @@ public final class SqliteDatabase implements AutoCloseable {
      */
     public SqliteTaskStore taskStore() {
         return new SqliteTaskStore(this);
+    }
+
+    /**
+     * 提供 Task 整理的持久执行和顺序回放入口。
+     *
+     * @return 绑定到同一数据库的 Curator 存储
+     */
+    public SqliteCuratorRunStore curatorRunStore() {
+        return new SqliteCuratorRunStore(this);
     }
 
     /**
@@ -585,9 +480,9 @@ public final class SqliteDatabase implements AutoCloseable {
      * @return 该会话的下一个提交位置，从一开始递增
      * @throws SQLException 提交位置查询失败
      */
-    long nextCommitPosition(Connection jdbc, String sessionId) throws SQLException {
+    long nextSessionCommitPosition(Connection jdbc, String sessionId) throws SQLException {
         try (PreparedStatement find = jdbc.prepareStatement(
-                "SELECT COALESCE(MAX(commit_position), 0) + 1 FROM session_commit_log WHERE session_id = ?")) {
+                "SELECT COALESCE(MAX(commit_position), 0) + 1 FROM session_replay_entries WHERE session_id = ?")) {
             find.setString(1, sessionId);
             try (ResultSet rows = find.executeQuery()) {
                 rows.next();
@@ -604,9 +499,9 @@ public final class SqliteDatabase implements AutoCloseable {
      * @return 该会话最近一次可回放提交的位置，没有提交时为零
      * @throws SQLException 提交位置查询失败
      */
-    long currentCommitPosition(Connection jdbc, String sessionId) throws SQLException {
+    long currentSessionCommitPosition(Connection jdbc, String sessionId) throws SQLException {
         try (PreparedStatement find = jdbc.prepareStatement(
-                "SELECT COALESCE(MAX(commit_position), 0) FROM session_commit_log WHERE session_id = ?")) {
+                "SELECT COALESCE(MAX(commit_position), 0) FROM session_replay_entries WHERE session_id = ?")) {
             find.setString(1, sessionId);
             try (ResultSet rows = find.executeQuery()) {
                 rows.next();
@@ -626,16 +521,20 @@ public final class SqliteDatabase implements AutoCloseable {
      * @param recordJson 视图的 JSON 文本
      * @throws SQLException 日志写入失败
      */
-    void logCommitEntry(Connection jdbc, String sessionId, long position, String kind, String recordId,
+    void appendSessionReplayEntry(Connection jdbc, String sessionId, long position, String kind, String recordId,
             String recordJson) throws SQLException {
         try (PreparedStatement insert = jdbc.prepareStatement(
-                "INSERT INTO session_commit_log(session_id, commit_position, record_kind, record_id, record_json) "
-                        + "VALUES(?, ?, ?, ?, ?)")) {
+                "INSERT INTO session_replay_entries(session_id, commit_position, record_kind, record_id, record_json, created_at) "
+                        + "VALUES(?, ?, ?, ?, ?, COALESCE((SELECT created_at FROM session_replay_entries "
+                        + "WHERE session_id = ? AND commit_position = ? LIMIT 1), ?))")) {
             insert.setString(1, sessionId);
             insert.setLong(2, position);
             insert.setString(3, kind);
             insert.setString(4, recordId);
             insert.setString(5, recordJson);
+            insert.setString(6, sessionId);
+            insert.setLong(7, position);
+            insert.setLong(8, System.currentTimeMillis());
             insert.executeUpdate();
         }
     }
@@ -679,7 +578,7 @@ public final class SqliteDatabase implements AutoCloseable {
      * @throws SQLException 查询失败
      */
     Optional<RunRow> findRunRow(Connection jdbc, String runId) throws SQLException {
-        try (PreparedStatement find = jdbc.prepareStatement("SELECT * FROM runs WHERE id = ?")) {
+        try (PreparedStatement find = jdbc.prepareStatement("SELECT * FROM executor_runs WHERE id = ?")) {
             find.setString(1, runId);
             try (ResultSet rows = find.executeQuery()) {
                 return rows.next() ? Optional.of(mapRunRow(rows)) : Optional.empty();
@@ -709,7 +608,7 @@ public final class SqliteDatabase implements AutoCloseable {
      * @throws SQLException 查询失败
      */
     Optional<MessageRow> findMessageRow(Connection jdbc, String messageId) throws SQLException {
-        try (PreparedStatement find = jdbc.prepareStatement("SELECT * FROM session_messages WHERE id = ?")) {
+        try (PreparedStatement find = jdbc.prepareStatement("SELECT * FROM session_input_messages WHERE id = ?")) {
             find.setString(1, messageId);
             try (ResultSet rows = find.executeQuery()) {
                 return rows.next() ? Optional.of(mapMessageRow(rows)) : Optional.empty();
@@ -729,7 +628,7 @@ public final class SqliteDatabase implements AutoCloseable {
     Optional<SessionMessage> findUserMessageByRequest(Connection jdbc, String sessionId, String clientRequestId)
             throws SQLException {
         try (PreparedStatement find = jdbc.prepareStatement(
-                "SELECT * FROM session_messages WHERE session_id = ? AND client_request_id = ?")) {
+                "SELECT * FROM session_input_messages WHERE session_id = ? AND client_request_id = ?")) {
             find.setString(1, sessionId);
             find.setString(2, clientRequestId);
             try (ResultSet rows = find.executeQuery()) {
@@ -748,7 +647,7 @@ public final class SqliteDatabase implements AutoCloseable {
      */
     Optional<Run> findUnfinishedRun(Connection jdbc, String sessionId) throws SQLException {
         try (PreparedStatement find = jdbc.prepareStatement(
-                "SELECT * FROM runs WHERE session_id = ? AND status IN ('QUEUED', 'RUNNING') "
+                "SELECT * FROM executor_runs WHERE session_id = ? AND status IN ('QUEUED', 'RUNNING') "
                         + "ORDER BY run_no DESC LIMIT 1")) {
             find.setString(1, sessionId);
             try (ResultSet rows = find.executeQuery()) {
@@ -765,11 +664,12 @@ public final class SqliteDatabase implements AutoCloseable {
      * @return 已提交的模型请求，找不到该 ID 时为空
      * @throws SQLException 查询失败
      */
-    Optional<ModelRequest> findModelRequest(Connection jdbc, String requestId) throws SQLException {
-        try (PreparedStatement find = jdbc.prepareStatement("SELECT * FROM model_requests WHERE id = ?")) {
+    Optional<ModelRequest> findSessionTurn(Connection jdbc, String requestId) throws SQLException {
+        try (PreparedStatement find = jdbc
+                .prepareStatement("SELECT * FROM " + SqliteDatabase.SESSION_TURNS + " WHERE id = ?")) {
             find.setString(1, requestId);
             try (ResultSet rows = find.executeQuery()) {
-                return rows.next() ? Optional.of(mapModelRequest(rows)) : Optional.empty();
+                return rows.next() ? Optional.of(mapSessionTurn(rows)) : Optional.empty();
             }
         }
     }
@@ -783,8 +683,8 @@ public final class SqliteDatabase implements AutoCloseable {
      * @throws SQLException 查询失败
      * @throws NoSuchElementException 模型请求不存在
      */
-    ModelRequest requireModelRequest(Connection jdbc, String requestId) throws SQLException {
-        return findModelRequest(jdbc, requestId)
+    ModelRequest requireSessionTurn(Connection jdbc, String requestId) throws SQLException {
+        return findSessionTurn(jdbc, requestId)
                 .orElseThrow(() -> new NoSuchElementException("Model request " + requestId));
     }
 
@@ -797,19 +697,90 @@ public final class SqliteDatabase implements AutoCloseable {
      * @throws SQLException 查询失败
      */
     Optional<ReplyRow> findReply(Connection jdbc, String requestId) throws SQLException {
-        try (PreparedStatement find = jdbc
-                .prepareStatement("SELECT * FROM model_responses WHERE model_request_id = ?")) {
+        try (PreparedStatement find = jdbc.prepareStatement(
+                "SELECT * FROM model_replies WHERE executor_turn_id = ? OR verifier_turn_id = ? OR curator_turn_id = ?")) {
             find.setString(1, requestId);
+            find.setString(2, requestId);
+            find.setString(3, requestId);
             try (ResultSet rows = find.executeQuery()) {
                 if (!rows.next()) {
                     return Optional.empty();
                 }
                 String replyId = rows.getString("id");
                 StoredModelReply reply = new StoredModelReply(replyId, requestId,
-                        ModelJson.readMessage(rows.getString("payload")), toolCallsOf(jdbc, replyId));
+                        readReplyMessage(jdbc, replyId, rows.getString("content_blocks")), toolCallsOf(jdbc, replyId));
                 return Optional.of(new ReplyRow(rows.getLong("evidence_sequence"), reply));
             }
         }
+    }
+
+    /**
+     * 加载工具块并按回复中的占位位置复原完整助手消息。
+     *
+     * @param jdbc 读取连接
+     * @param replyId 回复 ID
+     * @param content 含工具占位的有序内容
+     * @return 复原的助手消息
+     * @throws SQLException 工具指令无法读取
+     */
+    private Message readReplyMessage(Connection jdbc, String replyId, String content) throws SQLException {
+        var blocks = new java.util.HashMap<Integer, ToolCallBlock>();
+        try (PreparedStatement find = jdbc.prepareStatement(
+                "SELECT block_index, provider_call_id, tool_name, arguments_json FROM agent_tool_calls"
+                        + " WHERE model_reply_id = ?")) {
+            find.setString(1, replyId);
+            try (ResultSet rows = find.executeQuery()) {
+                while (rows.next()) {
+                    blocks.put(rows.getInt("block_index"), new ToolCallBlock(rows.getString("provider_call_id"),
+                            rows.getString("tool_name"), (ObjectNode) JSON.readTree(rows.getString("arguments_json"))));
+                }
+            } catch (com.fasterxml.jackson.core.JsonProcessingException failure) {
+                throw new SQLException("工具调用参数无法读取 " + replyId, failure);
+            }
+        }
+        return ModelJson.readReplyContent(content, blocks);
+    }
+
+    /**
+     * 保存完整回复的有序内容与全部工具调用，调用方在同一事务登记回放。
+     *
+     * @param jdbc 写事务连接
+     * @param reply 完整回复
+     * @param inputTokens 供应商报告的输入用量
+     * @param turnColumn 对应角色的固定 Turn 外键列
+     * @return 回复的证据序号
+     * @throws SQLException 回复或工具调用无法保存
+     */
+    long insertReply(Connection jdbc, StoredModelReply reply, Optional<Integer> inputTokens, String turnColumn)
+            throws SQLException {
+        long evidenceSequence = nextCounter(jdbc, "evidence-sequence");
+        try (PreparedStatement insert = jdbc.prepareStatement(
+                "INSERT INTO model_replies(id, " + turnColumn
+                        + ", content_blocks, evidence_sequence, input_tokens, committed_at) VALUES(?, ?, ?, ?, ?, ?)")) {
+            insert.setString(1, reply.id());
+            insert.setString(2, reply.requestId());
+            insert.setString(3, ModelJson.writeReplyContent(reply.message()));
+            insert.setLong(4, evidenceSequence);
+            insert.setObject(5, inputTokens.orElse(null));
+            insert.setLong(6, System.currentTimeMillis());
+            insert.executeUpdate();
+        }
+        try (PreparedStatement insert = jdbc.prepareStatement(
+                "INSERT INTO agent_tool_calls(id, model_reply_id, block_index, provider_call_id, tool_name, arguments_json)"
+                        + " VALUES(?, ?, ?, ?, ?, ?)")) {
+            for (ToolCall call : reply.toolCalls()) {
+                ToolCallBlock block = reply.resolveToolCall(call);
+                insert.setString(1, call.id());
+                insert.setString(2, reply.id());
+                insert.setInt(3, call.blockIndex());
+                insert.setString(4, block.providerCallId());
+                insert.setString(5, block.name());
+                insert.setString(6, block.arguments().toString());
+                insert.addBatch();
+            }
+            insert.executeBatch();
+        }
+        return evidenceSequence;
     }
 
     /**
@@ -821,7 +792,7 @@ public final class SqliteDatabase implements AutoCloseable {
      * @throws SQLException 查询失败
      */
     Optional<ToolCall> findToolCall(Connection jdbc, String toolCallId) throws SQLException {
-        try (PreparedStatement find = jdbc.prepareStatement("SELECT * FROM tool_calls WHERE id = ?")) {
+        try (PreparedStatement find = jdbc.prepareStatement("SELECT * FROM agent_tool_calls WHERE id = ?")) {
             find.setString(1, toolCallId);
             try (ResultSet rows = find.executeQuery()) {
                 return rows.next() ? Optional.of(mapToolCall(rows)) : Optional.empty();
@@ -852,7 +823,8 @@ public final class SqliteDatabase implements AutoCloseable {
      * @throws SQLException 查询失败
      */
     Optional<ToolResult> findToolResult(Connection jdbc, String toolCallId) throws SQLException {
-        try (PreparedStatement find = jdbc.prepareStatement("SELECT * FROM tool_results WHERE tool_call_id = ?")) {
+        try (PreparedStatement find = jdbc
+                .prepareStatement("SELECT * FROM agent_tool_results WHERE tool_call_id = ?")) {
             find.setString(1, toolCallId);
             try (ResultSet rows = find.executeQuery()) {
                 return rows.next() ? Optional.of(mapToolResult(rows)) : Optional.empty();
@@ -868,11 +840,12 @@ public final class SqliteDatabase implements AutoCloseable {
      * @return 已提交的环境定义，找不到该 ID 时为空
      * @throws SQLException 查询失败
      */
-    Optional<Environment> findSandbox(Connection jdbc, String sandboxId) throws SQLException {
-        try (PreparedStatement find = jdbc.prepareStatement("SELECT * FROM sandbox_instances WHERE id = ?")) {
+    Optional<Environment> findSandboxRegistration(Connection jdbc, String sandboxId) throws SQLException {
+        try (PreparedStatement find = jdbc
+                .prepareStatement("SELECT * FROM " + SANDBOX_ENVIRONMENTS + " WHERE id = ?")) {
             find.setString(1, sandboxId);
             try (ResultSet rows = find.executeQuery()) {
-                return rows.next() ? Optional.of(mapSandbox(rows)) : Optional.empty();
+                return rows.next() ? Optional.of(mapSandboxRegistration(rows)) : Optional.empty();
             }
         }
     }
@@ -887,7 +860,7 @@ public final class SqliteDatabase implements AutoCloseable {
      */
     List<ToolCall> toolCallsOf(Connection jdbc, String replyId) throws SQLException {
         try (PreparedStatement find = jdbc
-                .prepareStatement("SELECT * FROM tool_calls WHERE model_response_id = ? ORDER BY block_index")) {
+                .prepareStatement("SELECT * FROM agent_tool_calls WHERE model_reply_id = ? ORDER BY block_index")) {
             find.setString(1, replyId);
             try (ResultSet rows = find.executeQuery()) {
                 List<ToolCall> calls = new ArrayList<>();
@@ -944,9 +917,9 @@ public final class SqliteDatabase implements AutoCloseable {
      */
     static SessionMessage mapMessage(ResultSet rows) throws SQLException {
         return new SessionMessage(rows.getString("id"), rows.getString("session_id"),
-                rows.getString("original_run_id"), rows.getLong("message_no"),
+                rows.getString("original_executor_run_id"), rows.getLong("message_no"),
                 enumColumn(rows, "source", SessionMessage.Source.class), rows.getString("body"),
-                optionalColumn(rows, "client_request_id"), optionalColumn(rows, "included_model_request_id"));
+                optionalColumn(rows, "client_request_id"), optionalColumn(rows, "included_executor_turn_id"));
     }
 
     /**
@@ -967,7 +940,7 @@ public final class SqliteDatabase implements AutoCloseable {
      * @return 保留展开后完整输入的模型请求
      * @throws SQLException 列读取失败
      */
-    static ModelRequest mapModelRequest(ResultSet rows) throws SQLException {
+    static ModelRequest mapSessionTurn(ResultSet rows) throws SQLException {
         return new ModelRequest(rows.getString("id"), rows.getString("run_id"),
                 optionalColumn(rows, "verification_id"), rows.getLong("turn_no"),
                 ModelJson.readInput(rows.getString("input_snapshot")));
@@ -981,7 +954,7 @@ public final class SqliteDatabase implements AutoCloseable {
      * @throws SQLException 列读取失败
      */
     static ToolCall mapToolCall(ResultSet rows) throws SQLException {
-        return new ToolCall(rows.getString("id"), rows.getString("model_response_id"), rows.getInt("block_index"));
+        return new ToolCall(rows.getString("id"), rows.getString("model_reply_id"), rows.getInt("block_index"));
     }
 
     /**
@@ -992,8 +965,8 @@ public final class SqliteDatabase implements AutoCloseable {
      * @throws SQLException 列读取失败
      */
     static ToolAttempt mapToolAttempt(ResultSet rows) throws SQLException {
-        return new ToolAttempt(rows.getString("tool_call_id"), rows.getString("sandbox_id"),
-                rows.getInt("attempt_no"), instantColumn(rows, "started_at"));
+        return new ToolAttempt(rows.getString("tool_call_id"), optionalColumn(rows, "sandbox_id"),
+                rows.getInt("attempt_no"), Instant.ofEpochMilli(rows.getLong("started_at")));
     }
 
     /**
@@ -1005,7 +978,7 @@ public final class SqliteDatabase implements AutoCloseable {
      */
     static ToolResult mapToolResult(ResultSet rows) throws SQLException {
         return new ToolResult(rows.getString("tool_call_id"), enumColumn(rows, "status", ToolResult.Status.class),
-                rows.getString("payload"), enumColumn(rows, "source", ToolResult.Source.class),
+                rows.getString("output"), enumColumn(rows, "source", ToolResult.Source.class),
                 optionalColumn(rows, "evidence"));
     }
 
@@ -1016,7 +989,7 @@ public final class SqliteDatabase implements AutoCloseable {
      * @return 登记身份与创建环境所需的目录、缓存和网络定义
      * @throws SQLException 列读取失败
      */
-    static Environment mapSandbox(ResultSet rows) throws SQLException {
+    static Environment mapSandboxRegistration(ResultSet rows) throws SQLException {
         Sandbox.Registration registration = new Sandbox.Registration(rows.getString("id"), rows.getString("run_id"),
                 rows.getString("execution_id"), rows.getString("container_name"), rows.getString("image_identity"),
                 optionalColumn(rows, "network_tool_call_id"));
@@ -1190,24 +1163,6 @@ public final class SqliteDatabase implements AutoCloseable {
             return Optional.of(Enum.valueOf(type, name));
         } catch (IllegalArgumentException unknown) {
             throw new IllegalStateException("数据库列 " + column + " 含未知枚举值: " + name);
-        }
-    }
-
-    /**
-     * 读取必填的时间戳列。
-     *
-     * @param rows 查询结果集的当前行
-     * @param column 列名
-     * @return 列的 UTC 时间点
-     * @throws SQLException 列读取失败
-     * @throws IllegalStateException 列取值不是有效时间
-     */
-    private static Instant instantColumn(ResultSet rows, String column) throws SQLException {
-        String text = rows.getString(column);
-        try {
-            return Instant.parse(text);
-        } catch (RuntimeException invalid) {
-            throw new IllegalStateException("数据库列 " + column + " 含无效时间: " + text);
         }
     }
 

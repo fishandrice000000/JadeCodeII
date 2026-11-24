@@ -555,6 +555,58 @@ class StandardTaskMaintainerTest {
     }
 
     /**
+     * 在接受提交后重开数据库，按原材料完成发布，版本和回放记录都归属原整理轮。
+     *
+     * @throws Exception 建库、整理或发布失败
+     */
+    @Test
+    void resumesPendingCurationPublicationAfterReopening() throws Exception {
+        String taskId;
+        var runId = new java.util.concurrent.atomic.AtomicReference<String>();
+        try (Fixture fixture = new Fixture(folder)) {
+            Seed seed = fixture.seedSession("source", 1, "结论 ");
+            taskId = seed.session().taskId();
+            RolloutRequest request = fixture.store().registerRolloutGroups(seed.session().id(),
+                    List.of(new HistoryRange(seed.session().id(), 0, 2))).getFirst();
+            RolloutSummary summary = fixture.store().saveRolloutSummary(request.id(), List.of());
+            TaskSnapshot base = fixture.store().findLatest(taskId).orElseThrow();
+            CurationContext context = new CurationContext(base,
+                    List.of(new SummaryMaterial(request, seed.session().workspace(), summary)), List.of());
+            String material = TaskMaterialIds.rollout(request.id());
+            var factory = JsonNodeFactory.instance;
+            var read = new ToolCallBlock("read", TaskCuratorTools.READ_MATERIAL,
+                    factory.objectNode().put("materialId", material));
+            var arguments = factory.objectNode().put("baselineVersion", base.version());
+            arguments.putArray("reviewedMaterials").add(material);
+            arguments.putArray("changes");
+            var submit = new ToolCallBlock("submit", TaskCuratorTools.SUBMIT_TASK_MEMORY, arguments);
+            var curator = new StandardMemoryCurator((modelRequest, attempt, updates) -> {
+                runId.set(modelRequest.runId());
+                var block = modelRequest.turnNumber() == 1 ? read : submit;
+                return new Success(new Message(Message.Role.ASSISTANT, List.of(block), Optional.empty()),
+                        Optional.empty(), Optional.empty());
+            }, fixture.settings(100000).curation(), fixture.database.curatorRunStore());
+            assertTrue(curator.curate(context).isPresent());
+            assertEquals(List.of(taskId), fixture.store().tasksWithUnfinishedCuration());
+            assertEquals(1, fixture.store().findLatest(taskId).orElseThrow().version());
+        }
+        try (Fixture reopened = new Fixture(folder, true)) {
+            var settings = reopened.settings(100000);
+            var curator = new StandardMemoryCurator((request, attempt, updates) -> {
+                throw new AssertionError("已经接受的提交不再调用模型");
+            }, settings.curation(), reopened.database.curatorRunStore());
+            var maintainer = reopened.maintainer(settings, new FakeExtractor(request -> Optional.empty()),
+                    curator, Runnable::run);
+            maintainer.recoverCuratorRuns();
+            assertEquals(2, reopened.store().findLatest(taskId).orElseThrow().version());
+            assertTrue(reopened.store().tasksWithUnfinishedCuration().isEmpty());
+            var replay = reopened.database.curatorRunStore().readReplayAfter(runId.get(), 0);
+            assertEquals(1, replay.stream().filter(entry -> entry.recordKind().equals("publication")).count());
+            assertTrue(replay.getLast().recordJson().contains("\"publishedVersion\":2"));
+        }
+    }
+
+    /**
      * Curator turn 额度耗尽时保持已发布版本和待处理材料。
      */
     @Test
@@ -574,7 +626,8 @@ class StandardTaskMaintainerTest {
             Success readReply = new Success(new Message(Message.Role.ASSISTANT, List.of(call), Optional.empty()),
                     Optional.empty(), Optional.empty());
             StandardMemoryCurator curator = new StandardMemoryCurator(
-                    new ScriptedModelAdapter(Map.of(), readReply), settings.curation());
+                    new ScriptedModelAdapter(Map.of(), readReply), settings.curation(),
+                    fixture.database.curatorRunStore());
             TaskSnapshot snapshot = fixture.maintainer(settings, extractor, curator, Runnable::run)
                     .maintain(seed.session().taskId()).toCompletableFuture().get();
             assertEquals(1, snapshot.version());
@@ -781,7 +834,7 @@ class StandardTaskMaintainerTest {
                 List<SessionMessage> pending = executions.readPendingExecutorMessages(runId);
                 String requestId = "mr-" + runId + "-t" + turn;
                 ModelInput input = new ModelInput(options(), "固定输入", List.of(), List.of());
-                executions.saveExecutorModelRequest(new ModelRequest(requestId, runId, Optional.empty(), turn,
+                executions.saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), turn,
                         input), pending.stream().map(SessionMessage::id).toList(), Optional.empty());
                 StoredModelReply reply = new StoredModelReply("reply-" + runId + "-t" + turn, requestId,
                         new Message(Message.Role.ASSISTANT, List.of(new TextBlock(prefix + turn + " 轮。")),
@@ -815,7 +868,7 @@ class StandardTaskMaintainerTest {
             assertEquals(ExecutionStore.StartResult.STARTED, executions.tryStartRun(runId));
             List<SessionMessage> pending = executions.readPendingExecutorMessages(runId);
             String requestId = "mr-" + runId + "-t1";
-            executions.saveExecutorModelRequest(new ModelRequest(requestId, runId, Optional.empty(), 1,
+            executions.saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), 1,
                     new ModelInput(options(), "固定输入", List.of(), List.of())),
                     pending.stream().map(SessionMessage::id).toList(), Optional.empty());
             ObjectNode arguments = JsonNodeFactory.instance.objectNode().put("topic", "重复")

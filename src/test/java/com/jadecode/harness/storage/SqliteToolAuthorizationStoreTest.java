@@ -148,8 +148,9 @@ class SqliteToolAuthorizationStoreTest {
                     () -> authorizations.saveDecision(batch.firstCall(), Decision.APPROVED));
             // 已有启动记录或最终结果的调用不能新登记授权
             RunningBatch fresh = runningBatch(database, store, "fresh");
-            store.registerSandbox(StorageStory.environment("sandbox-fresh", fresh.runId(), folder.resolve("ws")));
-            store.recordToolStart(new ToolAttempt(fresh.firstCall(), "sandbox-fresh", 1,
+            store.saveSandboxRegistration(
+                    StorageStory.environment("sandbox-fresh", fresh.runId(), folder.resolve("ws")));
+            store.recordToolAttempt(new ToolAttempt(fresh.firstCall(), Optional.of("sandbox-fresh"), 1,
                     Instant.parse("2026-01-01T00:00:00Z")));
             assertThrows(IllegalStateException.class,
                     () -> authorizations.requestApproval(fresh.firstCall(), List.of()));
@@ -223,7 +224,7 @@ class SqliteToolAuthorizationStoreTest {
                 scenario.active().firstMessage().body(), 16));
         String runId = first.runId();
         assertEquals(StartResult.STARTED, store.tryStartRun(runId));
-        store.saveExecutorModelRequest(
+        store.saveExecutorTurn(
                 StorageStory.request("model-request-" + suffix, runId, scenario), List.of(first.messageId()),
                 Optional.empty());
         StoredModelReply fixture = StorageStory.reply("model-reply-" + suffix, "model-request-" + suffix,

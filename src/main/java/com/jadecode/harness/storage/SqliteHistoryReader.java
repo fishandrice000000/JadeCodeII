@@ -72,7 +72,7 @@ public final class SqliteHistoryReader implements HistoryReader {
         return database.read(db -> {
             Connection jdbc = db.jdbc();
             try (PreparedStatement check = jdbc
-                    .prepareStatement("SELECT COUNT(*) FROM verifications WHERE id = ?")) {
+                    .prepareStatement("SELECT COUNT(*) FROM verifier_runs WHERE id = ?")) {
                 check.setString(1, verificationId);
                 try (ResultSet rows = check.executeQuery()) {
                     rows.next();
@@ -84,7 +84,7 @@ public final class SqliteHistoryReader implements HistoryReader {
             List<RequestFrame> frames = new ArrayList<>();
             try (PreparedStatement list = jdbc.prepareStatement(
                     "SELECT id AS request_id, run_id AS frame_run_id, turn_no AS frame_turn "
-                            + "FROM model_requests WHERE verification_id = ? ORDER BY turn_no")) {
+                            + "FROM " + SqliteDatabase.SESSION_TURNS + " WHERE verification_id = ? ORDER BY turn_no")) {
                 list.setString(1, verificationId);
                 try (ResultSet rows = list.executeQuery()) {
                     while (rows.next()) {
@@ -98,7 +98,8 @@ public final class SqliteHistoryReader implements HistoryReader {
                 Optional<Evidence<StoredModelReply>> reply = db.findReply(jdbc, frame.requestId())
                         .map(row -> new Evidence<>(row.evidenceSequence(), row.reply()));
                 List<Evidence<ToolResult>> results = resultsInRange(jdbc, frame.requestId(), 0, Long.MAX_VALUE);
-                turns.add(new ModelTurn(frame.runId(), frame.requestId(), frame.turnNumber(), reply, results));
+                turns.add(new ModelTurn(frame.runId(), Optional.of(verificationId), frame.requestId(),
+                        frame.turnNumber(), reply, results));
             }
             return turns;
         });
@@ -141,10 +142,18 @@ public final class SqliteHistoryReader implements HistoryReader {
         Objects.requireNonNull(requestId, "requestId");
         return database.read(db -> {
             try (PreparedStatement find = db.jdbc().prepareStatement(
-                    "SELECT q.input_snapshot AS input_snapshot, v.input_tokens AS input_tokens "
-                            + "FROM model_requests q LEFT JOIN model_responses v ON v.model_request_id = q.id "
-                            + "WHERE q.id = ?")) {
+                    """
+                            WITH turn_input(id, input_snapshot) AS (
+                                SELECT id, input_snapshot FROM executor_turns WHERE id = ?
+                                UNION ALL SELECT id, input_snapshot FROM verifier_turns WHERE id = ?
+                                UNION ALL SELECT id, input_snapshot FROM curator_turns WHERE id = ?
+                            )
+                            SELECT q.input_snapshot, v.input_tokens FROM turn_input q LEFT JOIN model_replies v
+                                ON v.executor_turn_id = q.id OR v.verifier_turn_id = q.id OR v.curator_turn_id = q.id
+                            """)) {
                 find.setString(1, requestId);
+                find.setString(2, requestId);
+                find.setString(3, requestId);
                 try (ResultSet rows = find.executeQuery()) {
                     if (!rows.next()) {
                         return Optional.empty();
@@ -190,7 +199,7 @@ public final class SqliteHistoryReader implements HistoryReader {
             SessionHistory history = buildHistory(db, jdbc, sessionId, 0, Long.MAX_VALUE, false);
             Optional<Run> latestRun = Optional.empty();
             try (PreparedStatement find = jdbc.prepareStatement(
-                    "SELECT * FROM runs WHERE session_id = ? ORDER BY run_no DESC LIMIT 1")) {
+                    "SELECT * FROM executor_runs WHERE session_id = ? ORDER BY run_no DESC LIMIT 1")) {
                 find.setString(1, sessionId);
                 try (ResultSet rows = find.executeQuery()) {
                     if (rows.next()) {
@@ -198,7 +207,7 @@ public final class SqliteHistoryReader implements HistoryReader {
                     }
                 }
             }
-            ReplayCursor cursor = new ReplayCursor(sessionId, db.currentCommitPosition(jdbc, sessionId));
+            ReplayCursor cursor = new ReplayCursor(sessionId, db.currentSessionCommitPosition(jdbc, sessionId));
             return Optional.of(new HistorySnapshot(readTimelineEvents(jdbc, cursor, history), latestRun, cursor));
         });
     }
@@ -216,7 +225,7 @@ public final class SqliteHistoryReader implements HistoryReader {
             throws SQLException {
         TimelineEventGroup group = new TimelineEventGroup();
         try (PreparedStatement list = jdbc.prepareStatement(
-                "SELECT record_kind, record_json FROM session_commit_log WHERE session_id = ?"
+                "SELECT record_kind, record_json FROM session_replay_entries WHERE session_id = ?"
                         + " AND commit_position <= ? AND record_kind IN (?, ?, ?) ORDER BY commit_position")) {
             list.setString(1, cursor.sessionId());
             list.setLong(2, cursor.commitPosition());
@@ -249,13 +258,13 @@ public final class SqliteHistoryReader implements HistoryReader {
             if (db.findSession(jdbc, sessionId).isEmpty()) {
                 throw new NoSuchElementException("Session " + sessionId);
             }
-            long current = db.currentCommitPosition(jdbc, sessionId);
+            long current = db.currentSessionCommitPosition(jdbc, sessionId);
             if (after.commitPosition() < 0 || after.commitPosition() > current) {
                 throw new IllegalArgumentException("游标位置超出该会话当前可读的范围: " + after.commitPosition());
             }
             Map<Long, UpdateGroup> groups = new LinkedHashMap<>();
             try (PreparedStatement list = jdbc.prepareStatement(
-                    "SELECT commit_position, record_kind, record_id, record_json FROM session_commit_log "
+                    "SELECT commit_position, record_kind, record_id, record_json FROM session_replay_entries "
                             + "WHERE session_id = ? AND commit_position > ? "
                             + "ORDER BY commit_position, record_kind, record_id")) {
                 list.setString(1, sessionId);
@@ -327,7 +336,7 @@ public final class SqliteHistoryReader implements HistoryReader {
      */
     private List<Run> runsOfSession(Connection jdbc, String sessionId) throws SQLException {
         try (PreparedStatement list = jdbc
-                .prepareStatement("SELECT * FROM runs WHERE session_id = ? ORDER BY run_no")) {
+                .prepareStatement("SELECT * FROM executor_runs WHERE session_id = ? ORDER BY run_no")) {
             list.setString(1, sessionId);
             try (ResultSet rows = list.executeQuery()) {
                 List<Run> runs = new ArrayList<>();
@@ -351,17 +360,19 @@ public final class SqliteHistoryReader implements HistoryReader {
      */
     private List<Run> runsOwningEvidence(Connection jdbc, String sessionId, long afterEvidenceSequence,
             long throughEvidenceSequence) throws SQLException {
-        String query = "SELECT DISTINCT r.* FROM runs r WHERE r.session_id = ? AND r.id IN ("
-                + "SELECT m.original_run_id FROM session_messages m "
+        String query = "SELECT DISTINCT r.* FROM executor_runs r WHERE r.session_id = ? AND r.id IN ("
+                + "SELECT m.original_executor_run_id FROM session_input_messages m "
                 + "WHERE m.session_id = ? AND m.evidence_sequence > ? AND m.evidence_sequence <= ? "
-                + "UNION SELECT q.run_id FROM model_responses v "
-                + "JOIN model_requests q ON v.model_request_id = q.id JOIN runs rq ON q.run_id = rq.id "
+                + "UNION SELECT q.run_id FROM model_replies v "
+                + "JOIN " + SqliteDatabase.SESSION_TURNS + " q ON " + SqliteDatabase.REPLY_TURN_ID
+                + " = q.id JOIN executor_runs rq ON q.run_id = rq.id "
                 + "WHERE rq.session_id = ? AND q.verification_id IS NULL "
                 + "AND v.evidence_sequence > ? AND v.evidence_sequence <= ? "
-                + "UNION SELECT q.run_id FROM tool_results t "
-                + "JOIN tool_calls c ON t.tool_call_id = c.id "
-                + "JOIN model_responses v ON c.model_response_id = v.id "
-                + "JOIN model_requests q ON v.model_request_id = q.id JOIN runs rr ON q.run_id = rr.id "
+                + "UNION SELECT q.run_id FROM agent_tool_results t "
+                + "JOIN agent_tool_calls c ON t.tool_call_id = c.id "
+                + "JOIN model_replies v ON c.model_reply_id = v.id "
+                + "JOIN " + SqliteDatabase.SESSION_TURNS + " q ON " + SqliteDatabase.REPLY_TURN_ID
+                + " = q.id JOIN executor_runs rr ON q.run_id = rr.id "
                 + "WHERE rr.session_id = ? AND q.verification_id IS NULL "
                 + "AND t.evidence_sequence > ? AND t.evidence_sequence <= ?) "
                 + "ORDER BY r.run_no";
@@ -399,7 +410,7 @@ public final class SqliteHistoryReader implements HistoryReader {
     private List<Evidence<SessionMessage>> messagesInRange(Connection jdbc, String sessionId,
             long afterEvidenceSequence, long throughEvidenceSequence) throws SQLException {
         try (PreparedStatement list = jdbc.prepareStatement(
-                "SELECT * FROM session_messages WHERE session_id = ? AND evidence_sequence > ? "
+                "SELECT * FROM session_input_messages WHERE session_id = ? AND evidence_sequence > ? "
                         + "AND evidence_sequence <= ? ORDER BY message_no")) {
             list.setString(1, sessionId);
             list.setLong(2, afterEvidenceSequence);
@@ -432,7 +443,7 @@ public final class SqliteHistoryReader implements HistoryReader {
         List<RequestFrame> frames = new ArrayList<>();
         try (PreparedStatement list = jdbc.prepareStatement(
                 "SELECT q.id AS request_id, q.run_id AS frame_run_id, q.turn_no AS frame_turn "
-                        + "FROM model_requests q JOIN runs r ON q.run_id = r.id "
+                        + "FROM " + SqliteDatabase.SESSION_TURNS + " q JOIN executor_runs r ON q.run_id = r.id "
                         + "WHERE r.session_id = ? AND q.verification_id IS NULL ORDER BY r.run_no, q.turn_no")) {
             list.setString(1, sessionId);
             try (ResultSet rows = list.executeQuery()) {
@@ -456,7 +467,8 @@ public final class SqliteHistoryReader implements HistoryReader {
             if (evidenceScoped && reply.isEmpty() && results.isEmpty()) {
                 continue;
             }
-            turns.add(new ModelTurn(frame.runId(), frame.requestId(), frame.turnNumber(), reply, results));
+            turns.add(new ModelTurn(frame.runId(), Optional.empty(), frame.requestId(), frame.turnNumber(), reply,
+                    results));
         }
         return turns;
     }
@@ -474,9 +486,10 @@ public final class SqliteHistoryReader implements HistoryReader {
     private List<Evidence<ToolResult>> resultsInRange(Connection jdbc, String requestId,
             long afterEvidenceSequence, long throughEvidenceSequence) throws SQLException {
         try (PreparedStatement list = jdbc.prepareStatement(
-                "SELECT t.* FROM tool_results t JOIN tool_calls c ON t.tool_call_id = c.id "
-                        + "JOIN model_responses v ON c.model_response_id = v.id "
-                        + "WHERE v.model_request_id = ? AND t.evidence_sequence > ? AND t.evidence_sequence <= ? "
+                "SELECT t.* FROM agent_tool_results t JOIN agent_tool_calls c ON t.tool_call_id = c.id "
+                        + "JOIN model_replies v ON c.model_reply_id = v.id "
+                        + "WHERE " + SqliteDatabase.REPLY_TURN_ID
+                        + " = ? AND t.evidence_sequence > ? AND t.evidence_sequence <= ? "
                         + "ORDER BY c.block_index")) {
             list.setString(1, requestId);
             list.setLong(2, afterEvidenceSequence);

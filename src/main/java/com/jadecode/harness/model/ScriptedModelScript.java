@@ -48,7 +48,7 @@ public final class ScriptedModelScript implements ModelAdapter {
             .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION).build();
 
     /** Curator 请求 ID 中可识别的 Task 与 turn 部分。 */
-    private static final Pattern CURATOR_REQUEST = Pattern.compile("^curation-(.+)-t(\\d+)$");
+    private static final Pattern CURATOR_REQUEST = Pattern.compile("^curation-(.+)/curator-[a-zA-Z0-9-]+-t(\\d+)$");
 
     /** 普通请求 ID 到按尝试序号排列的结果。 */
     private final Map<String, List<AttemptResult>> requests;

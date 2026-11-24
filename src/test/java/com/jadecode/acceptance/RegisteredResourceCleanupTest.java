@@ -82,8 +82,9 @@ class RegisteredResourceCleanupTest {
         Path database = Files.createDirectories(folder.resolve("state")).resolve("jadecodeii.db");
         try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
                 Statement statement = connection.createStatement()) {
-            statement.execute("CREATE TABLE sandbox_instances ("
-                    + "id TEXT PRIMARY KEY, run_id TEXT NOT NULL, execution_id TEXT NOT NULL, "
+            statement.execute("CREATE TABLE verifier_runs (id TEXT PRIMARY KEY, executor_run_id TEXT NOT NULL)");
+            statement.execute("CREATE TABLE sandbox_registrations ("
+                    + "id TEXT PRIMARY KEY, executor_run_id TEXT NOT NULL, verifier_run_id TEXT, execution_id TEXT NOT NULL, "
                     + "container_name TEXT NOT NULL UNIQUE, image_identity TEXT NOT NULL, "
                     + "network_tool_call_id TEXT)");
         }
@@ -114,7 +115,7 @@ class RegisteredResourceCleanupTest {
             String image) throws Exception {
         try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
                 PreparedStatement insert = connection.prepareStatement(
-                        "INSERT INTO sandbox_instances(id, run_id, execution_id, container_name, image_identity, "
+                        "INSERT INTO sandbox_registrations(id, executor_run_id, execution_id, container_name, image_identity, "
                                 + "network_tool_call_id) VALUES(?, ?, ?, ?, ?, NULL)")) {
             insert.setString(1, id);
             insert.setString(2, runId);

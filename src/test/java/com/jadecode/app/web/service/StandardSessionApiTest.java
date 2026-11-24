@@ -161,7 +161,7 @@ class StandardSessionApiTest {
 
             ModelRequest request = new ModelRequest("mr-1", receipt.runId(), Optional.empty(), 1,
                     scenario.modelProgress().request().input());
-            store.saveExecutorModelRequest(request, List.of(receipt.messageId()), Optional.empty());
+            store.saveExecutorTurn(request, List.of(receipt.messageId()), Optional.empty());
             ObjectNode arguments = JsonNodeFactory.instance.objectNode().put("command", "make test");
             Message message = new Message(Message.Role.ASSISTANT,
                     List.of(new ContentBlock.ToolCallBlock("provider-1", "shell", arguments)), Optional.empty());
@@ -268,6 +268,13 @@ class StandardSessionApiTest {
             return Optional.empty();
         }
 
+        /** 不启动验收，供 API 用例使用。
+         * @param verificationId 正式验收 ID
+         */
+        @Override
+        public void markVerifierRunStarted(String verificationId) {
+        }
+
         @Override
         public Optional<VerificationRun> findLatest(String runId) {
             return Optional.empty();
@@ -297,7 +304,7 @@ class StandardSessionApiTest {
         }
 
         @Override
-        public Optional<com.jadecode.harness.storage.ExecutionStore.ModelProgress> readLatestModelProgress(
+        public Optional<com.jadecode.harness.storage.ExecutionStore.ModelProgress> readLatestVerifierTurn(
                 String verificationId) {
             return Optional.empty();
         }

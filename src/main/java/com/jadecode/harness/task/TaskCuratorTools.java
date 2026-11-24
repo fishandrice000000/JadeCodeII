@@ -102,6 +102,32 @@ final class TaskCuratorTools {
     }
 
     /**
+     * 恢复工具读取用的材料断点。
+     *
+     * @param progress 已提交的阅读和输入呈现进度
+     */
+    void restore(CuratorRunStore.ReadProgress progress) {
+        progress.readItems().forEach((id, items) -> readItems.put(id, new LinkedHashSet<>(items)));
+        progress.partialReads().forEach((id, offsets) -> partialReads.put(id, new HashMap<>(offsets)));
+        completedMaterials.addAll(progress.completedMaterials());
+        presentedMaterials.addAll(progress.presentedMaterials());
+    }
+
+    /**
+     * 返回当前工具状态的持久化副本。
+     *
+     * @return 已读取条目、字符位置和已呈现材料
+     */
+    CuratorRunStore.ReadProgress readProgress() {
+        Map<String, Set<Integer>> items = new HashMap<>();
+        readItems.forEach((id, indices) -> items.put(id, Set.copyOf(indices)));
+        Map<String, Map<Integer, Integer>> partial = new HashMap<>();
+        partialReads.forEach((id, offsets) -> partial.put(id, Map.copyOf(offsets)));
+        return new CuratorRunStore.ReadProgress(items, partial, Set.copyOf(completedMaterials),
+                Set.copyOf(presentedMaterials));
+    }
+
+    /**
      * 返回本轮工具定义。
      *
      * @return 工具定义

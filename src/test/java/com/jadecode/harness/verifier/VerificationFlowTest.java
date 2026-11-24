@@ -80,7 +80,7 @@ class VerificationFlowTest {
             DeliveryJudgement judgement = fixture.store().readDeliveryJudgement("mr-run-1-t1").orElseThrow();
             assertFalse(judgement.required());
             assertEquals(1, judgement.attemptCount());
-            assertEquals(2, fixture.store().readModelProgress("mr-run-1-t1").orElseThrow().attemptCount());
+            assertEquals(2, fixture.store().readTurnProgress("mr-run-1-t1").orElseThrow().attemptCount());
             assertTrue(fixture.verifications().readReports(runId).isEmpty());
         } catch (Exception failure) {
             throw new AssertionError(failure);
@@ -220,7 +220,7 @@ class VerificationFlowTest {
             assertEquals(0, countChildren(fixture.copyRoot()));
 
             ModelInput verifierInput = fixture.store()
-                    .readModelProgress("vr-" + verification.id() + "-t1").orElseThrow().request().input();
+                    .readTurnProgress("vr-" + verification.id() + "-t1").orElseThrow().request().input();
             assertTrue(verifierInput.tools().stream().noneMatch(tool -> tool.name().equals("write_file")));
             assertTrue(verifierInput.tools().stream()
                     .anyMatch(tool -> tool.name().equals(VerificationTools.SUBMIT_VERIFICATION_REPORT)));
@@ -280,7 +280,7 @@ class VerificationFlowTest {
             assertEquals(4, fixture.store().countCommittedExecutorReplies(runId));
             assertEquals(1, fixture.verifications().countCommittedReplies(first.id()));
             assertEquals(1, fixture.verifications().countCommittedReplies(second.id()));
-            String repairInput = textOf(fixture.store().readModelProgress("mr-run-1-t3").orElseThrow()
+            String repairInput = textOf(fixture.store().readTurnProgress("mr-run-1-t3").orElseThrow()
                     .request().input());
             assertTrue(repairInput.contains("验收报告 " + firstVerification));
             assertTrue(repairInput.contains("验收未通过"));
@@ -463,7 +463,7 @@ class VerificationFlowTest {
             Session session = fixture.createSession();
             String runId = fixture.submit(session, "request-1", "验收 notes.txt。");
             fixture.awaitStatus(runId, Run.Status.ABORTED);
-            assertTrue(fixture.store().readModelProgress("mr-run-1-t2").isPresent());
+            assertTrue(fixture.store().readTurnProgress("mr-run-1-t2").isPresent());
             VerificationReport report = fixture.verifications().readReports(runId).getFirst().value();
             assertFalse(report.passed());
             assertTrue(report.summary().contains("缺少 Sandbox 镜像: test-image"));
@@ -704,8 +704,8 @@ class VerificationFlowTest {
                     batch.get(1).result().orElseThrow().status());
             assertTrue(batch.get(1).result().orElseThrow().output()
                     .contains("当前工具目录没有 `" + VerificationTools.SUBMIT_VERIFICATION_REPORT + "`"));
-            assertTrue(fixture.store().readModelProgress("mr-run-1-t2").isPresent());
-            ModelInput input = fixture.store().readModelProgress("mr-run-1-t1").orElseThrow().request().input();
+            assertTrue(fixture.store().readTurnProgress("mr-run-1-t2").isPresent());
+            ModelInput input = fixture.store().readTurnProgress("mr-run-1-t1").orElseThrow().request().input();
             assertTrue(input.tools().stream()
                     .anyMatch(tool -> tool.name().equals(VerificationTools.SUBMIT_VERIFICATION)));
             assertTrue(input.tools().stream()
@@ -750,8 +750,8 @@ class VerificationFlowTest {
                     firstTurn.results().get(2).value().status());
             assertTrue(firstTurn.results().get(2).value().output()
                     .contains("当前工具目录没有 `" + VerificationTools.SUBMIT_VERIFICATION + "`"));
-            assertTrue(fixture.store().readModelProgress("vr-" + verificationId + "-t2").isPresent());
-            ModelInput input = fixture.store().readModelProgress("vr-" + verificationId + "-t1").orElseThrow()
+            assertTrue(fixture.store().readTurnProgress("vr-" + verificationId + "-t2").isPresent());
+            ModelInput input = fixture.store().readTurnProgress("vr-" + verificationId + "-t1").orElseThrow()
                     .request().input();
             assertTrue(input.tools().stream()
                     .anyMatch(tool -> tool.name().equals(VerificationTools.SUBMIT_VERIFICATION_REPORT)));
@@ -792,7 +792,7 @@ class VerificationFlowTest {
                     progress.result().orElseThrow().status());
             assertTrue(progress.result().orElseThrow().output()
                     .contains("当前工具目录没有 `" + VerificationTools.SUBMIT_VERIFICATION_REPORT + "`"));
-            assertTrue(recovered.store().readModelProgress("mr-run-1-t2").isPresent());
+            assertTrue(recovered.store().readTurnProgress("mr-run-1-t2").isPresent());
         } catch (Exception failure) {
             throw new AssertionError(failure);
         }

@@ -44,19 +44,20 @@ public final class SqliteContextSummaryStore implements ContextSummaryStore {
     public Optional<ContextSummary> findLatest(String sessionId, Optional<String> verificationId) {
         Objects.requireNonNull(sessionId, "sessionId");
         Objects.requireNonNull(verificationId, "verificationId");
-        String scope = scopeOf(verificationId);
         return database.read(db -> {
             try (PreparedStatement find = db.jdbc().prepareStatement(
-                    "SELECT covered_through_request_id, summary_text FROM context_summaries "
-                            + "WHERE session_id = ? AND scope = ?")) {
+                    "SELECT COALESCE(s.covered_through_executor_turn_id, s.covered_through_verifier_turn_id) AS endpoint,"
+                            + " s.summary_text FROM context_compaction_summaries s"
+                            + " LEFT JOIN verifier_runs v ON s.verifier_run_id = v.id"
+                            + " WHERE COALESCE(s.session_id, v.session_id) = ? AND s.verifier_run_id IS ?")) {
                 find.setString(1, sessionId);
-                find.setString(2, scope);
+                find.setString(2, verificationId.orElse(null));
                 try (ResultSet rows = find.executeQuery()) {
                     if (!rows.next()) {
                         return Optional.empty();
                     }
                     return Optional.of(new ContextSummary(sessionId, verificationId,
-                            rows.getString("covered_through_request_id"), rows.getString("summary_text")));
+                            rows.getString("endpoint"), rows.getString("summary_text")));
                 }
             }
         });
@@ -100,15 +101,16 @@ public final class SqliteContextSummaryStore implements ContextSummaryStore {
                         "摘要覆盖端点未推进: " + summary.coveredThroughRequestId());
             }
             requireCompleteBatch(jdbc, summary.coveredThroughRequestId());
+            boolean verifier = summary.verificationId().isPresent();
+            String owner = verifier ? "verifier_run_id" : "session_id";
+            String endpoint = verifier ? "covered_through_verifier_turn_id" : "covered_through_executor_turn_id";
             try (PreparedStatement upsert = jdbc.prepareStatement(
-                    "INSERT INTO context_summaries(session_id, scope, covered_through_request_id, summary_text) "
-                            + "VALUES(?, ?, ?, ?) ON CONFLICT(session_id, scope) DO UPDATE SET "
-                            + "covered_through_request_id = excluded.covered_through_request_id, "
-                            + "summary_text = excluded.summary_text")) {
-                upsert.setString(1, summary.sessionId());
-                upsert.setString(2, scope);
-                upsert.setString(3, summary.coveredThroughRequestId());
-                upsert.setString(4, summary.text());
+                    "INSERT INTO context_compaction_summaries(" + owner + ", " + endpoint + ", summary_text)"
+                            + " VALUES(?, ?, ?) ON CONFLICT(" + owner + ") DO UPDATE SET "
+                            + endpoint + " = excluded." + endpoint + ", summary_text = excluded.summary_text")) {
+                upsert.setString(1, summary.verificationId().orElse(summary.sessionId()));
+                upsert.setString(2, summary.coveredThroughRequestId());
+                upsert.setString(3, summary.text());
                 upsert.executeUpdate();
             }
             return true;
@@ -137,7 +139,8 @@ public final class SqliteContextSummaryStore implements ContextSummaryStore {
         try (PreparedStatement find = jdbc.prepareStatement(
                 "SELECT q.id AS request_id, q.turn_no AS turn_no, q.verification_id AS verification_id, "
                         + "r.session_id AS session_id, r.run_no AS run_no "
-                        + "FROM model_requests q JOIN runs r ON q.run_id = r.id WHERE q.id = ?")) {
+                        + "FROM " + SqliteDatabase.SESSION_TURNS
+                        + " q JOIN executor_runs r ON q.run_id = r.id WHERE q.id = ?")) {
             find.setString(1, requestId);
             try (ResultSet rows = find.executeQuery()) {
                 return rows.next() ? Optional.of(mapBoundary(rows)) : Optional.empty();
@@ -157,13 +160,14 @@ public final class SqliteContextSummaryStore implements ContextSummaryStore {
     private static Optional<Boundary> findCurrent(Connection jdbc, String sessionId, String scope)
             throws SQLException {
         try (PreparedStatement find = jdbc.prepareStatement(
-                "SELECT s.covered_through_request_id AS request_id, q.turn_no AS turn_no, "
+                "SELECT q.id AS request_id, q.turn_no AS turn_no, "
                         + "q.verification_id AS verification_id, r.session_id AS session_id, "
-                        + "r.run_no AS run_no FROM context_summaries s "
-                        + "JOIN model_requests q ON s.covered_through_request_id = q.id "
-                        + "JOIN runs r ON q.run_id = r.id WHERE s.session_id = ? AND s.scope = ?")) {
+                        + "r.run_no AS run_no FROM context_compaction_summaries s "
+                        + "JOIN " + SqliteDatabase.SESSION_TURNS
+                        + " q ON COALESCE(s.covered_through_executor_turn_id, s.covered_through_verifier_turn_id) = q.id "
+                        + "JOIN executor_runs r ON q.run_id = r.id WHERE r.session_id = ? AND s.verifier_run_id IS ?")) {
             find.setString(1, sessionId);
-            find.setString(2, scope);
+            find.setString(2, scope.isEmpty() ? null : scope);
             try (ResultSet rows = find.executeQuery()) {
                 return rows.next() ? Optional.of(mapBoundary(rows)) : Optional.empty();
             }
@@ -193,7 +197,7 @@ public final class SqliteContextSummaryStore implements ContextSummaryStore {
      */
     private static void requireCompleteBatch(Connection jdbc, String requestId) throws SQLException {
         try (PreparedStatement reply = jdbc.prepareStatement(
-                "SELECT COUNT(*) FROM model_responses WHERE model_request_id = ?")) {
+                "SELECT COUNT(*) FROM model_replies v WHERE " + SqliteDatabase.REPLY_TURN_ID + " = ?")) {
             reply.setString(1, requestId);
             try (ResultSet rows = reply.executeQuery()) {
                 rows.next();
@@ -203,9 +207,9 @@ public final class SqliteContextSummaryStore implements ContextSummaryStore {
             }
         }
         try (PreparedStatement missing = jdbc.prepareStatement(
-                "SELECT COUNT(*) FROM tool_calls c JOIN model_responses v ON c.model_response_id = v.id "
-                        + "LEFT JOIN tool_results t ON t.tool_call_id = c.id "
-                        + "WHERE v.model_request_id = ? AND t.tool_call_id IS NULL")) {
+                "SELECT COUNT(*) FROM agent_tool_calls c JOIN model_replies v ON c.model_reply_id = v.id "
+                        + "LEFT JOIN agent_tool_results t ON t.tool_call_id = c.id "
+                        + "WHERE " + SqliteDatabase.REPLY_TURN_ID + " = ? AND t.tool_call_id IS NULL")) {
             missing.setString(1, requestId);
             try (ResultSet rows = missing.executeQuery()) {
                 rows.next();

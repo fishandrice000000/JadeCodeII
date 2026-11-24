@@ -174,14 +174,16 @@ final class CommitLogJson {
      *
      * @param runId 模型 turn 所属的 run ID
      * @param runNumber 该 run 在会话内的序号
+     * @param verificationId 模型 turn 所属验收 ID
      * @param requestId 模型请求 ID
      * @param turnNumber 模型请求在该 run 内的位置
      * @param reply 本次提交的完整回复及其证据序号
      * @return 保留回复内容与调用引用的 JSON 文本
      */
-    static String writeReplyTurnView(String runId, long runNumber, String requestId, long turnNumber,
+    static String writeReplyTurnView(String runId, long runNumber, Optional<String> verificationId,
+            String requestId, long turnNumber,
             Evidence<StoredModelReply> reply) {
-        ObjectNode root = turnFrame(runId, runNumber, requestId, turnNumber);
+        ObjectNode root = turnFrame(runId, runNumber, verificationId, requestId, turnNumber);
         root.set("reply", replyNode(reply));
         root.putArray("results");
         return root.toString();
@@ -192,14 +194,16 @@ final class CommitLogJson {
      *
      * @param runId 模型 turn 所属的 run ID
      * @param runNumber 该 run 在会话内的序号
+     * @param verificationId 模型 turn 所属验收 ID
      * @param requestId 模型请求 ID
      * @param turnNumber 模型请求在该 run 内的位置
      * @param results 本次提交的工具结果及其证据序号
      * @return 保留结果状态与核对依据的 JSON 文本
      */
-    static String writeResultTurnView(String runId, long runNumber, String requestId, long turnNumber,
+    static String writeResultTurnView(String runId, long runNumber, Optional<String> verificationId,
+            String requestId, long turnNumber,
             List<Evidence<ToolResult>> results) {
-        ObjectNode root = turnFrame(runId, runNumber, requestId, turnNumber);
+        ObjectNode root = turnFrame(runId, runNumber, verificationId, requestId, turnNumber);
         root.putNull("reply");
         ArrayNode resultArray = root.putArray("results");
         for (Evidence<ToolResult> result : results) {
@@ -213,12 +217,14 @@ final class CommitLogJson {
      *
      * @param runId 模型 turn 所属的 run ID
      * @param runNumber 该 run 在会话内的序号
+     * @param verificationId 模型 turn 所属验收 ID
      * @param requestId 模型请求 ID
      * @param turnNumber 模型请求在该 run 内的位置
      * @return 标明请求位置且内容为空的 JSON 文本
      */
-    static String writeRequestTurnView(String runId, long runNumber, String requestId, long turnNumber) {
-        ObjectNode root = turnFrame(runId, runNumber, requestId, turnNumber);
+    static String writeRequestTurnView(String runId, long runNumber, Optional<String> verificationId,
+            String requestId, long turnNumber) {
+        ObjectNode root = turnFrame(runId, runNumber, verificationId, requestId, turnNumber);
         root.putNull("reply");
         root.putArray("results");
         return root.toString();
@@ -253,7 +259,8 @@ final class CommitLogJson {
                 results.add(new Evidence<>(requireLong(node, "sequence"), result));
             }
         }
-        return new TurnView(runNumber, new ModelTurn(runId, requestId, turnNumber, reply, results));
+        return new TurnView(runNumber,
+                new ModelTurn(runId, optionalText(root, "verificationId"), requestId, turnNumber, reply, results));
     }
 
     /**
@@ -261,14 +268,17 @@ final class CommitLogJson {
      *
      * @param runId 模型 turn 所属的 run ID
      * @param runNumber 该 run 在会话内的序号
+     * @param verificationId 模型 turn 所属验收 ID
      * @param requestId 模型请求 ID
      * @param turnNumber 模型请求在该 run 内的位置
      * @return 已填入定位字段的 JSON 对象节点
      */
-    private static ObjectNode turnFrame(String runId, long runNumber, String requestId, long turnNumber) {
+    private static ObjectNode turnFrame(String runId, long runNumber, Optional<String> verificationId,
+            String requestId, long turnNumber) {
         ObjectNode root = NODES.objectNode();
         root.put("runId", runId);
         root.put("runNumber", runNumber);
+        root.put("verificationId", verificationId.orElse(null));
         root.put("requestId", requestId);
         root.put("turnNumber", turnNumber);
         return root;

@@ -347,7 +347,7 @@ class SqliteTaskStoreTest {
             List<SessionMessage> pending = executions.readPendingExecutorMessages(runId);
             String requestId = "mr-" + runId + "-t" + turn;
             ModelInput input = new ModelInput(options(), "固定输入", List.of(), List.of());
-            executions.saveExecutorModelRequest(new ModelRequest(requestId, runId, Optional.empty(), turn, input),
+            executions.saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), turn, input),
                     pending.stream().map(SessionMessage::id).toList(), Optional.empty());
             Message reply = new Message(Message.Role.ASSISTANT,
                     List.of(new TextBlock(prefix + turn + " 轮。")), Optional.empty());
@@ -382,7 +382,7 @@ class SqliteTaskStoreTest {
         assertEquals(ExecutionStore.StartResult.STARTED, executions.tryStartRun(runId));
         List<SessionMessage> pending = executions.readPendingExecutorMessages(runId);
         String requestId = "mr-" + runId + "-t1";
-        executions.saveExecutorModelRequest(new ModelRequest(requestId, runId, Optional.empty(), 1, input()),
+        executions.saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), 1, input()),
                 pending.stream().map(SessionMessage::id).toList(), Optional.empty());
         ObjectNode arguments = JsonNodeFactory.instance.objectNode().put("topic", "阻塞").put("text", "等待依赖");
         Message message = new Message(Message.Role.ASSISTANT, List.of(new ToolCallBlock("provider-note",
@@ -392,7 +392,7 @@ class SqliteTaskStoreTest {
                 List.of(new ToolCall(callId, "reply-" + runId + "-t1", 0))), Optional.empty());
         long replySequence = database.read(db -> {
             try (var statement = db.jdbc().prepareStatement(
-                    "SELECT evidence_sequence FROM model_responses WHERE id = ?")) {
+                    "SELECT evidence_sequence FROM model_replies WHERE id = ?")) {
                 statement.setString(1, "reply-" + runId + "-t1");
                 try (var rows = statement.executeQuery()) {
                     rows.next();

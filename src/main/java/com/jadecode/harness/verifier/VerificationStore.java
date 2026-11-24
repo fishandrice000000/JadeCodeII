@@ -47,6 +47,13 @@ public interface VerificationStore {
     Optional<VerificationRun> findActive(String runId);
 
     /**
+     * 首次开始推进验收时登记实际开始时间。
+     *
+     * @param verificationId 正式验收 ID
+     */
+    void markVerifierRunStarted(String verificationId);
+
+    /**
      * 读取原 run 最近一次受理的验收，包括已经提交报告或正在清理副本的验收。
      *
      * @param runId 原 run ID
@@ -99,7 +106,7 @@ public interface VerificationStore {
      * @return 最近请求的固定输入、尝试次数及完整回复，尚无请求时为空
      * @throws java.util.NoSuchElementException 验收不存在
      */
-    Optional<ModelProgress> readLatestModelProgress(String verificationId);
+    Optional<ModelProgress> readLatestVerifierTurn(String verificationId);
 
     /**
      * 统计该次验收已经提交的完整模型回复，以同一计数在重启后继续检查额度。

@@ -114,10 +114,10 @@ public final class SqliteVerificationStore implements VerificationStore {
             long generation = deliveryGeneration(jdbc, verification.runId());
             long createdOrder = db.nextCounter(jdbc, "verification");
             try (PreparedStatement insert = jdbc.prepareStatement(
-                    "INSERT INTO verifications(id, run_id, submission_tool_call_id, delivery_goal, "
+                    "INSERT INTO verifier_runs(id, executor_run_id, submission_tool_call_id, delivery_goal, "
                             + "acceptance_criteria, requirement_message_ids, copy_id, copy_path, reply_limit, "
-                            + "delivery_generation, created_order, report_submitted, copy_state) "
-                            + "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'ACTIVE')")) {
+                            + "delivery_generation, created_order, copy_state, session_id, status, accepted_at) "
+                            + "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, 'ACCEPTED', ?)")) {
                 insert.setString(1, verification.id());
                 insert.setString(2, verification.runId());
                 insert.setString(3, verification.submissionToolCallId());
@@ -129,6 +129,8 @@ public final class SqliteVerificationStore implements VerificationStore {
                 insert.setInt(9, verification.replyLimit());
                 insert.setLong(10, generation);
                 insert.setLong(11, createdOrder);
+                insert.setString(12, run.sessionId());
+                insert.setLong(13, System.currentTimeMillis());
                 insert.executeUpdate();
             }
             long resultSequence = db.nextCounter(jdbc, "evidence-sequence");
@@ -136,14 +138,14 @@ public final class SqliteVerificationStore implements VerificationStore {
             Run verifying = new Run(run.id(), run.sessionId(), run.number(), run.acceptedOrder(),
                     Run.Status.RUNNING, Optional.of(Run.Phase.VERIFICATION), Optional.empty());
             try (PreparedStatement update = jdbc.prepareStatement(
-                    "UPDATE runs SET phase = 'VERIFICATION', status_reason = NULL WHERE id = ?")) {
+                    "UPDATE executor_runs SET phase = 'VERIFICATION', status_reason = NULL WHERE id = ?")) {
                 update.setString(1, run.id());
                 update.executeUpdate();
             }
-            long position = db.nextCommitPosition(jdbc, run.sessionId());
-            db.logCommitEntry(jdbc, run.sessionId(), position, CommitLogJson.RUN_KIND, run.id(),
+            long position = db.nextSessionCommitPosition(jdbc, run.sessionId());
+            db.appendSessionReplayEntry(jdbc, run.sessionId(), position, CommitLogJson.RUN_KIND, run.id(),
                     CommitLogJson.writeRunView(verifying));
-            db.logCommitEntry(jdbc, run.sessionId(), position, CommitLogJson.VERIFICATION_REQUESTED_KIND,
+            db.appendSessionReplayEntry(jdbc, run.sessionId(), position, CommitLogJson.VERIFICATION_REQUESTED_KIND,
                     verification.id(), CommitLogJson.writeTimelineEvent(new RunTimelineEvents.VerificationRequested(
                             run.id(), verification.id(), verification.submissionToolCallId(),
                             verification.delivery().goal())));
@@ -175,6 +177,24 @@ public final class SqliteVerificationStore implements VerificationStore {
     public Optional<VerificationRun> findActive(String runId) {
         Objects.requireNonNull(runId, "runId");
         return database.read(db -> findActive(db.jdbc(), runId));
+    }
+
+    /**
+     * 启动已受理的验收，恢复推进时沿用首次开始时间。
+     *
+     * @param verificationId 正式验收 ID
+     */
+    @Override
+    public void markVerifierRunStarted(String verificationId) {
+        database.write(db -> {
+            try (PreparedStatement update = db.jdbc().prepareStatement(
+                    "UPDATE verifier_runs SET status = 'RUNNING', started_at = ? WHERE id = ? AND status = 'ACCEPTED'")) {
+                update.setLong(1, System.currentTimeMillis());
+                update.setString(2, verificationId);
+                update.executeUpdate();
+            }
+            return null;
+        });
     }
 
     /**
@@ -219,9 +239,10 @@ public final class SqliteVerificationStore implements VerificationStore {
         Objects.requireNonNull(runId, "runId");
         database.write(db -> {
             try (PreparedStatement update = db.jdbc().prepareStatement(
-                    "UPDATE verifications SET copy_state = 'PENDING_CLEANUP' "
-                            + "WHERE run_id = ? AND report_submitted = 0 AND copy_state = 'ACTIVE'")) {
-                update.setString(1, runId);
+                    "UPDATE verifier_runs SET copy_state = 'PENDING_CLEANUP', status = 'ABORTED', finished_at = ? "
+                            + "WHERE executor_run_id = ? AND status IN ('ACCEPTED', 'RUNNING') AND copy_state = 'ACTIVE'")) {
+                update.setLong(1, System.currentTimeMillis());
+                update.setString(2, runId);
                 update.executeUpdate();
             }
             return null;
@@ -238,7 +259,7 @@ public final class SqliteVerificationStore implements VerificationStore {
         Objects.requireNonNull(verificationId, "verificationId");
         database.write(db -> {
             try (PreparedStatement update = db.jdbc().prepareStatement(
-                    "UPDATE verifications SET copy_state = 'CLEANED' WHERE id = ?")) {
+                    "UPDATE verifier_runs SET copy_state = 'CLEANED' WHERE id = ?")) {
                 update.setString(1, verificationId);
                 update.executeUpdate();
             }
@@ -268,7 +289,7 @@ public final class SqliteVerificationStore implements VerificationStore {
      * @throws NoSuchElementException 验收不存在
      */
     @Override
-    public Optional<ModelProgress> readLatestModelProgress(String verificationId) {
+    public Optional<ModelProgress> readLatestVerifierTurn(String verificationId) {
         Objects.requireNonNull(verificationId, "verificationId");
         return database.read(db -> {
             Connection jdbc = db.jdbc();
@@ -276,13 +297,14 @@ public final class SqliteVerificationStore implements VerificationStore {
             com.jadecode.harness.model.ModelRequest request;
             int attempts;
             try (PreparedStatement find = jdbc.prepareStatement(
-                    "SELECT * FROM model_requests WHERE verification_id = ? ORDER BY turn_no DESC LIMIT 1")) {
+                    "SELECT * FROM " + SqliteDatabase.SESSION_TURNS
+                            + " WHERE verification_id = ? ORDER BY turn_no DESC LIMIT 1")) {
                 find.setString(1, verificationId);
                 try (ResultSet rows = find.executeQuery()) {
                     if (!rows.next()) {
                         return Optional.<ModelProgress>empty();
                     }
-                    request = SqliteDatabase.mapModelRequest(rows);
+                    request = SqliteDatabase.mapSessionTurn(rows);
                     attempts = rows.getInt("attempt_count");
                 }
             }
@@ -306,8 +328,8 @@ public final class SqliteVerificationStore implements VerificationStore {
             Connection jdbc = db.jdbc();
             requireVerificationExists(jdbc, verificationId);
             try (PreparedStatement count = jdbc.prepareStatement(
-                    "SELECT COUNT(*) FROM model_responses v JOIN model_requests q ON v.model_request_id = q.id "
-                            + "WHERE q.verification_id = ?")) {
+                    "SELECT COUNT(*) FROM model_replies v JOIN verifier_turns q ON v.verifier_turn_id = q.id"
+                            + " WHERE q.verifier_run_id = ?")) {
                 count.setString(1, verificationId);
                 try (ResultSet rows = count.executeQuery()) {
                     rows.next();
@@ -386,47 +408,53 @@ public final class SqliteVerificationStore implements VerificationStore {
                     && SqliteExecutionStore.pendingUserMessageCount(jdbc, run.id(), run.sessionId()) == 0;
             long sequence = db.nextCounter(jdbc, "evidence-sequence");
             try (PreparedStatement insert = jdbc.prepareStatement(
-                    "INSERT INTO verification_reports(verification_id, passed, summary, evidence, evidence_sequence) "
-                            + "VALUES(?, ?, ?, ?, ?)")) {
+                    "INSERT INTO verifier_reports(verifier_run_id, passed, summary, evidence, evidence_sequence, committed_at) "
+                            + "VALUES(?, ?, ?, ?, ?, ?)")) {
                 insert.setString(1, report.verificationId());
                 insert.setInt(2, report.passed() ? 1 : 0);
                 insert.setString(3, report.summary());
                 insert.setString(4, writeList(report.evidence()));
                 insert.setLong(5, sequence);
+                insert.setLong(6, System.currentTimeMillis());
                 insert.executeUpdate();
             }
             try (PreparedStatement update = jdbc.prepareStatement(
-                    "UPDATE verifications SET report_submitted = 1, copy_state = 'PENDING_CLEANUP' WHERE id = ?")) {
-                update.setString(1, report.verificationId());
+                    "UPDATE verifier_runs SET status = 'COMPLETED', copy_state = 'PENDING_CLEANUP', finished_at = ? WHERE id = ?")) {
+                update.setLong(1, System.currentTimeMillis());
+                update.setString(2, report.verificationId());
                 update.executeUpdate();
             }
             if (reportResult.isPresent()) {
                 long resultSequence = db.nextCounter(jdbc, "evidence-sequence");
-                SqliteExecutionStore.insertToolResult(jdbc, reportResult.orElseThrow(), resultSequence);
+                ToolResult result = reportResult.orElseThrow();
+                SqliteExecutionStore.insertToolResult(jdbc, result, resultSequence);
+                SqliteExecutionStore.logResultTurnView(db, jdbc, result.toolCallId(),
+                        List.of(new Evidence<>(resultSequence, result)));
             }
             Run next;
             if (complete) {
                 next = new Run(run.id(), run.sessionId(), run.number(), run.acceptedOrder(),
                         Run.Status.COMPLETED, run.phase(), Optional.empty());
                 try (PreparedStatement update = jdbc.prepareStatement(
-                        "UPDATE runs SET status = 'COMPLETED', status_reason = NULL WHERE id = ?")) {
-                    update.setString(1, run.id());
+                        "UPDATE executor_runs SET status = 'COMPLETED', status_reason = NULL, finished_at = ? WHERE id = ?")) {
+                    update.setLong(1, System.currentTimeMillis());
+                    update.setString(2, run.id());
                     update.executeUpdate();
                 }
             } else {
                 next = new Run(run.id(), run.sessionId(), run.number(), run.acceptedOrder(),
                         Run.Status.RUNNING, Optional.of(Run.Phase.WORK), Optional.empty());
                 try (PreparedStatement update = jdbc.prepareStatement(
-                        "UPDATE runs SET status = 'RUNNING', phase = 'WORK', status_reason = NULL WHERE id = ?")) {
+                        "UPDATE executor_runs SET status = 'RUNNING', phase = 'WORK', status_reason = NULL WHERE id = ?")) {
                     update.setString(1, run.id());
                     update.executeUpdate();
                 }
                 SqliteExecutionStore.appendHarnessMessage(db, jdbc, row, reportMessage(report));
             }
-            long position = db.nextCommitPosition(jdbc, run.sessionId());
-            db.logCommitEntry(jdbc, run.sessionId(), position, CommitLogJson.RUN_KIND, run.id(),
+            long position = db.nextSessionCommitPosition(jdbc, run.sessionId());
+            db.appendSessionReplayEntry(jdbc, run.sessionId(), position, CommitLogJson.RUN_KIND, run.id(),
                     CommitLogJson.writeRunView(next));
-            db.logCommitEntry(jdbc, run.sessionId(), position, CommitLogJson.VERIFICATION_RESULT_KIND,
+            db.appendSessionReplayEntry(jdbc, run.sessionId(), position, CommitLogJson.VERIFICATION_RESULT_KIND,
                     verification.id(), CommitLogJson.writeTimelineEvent(new RunTimelineEvents.VerificationResult(
                             run.id(), verification.id(), report.passed(), report.summary())));
             return new ReportCommit(new Evidence<>(sequence, report), next);
@@ -474,8 +502,8 @@ public final class SqliteVerificationStore implements VerificationStore {
         Objects.requireNonNull(runId, "runId");
         return database.read(db -> {
             try (PreparedStatement list = db.jdbc().prepareStatement(
-                    "SELECT p.* FROM verification_reports p JOIN verifications v ON p.verification_id = v.id "
-                            + "WHERE v.run_id = ? ORDER BY p.evidence_sequence")) {
+                    "SELECT p.* FROM verifier_reports p JOIN verifier_runs v ON p.verifier_run_id = v.id "
+                            + "WHERE v.executor_run_id = ? ORDER BY p.evidence_sequence")) {
                 list.setString(1, runId);
                 try (ResultSet rows = list.executeQuery()) {
                     List<Evidence<VerificationReport>> reports = new ArrayList<>();
@@ -499,7 +527,7 @@ public final class SqliteVerificationStore implements VerificationStore {
     private static Optional<VerificationRun> findBySubmission(Connection jdbc, String toolCallId)
             throws SQLException {
         try (PreparedStatement find = jdbc.prepareStatement(
-                "SELECT * FROM verifications WHERE submission_tool_call_id = ?")) {
+                "SELECT * FROM verifier_runs WHERE submission_tool_call_id = ?")) {
             find.setString(1, toolCallId);
             try (ResultSet rows = find.executeQuery()) {
                 return rows.next() ? Optional.of(mapVerification(rows)) : Optional.empty();
@@ -517,7 +545,7 @@ public final class SqliteVerificationStore implements VerificationStore {
      */
     private static Optional<VerificationRun> findActive(Connection jdbc, String runId) throws SQLException {
         try (PreparedStatement find = jdbc.prepareStatement(
-                "SELECT * FROM verifications WHERE run_id = ? AND report_submitted = 0 "
+                "SELECT * FROM verifier_runs WHERE executor_run_id = ? AND status IN ('ACCEPTED', 'RUNNING') "
                         + "AND copy_state = 'ACTIVE' ORDER BY created_order DESC LIMIT 1")) {
             find.setString(1, runId);
             try (ResultSet rows = find.executeQuery()) {
@@ -536,7 +564,7 @@ public final class SqliteVerificationStore implements VerificationStore {
      */
     private static Optional<VerificationRun> findLatest(Connection jdbc, String runId) throws SQLException {
         try (PreparedStatement find = jdbc.prepareStatement(
-                "SELECT * FROM verifications WHERE run_id = ? ORDER BY created_order DESC LIMIT 1")) {
+                "SELECT * FROM verifier_runs WHERE executor_run_id = ? ORDER BY created_order DESC LIMIT 1")) {
             find.setString(1, runId);
             try (ResultSet rows = find.executeQuery()) {
                 return rows.next() ? Optional.of(mapVerification(rows)) : Optional.empty();
@@ -553,7 +581,7 @@ public final class SqliteVerificationStore implements VerificationStore {
      * @throws SQLException 查询失败
      */
     private static Optional<VerificationRun> findById(Connection jdbc, String verificationId) throws SQLException {
-        try (PreparedStatement find = jdbc.prepareStatement("SELECT * FROM verifications WHERE id = ?")) {
+        try (PreparedStatement find = jdbc.prepareStatement("SELECT * FROM verifier_runs WHERE id = ?")) {
             find.setString(1, verificationId);
             try (ResultSet rows = find.executeQuery()) {
                 return rows.next() ? Optional.of(mapVerification(rows)) : Optional.empty();
@@ -572,8 +600,8 @@ public final class SqliteVerificationStore implements VerificationStore {
      */
     private static List<VerificationRun> listByState(Connection jdbc, String state, boolean activeOnly)
             throws SQLException {
-        String query = "SELECT * FROM verifications WHERE copy_state = ?"
-                + (activeOnly ? " AND report_submitted = 0" : "") + " ORDER BY created_order";
+        String query = "SELECT * FROM verifier_runs WHERE copy_state = ?"
+                + (activeOnly ? " AND status IN ('ACCEPTED', 'RUNNING')" : "") + " ORDER BY created_order";
         try (PreparedStatement list = jdbc.prepareStatement(query)) {
             list.setString(1, state);
             try (ResultSet rows = list.executeQuery()) {
@@ -596,7 +624,7 @@ public final class SqliteVerificationStore implements VerificationStore {
      */
     private static long deliveryGeneration(Connection jdbc, String runId) throws SQLException {
         try (PreparedStatement find = jdbc.prepareStatement(
-                "SELECT delivery_generation FROM runs WHERE id = ?")) {
+                "SELECT delivery_generation FROM executor_runs WHERE id = ?")) {
             find.setString(1, runId);
             try (ResultSet rows = find.executeQuery()) {
                 rows.next();
@@ -634,7 +662,8 @@ public final class SqliteVerificationStore implements VerificationStore {
             previous = message.number();
             String requestId = message.includedModelRequestId().orElseThrow();
             try (PreparedStatement find = jdbc.prepareStatement(
-                    "SELECT run_id FROM model_requests WHERE id = ? AND verification_id IS NULL")) {
+                    "SELECT run_id FROM " + SqliteDatabase.SESSION_TURNS
+                            + " WHERE id = ? AND verification_id IS NULL")) {
                 find.setString(1, requestId);
                 try (ResultSet rows = find.executeQuery()) {
                     if (!rows.next() || !rows.getString("run_id").equals(verification.runId())) {
@@ -654,7 +683,7 @@ public final class SqliteVerificationStore implements VerificationStore {
      * @throws SQLException 查询失败
      */
     private static String sessionIdOf(Connection jdbc, String runId) throws SQLException {
-        try (PreparedStatement find = jdbc.prepareStatement("SELECT session_id FROM runs WHERE id = ?")) {
+        try (PreparedStatement find = jdbc.prepareStatement("SELECT session_id FROM executor_runs WHERE id = ?")) {
             find.setString(1, runId);
             try (ResultSet rows = find.executeQuery()) {
                 if (!rows.next()) {
@@ -693,7 +722,7 @@ public final class SqliteVerificationStore implements VerificationStore {
      */
     private static int toolCallCount(Connection jdbc, String replyId) throws SQLException {
         try (PreparedStatement count = jdbc.prepareStatement(
-                "SELECT COUNT(*) FROM tool_calls WHERE model_response_id = ?")) {
+                "SELECT COUNT(*) FROM agent_tool_calls WHERE model_reply_id = ?")) {
             count.setString(1, replyId);
             try (ResultSet rows = count.executeQuery()) {
                 rows.next();
@@ -712,13 +741,13 @@ public final class SqliteVerificationStore implements VerificationStore {
      */
     private static VerificationState verificationState(Connection jdbc, String verificationId) throws SQLException {
         try (PreparedStatement find = jdbc.prepareStatement(
-                "SELECT report_submitted, copy_state FROM verifications WHERE id = ?")) {
+                "SELECT status, copy_state FROM verifier_runs WHERE id = ?")) {
             find.setString(1, verificationId);
             try (ResultSet rows = find.executeQuery()) {
                 if (!rows.next()) {
                     throw new NoSuchElementException("Verification " + verificationId);
                 }
-                return new VerificationState(rows.getInt("report_submitted") != 0,
+                return new VerificationState(rows.getString("status"),
                         rows.getString("copy_state"));
             }
         }
@@ -746,7 +775,7 @@ public final class SqliteVerificationStore implements VerificationStore {
      * @throws NoSuchElementException 验收不存在
      */
     private static void requireVerificationExists(Connection jdbc, String verificationId) throws SQLException {
-        try (PreparedStatement find = jdbc.prepareStatement("SELECT COUNT(*) FROM verifications WHERE id = ?")) {
+        try (PreparedStatement find = jdbc.prepareStatement("SELECT COUNT(*) FROM verifier_runs WHERE id = ?")) {
             find.setString(1, verificationId);
             try (ResultSet rows = find.executeQuery()) {
                 rows.next();
@@ -768,7 +797,7 @@ public final class SqliteVerificationStore implements VerificationStore {
     private static Optional<Evidence<VerificationReport>> readReport(Connection jdbc, String verificationId)
             throws SQLException {
         try (PreparedStatement find = jdbc.prepareStatement(
-                "SELECT * FROM verification_reports WHERE verification_id = ?")) {
+                "SELECT * FROM verifier_reports WHERE verifier_run_id = ?")) {
             find.setString(1, verificationId);
             try (ResultSet rows = find.executeQuery()) {
                 return rows.next() ? Optional.of(mapReport(rows)) : Optional.empty();
@@ -787,7 +816,7 @@ public final class SqliteVerificationStore implements VerificationStore {
         Delivery delivery = new Delivery(rows.getString("delivery_goal"),
                 readList(rows.getString("acceptance_criteria")));
         Copy copy = new Copy(rows.getString("copy_id"), Path.of(rows.getString("copy_path")));
-        return new VerificationRun(rows.getString("id"), rows.getString("run_id"),
+        return new VerificationRun(rows.getString("id"), rows.getString("executor_run_id"),
                 rows.getString("submission_tool_call_id"), delivery,
                 readList(rows.getString("requirement_message_ids")), copy, rows.getInt("reply_limit"),
                 rows.getLong("delivery_generation"));
@@ -801,7 +830,7 @@ public final class SqliteVerificationStore implements VerificationStore {
      * @throws SQLException 读取失败
      */
     private static Evidence<VerificationReport> mapReport(ResultSet rows) throws SQLException {
-        VerificationReport report = new VerificationReport(rows.getString("verification_id"),
+        VerificationReport report = new VerificationReport(rows.getString("verifier_run_id"),
                 rows.getInt("passed") != 0, rows.getString("summary"), readList(rows.getString("evidence")));
         return new Evidence<>(rows.getLong("evidence_sequence"), report);
     }
@@ -860,12 +889,12 @@ public final class SqliteVerificationStore implements VerificationStore {
     }
 
     /**
-     * 保存验收的副本是否已提交报告及清理状态。
+     * 保存验收的运行和副本清理状态。
      *
-     * @param reportSubmitted 是否已经提交报告
+     * @param status 验收的执行状态
      * @param copyState 副本状态
      */
-    private record VerificationState(boolean reportSubmitted, String copyState) {
+    private record VerificationState(String status, String copyState) {
 
         /**
          * 判断验收是否仍可推进原 run。
@@ -873,7 +902,7 @@ public final class SqliteVerificationStore implements VerificationStore {
          * @return 副本仍在原验收中且尚未提交报告时为 true
          */
         private boolean active() {
-            return !reportSubmitted && "ACTIVE".equals(copyState);
+            return ("ACCEPTED".equals(status) || "RUNNING".equals(status)) && "ACTIVE".equals(copyState);
         }
     }
 }

@@ -221,7 +221,7 @@ class LocalServiceShutdownTest {
      * @throws Exception 查询失败
      */
     private static String runStatus(Connection connection, String runId) throws Exception {
-        try (PreparedStatement query = connection.prepareStatement("SELECT status FROM runs WHERE id = ?")) {
+        try (PreparedStatement query = connection.prepareStatement("SELECT status FROM executor_runs WHERE id = ?")) {
             query.setString(1, runId);
             try (ResultSet rows = query.executeQuery()) {
                 rows.next();
@@ -240,7 +240,7 @@ class LocalServiceShutdownTest {
      */
     private static int attempts(Connection connection, String callId) throws Exception {
         try (PreparedStatement query = connection.prepareStatement(
-                "SELECT COUNT(*) FROM tool_attempts WHERE tool_call_id = ?")) {
+                "SELECT COUNT(*) FROM agent_tool_attempts WHERE tool_call_id = ?")) {
             query.setString(1, callId);
             try (ResultSet rows = query.executeQuery()) {
                 rows.next();
@@ -259,7 +259,7 @@ class LocalServiceShutdownTest {
      */
     private static Optional<ResultRow> result(Connection connection, String callId) throws Exception {
         try (PreparedStatement query = connection.prepareStatement(
-                "SELECT status, source FROM tool_results WHERE tool_call_id = ?")) {
+                "SELECT status, source FROM agent_tool_results WHERE tool_call_id = ?")) {
             query.setString(1, callId);
             try (ResultSet rows = query.executeQuery()) {
                 return rows.next() ? Optional.of(new ResultRow(rows.getString(1), rows.getString(2)))
@@ -279,7 +279,7 @@ class LocalServiceShutdownTest {
     private static String containerName(Path database, String runId) throws Exception {
         try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
                 PreparedStatement query = connection.prepareStatement(
-                        "SELECT container_name FROM sandbox_instances WHERE run_id = ? "
+                        "SELECT container_name FROM sandbox_registrations WHERE executor_run_id = ? "
                                 + "AND network_tool_call_id IS NULL ORDER BY rowid LIMIT 1")) {
             query.setString(1, runId);
             try (ResultSet rows = query.executeQuery()) {

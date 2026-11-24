@@ -21,6 +21,8 @@ import com.jadecode.harness.task.TaskStore.TaskDefinition;
 import com.jadecode.harness.task.TaskStore.TaskSnapshot;
 import com.jadecode.harness.task.TaskStore.TaskSummary;
 import com.jadecode.harness.task.TaskStore.VersionChange;
+import com.jadecode.harness.task.MemoryCurator.CurationContext;
+import com.jadecode.harness.task.MemoryCurator.SummaryMaterial;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -34,6 +36,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.Set;
 
 /**
@@ -235,9 +238,10 @@ public final class SqliteTaskStore implements TaskStore {
             try (PreparedStatement find = jdbc.prepareStatement(
                     "SELECT s.id AS session_id, s.task_id AS task_id, s.workspace_path AS workspace_path, "
                             + "v.evidence_sequence AS source_sequence "
-                            + "FROM tool_calls c JOIN model_responses v ON c.model_response_id = v.id "
-                            + "JOIN model_requests q ON v.model_request_id = q.id "
-                            + "JOIN runs r ON q.run_id = r.id JOIN sessions s ON r.session_id = s.id "
+                            + "FROM agent_tool_calls c JOIN model_replies v ON c.model_reply_id = v.id "
+                            + "JOIN " + SqliteDatabase.SESSION_TURNS + " q ON " + SqliteDatabase.REPLY_TURN_ID
+                            + " = q.id "
+                            + "JOIN executor_runs r ON q.run_id = r.id JOIN sessions s ON r.session_id = s.id "
                             + "WHERE c.id = ?")) {
                 find.setString(1, toolCallId);
                 try (ResultSet rows = find.executeQuery()) {
@@ -477,6 +481,104 @@ public final class SqliteTaskStore implements TaskStore {
     }
 
     /**
+     * 查询仍在整理或等待发布的 Task。
+     *
+     * @return 按整理开始顺序排列的 Task ID
+     */
+    @Override
+    public List<String> tasksWithUnfinishedCuration() {
+        return database.read(db -> {
+            List<String> result = new ArrayList<>();
+            try (PreparedStatement list = db.jdbc().prepareStatement(
+                    "SELECT task_id FROM curator_runs WHERE " + SqliteCuratorRunStore.UNFINISHED
+                            + " ORDER BY started_at, id");
+                    ResultSet rows = list.executeQuery()) {
+                while (rows.next()) {
+                    result.add(rows.getString(1));
+                }
+            }
+            return List.copyOf(result);
+        });
+    }
+
+    /**
+     * 根据冻结版本和材料清单重建整理上下文。
+     *
+     * @param taskId 所属 Task
+     * @return 可续接的整理上下文，没有在途记录时为空
+     */
+    @Override
+    public Optional<CurationContext> readUnfinishedCuration(String taskId) {
+        return database.read(db -> {
+            Connection jdbc = db.jdbc();
+            try (PreparedStatement find = jdbc.prepareStatement(
+                    "SELECT base_version, frozen_materials FROM curator_runs WHERE task_id = ? AND "
+                            + SqliteCuratorRunStore.UNFINISHED)) {
+                find.setString(1, taskId);
+                try (ResultSet rows = find.executeQuery()) {
+                    if (!rows.next()) {
+                        return Optional.empty();
+                    }
+                    TaskSnapshot base = snapshot(requireVersion(jdbc, taskId, rows.getLong("base_version")));
+                    var materials = SqliteCuratorRunStore.readMaterials(rows.getString("frozen_materials"));
+                    var summaries = new ArrayList<SummaryMaterial>();
+                    for (String id : materials.rolloutRequestIds()) {
+                        RolloutRequest request = requireRequest(jdbc, id);
+                        var workspace = db.requireSession(jdbc, request.range().sessionId()).workspace();
+                        summaries.add(new SummaryMaterial(
+                                request, workspace, findSummary(jdbc, id).orElseThrow()));
+                    }
+                    List<MemoryNote> notes = new ArrayList<>();
+                    for (String id : materials.noteToolCallIds()) {
+                        notes.add(findNote(jdbc, id).orElseThrow());
+                    }
+                    return Optional.of(new CurationContext(base, summaries, notes));
+                }
+            }
+        });
+    }
+
+    /**
+     * 读取待发布整理轮冻结的修改额度。
+     *
+     * @param taskId 所属 Task
+     * @param baselineVersion 整理基线版本
+     * @return 固定额度，没有待发布整理时为空
+     */
+    @Override
+    public OptionalInt pendingCurationMaxEdits(String taskId, long baselineVersion) {
+        return database.read(db -> {
+            try (PreparedStatement find = db.jdbc().prepareStatement(
+                    "SELECT settings_snapshot FROM curator_runs WHERE task_id = ? AND base_version = ?"
+                            + " AND publication_status = 'PENDING'")) {
+                find.setString(1, taskId);
+                find.setLong(2, baselineVersion);
+                try (ResultSet rows = find.executeQuery()) {
+                    return rows.next() ? OptionalInt.of(SqliteCuratorRunStore.readMaxEdits(rows.getString(1)))
+                            : OptionalInt.empty();
+                }
+            }
+        });
+    }
+
+    /**
+     * 写入失败或无变化的发布结果。
+     *
+     * @param taskId 所属 Task
+     * @param baselineVersion 整理基线版本
+     * @param outcome 发布结局
+     * @param reason 可用的原因
+     */
+    @Override
+    public void endCurationPublication(String taskId, long baselineVersion, CurationPublicationOutcome outcome,
+            String reason) {
+        database.write(db -> {
+            SqliteCuratorRunStore.finishPublication(db.jdbc(), taskId, baselineVersion, outcome.name(), reason, null);
+            return null;
+        });
+    }
+
+    /**
      * 在同一事务校验基线版本、保存完整快照与变更记录、推进当前版本，并更新材料标记。
      *
      * @param publication 基线、最终记忆、实际改动及本次处理的材料
@@ -492,6 +594,8 @@ public final class SqliteTaskStore implements TaskStore {
             Connection jdbc = db.jdbc();
             TaskRow current = requireTask(jdbc, publication.taskId());
             if (current.currentVersion() != publication.expectedVersion()) {
+                SqliteCuratorRunStore.finishPublication(jdbc, publication.taskId(), publication.expectedVersion(),
+                        "STALE_BASE", null, null);
                 return Optional.<TaskSnapshot>empty();
             }
             TaskVersionRow base = requireVersion(jdbc, publication.taskId(), current.currentVersion());
@@ -572,6 +676,8 @@ public final class SqliteTaskStore implements TaskStore {
                     }
                 }
             }
+            SqliteCuratorRunStore.finishPublication(jdbc, publication.taskId(), publication.expectedVersion(),
+                    "PUBLISHED", null, version);
             TaskSnapshot published = snapshot(requireVersion(jdbc, publication.taskId(), version));
             db.reachFault(CrashPoint.BEFORE_TASK_PUBLICATION_COMMIT, publication.taskId());
             return Optional.of(published);
@@ -595,6 +701,7 @@ public final class SqliteTaskStore implements TaskStore {
             Connection jdbc = db.jdbc();
             TaskRow current = requireTask(jdbc, taskId);
             if (current.currentVersion() != expectedVersion) {
+                SqliteCuratorRunStore.finishPublication(jdbc, taskId, expectedVersion, "STALE_BASE", null, null);
                 return false;
             }
             for (String noteId : ids) {
@@ -614,6 +721,7 @@ public final class SqliteTaskStore implements TaskStore {
                     }
                 }
             }
+            SqliteCuratorRunStore.finishPublication(jdbc, taskId, expectedVersion, "NO_CHANGE", null, null);
             return true;
         });
     }
@@ -1221,17 +1329,19 @@ public final class SqliteTaskStore implements TaskStore {
      */
     private static long latestEvidence(Connection jdbc, String sessionId) throws SQLException {
         String query = "SELECT COALESCE(MAX(sequence), 0) FROM ("
-                + "SELECT evidence_sequence AS sequence FROM session_messages WHERE session_id = ? "
-                + "UNION ALL SELECT v.evidence_sequence FROM model_responses v "
-                + "JOIN model_requests q ON v.model_request_id = q.id JOIN runs r ON q.run_id = r.id "
+                + "SELECT evidence_sequence AS sequence FROM session_input_messages WHERE session_id = ? "
+                + "UNION ALL SELECT v.evidence_sequence FROM model_replies v "
+                + "JOIN " + SqliteDatabase.SESSION_TURNS + " q ON " + SqliteDatabase.REPLY_TURN_ID
+                + " = q.id JOIN executor_runs r ON q.run_id = r.id "
                 + "WHERE r.session_id = ? AND q.verification_id IS NULL "
-                + "UNION ALL SELECT t.evidence_sequence FROM tool_results t "
-                + "JOIN tool_calls c ON t.tool_call_id = c.id "
-                + "JOIN model_responses v ON c.model_response_id = v.id "
-                + "JOIN model_requests q ON v.model_request_id = q.id JOIN runs r ON q.run_id = r.id "
+                + "UNION ALL SELECT t.evidence_sequence FROM agent_tool_results t "
+                + "JOIN agent_tool_calls c ON t.tool_call_id = c.id "
+                + "JOIN model_replies v ON c.model_reply_id = v.id "
+                + "JOIN " + SqliteDatabase.SESSION_TURNS + " q ON " + SqliteDatabase.REPLY_TURN_ID
+                + " = q.id JOIN executor_runs r ON q.run_id = r.id "
                 + "WHERE r.session_id = ? AND q.verification_id IS NULL "
-                + "UNION ALL SELECT p.evidence_sequence FROM verification_reports p "
-                + "JOIN verifications v ON p.verification_id = v.id JOIN runs r ON v.run_id = r.id "
+                + "UNION ALL SELECT p.evidence_sequence FROM verifier_reports p "
+                + "JOIN verifier_runs v ON p.verifier_run_id = v.id JOIN executor_runs r ON v.executor_run_id = r.id "
                 + "WHERE r.session_id = ?)";
         try (PreparedStatement find = jdbc.prepareStatement(query)) {
             find.setString(1, sessionId);

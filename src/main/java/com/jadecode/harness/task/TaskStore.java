@@ -132,6 +132,50 @@ public interface TaskStore {
     MaintenanceBatch readPendingMaintenance(String taskId);
 
     /**
+     * 返回重启时需要恢复的整理轮所属 Task。
+     *
+     * @return 有在途整理或待发布提交的 Task ID
+     */
+    List<String> tasksWithUnfinishedCuration();
+
+    /**
+     * 读取尚未结束的 Curator Run 冻结的输入。
+     *
+     * @param taskId 所属 Task
+     * @return 原基线及原材料，当前没有待续接整理时为空
+     */
+    Optional<MemoryCurator.CurationContext> readUnfinishedCuration(String taskId);
+
+    /**
+     * 读取已接受的整理运行时固定的修改额度。
+     *
+     * @param taskId 所属 Task
+     * @param baselineVersion 本轮基线版本
+     * @return 保存的改动额度，普通直接发布时为空
+     */
+    java.util.OptionalInt pendingCurationMaxEdits(String taskId, long baselineVersion);
+
+    /**
+     * 结束无法发布的已接受整理提交。
+     *
+     * @param taskId 所属 Task
+     * @param baselineVersion 本轮基线版本
+     * @param outcome 结束结局
+     * @param reason 可用的原因
+     */
+    void endCurationPublication(String taskId, long baselineVersion, CurationPublicationOutcome outcome, String reason);
+
+    /** 发布阶段没有产生新版本时保存的结局。 */
+    enum CurationPublicationOutcome {
+        /** 提交未产生材料覆盖或正文变化。 */
+        NO_CHANGE,
+        /** 发布前重新校验未通过。 */
+        REJECTED,
+        /** 执行发布或审阅标记时发生错误。 */
+        FAILED
+    }
+
+    /**
      * 为一条尚未完成的 rollout 请求保存提炼结果。每条请求最多保留一份成功摘要，
      * 空条目列表同样表示提炼成功。相同内容重复保存保持幂等，不同内容被拒绝。
      *

@@ -179,9 +179,9 @@ class LocalServiceAcceptanceTest {
             assertTrue(result.path("passed").asBoolean());
         }
         try (SqliteDatabase database = SqliteDatabase.open(settings.databaseFile())) {
-            assertEquals(6144, database.executionStore().readModelProgress("mr-run-1-t1")
+            assertEquals(6144, database.executionStore().readTurnProgress("mr-run-1-t1")
                     .orElseThrow().request().input().options().maxOutputTokens());
-            assertEquals(4096, database.executionStore().readModelProgress("vr-verification-call-run-1-t2-b0-t1")
+            assertEquals(4096, database.executionStore().readTurnProgress("vr-verification-call-run-1-t2-b0-t1")
                     .orElseThrow().request().input().options().maxOutputTokens());
         }
     }

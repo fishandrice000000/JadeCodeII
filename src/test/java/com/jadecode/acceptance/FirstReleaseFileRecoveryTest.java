@@ -277,7 +277,7 @@ class FirstReleaseFileRecoveryTest {
     private static int attempts(Path database, String toolCallId) throws Exception {
         try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
                 PreparedStatement query = connection.prepareStatement(
-                        "SELECT COUNT(*) FROM tool_attempts WHERE tool_call_id = ?")) {
+                        "SELECT COUNT(*) FROM agent_tool_attempts WHERE tool_call_id = ?")) {
             query.setString(1, toolCallId);
             try (ResultSet rows = query.executeQuery()) {
                 rows.next();
@@ -297,7 +297,7 @@ class FirstReleaseFileRecoveryTest {
     private static java.util.Optional<ResultRow> result(Path database, String toolCallId) throws Exception {
         try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
                 PreparedStatement query = connection.prepareStatement(
-                        "SELECT status, source, evidence FROM tool_results WHERE tool_call_id = ?")) {
+                        "SELECT status, source, evidence FROM agent_tool_results WHERE tool_call_id = ?")) {
             query.setString(1, toolCallId);
             try (ResultSet rows = query.executeQuery()) {
                 return rows.next() ? java.util.Optional.of(new ResultRow(rows.getString(1), rows.getString(2),
@@ -317,7 +317,7 @@ class FirstReleaseFileRecoveryTest {
     private static String containerName(Path database, String runId) throws Exception {
         try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
                 PreparedStatement query = connection.prepareStatement(
-                        "SELECT container_name FROM sandbox_instances WHERE run_id = ? "
+                        "SELECT container_name FROM sandbox_registrations WHERE executor_run_id = ? "
                                 + "AND network_tool_call_id IS NULL ORDER BY rowid LIMIT 1")) {
             query.setString(1, runId);
             try (ResultSet rows = query.executeQuery()) {

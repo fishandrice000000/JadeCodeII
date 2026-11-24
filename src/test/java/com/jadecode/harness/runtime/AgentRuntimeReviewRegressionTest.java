@@ -123,9 +123,9 @@ class AgentRuntimeReviewRegressionTest {
             MessageReceipt first = receipt(store.acceptUserMessage(session.id(), "request-1", "先给一个答复。", 8));
             runId = first.runId();
             assertEquals(StartResult.STARTED, store.tryStartRun(runId));
-            store.saveExecutorModelRequest(new ModelRequest("mr-run-1-t1", runId, Optional.empty(), 1,
+            store.saveExecutorTurn(new ModelRequest("mr-run-1-t1", runId, Optional.empty(), 1,
                     fixtureInput()), List.of(first.messageId()), Optional.empty());
-            store.recordModelAttempt("mr-run-1-t1");
+            store.incrementTurnAttemptCount("mr-run-1-t1");
             store.saveModelReply(new StoredModelReply("reply-run-1-t1", "mr-run-1-t1", textMessage("第一次答复。"),
                     List.of()), Optional.empty());
             receipt(store.acceptUserMessage(session.id(), "request-2", "还有一件事。", 8));
@@ -302,17 +302,18 @@ class AgentRuntimeReviewRegressionTest {
             MessageReceipt first = receipt(store.acceptUserMessage(session.id(), "request-1", "读取文件。", 8));
             runId = first.runId();
             assertEquals(StartResult.STARTED, store.tryStartRun(runId));
-            store.saveExecutorModelRequest(new ModelRequest("mr-run-1-t1", runId, Optional.empty(), 1,
+            store.saveExecutorTurn(new ModelRequest("mr-run-1-t1", runId, Optional.empty(), 1,
                     fixtureInput()), List.of(first.messageId()), Optional.empty());
             String replyId = "reply-run-1-t1";
             ToolCall read = new ToolCall("call-run-1-t1-b0", replyId, 0);
             store.saveModelReply(new StoredModelReply(replyId, "mr-run-1-t1", textMessageWith(readCall("p-read")),
                     List.of(read)), Optional.empty());
             // 旧实例登记的环境使用 old-image，启动记录已提交但结果缺失
-            store.registerSandbox(new Sandbox.Environment(new Registration("sb-old", runId, "execution-old",
+            store.saveSandboxRegistration(new Sandbox.Environment(new Registration("sb-old", runId, "execution-old",
                     "jadecodeii-sb-old", "old-image", Optional.empty()), folder.resolve("workspace"), List.of(),
                     List.of()));
-            store.recordToolStart(new ToolAttempt(read.id(), "sb-old", 1, Instant.parse("2026-01-01T00:00:00Z")));
+            store.recordToolAttempt(
+                    new ToolAttempt(read.id(), Optional.of("sb-old"), 1, Instant.parse("2026-01-01T00:00:00Z")));
         }
         try (Fixture fixture = new Fixture(Map.of("mr-run-1-t2", List.of(textReply("已读取。"))), 8,
                 Runnable::run, file)) {
@@ -342,7 +343,7 @@ class AgentRuntimeReviewRegressionTest {
             MessageReceipt first = receipt(store.acceptUserMessage(session.id(), "request-1", "读取文件。", 8));
             runId = first.runId();
             assertEquals(StartResult.STARTED, store.tryStartRun(runId));
-            store.saveExecutorModelRequest(new ModelRequest("mr-run-1-t1", runId, Optional.empty(), 1,
+            store.saveExecutorTurn(new ModelRequest("mr-run-1-t1", runId, Optional.empty(), 1,
                     fixtureInput()), List.of(first.messageId()), Optional.empty());
             String replyId = "reply-run-1-t1";
             ToolCall read = new ToolCall("call-run-1-t1-b0", replyId, 0);
@@ -350,12 +351,14 @@ class AgentRuntimeReviewRegressionTest {
             store.saveModelReply(new StoredModelReply(replyId, "mr-run-1-t1",
                     textMessageWith(readCall("p-first"), readCall("p-second")), List.of(read, second)),
                     Optional.empty());
-            store.registerSandbox(new Sandbox.Environment(new Registration("sb-old", runId, "execution-old",
+            store.saveSandboxRegistration(new Sandbox.Environment(new Registration("sb-old", runId, "execution-old",
                     "jadecodeii-sb-old", "test-image", Optional.empty()), folder.resolve("workspace"), List.of(),
                     List.of()));
             // 两次启动记录都已提交，自动重放额度已经用完
-            store.recordToolStart(new ToolAttempt(read.id(), "sb-old", 1, Instant.parse("2026-01-01T00:00:00Z")));
-            store.recordToolStart(new ToolAttempt(read.id(), "sb-old", 2, Instant.parse("2026-01-01T00:00:01Z")));
+            store.recordToolAttempt(
+                    new ToolAttempt(read.id(), Optional.of("sb-old"), 1, Instant.parse("2026-01-01T00:00:00Z")));
+            store.recordToolAttempt(
+                    new ToolAttempt(read.id(), Optional.of("sb-old"), 2, Instant.parse("2026-01-01T00:00:01Z")));
         }
         try (Fixture fixture = new Fixture(Map.of("mr-run-1-t2", List.of(textReply("已处理。"))), 8,
                 Runnable::run, file)) {
@@ -536,14 +539,16 @@ class AgentRuntimeReviewRegressionTest {
             MessageReceipt first = receipt(store.acceptUserMessage(session.id(), "request-1", "读取文件。", 8));
             runId = first.runId();
             assertEquals(StartResult.STARTED, store.tryStartRun(runId));
-            store.saveExecutorModelRequest(new ModelRequest("mr-run-1-t1", runId, Optional.empty(), 1,
+            store.saveExecutorTurn(new ModelRequest("mr-run-1-t1", runId, Optional.empty(), 1,
                     fixtureInput()), List.of(first.messageId()), Optional.empty());
             store.saveModelReply(new StoredModelReply("reply-run-1-t1", "mr-run-1-t1",
                     textMessageWith(readCall("p-read")),
                     List.of(new ToolCall("call-run-1-t1-b0", "reply-run-1-t1", 0))), Optional.empty());
             // 登记已提交、容器尚未创建，随后进程崩溃
-            store.registerSandbox(new Sandbox.Environment(new Registration("sb-registered", runId, "execution-old",
-                    "jadecodeii-sb-registered", "old-image", Optional.empty()), folder.resolve("workspace"),
+            store.saveSandboxRegistration(new Sandbox.Environment(
+                    new Registration("sb-registered", runId, "execution-old",
+                            "jadecodeii-sb-registered", "old-image", Optional.empty()),
+                    folder.resolve("workspace"),
                     List.of(), List.of()));
         }
         try (Fixture fixture = new Fixture(Map.of("mr-run-1-t2", List.of(textReply("已读取。"))), 8,
@@ -573,13 +578,15 @@ class AgentRuntimeReviewRegressionTest {
             MessageReceipt first = receipt(store.acceptUserMessage(session.id(), "request-1", "读取文件。", 8));
             runId = first.runId();
             assertEquals(StartResult.STARTED, store.tryStartRun(runId));
-            store.saveExecutorModelRequest(new ModelRequest("mr-run-1-t1", runId, Optional.empty(), 1,
+            store.saveExecutorTurn(new ModelRequest("mr-run-1-t1", runId, Optional.empty(), 1,
                     fixtureInput()), List.of(first.messageId()), Optional.empty());
             store.saveModelReply(new StoredModelReply("reply-run-1-t1", "mr-run-1-t1",
                     textMessageWith(readCall("p-read")),
                     List.of(new ToolCall("call-run-1-t1-b0", "reply-run-1-t1", 0))), Optional.empty());
-            store.registerSandbox(new Sandbox.Environment(new Registration("sb-registered", runId, "execution-old",
-                    "jadecodeii-sb-registered", "old-image", Optional.empty()), folder.resolve("workspace"),
+            store.saveSandboxRegistration(new Sandbox.Environment(
+                    new Registration("sb-registered", runId, "execution-old",
+                            "jadecodeii-sb-registered", "old-image", Optional.empty()),
+                    folder.resolve("workspace"),
                     List.of(), List.of()));
         }
         try (Fixture fixture = new Fixture(Map.of(), 8, Runnable::run, file)) {
@@ -616,7 +623,7 @@ class AgentRuntimeReviewRegressionTest {
                         .runId();
                 assertTrue(entered.await(10, TimeUnit.SECONDS));
                 // 在途执行期间登记一个环境，模拟工具正在该环境中运行
-                fixture.store.registerSandbox(new Sandbox.Environment(new Registration("sb-old", runId,
+                fixture.store.saveSandboxRegistration(new Sandbox.Environment(new Registration("sb-old", runId,
                         "execution-old", "jadecodeii-sb-old", "test-image", Optional.empty()),
                         folder.resolve("workspace"), List.of(), List.of()));
                 fixture.sandbox.failStops(500);
@@ -1047,9 +1054,9 @@ class AgentRuntimeReviewRegressionTest {
          */
         private void commitTextReply(String runId, String requestId, String replyId, String text,
                 List<String> includedMessageIds) {
-            store.saveExecutorModelRequest(new ModelRequest(requestId, runId, Optional.empty(), 1, fixtureInput()),
+            store.saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), 1, fixtureInput()),
                     includedMessageIds, Optional.empty());
-            store.recordModelAttempt(requestId);
+            store.incrementTurnAttemptCount(requestId);
             store.saveModelReply(new StoredModelReply(replyId, requestId, textMessage(text), List.of()),
                     Optional.empty());
         }
@@ -1066,7 +1073,7 @@ class AgentRuntimeReviewRegressionTest {
          */
         private void commitSingleCallReply(String runId, String requestId, String replyId, String toolCallId,
                 ToolCallBlock block, List<String> includedMessageIds) {
-            store.saveExecutorModelRequest(new ModelRequest(requestId, runId, Optional.empty(), 1, fixtureInput()),
+            store.saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), 1, fixtureInput()),
                     includedMessageIds, Optional.empty());
             store.saveModelReply(new StoredModelReply(replyId, requestId, textMessageWith(block),
                     List.of(new ToolCall(toolCallId, replyId, 0))), Optional.empty());
@@ -1084,7 +1091,7 @@ class AgentRuntimeReviewRegressionTest {
          */
         private void commitTwoCallReply(String runId, String requestId, String replyId, ToolCallBlock first,
                 ToolCallBlock second, List<String> includedMessageIds) {
-            store.saveExecutorModelRequest(new ModelRequest(requestId, runId, Optional.empty(), 1, fixtureInput()),
+            store.saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), 1, fixtureInput()),
                     includedMessageIds, Optional.empty());
             store.saveModelReply(new StoredModelReply(replyId, requestId, textMessageWith(first, second),
                     List.of(new ToolCall("call-run-1-t1-b0", replyId, 0),

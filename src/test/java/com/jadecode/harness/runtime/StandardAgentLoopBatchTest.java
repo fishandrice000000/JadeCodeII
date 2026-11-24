@@ -102,7 +102,7 @@ class StandardAgentLoopBatchTest {
             assertTrue(stopIndex > indexOfExecute(events, "call-run-1-t1-b0"));
             assertTrue(stopIndex > indexOfExecute(events, "call-run-1-t1-b1"));
             // 工具结果按供应商调用 ID 配对进入第二个请求
-            List<ToolResultContent> results = fixture.store().readLatestExecutorModelProgress(started.runId())
+            List<ToolResultContent> results = fixture.store().readLatestExecutorTurn(started.runId())
                     .orElseThrow().request().input().messages().stream()
                     .flatMap(message -> message.content().stream()).filter(ToolResultContent.class::isInstance)
                     .map(ToolResultContent.class::cast).toList();
@@ -307,7 +307,7 @@ class StandardAgentLoopBatchTest {
             runId = receipt.runId();
             sessionId = session.id();
             assertEquals(StartResult.STARTED, store.tryStartRun(runId));
-            store.saveExecutorModelRequest(new ModelRequest("mr-run-1-t1", runId, Optional.empty(), 1,
+            store.saveExecutorTurn(new ModelRequest("mr-run-1-t1", runId, Optional.empty(), 1,
                     fixtureInput()), List.of(receipt.messageId()), Optional.empty());
             String replyId = "reply-run-1-t1";
             ToolCall write = new ToolCall("call-run-1-t1-b0", replyId, 0);
@@ -320,9 +320,9 @@ class StandardAgentLoopBatchTest {
                     List.of(write, read)), Optional.empty());
             com.jadecode.harness.tool.Sandbox.Registration oldRegistration = new com.jadecode.harness.tool.Sandbox.Registration(
                     "sb-old", runId, "execution-old", "jadecodeii-sb-old", "test-image", Optional.empty());
-            store.registerSandbox(new com.jadecode.harness.tool.Sandbox.Environment(oldRegistration,
+            store.saveSandboxRegistration(new com.jadecode.harness.tool.Sandbox.Environment(oldRegistration,
                     folder.resolve("workspace"), List.of(), List.of()));
-            store.recordToolStart(new ToolAttempt(write.id(), "sb-old", 1,
+            store.recordToolAttempt(new ToolAttempt(write.id(), Optional.of("sb-old"), 1,
                     Instant.parse("2026-01-01T00:00:00Z")));
             // 旧执行已经写入目标文件，回执缺失
             Files.createDirectories(folder.resolve("workspace"));
@@ -366,7 +366,7 @@ class StandardAgentLoopBatchTest {
             }));
             // 第一次尝试失败后立即重试成功；计数只针对该环境，完成前的收尾不计入
             String firstContainer = fixture.store().readToolProgress("reply-run-1-t1").getFirst()
-                    .attempts().getFirst().sandboxId();
+                    .attempts().getFirst().sandboxId().orElseThrow();
             assertEquals(2, fixture.sandbox().events().stream()
                     .filter(event -> event.equals("stop:" + containerNameOf(fixture, firstContainer))).count());
             assertEquals(2, fixture.store().readToolProgress("reply-run-1-t1").getFirst().attempts().size());

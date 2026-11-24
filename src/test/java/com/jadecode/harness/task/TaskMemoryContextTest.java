@@ -72,7 +72,7 @@ class TaskMemoryContextTest {
                     fixture.database().executionStore()), TaskTestSupport.DEFAULT_SETTINGS);
             StopReason stop = fixture.advance(started.execution());
             assertTrue(stop == StopReason.FINAL_REPLY || stop == StopReason.PHASE_CHANGED);
-            String first = fixture.store().readModelProgress("mr-" + started.run().id() + "-t1")
+            String first = fixture.store().readTurnProgress("mr-" + started.run().id() + "-t1")
                     .orElseThrow().request().input().systemInstructions();
             assertTrue(first.contains("共享目标"));
             assertTrue(first.contains("共享内容"));
@@ -140,7 +140,7 @@ class TaskMemoryContextTest {
                     List.of(() -> publishContentChange(store, started.session())));
             fixture.useAdapter(publishing);
             fixture.advance(started.execution());
-            String first = fixture.store().readModelProgress("mr-" + started.run().id() + "-t1")
+            String first = fixture.store().readTurnProgress("mr-" + started.run().id() + "-t1")
                     .orElseThrow().request().input().systemInstructions();
             assertTrue(first.contains("版本 2"));
             assertFalse(first.contains(TaskToolNames.TASK_REMINDER_PREFIX));
@@ -195,7 +195,7 @@ class TaskMemoryContextTest {
             assertEquals(17, wait.waitedMs());
             assertEquals(original.version(), wait.taskVersionUsed());
             assertEquals(original.contentVersion(), wait.taskContentVersionUsed());
-            assertTrue(fixture.store().readModelProgress("mr-run-1-t2").orElseThrow().request()
+            assertTrue(fixture.store().readTurnProgress("mr-run-1-t2").orElseThrow().request()
                     .input().systemInstructions().contains("原共享内容"));
         }
     }

@@ -135,7 +135,7 @@ class SharedExecutionContractTest {
         assertEquals(1, write.attempts().size());
         assertEquals(write.call().id(), write.attempts().getFirst().toolCallId());
         assertEquals(1, write.attempts().getFirst().number());
-        assertEquals(scenario.sandbox().registration().id(), write.attempts().getFirst().sandboxId());
+        assertEquals(scenario.sandbox().registration().id(), write.attempts().getFirst().sandboxId().orElseThrow());
         assertEquals(scenario.active().run().id(), scenario.sandbox().registration().runId());
         assertTrue(write.result().isEmpty());
         assertTrue(read.attempts().isEmpty());

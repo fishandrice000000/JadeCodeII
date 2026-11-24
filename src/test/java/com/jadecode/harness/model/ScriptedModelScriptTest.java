@@ -53,7 +53,7 @@ class ScriptedModelScriptTest {
         })));
         assertEquals("second", text(loaded.complete(request("mr-run-1-t1"), 2, update -> {
         })));
-        assertEquals("curate", text(loaded.complete(request("curation-task-1-t1"), 1, update -> {
+        assertEquals("curate", text(loaded.complete(request("curation-task-1/curator-1-t1"), 1, update -> {
         })));
         assertEquals(64, loaded.digest().length());
     }
@@ -96,7 +96,7 @@ class ScriptedModelScriptTest {
     void rejectsAmbiguousCurationMatch() throws Exception {
         Path script = Files.writeString(folder.resolve("script.json"), """
                 {
-                  "requests": {"curation-task-1-t1": [
+                  "requests": {"curation-task-1/curator-1-t1": [
                     {"reply": {"content": [{"type": "text", "text": "exact"}]}}
                   ]},
                   "curator": [
@@ -108,7 +108,7 @@ class ScriptedModelScriptTest {
                 """, StandardCharsets.UTF_8);
         ScriptedModelScript loaded = ScriptedModelScript.load(script);
         Failure ambiguous = assertInstanceOf(Failure.class,
-                loaded.complete(request("curation-task-1-t1"), 1, update -> {
+                loaded.complete(request("curation-task-1/curator-1-t1"), 1, update -> {
                 }));
         assertEquals(FailureKind.INVALID_RESPONSE, ambiguous.kind());
         assertFalse(ambiguous.retryable());

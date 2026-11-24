@@ -71,8 +71,10 @@ public final class RegisteredResourceCleanup {
         List<Registration> registrations = new ArrayList<>();
         try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
                 PreparedStatement query = connection.prepareStatement(
-                        "SELECT id, run_id, execution_id, container_name, image_identity, network_tool_call_id "
-                                + "FROM sandbox_instances ORDER BY rowid");
+                        "SELECT s.id, COALESCE(s.executor_run_id, v.executor_run_id) AS run_id, s.execution_id, "
+                                + "s.container_name, s.image_identity, s.network_tool_call_id "
+                                + "FROM sandbox_registrations s LEFT JOIN verifier_runs v ON s.verifier_run_id = v.id "
+                                + "ORDER BY s.rowid");
                 ResultSet rows = query.executeQuery()) {
             while (rows.next()) {
                 registrations.add(new Registration(rows.getString("id"), rows.getString("run_id"),

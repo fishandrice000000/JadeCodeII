@@ -181,7 +181,7 @@ class LocalServiceNetworkAcceptanceTest {
         while (System.nanoTime() < deadline) {
             try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
                     PreparedStatement query = connection.prepareStatement(
-                            "SELECT container_name FROM sandbox_instances WHERE run_id = ? AND network_tool_call_id = ?")) {
+                            "SELECT container_name FROM sandbox_registrations WHERE executor_run_id = ? AND network_tool_call_id = ?")) {
                 query.setString(1, runId);
                 query.setString(2, callId);
                 try (ResultSet rows = query.executeQuery()) {

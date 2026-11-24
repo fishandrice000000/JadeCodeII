@@ -92,20 +92,20 @@ class FirstReleaseFaultBaselineTest {
             assertEquals("mr-run-1-t1", hit.subjectId());
             assertEquals("RUNNING", runStatus(settings.databaseFile(), runId));
             assertEquals(1, scalarInt(settings.databaseFile(),
-                    "SELECT attempt_count FROM model_requests WHERE id = ?", "mr-run-1-t1"));
+                    "SELECT attempt_count FROM executor_turns WHERE id = ?", "mr-run-1-t1"));
             assertEquals(0, scalarInt(settings.databaseFile(),
-                    "SELECT COUNT(*) FROM model_responses WHERE model_request_id = ?", "mr-run-1-t1"));
+                    "SELECT COUNT(*) FROM model_replies WHERE executor_turn_id = ?", "mr-run-1-t1"));
             assertEquals(0, scalarInt(settings.databaseFile(),
-                    "SELECT COUNT(*) FROM tool_calls WHERE model_response_id = ?", "reply-run-1-t1"));
+                    "SELECT COUNT(*) FROM agent_tool_calls WHERE model_reply_id = ?", "reply-run-1-t1"));
             assertFalse(Files.exists(workspace.resolve("notes.txt")));
 
             URI restarted = fixture.start(settings);
             awaitStatus(restarted, runId, "COMPLETED");
             assertEquals("hello\n", Files.readString(workspace.resolve("notes.txt")));
             assertEquals(2, scalarInt(settings.databaseFile(),
-                    "SELECT attempt_count FROM model_requests WHERE id = ?", "mr-run-1-t1"));
+                    "SELECT attempt_count FROM executor_turns WHERE id = ?", "mr-run-1-t1"));
             assertEquals(1, scalarInt(settings.databaseFile(),
-                    "SELECT COUNT(*) FROM model_responses WHERE model_request_id = ?", "mr-run-1-t1"));
+                    "SELECT COUNT(*) FROM model_replies WHERE executor_turn_id = ?", "mr-run-1-t1"));
             assertEquals(1, attempts(settings.databaseFile(), "call-run-1-t1-b0"));
         }
     }
@@ -195,17 +195,17 @@ class FirstReleaseFaultBaselineTest {
             assertEquals("SUCCESS", result(settings.databaseFile(), "call-run-1-t2-b0")
                     .orElseThrow().status());
             String firstContainer = scalarString(settings.databaseFile(),
-                    "SELECT container_name FROM sandbox_instances WHERE run_id = ? "
+                    "SELECT container_name FROM sandbox_registrations WHERE executor_run_id = ? "
                             + "AND network_tool_call_id IS NULL ORDER BY rowid LIMIT 1",
                     runId);
             String secondContainer = scalarString(settings.databaseFile(),
-                    "SELECT container_name FROM sandbox_instances WHERE run_id = ? "
+                    "SELECT container_name FROM sandbox_registrations WHERE executor_run_id = ? "
                             + "AND network_tool_call_id IS NULL ORDER BY rowid DESC LIMIT 1",
                     runId);
             String firstImage = scalarString(settings.databaseFile(),
-                    "SELECT image_identity FROM sandbox_instances WHERE container_name = ?", firstContainer);
+                    "SELECT image_identity FROM sandbox_registrations WHERE container_name = ?", firstContainer);
             String secondImage = scalarString(settings.databaseFile(),
-                    "SELECT image_identity FROM sandbox_instances WHERE container_name = ?", secondContainer);
+                    "SELECT image_identity FROM sandbox_registrations WHERE container_name = ?", secondContainer);
             assertNotEquals(firstContainer, secondContainer);
             assertEquals(firstImage, secondImage);
             assertFalse(dockerRunning(firstContainer), "旧容器应停止");
@@ -291,21 +291,21 @@ class FirstReleaseFaultBaselineTest {
             FirstReleaseFixture.CrashHit hit = fixture.awaitCrash(Duration.ofSeconds(90));
             assertEquals(CrashPoint.AFTER_VERIFIER_TOOL_START_BEFORE_RESULT_COMMIT, hit.point());
             verificationId = scalarString(settings.databaseFile(),
-                    "SELECT id FROM verifications WHERE run_id = ?", runId);
+                    "SELECT id FROM verifier_runs WHERE executor_run_id = ?", runId);
             copyPath = scalarString(settings.databaseFile(),
-                    "SELECT copy_path FROM verifications WHERE id = ?", verificationId);
+                    "SELECT copy_path FROM verifier_runs WHERE id = ?", verificationId);
             assertTrue(Files.isDirectory(Path.of(copyPath)));
             String callId = scalarString(settings.databaseFile(),
-                    "SELECT tool_call_id FROM tool_attempts WHERE tool_call_id LIKE 'vcall-%' LIMIT 1", null);
+                    "SELECT tool_call_id FROM agent_tool_attempts WHERE tool_call_id LIKE 'vcall-%' LIMIT 1", null);
             assertEquals(1, attempts(settings.databaseFile(), callId));
             assertFalse(result(settings.databaseFile(), callId).isPresent());
             String oldContainer = scalarString(settings.databaseFile(),
-                    "SELECT container_name FROM sandbox_instances WHERE verification_id = ? "
+                    "SELECT container_name FROM sandbox_registrations WHERE verifier_run_id = ? "
                             + "AND network_tool_call_id IS NULL ORDER BY rowid LIMIT 1",
                     verificationId);
             assertTrue(dockerRunning(oldContainer));
             int quota = scalarInt(settings.databaseFile(),
-                    "SELECT reply_limit FROM verifications WHERE id = ?", verificationId);
+                    "SELECT reply_limit FROM verifier_runs WHERE id = ?", verificationId);
 
             URI restarted = fixture.start(settings);
             Path copy = Path.of(copyPath);
@@ -315,15 +315,15 @@ class FirstReleaseFaultBaselineTest {
             JsonNode approval = awaitApproval(restarted, runId);
             assertEquals("vcall-verification-call-run-1-t2-b0-t3-b0", approval.get("toolCallId").asText());
             assertEquals(quota, scalarInt(settings.databaseFile(),
-                    "SELECT reply_limit FROM verifications WHERE id = ?", verificationId));
+                    "SELECT reply_limit FROM verifier_runs WHERE id = ?", verificationId));
             assertFalse(dockerRunning(oldContainer), "重启后旧 Verifier 容器应停止");
             send(restarted, "POST", "/tool-calls/" + approval.get("toolCallId").asText() + "/decision",
                     "{\"decision\":\"APPROVED\"}", 200);
             awaitStatus(restarted, runId, "COMPLETED");
             assertEquals(verificationId, scalarString(settings.databaseFile(),
-                    "SELECT id FROM verifications WHERE run_id = ?", runId));
+                    "SELECT id FROM verifier_runs WHERE executor_run_id = ?", runId));
             assertEquals(copyPath, scalarString(settings.databaseFile(),
-                    "SELECT copy_path FROM verifications WHERE id = ?", verificationId));
+                    "SELECT copy_path FROM verifier_runs WHERE id = ?", verificationId));
             assertEquals(2, attempts(settings.databaseFile(), callId));
             assertEquals("SUCCESS", result(settings.databaseFile(), callId).orElseThrow().status());
             JsonNode reports = json(send(restarted, "GET", "/runs/" + runId + "/verification-reports",
@@ -663,7 +663,7 @@ class FirstReleaseFaultBaselineTest {
      * @throws Exception 查询失败
      */
     private static String runStatus(Path database, String runId) throws Exception {
-        return scalarString(database, "SELECT status FROM runs WHERE id = ?", runId);
+        return scalarString(database, "SELECT status FROM executor_runs WHERE id = ?", runId);
     }
 
     /**
@@ -676,7 +676,8 @@ class FirstReleaseFaultBaselineTest {
      */
     private static Optional<String> runReason(Path database, String runId) throws Exception {
         try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
-                PreparedStatement query = connection.prepareStatement("SELECT status_reason FROM runs WHERE id = ?")) {
+                PreparedStatement query = connection
+                        .prepareStatement("SELECT status_reason FROM executor_runs WHERE id = ?")) {
             query.setString(1, runId);
             try (ResultSet rows = query.executeQuery()) {
                 rows.next();
@@ -695,7 +696,8 @@ class FirstReleaseFaultBaselineTest {
      */
     private static Optional<String> abortIntent(Path database, String runId) throws Exception {
         try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
-                PreparedStatement query = connection.prepareStatement("SELECT abort_intent FROM runs WHERE id = ?")) {
+                PreparedStatement query = connection
+                        .prepareStatement("SELECT abort_intent FROM executor_runs WHERE id = ?")) {
             query.setString(1, runId);
             try (ResultSet rows = query.executeQuery()) {
                 rows.next();
@@ -713,7 +715,7 @@ class FirstReleaseFaultBaselineTest {
      * @throws Exception 查询失败
      */
     private static int attempts(Path database, String callId) throws Exception {
-        return scalarInt(database, "SELECT COUNT(*) FROM tool_attempts WHERE tool_call_id = ?", callId);
+        return scalarInt(database, "SELECT COUNT(*) FROM agent_tool_attempts WHERE tool_call_id = ?", callId);
     }
 
     /**
@@ -727,7 +729,7 @@ class FirstReleaseFaultBaselineTest {
     private static Optional<ResultRow> result(Path database, String callId) throws Exception {
         try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
                 PreparedStatement query = connection.prepareStatement(
-                        "SELECT status, source FROM tool_results WHERE tool_call_id = ?")) {
+                        "SELECT status, source FROM agent_tool_results WHERE tool_call_id = ?")) {
             query.setString(1, callId);
             try (ResultSet rows = query.executeQuery()) {
                 return rows.next() ? Optional.of(new ResultRow(rows.getString(1), rows.getString(2)))
@@ -746,7 +748,7 @@ class FirstReleaseFaultBaselineTest {
      */
     private static String containerName(Path database, String runId) throws Exception {
         return scalarString(database,
-                "SELECT container_name FROM sandbox_instances WHERE run_id = ? "
+                "SELECT container_name FROM sandbox_registrations WHERE executor_run_id = ? "
                         + "AND network_tool_call_id IS NULL ORDER BY rowid LIMIT 1",
                 runId);
     }

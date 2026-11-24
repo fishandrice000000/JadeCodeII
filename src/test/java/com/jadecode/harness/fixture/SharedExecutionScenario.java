@@ -114,7 +114,7 @@ public record SharedExecutionScenario(SessionRun active, SessionRun queued, Sess
         Sandbox.Registration registration = new Sandbox.Registration("sandbox-a1", activeRun.id(), "execution-a1",
                 "jadecodeii-sandbox-a1", imageIdentity, Optional.empty());
         Sandbox.Environment sandbox = new Sandbox.Environment(registration, workspace, List.of(), List.of());
-        ToolAttempt writeStart = new ToolAttempt(write.id(), registration.id(), 1,
+        ToolAttempt writeStart = new ToolAttempt(write.id(), Optional.of(registration.id()), 1,
                 Instant.parse("2026-01-01T00:00:00Z"));
         List<ToolProgress> toolProgress = List.of(new ToolProgress(write, List.of(writeStart), Optional.empty()),
                 new ToolProgress(read, List.of(), Optional.empty()));

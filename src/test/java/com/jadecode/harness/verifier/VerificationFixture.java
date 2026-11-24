@@ -311,7 +311,7 @@ final class VerificationFixture implements AutoCloseable {
             String submissionCallId, String goal, boolean required) {
         String requestId = "mr-" + runId + "-t" + turn;
         ModelInput input = new ModelInput(settings.modelOptions().base(), "固定输入", List.of(), List.of());
-        store.saveExecutorModelRequest(new ModelRequest(requestId, runId, Optional.empty(), turn, input),
+        store.saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), turn, input),
                 messageIds, Optional.of(new DeliveryJudgement(required, "测试交付要求", 1)));
         Message message = new Message(Message.Role.ASSISTANT,
                 List.of(new ToolCallBlock("provider-submit", VerificationTools.SUBMIT_VERIFICATION,
@@ -339,7 +339,7 @@ final class VerificationFixture implements AutoCloseable {
             ObjectNode arguments) {
         String requestId = "mr-" + runId + "-t" + turn;
         ModelInput input = new ModelInput(settings.modelOptions().base(), "固定输入", List.of(), List.of());
-        store.saveExecutorModelRequest(new ModelRequest(requestId, runId, Optional.empty(), turn, input),
+        store.saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), turn, input),
                 messageIds, Optional.empty());
         Message message = new Message(Message.Role.ASSISTANT,
                 List.of(new ToolCallBlock("provider-" + callId, toolName, arguments)), Optional.empty());
@@ -379,8 +379,8 @@ final class VerificationFixture implements AutoCloseable {
             ObjectNode arguments) {
         String requestId = "vr-" + verificationId + "-t" + turn;
         ModelInput input = new ModelInput(settings.modelOptions().base(), "固定输入", List.of(), List.of());
-        store.saveVerifierModelRequest(new ModelRequest(requestId, runId, Optional.of(verificationId), turn, input));
-        store.recordModelAttempt(requestId);
+        store.saveVerifierTurn(new ModelRequest(requestId, runId, Optional.of(verificationId), turn, input));
+        store.incrementTurnAttemptCount(requestId);
         Message message = new Message(Message.Role.ASSISTANT,
                 List.of(new ToolCallBlock("provider-" + callId, toolName, arguments)), Optional.empty());
         String replyId = "vreply-" + verificationId + "-t" + turn;
@@ -401,8 +401,8 @@ final class VerificationFixture implements AutoCloseable {
     void seedVerifierText(String runId, String verificationId, long turn, String text) {
         String requestId = "vr-" + verificationId + "-t" + turn;
         ModelInput input = new ModelInput(settings.modelOptions().base(), "固定输入", List.of(), List.of());
-        store.saveVerifierModelRequest(new ModelRequest(requestId, runId, Optional.of(verificationId), turn, input));
-        store.recordModelAttempt(requestId);
+        store.saveVerifierTurn(new ModelRequest(requestId, runId, Optional.of(verificationId), turn, input));
+        store.incrementTurnAttemptCount(requestId);
         store.saveModelReply(new StoredModelReply("vreply-" + verificationId + "-t" + turn, requestId,
                 new Message(Message.Role.ASSISTANT, List.of(new TextBlock(text)), Optional.empty()), List.of()),
                 Optional.empty());
@@ -420,7 +420,7 @@ final class VerificationFixture implements AutoCloseable {
                 "exec-verifier", "jadecodeii-" + verification.id(), "test-image", Optional.empty());
         Sandbox.Environment environment = new Sandbox.Environment(registration, verification.copy().directory(),
                 List.of(), List.of());
-        store.registerSandbox(environment);
+        store.saveSandboxRegistration(environment);
         return environment;
     }
 
@@ -432,7 +432,7 @@ final class VerificationFixture implements AutoCloseable {
      * @param attempt 尝试序号
      */
     void recordVerifierStart(String callId, String sandboxId, int attempt) {
-        store.recordToolStart(new ToolAttempt(callId, sandboxId, attempt, Instant.now()));
+        store.recordToolAttempt(new ToolAttempt(callId, Optional.of(sandboxId), attempt, Instant.now()));
     }
 
     void awaitMissing(Path path) {

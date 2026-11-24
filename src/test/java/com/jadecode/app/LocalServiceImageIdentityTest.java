@@ -230,7 +230,8 @@ class LocalServiceImageIdentityTest {
      */
     private static java.util.Optional<String> runReason(Path database, String runId) throws Exception {
         try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
-                PreparedStatement query = connection.prepareStatement("SELECT status_reason FROM runs WHERE id = ?")) {
+                PreparedStatement query = connection
+                        .prepareStatement("SELECT status_reason FROM executor_runs WHERE id = ?")) {
             query.setString(1, runId);
             try (ResultSet rows = query.executeQuery()) {
                 rows.next();
@@ -351,7 +352,7 @@ class LocalServiceImageIdentityTest {
      * @throws Exception 查询失败
      */
     private static String latestDefaultImage(Path database, String runId) throws Exception {
-        return scalar(database, "SELECT image_identity FROM sandbox_instances WHERE run_id = ? "
+        return scalar(database, "SELECT image_identity FROM sandbox_registrations WHERE executor_run_id = ? "
                 + "AND network_tool_call_id IS NULL ORDER BY rowid DESC LIMIT 1", runId);
     }
 
@@ -369,7 +370,7 @@ class LocalServiceImageIdentityTest {
         while (System.nanoTime() < deadline) {
             try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
                     PreparedStatement query = connection.prepareStatement(
-                            "SELECT container_name FROM sandbox_instances WHERE run_id = ? "
+                            "SELECT container_name FROM sandbox_registrations WHERE executor_run_id = ? "
                                     + "AND network_tool_call_id IS NULL ORDER BY rowid DESC LIMIT 1")) {
                 query.setString(1, runId);
                 try (ResultSet rows = query.executeQuery()) {
@@ -410,7 +411,7 @@ class LocalServiceImageIdentityTest {
      * @throws Exception 查询失败
      */
     private static String latestDefaultContainer(Path database, String runId) throws Exception {
-        return scalar(database, "SELECT container_name FROM sandbox_instances WHERE run_id = ? "
+        return scalar(database, "SELECT container_name FROM sandbox_registrations WHERE executor_run_id = ? "
                 + "AND network_tool_call_id IS NULL ORDER BY rowid DESC LIMIT 1", runId);
     }
 
@@ -465,7 +466,7 @@ class LocalServiceImageIdentityTest {
     private static void cleanupContainers(Path database) throws Exception {
         try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
                 PreparedStatement query = connection.prepareStatement(
-                        "SELECT container_name FROM sandbox_instances")) {
+                        "SELECT container_name FROM sandbox_registrations")) {
             try (ResultSet rows = query.executeQuery()) {
                 while (rows.next()) {
                     String container = rows.getString(1);

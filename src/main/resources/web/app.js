@@ -1213,7 +1213,7 @@ function renderHistory() {
       }
     }
     for (const turn of state.history.turns) {
-      if (turn.runId === run.runId) {
+      if (turn.runId === run.runId && !turn.verificationId) {
         items.push({
           sequence: turn.reply ? turn.reply.sequence : Number.MAX_SAFE_INTEGER,
           kind: "turn",

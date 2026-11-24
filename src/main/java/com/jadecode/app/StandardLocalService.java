@@ -205,6 +205,7 @@ public final class StandardLocalService implements LocalService {
             webServer = new LocalWebServer(new StandardSessionApi(database.executionStore(), database.taskStore(),
                     database.toolAuthorizationStore(), database.historyReader(), database.verificationStore(),
                     runtime), updates);
+            maintainer.recoverCuratorRuns();
             runtime.recoverAfterRestart();
             URI address = webServer.start(settings.port());
             started = true;
@@ -474,7 +475,8 @@ public final class StandardLocalService implements LocalService {
         return new StandardTaskMaintainer(database.taskStore(), database.executionStore(),
                 database.historyReader(), database.verificationStore(),
                 new StandardTaskMemoryExtractor(model.adapter(), settings.extraction()),
-                new StandardMemoryCurator(model.adapter(), settings.curation()), settings, maintenanceExecutor);
+                new StandardMemoryCurator(model.adapter(), settings.curation(), database.curatorRunStore()),
+                settings, maintenanceExecutor);
     }
 
     /**

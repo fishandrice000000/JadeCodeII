@@ -294,12 +294,14 @@ public final class WebDtos {
      * 保存一个模型 turn 的已提交回复和工具结果。
      *
      * @param runId 所属 run ID
+     * @param verificationId 所属验收 ID，Executor turn 为空
      * @param requestId 模型请求 ID
      * @param turnNumber 模型请求位置
      * @param reply 已提交的完整回复，尚未提交时为空
      * @param results 已提交的工具结果
      */
-    public record TurnView(String runId, String requestId, long turnNumber, ReplyEvidenceView reply,
+    public record TurnView(String runId, String verificationId, String requestId, long turnNumber,
+            ReplyEvidenceView reply,
             List<ToolResultEvidenceView> results) {
     }
 

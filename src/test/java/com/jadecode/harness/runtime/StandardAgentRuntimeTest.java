@@ -205,7 +205,7 @@ class StandardAgentRuntimeTest {
                 receipt(fixture.runtime().submitMessage(session.id(), "request-3", "继续处理。"));
                 String nextRun = "run-3";
                 await(() -> fixture.statusOf(nextRun) == Run.Status.COMPLETED);
-                String input = textOf(fixture.store().readLatestExecutorModelProgress(nextRun).orElseThrow()
+                String input = textOf(fixture.store().readLatestExecutorTurn(nextRun).orElseThrow()
                         .request().input());
                 assertTrue(input.contains("读取后告诉我内容。"));
                 assertTrue(input.contains("继续处理。"));
@@ -262,7 +262,7 @@ class StandardAgentRuntimeTest {
                 receipt(fixture.store().acceptUserMessage(session.id(), "request-3", "还要检查格式。", 8));
                 release.countDown();
                 await(() -> fixture.statusOf(runId) == Run.Status.COMPLETED);
-                assertTrue(textOf(fixture.store().readLatestExecutorModelProgress("run-1").orElseThrow()
+                assertTrue(textOf(fixture.store().readLatestExecutorTurn("run-1").orElseThrow()
                         .request().input()).contains("还要检查格式。"));
             }
         } finally {
@@ -281,7 +281,7 @@ class StandardAgentRuntimeTest {
             Session session = TaskSessions.create(database, folder.resolve("workspace"));
             MessageReceipt first = receipt(store.acceptUserMessage(session.id(), "request-1", "清理文件。", 8));
             assertEquals(StartResult.STARTED, store.tryStartRun(first.runId()));
-            store.registerSandbox(new com.jadecode.harness.tool.Sandbox.Environment(
+            store.saveSandboxRegistration(new com.jadecode.harness.tool.Sandbox.Environment(
                     new Registration("sb-old", first.runId(), "execution-old", "jadecodeii-sb-old", "test-image",
                             Optional.empty()),
                     folder.resolve("workspace"), List.of(), List.of()));

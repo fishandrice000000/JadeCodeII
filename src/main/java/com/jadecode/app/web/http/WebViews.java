@@ -247,7 +247,8 @@ final class WebViews {
         for (Evidence<ToolResult> result : turn.results()) {
             results.add(toolResult(result));
         }
-        return new WebDtos.TurnView(turn.runId(), turn.requestId(), turn.turnNumber(), reply, results);
+        return new WebDtos.TurnView(turn.runId(), turn.verificationId().orElse(null), turn.requestId(),
+                turn.turnNumber(), reply, results);
     }
 
     /**

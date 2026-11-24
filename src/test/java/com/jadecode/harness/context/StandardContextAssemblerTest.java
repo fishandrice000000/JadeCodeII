@@ -409,7 +409,7 @@ class StandardContextAssemblerTest {
                     List.of(new Message(Message.Role.USER, List.of(new TextBlock(message.body())),
                             Optional.of(SessionMessage.Source.USER))),
                     fixture.settings().toolCatalog(AgentRole.EXECUTOR).definitions());
-            fixture.store().saveExecutorModelRequest(
+            fixture.store().saveExecutorTurn(
                     new ModelRequest(requestId, runId, Optional.empty(), 1, seededInput), List.of(messageId),
                     Optional.empty());
             String replyId = "reply-" + runId + "-t1";
@@ -494,7 +494,7 @@ class StandardContextAssemblerTest {
                 List.of(new Message(Message.Role.USER, List.of(new TextBlock(inputBody)),
                         Optional.of(SessionMessage.Source.USER))),
                 List.of());
-        fixture.store().saveExecutorModelRequest(
+        fixture.store().saveExecutorTurn(
                 new ModelRequest("mr-" + runId + "-t1", runId, Optional.empty(), 1, input),
                 pending.stream().map(SessionMessage::id).toList(), Optional.empty());
     }
@@ -507,7 +507,7 @@ class StandardContextAssemblerTest {
      * @return 已保存的输入快照
      */
     private static ModelInput latestInput(ContextExecutionFixture fixture, String runId) {
-        ModelProgress progress = fixture.store().readLatestExecutorModelProgress(runId).orElseThrow();
+        ModelProgress progress = fixture.store().readLatestExecutorTurn(runId).orElseThrow();
         return progress.request().input();
     }
 

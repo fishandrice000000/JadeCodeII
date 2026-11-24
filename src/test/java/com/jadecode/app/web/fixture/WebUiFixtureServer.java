@@ -396,14 +396,15 @@ public final class WebUiFixtureServer {
             StoredModelReply reply = new StoredModelReply("reply-2", "mr-2", replyMessage,
                     List.of(new ToolCall("call-1", "reply-2", 1)));
             turns.put(active.id(), new ArrayList<>(List.of(
-                    new ModelTurn(completed.id(), "mr-1", 1,
+                    new ModelTurn(completed.id(), Optional.empty(), "mr-1", 1,
                             Optional.of(new Evidence<>(5, new StoredModelReply("reply-1", "mr-1",
                                     new Message(Message.Role.ASSISTANT,
                                             List.of(new ContentBlock.TextBlock("支付回调测试已完成")),
                                             Optional.empty()),
                                     List.of()))),
                             List.of()),
-                    new ModelTurn(running.id(), "mr-2", 1, Optional.of(new Evidence<>(6, reply)), List.of()))));
+                    new ModelTurn(running.id(), Optional.empty(), "mr-2", 1, Optional.of(new Evidence<>(6, reply)),
+                            List.of()))));
             turns.put(idle.id(), new ArrayList<>());
             turns.put(queued.id(), new ArrayList<>());
 
@@ -818,7 +819,8 @@ public final class WebUiFixtureServer {
                                 Optional.empty()),
                         List.of(new ToolCall(callId, replyId, 1)));
                 Evidence<StoredModelReply> replyEvidence = new Evidence<>(nextEvidence++, reply);
-                ModelTurn turn = new ModelTurn(runId, requestId, 1, Optional.of(replyEvidence), List.of());
+                ModelTurn turn = new ModelTurn(runId, Optional.empty(), requestId, 1, Optional.of(replyEvidence),
+                        List.of());
                 turns.get(sessionId).add(turn);
                 Run completed = new Run(current.id(), current.sessionId(), current.number(), current.acceptedOrder(),
                         Run.Status.COMPLETED, current.phase(), Optional.empty());
@@ -837,13 +839,15 @@ public final class WebUiFixtureServer {
                 for (int index = 0; index < sessionTurns.size(); index++) {
                     ModelTurn stored = sessionTurns.get(index);
                     if (stored.requestId().equals(requestId)) {
-                        sessionTurns.set(index, new ModelTurn(stored.runId(), stored.requestId(),
-                                stored.turnNumber(), stored.reply(), List.of(resultEvidence)));
+                        sessionTurns.set(index,
+                                new ModelTurn(stored.runId(), stored.verificationId(), stored.requestId(),
+                                        stored.turnNumber(), stored.reply(), List.of(resultEvidence)));
                         break;
                     }
                 }
                 updates.publish(sessionId, new SessionHistory(List.of(), List.of(),
-                        List.of(new ModelTurn(runId, requestId, 1, Optional.empty(), List.of(resultEvidence)))));
+                        List.of(new ModelTurn(runId, Optional.empty(), requestId, 1, Optional.empty(),
+                                List.of(resultEvidence)))));
             }
         }
 

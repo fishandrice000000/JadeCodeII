@@ -109,7 +109,7 @@ class StandardAgentLoopTest {
             List<ModelUpdate> updates = new CopyOnWriteArrayList<>();
             assertEquals(StopReason.FINAL_REPLY, fixture.loop().run(started.execution(), updates::add));
             // 输入快照与消息关联已提交，回复计入额度
-            var progress = fixture.store().readLatestExecutorModelProgress(started.runId()).orElseThrow();
+            var progress = fixture.store().readLatestExecutorTurn(started.runId()).orElseThrow();
             assertEquals(1, progress.attemptCount());
             assertTrue(progress.reply().isPresent());
             assertEquals(1, fixture.store().countCommittedExecutorReplies(started.runId()));
@@ -142,7 +142,7 @@ class StandardAgentLoopTest {
             StartedRun started = fixture.startRun("处理文件。", 8);
             List<ModelUpdate> updates = new CopyOnWriteArrayList<>();
             assertEquals(StopReason.FINAL_REPLY, fixture.loop().run(started.execution(), updates::add));
-            var progress = fixture.store().readLatestExecutorModelProgress(started.runId()).orElseThrow();
+            var progress = fixture.store().readLatestExecutorTurn(started.runId()).orElseThrow();
             assertEquals(2, progress.attemptCount());
             assertEquals("恢复后完成。", ((TextBlock) progress.reply().orElseThrow().message().content().getFirst())
                     .text());
@@ -168,7 +168,7 @@ class StandardAgentLoopTest {
             Run aborted = fixture.store().findRun(started.runId()).orElseThrow().run();
             assertEquals(Run.Status.ABORTED, aborted.status());
             assertTrue(aborted.reason().orElseThrow().contains("重试耗尽"));
-            assertEquals(2, fixture.store().readLatestExecutorModelProgress(started.runId()).orElseThrow()
+            assertEquals(2, fixture.store().readLatestExecutorTurn(started.runId()).orElseThrow()
                     .attemptCount());
             assertEquals(2, attempted.size());
             // 中止终态释放 Workspace 写入资格
@@ -188,10 +188,10 @@ class StandardAgentLoopTest {
             StartedRun started = fixture.startRun("处理文件。", 8);
             // 预先保存请求并累计两次尝试，模拟重启前已耗尽
             String requestId = "mr-run-1-t1";
-            fixture.store().saveExecutorModelRequest(new ModelRequest(requestId, started.runId(), Optional.empty(),
+            fixture.store().saveExecutorTurn(new ModelRequest(requestId, started.runId(), Optional.empty(),
                     1, fixtureInput()), List.of(started.messageId()), Optional.empty());
-            fixture.store().recordModelAttempt(requestId);
-            fixture.store().recordModelAttempt(requestId);
+            fixture.store().incrementTurnAttemptCount(requestId);
+            fixture.store().incrementTurnAttemptCount(requestId);
             List<String> attempted = new CopyOnWriteArrayList<>();
             ModelAdapter recording = (request, attempt, onUpdate) -> {
                 attempted.add(request.id());
@@ -225,7 +225,7 @@ class StandardAgentLoopTest {
             }));
             Run aborted = fixture.store().findRun(started.runId()).orElseThrow().run();
             assertTrue(aborted.reason().orElseThrow().contains("模型请求失败"));
-            assertEquals(1, fixture.store().readLatestExecutorModelProgress(started.runId()).orElseThrow()
+            assertEquals(1, fixture.store().readLatestExecutorTurn(started.runId()).orElseThrow()
                     .attemptCount());
         }
     }
@@ -290,7 +290,7 @@ class StandardAgentLoopTest {
             StartedRun started = fixture.startRun("处理文件。", 8);
             assertThrows(InterruptedException.class, () -> fixture.loop().run(started.execution(), update -> {
             }));
-            var progress = fixture.store().readLatestExecutorModelProgress(started.runId()).orElseThrow();
+            var progress = fixture.store().readLatestExecutorTurn(started.runId()).orElseThrow();
             assertEquals(1, progress.attemptCount());
             assertTrue(progress.reply().isEmpty());
             assertEquals(Run.Status.RUNNING, fixture.store().findRun(started.runId()).orElseThrow().run().status());
@@ -306,9 +306,9 @@ class StandardAgentLoopTest {
                 textReply("不应到达")))) {
             StartedRun started = fixture.startRun("处理文件。", 8);
             String requestId = "mr-run-1-t1";
-            fixture.store().saveExecutorModelRequest(new ModelRequest(requestId, started.runId(), Optional.empty(),
+            fixture.store().saveExecutorTurn(new ModelRequest(requestId, started.runId(), Optional.empty(),
                     1, fixtureInput()), List.of(started.messageId()), Optional.empty());
-            fixture.store().recordModelAttempt(requestId);
+            fixture.store().incrementTurnAttemptCount(requestId);
             fixture.store().saveModelReply(new StoredModelReply("reply-run-1-t1", requestId,
                     new Message(Message.Role.ASSISTANT, List.of(new TextBlock("此前完成。")), Optional.empty()),
                     List.of()), Optional.empty());
@@ -329,7 +329,7 @@ class StandardAgentLoopTest {
             receipt(fixture.store().acceptUserMessage(started.sessionId(), "request-2", "第二份要求。", 8));
             assertEquals(StopReason.FINAL_REPLY, fixture.loop().run(started.execution(), update -> {
             }));
-            ModelInput input = fixture.store().readLatestExecutorModelProgress(started.runId()).orElseThrow()
+            ModelInput input = fixture.store().readLatestExecutorTurn(started.runId()).orElseThrow()
                     .request().input();
             assertEquals(List.of("第一份要求。", "第二份要求。"), input.messages().stream()
                     .flatMap(message -> message.content().stream()).filter(TextBlock.class::isInstance)
@@ -382,7 +382,7 @@ class StandardAgentLoopTest {
      */
     private static void settleSingleCallBatch(RuntimeFixture fixture, StartedRun started) {
         String requestId = "mr-" + started.runId() + "-t1";
-        fixture.store().saveExecutorModelRequest(new ModelRequest(requestId, started.runId(), Optional.empty(), 1,
+        fixture.store().saveExecutorTurn(new ModelRequest(requestId, started.runId(), Optional.empty(), 1,
                 fixtureInput()), List.of(started.messageId()), Optional.empty());
         String replyId = "reply-" + started.runId() + "-t1";
         ObjectNode arguments = JsonNodeFactory.instance.objectNode().put("path", "notes.txt");

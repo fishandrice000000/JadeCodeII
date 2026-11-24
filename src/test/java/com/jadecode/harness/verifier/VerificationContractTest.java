@@ -151,7 +151,7 @@ class VerificationContractTest {
             List<String> pendingIds = pending.stream().map(SessionMessage::id).toList();
             ModelInput input = new ModelInput(fixture.settings().modelOptions().base(), "固定输入", List.of(),
                     List.of());
-            fixture.store().saveExecutorModelRequest(new ModelRequest("mr-run-1-t2", first.runId(),
+            fixture.store().saveExecutorTurn(new ModelRequest("mr-run-1-t2", first.runId(),
                     Optional.empty(), 2, input), pendingIds,
                     Optional.of(new DeliveryJudgement(newDeliveryRequired, "测试判定", 1)));
             assertEquals(newDeliveryRequired ? 2 : 1, fixture.store().readDeliveryState(first.runId()).generation());

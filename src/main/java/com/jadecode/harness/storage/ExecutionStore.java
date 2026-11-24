@@ -77,7 +77,7 @@ public interface ExecutionStore {
     /**
      * 按会话消息序号读取 Executor 下一次新模型请求可纳入的消息。
      * 结果包含当前 run 待处理的消息。首个 Executor 请求还带入同一 Session 较早中止的 run 遗留的未处理用户追加消息。
-     * 此操作返回候选记录。纳入关系由 {@link #saveExecutorModelRequest} 随输入快照提交。
+     * 此操作返回候选记录。纳入关系由 {@link #saveExecutorTurn} 随输入快照提交。
      *
      * @param runId Executor 正在组装新模型请求的 run ID
      * @return 仍待纳入的消息，保留各自的原始归属
@@ -188,7 +188,7 @@ public interface ExecutionStore {
      * @throws IllegalArgumentException 请求带有验收 ID，判定形状不合法，或消息不满足纳入条件
      * @throws IllegalStateException run 未处于进行中、已登记中止意图、请求身份或位置已登记，或指定消息已纳入
      */
-    void saveExecutorModelRequest(ModelRequest request, List<String> includedMessageIds,
+    void saveExecutorTurn(ModelRequest request, List<String> includedMessageIds,
             Optional<DeliveryJudgement> judgement);
 
     /**
@@ -220,7 +220,7 @@ public interface ExecutionStore {
      * @throws IllegalArgumentException 请求缺少验收 ID
      * @throws IllegalStateException 原 run 未处于进行中、已登记中止意图，或请求身份或位置已登记
      */
-    void saveVerifierModelRequest(ModelRequest request);
+    void saveVerifierTurn(ModelRequest request);
 
     /**
      * 在向模型发起一次尝试前递增该逻辑请求的持久尝试次数。
@@ -230,7 +230,7 @@ public interface ExecutionStore {
      * @throws NoSuchElementException 模型请求不存在
      * @throws IllegalStateException run 未处于进行中、已登记中止意图，或该请求已有已提交的完整回复
      */
-    int recordModelAttempt(String requestId);
+    int incrementTurnAttemptCount(String requestId);
 
     /**
      * 读取同一逻辑模型请求的固定输入、尝试次数以及已提交的完整回复。
@@ -238,7 +238,7 @@ public interface ExecutionStore {
      * @param requestId 模型请求 ID
      * @return 已提交的请求进度，请求不存在时返回空值
      */
-    Optional<ModelProgress> readModelProgress(String requestId);
+    Optional<ModelProgress> readTurnProgress(String requestId);
 
     /**
      * 按 run 查找 Executor 最近的模型请求及其已提交的进度。
@@ -248,7 +248,7 @@ public interface ExecutionStore {
      * @return 最近请求的固定输入、累计尝试数和可用的完整回复，尚无 Executor 请求时为空
      * @throws NoSuchElementException run 不存在
      */
-    Optional<ModelProgress> readLatestExecutorModelProgress(String runId);
+    Optional<ModelProgress> readLatestExecutorTurn(String runId);
 
     /**
      * 统计 run 中已经提交的 Executor 完整回复，工作和修复计入同一额度。
@@ -281,7 +281,7 @@ public interface ExecutionStore {
      * @throws NoSuchElementException 所属 run 或关联的联网调用不存在
      * @throws IllegalStateException Sandbox ID 或容器名已经登记
      */
-    void registerSandbox(Sandbox.Environment environment);
+    void saveSandboxRegistration(Sandbox.Environment environment);
 
     /**
      * 按 run 读取已持久化的 Sandbox 环境及其登记，供恢复时定位、清理并重建环境。
@@ -313,7 +313,23 @@ public interface ExecutionStore {
      * @throws IllegalArgumentException Sandbox 登记与调用所属 run 或关联的联网调用不一致
      * @throws IllegalStateException run 未处于进行中、已登记中止意图、调用已结束、尝试序号冲突或前序调用尚无最终结果
      */
-    void recordToolStart(ToolAttempt attempt);
+    void recordToolAttempt(ToolAttempt attempt);
+
+    /**
+     * 登记进程内工具的执行尝试，中断后重新运行时结束上一次尝试。
+     *
+     * @param toolCallId 工具调用 ID
+     */
+    void recordInProcessToolAttempt(String toolCallId);
+
+    /**
+     * 保存调用最近一次工具尝试的观察结局。
+     *
+     * @param toolCallId 工具调用 ID
+     * @param outcome 观察到的结局
+     * @param reason 可用的结束原因
+     */
+    void finishToolAttempt(String toolCallId, String outcome, String reason);
 
     /**
      * 保存单次调用的最终结果。每条 Tool Call 最多有一条最终结果。

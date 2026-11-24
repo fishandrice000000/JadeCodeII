@@ -131,6 +131,11 @@ public final class StandardTaskMaintainer implements TaskMaintainer {
         return future;
     }
 
+    /** 重新安排崩溃前仍在整理或等待发布的 Task。 */
+    public void recoverCuratorRuns() {
+        store.tasksWithUnfinishedCuration().forEach(this::maintain);
+    }
+
     /**
      * 在开始、续接或 Compaction 后重组上下文时触发整理并有限等待。
      *
@@ -308,6 +313,10 @@ public final class StandardTaskMaintainer implements TaskMaintainer {
      * @throws InterruptedException 提炼或整理被中断
      */
     private TaskSnapshot runOnce(String taskId, TaskSnapshot fallback) throws InterruptedException {
+        Optional<CurationContext> unfinished = store.readUnfinishedCuration(taskId);
+        if (unfinished.isPresent()) {
+            return curateAndPublish(unfinished.orElseThrow());
+        }
         catchUp(taskId);
         Set<String> attempted = new HashSet<>();
         Map<String, SessionHistory> histories = new HashMap<>();
@@ -337,46 +346,62 @@ public final class StandardTaskMaintainer implements TaskMaintainer {
         if (frozen.summaries().isEmpty() && frozen.notes().isEmpty()) {
             return latestOrFallback(taskId, fallback);
         }
-        CurationContext context = curationContext(frozen);
+        return curateAndPublish(curationContext(frozen));
+    }
+
+    /**
+     * 完成或恢复整理提交，并将发布结局归到原整理轮。
+     *
+     * @param context 本轮冻结的材料和基线
+     * @return 最新 Task 版本
+     * @throws InterruptedException 整理执行被中断
+     */
+    private TaskSnapshot curateAndPublish(CurationContext context) throws InterruptedException {
+        String taskId = context.base().taskId();
+        long baseVersion = context.base().version();
         Optional<CurationSubmission> submission = curator.curate(context);
         if (submission.isEmpty()) {
-            return latestOrFallback(taskId, frozen.base());
+            return latestOrFallback(taskId, context.base());
         }
         CurationPlan plan;
         try {
             plan = TaskCurationValidator.validate(context, submission.orElseThrow(), null,
-                    settings.curation().maxEdits());
+                    store.pendingCurationMaxEdits(taskId, baseVersion).orElse(settings.curation().maxEdits()));
         } catch (IllegalArgumentException invalid) {
+            store.endCurationPublication(taskId, baseVersion, TaskStore.CurationPublicationOutcome.REJECTED,
+                    invalid.getMessage());
             LOGGER.warning("Memory Curator 提交未通过维护校验: " + taskId + " " + invalid.getMessage());
-            return latestOrFallback(taskId, frozen.base());
+            return latestOrFallback(taskId, context.base());
         }
-        boolean memoryChanged = !plan.memory().equals(frozen.base().memory());
+        boolean memoryChanged = !plan.memory().equals(context.base().memory());
         boolean coverageChanged = !plan.completedRolloutIds().isEmpty();
         if (!memoryChanged && !coverageChanged) {
             List<String> reviewedNotes = new ArrayList<>(plan.incorporatedNoteIds());
             reviewedNotes.addAll(plan.reviewedNoteIds());
-            if (!reviewedNotes.isEmpty()) {
-                try {
-                    store.markNotesReviewed(taskId, frozen.base().version(), reviewedNotes);
-                } catch (RuntimeException failure) {
-                    LOGGER.log(Level.WARNING, "Task 笔记审阅标记失败: " + taskId, failure);
-                }
+            try {
+                store.markNotesReviewed(taskId, baseVersion, reviewedNotes);
+            } catch (RuntimeException failure) {
+                store.endCurationPublication(taskId, baseVersion, TaskStore.CurationPublicationOutcome.FAILED,
+                        failure.getMessage());
+                LOGGER.log(Level.WARNING, "Task 笔记审阅标记失败: " + taskId, failure);
             }
-            return latestOrFallback(taskId, frozen.base());
+            return latestOrFallback(taskId, context.base());
         }
-        Publication publication = new Publication(taskId, frozen.base().version(), plan.memory(), plan.edits(),
+        Publication publication = new Publication(taskId, context.base().version(), plan.memory(), plan.edits(),
                 plan.completedRolloutIds(), plan.incorporatedNoteIds(), plan.reviewedNoteIds(),
                 description(plan, memoryChanged, coverageChanged));
         try {
             Optional<TaskSnapshot> published = store.publish(publication);
             if (published.isEmpty()) {
                 LOGGER.info("Task 基线在整理期间变化，本轮提案未发布: " + taskId);
-                return latestOrFallback(taskId, frozen.base());
+                return latestOrFallback(taskId, context.base());
             }
             return published.orElseThrow();
         } catch (RuntimeException failure) {
+            store.endCurationPublication(taskId, baseVersion, TaskStore.CurationPublicationOutcome.FAILED,
+                    failure.getMessage());
             LOGGER.log(Level.WARNING, "Task 发布失败: " + taskId, failure);
-            return latestOrFallback(taskId, frozen.base());
+            return latestOrFallback(taskId, context.base());
         }
     }
 

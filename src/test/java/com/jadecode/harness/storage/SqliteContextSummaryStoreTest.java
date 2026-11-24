@@ -133,7 +133,12 @@ class SqliteContextSummaryStoreTest {
             String runId = fixture.startRun("开始工作。", 8).run().id();
             String sessionId = fixture.session().id();
             seedTextTurn(fixture, runId, 1);
-            fixture.store().saveVerifierModelRequest(new ModelRequest("vr-1", runId, Optional.of("verification-1"),
+            var pending = fixture.store().readPendingExecutorMessages(runId);
+            fixture.store().saveExecutorTurn(new ModelRequest("mr-" + runId + "-t2", runId,
+                    Optional.empty(), 2, emptyInput()), pending.stream().map(message -> message.id()).toList(),
+                    Optional.empty());
+            StorageStory.acceptVerification(fixture.database(), runId, "mr-" + runId + "-t2", folder.resolve("copy"));
+            fixture.store().saveVerifierTurn(new ModelRequest("vr-1", runId, Optional.of("verification-1"),
                     1, emptyInput()));
             fixture.store().saveModelReply(new StoredModelReply("reply-vr-1", "vr-1", textMessage("验收完成。"),
                     List.of()), Optional.empty());
@@ -183,7 +188,7 @@ class SqliteContextSummaryStoreTest {
      * @param turn 请求序号
      */
     private static void seedRequest(ContextExecutionFixture fixture, String runId, long turn) {
-        fixture.store().saveExecutorModelRequest(new ModelRequest("mr-" + runId + "-t" + turn, runId,
+        fixture.store().saveExecutorTurn(new ModelRequest("mr-" + runId + "-t" + turn, runId,
                 Optional.empty(), turn, emptyInput()), List.of(), Optional.empty());
     }
 

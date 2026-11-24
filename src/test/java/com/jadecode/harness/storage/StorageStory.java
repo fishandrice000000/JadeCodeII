@@ -5,6 +5,15 @@ import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.model.StoredModelReply;
 import com.jadecode.harness.tool.Sandbox;
 import com.jadecode.harness.tool.ToolCall;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
+import com.jadecode.harness.model.Message;
+import com.jadecode.harness.session.SessionMessage;
+import com.jadecode.harness.tool.ToolResult;
+import com.jadecode.harness.verifier.VerificationStore.Delivery;
+import com.jadecode.harness.verifier.VerificationStore.VerificationRun;
+import com.jadecode.harness.verifier.VerificationTools;
+import com.jadecode.harness.verifier.VerificationWorkspace.Copy;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
@@ -45,6 +54,40 @@ final class StorageStory {
         List<ToolCall> calls = fixture.toolCalls().stream()
                 .map(call -> new ToolCall(call.id(), replyId, call.blockIndex())).toList();
         return new StoredModelReply(replyId, requestId, fixture.message(), calls);
+    }
+
+    /**
+     * 为已有 Executor Turn 提交独占验收工具，并受理真实的验收记录。
+     *
+     * @param database 测试数据库
+     * @param runId 发起验收的 Run ID
+     * @param requestId 已保存且等待回复的 Executor 请求 ID
+     * @param workspace 保存副本的测试目录
+     */
+    static void acceptVerification(SqliteDatabase database, String runId, String requestId, Path workspace) {
+        var store = database.executionStore();
+        String sessionId = store.findRun(runId).orElseThrow().run().sessionId();
+        var history = database.historyReader().readHistory(sessionId).orElseThrow();
+        List<String> requirements = history.messages().stream().map(HistoryReader.Evidence::value)
+                .filter(message -> message.source() == SessionMessage.Source.USER)
+                .filter(message -> message.includedModelRequestId().isPresent())
+                .map(SessionMessage::id).toList();
+        String replyId = requestId + "-submit-reply";
+        String callId = requestId + "-submit";
+        var block = new ToolCallBlock("provider-submit",
+                VerificationTools.SUBMIT_VERIFICATION,
+                JsonNodeFactory.instance.objectNode());
+        var message = new Message(Message.Role.ASSISTANT,
+                List.of(block), Optional.empty());
+        store.saveModelReply(new StoredModelReply(replyId, requestId, message,
+                List.of(new ToolCall(callId, replyId, 0))), Optional.empty());
+        var delivery = new Delivery("交付", List.of("通过"));
+        var copy = new Copy("copy", workspace);
+        var verification = new VerificationRun(
+                "verification-1", runId, callId, delivery, requirements, copy, 8, 0);
+        database.verificationStore().accept(verification, new ToolResult(callId,
+                ToolResult.Status.SUCCESS, "已受理",
+                ToolResult.Source.HARNESS, Optional.empty()));
     }
 
     /**

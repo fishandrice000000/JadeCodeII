@@ -254,7 +254,8 @@ class RealModelEvaluationTest {
                 }
                 if ("VERIFICATION".equals(current)) {
                     verificationId = scalarString(database,
-                            "SELECT id FROM verifications WHERE run_id = ? ORDER BY created_order DESC LIMIT 1", runId);
+                            "SELECT id FROM verifier_runs WHERE executor_run_id = ? ORDER BY created_order DESC LIMIT 1",
+                            runId);
                 }
                 phase = current;
                 phaseStarted = now;
@@ -293,19 +294,19 @@ class RealModelEvaluationTest {
     private static EvaluationDetails details(Connection connection, String runId, Evaluation evaluation)
             throws Exception {
         int executorReplies = count(connection,
-                "SELECT COUNT(*) FROM model_responses v JOIN model_requests q "
-                        + "ON v.model_request_id = q.id WHERE q.run_id = ? AND q.verification_id IS NULL",
+                "SELECT COUNT(*) FROM model_replies v JOIN executor_turns q "
+                        + "ON v.executor_turn_id = q.id WHERE q.executor_run_id = ?",
                 runId);
-        int executorQuota = integer(connection, "SELECT reply_limit FROM runs WHERE id = ?", runId);
+        int executorQuota = integer(connection, "SELECT reply_limit FROM executor_runs WHERE id = ?", runId);
         List<VerificationDetail> verifications = new ArrayList<>();
         for (VerificationObservation observation : evaluation.observations()) {
             int replies = count(connection,
-                    "SELECT COUNT(*) FROM model_responses v JOIN model_requests q "
-                            + "ON v.model_request_id = q.id WHERE q.verification_id = ?",
+                    "SELECT COUNT(*) FROM model_replies v JOIN verifier_turns q "
+                            + "ON v.verifier_turn_id = q.id WHERE q.verifier_run_id = ?",
                     observation.id());
             Optional<Boolean> passed = optionalBoolean(connection,
-                    "SELECT passed FROM verification_reports WHERE verification_id = ?", observation.id());
-            int quota = integer(connection, "SELECT reply_limit FROM verifications WHERE id = ?", observation.id());
+                    "SELECT passed FROM verifier_reports WHERE verifier_run_id = ?", observation.id());
+            int quota = integer(connection, "SELECT reply_limit FROM verifier_runs WHERE id = ?", observation.id());
             verifications.add(new VerificationDetail(observation.id(), replies, quota, passed,
                     observation.duration()));
         }
@@ -381,8 +382,8 @@ class RealModelEvaluationTest {
      */
     private static List<Boolean> reports(Connection connection, String runId) throws Exception {
         try (PreparedStatement query = connection.prepareStatement(
-                "SELECT r.passed FROM verification_reports r JOIN verifications x "
-                        + "ON r.verification_id = x.id WHERE x.run_id = ? ORDER BY r.evidence_sequence")) {
+                "SELECT r.passed FROM verifier_reports r JOIN verifier_runs x "
+                        + "ON r.verifier_run_id = x.id WHERE x.executor_run_id = ? ORDER BY r.evidence_sequence")) {
             query.setString(1, runId);
             try (ResultSet rows = query.executeQuery()) {
                 List<Boolean> reports = new ArrayList<>();

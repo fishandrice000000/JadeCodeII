@@ -97,7 +97,7 @@ public final class SqliteToolAuthorizationStore implements ToolAuthorizationStor
         Objects.requireNonNull(runId, "runId");
         return database.read(db -> {
             try (PreparedStatement find = db.jdbc()
-                    .prepareStatement("SELECT authorization_mode FROM runs WHERE id = ?")) {
+                    .prepareStatement("SELECT authorization_mode FROM executor_runs WHERE id = ?")) {
                 find.setString(1, runId);
                 try (ResultSet rows = find.executeQuery()) {
                     return rows.next() ? Optional.of(Mode.valueOf(rows.getString(1))) : Optional.<Mode>empty();
@@ -142,9 +142,10 @@ public final class SqliteToolAuthorizationStore implements ToolAuthorizationStor
                 throw new IllegalStateException("Tool call " + toolCallId + " 已有最终结果，不能登记授权");
             }
             try (PreparedStatement insert = jdbc.prepareStatement(
-                    "INSERT INTO tool_authorizations(tool_call_id, network_targets, decision) VALUES(?, ?, NULL)")) {
+                    "INSERT INTO agent_tool_approvals(tool_call_id, network_targets, requested_at) VALUES(?, ?, ?)")) {
                 insert.setString(1, toolCallId);
                 insert.setString(2, SqliteDatabase.writeNetworkTargets(targets));
+                insert.setLong(3, System.currentTimeMillis());
                 insert.executeUpdate();
             }
             updateWaitingReason(db, jdbc, row, WAITING_FOR_APPROVAL_REASON);
@@ -184,10 +185,11 @@ public final class SqliteToolAuthorizationStore implements ToolAuthorizationStor
             }
             try (PreparedStatement find = jdbc.prepareStatement(
                     "SELECT a.tool_call_id, a.network_targets, a.decision, q.run_id AS run_id "
-                            + "FROM tool_authorizations a "
-                            + "JOIN tool_calls c ON a.tool_call_id = c.id "
-                            + "JOIN model_responses v ON c.model_response_id = v.id "
-                            + "JOIN model_requests q ON v.model_request_id = q.id "
+                            + "FROM agent_tool_approvals a "
+                            + "JOIN agent_tool_calls c ON a.tool_call_id = c.id "
+                            + "JOIN model_replies v ON c.model_reply_id = v.id "
+                            + "JOIN " + SqliteDatabase.SESSION_TURNS + " q ON " + SqliteDatabase.REPLY_TURN_ID
+                            + " = q.id "
                             + "WHERE q.run_id = ? AND a.decision IS NULL ORDER BY c.block_index")) {
                 find.setString(1, runId);
                 try (ResultSet rows = find.executeQuery()) {
@@ -223,9 +225,11 @@ public final class SqliteToolAuthorizationStore implements ToolAuthorizationStor
             }
             RunRow row = requireRunningRowWithoutAbort(db, jdbc, existing.approval().runId());
             try (PreparedStatement update = jdbc
-                    .prepareStatement("UPDATE tool_authorizations SET decision = ? WHERE tool_call_id = ?")) {
+                    .prepareStatement(
+                            "UPDATE agent_tool_approvals SET decision = ?, decided_at = ? WHERE tool_call_id = ?")) {
                 update.setString(1, decision.name());
-                update.setString(2, toolCallId);
+                update.setLong(2, System.currentTimeMillis());
+                update.setString(3, toolCallId);
                 update.executeUpdate();
             }
             updateWaitingReason(db, jdbc, row, null);
@@ -267,9 +271,10 @@ public final class SqliteToolAuthorizationStore implements ToolAuthorizationStor
      */
     private CallSite requireCallSite(Connection jdbc, String toolCallId) throws SQLException {
         try (PreparedStatement find = jdbc.prepareStatement(
-                "SELECT q.run_id FROM tool_calls c "
-                        + "JOIN model_responses v ON c.model_response_id = v.id "
-                        + "JOIN model_requests q ON v.model_request_id = q.id WHERE c.id = ?")) {
+                "SELECT q.run_id FROM agent_tool_calls c "
+                        + "JOIN model_replies v ON c.model_reply_id = v.id "
+                        + "JOIN " + SqliteDatabase.SESSION_TURNS + " q ON " + SqliteDatabase.REPLY_TURN_ID
+                        + " = q.id WHERE c.id = ?")) {
             find.setString(1, toolCallId);
             try (ResultSet rows = find.executeQuery()) {
                 if (!rows.next()) {
@@ -291,10 +296,10 @@ public final class SqliteToolAuthorizationStore implements ToolAuthorizationStor
     private Optional<ApprovalRow> findApprovalRow(Connection jdbc, String toolCallId) throws SQLException {
         try (PreparedStatement find = jdbc.prepareStatement(
                 "SELECT a.tool_call_id, a.network_targets, a.decision, q.run_id AS run_id "
-                        + "FROM tool_authorizations a "
-                        + "JOIN tool_calls c ON a.tool_call_id = c.id "
-                        + "JOIN model_responses v ON c.model_response_id = v.id "
-                        + "JOIN model_requests q ON v.model_request_id = q.id "
+                        + "FROM agent_tool_approvals a "
+                        + "JOIN agent_tool_calls c ON a.tool_call_id = c.id "
+                        + "JOIN model_replies v ON c.model_reply_id = v.id "
+                        + "JOIN " + SqliteDatabase.SESSION_TURNS + " q ON " + SqliteDatabase.REPLY_TURN_ID + " = q.id "
                         + "WHERE a.tool_call_id = ?")) {
             find.setString(1, toolCallId);
             try (ResultSet rows = find.executeQuery()) {
@@ -327,7 +332,7 @@ public final class SqliteToolAuthorizationStore implements ToolAuthorizationStor
      */
     private static long attemptCount(Connection jdbc, String toolCallId) throws SQLException {
         try (PreparedStatement count = jdbc
-                .prepareStatement("SELECT COUNT(*) FROM tool_attempts WHERE tool_call_id = ?")) {
+                .prepareStatement("SELECT COUNT(*) FROM agent_tool_attempts WHERE tool_call_id = ?")) {
             count.setString(1, toolCallId);
             try (ResultSet rows = count.executeQuery()) {
                 rows.next();
@@ -346,7 +351,7 @@ public final class SqliteToolAuthorizationStore implements ToolAuthorizationStor
      */
     private static boolean resultPresent(Connection jdbc, String toolCallId) throws SQLException {
         try (PreparedStatement find = jdbc
-                .prepareStatement("SELECT 1 FROM tool_results WHERE tool_call_id = ?")) {
+                .prepareStatement("SELECT 1 FROM agent_tool_results WHERE tool_call_id = ?")) {
             find.setString(1, toolCallId);
             try (ResultSet rows = find.executeQuery()) {
                 return rows.next();
@@ -367,15 +372,15 @@ public final class SqliteToolAuthorizationStore implements ToolAuthorizationStor
             throws SQLException {
         Run run = row.run();
         try (PreparedStatement update = jdbc
-                .prepareStatement("UPDATE runs SET status_reason = ? WHERE id = ?")) {
+                .prepareStatement("UPDATE executor_runs SET status_reason = ? WHERE id = ?")) {
             update.setString(1, reason);
             update.setString(2, run.id());
             update.executeUpdate();
         }
         Run updated = new Run(run.id(), run.sessionId(), run.number(), run.acceptedOrder(), run.status(),
                 run.phase(), Optional.ofNullable(reason));
-        long position = db.nextCommitPosition(jdbc, run.sessionId());
-        db.logCommitEntry(jdbc, run.sessionId(), position, CommitLogJson.RUN_KIND, run.id(),
+        long position = db.nextSessionCommitPosition(jdbc, run.sessionId());
+        db.appendSessionReplayEntry(jdbc, run.sessionId(), position, CommitLogJson.RUN_KIND, run.id(),
                 CommitLogJson.writeRunView(updated));
     }
 

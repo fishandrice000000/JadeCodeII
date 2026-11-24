@@ -374,7 +374,7 @@ class StandardContextCompactorTest {
     private static void seedTextTurn(ContextExecutionFixture fixture, String runId, long turn, String body) {
         String messageId = fixture.appendUserMessage(body);
         String requestId = "mr-" + runId + "-t" + turn;
-        fixture.store().saveExecutorModelRequest(new ModelRequest(requestId, runId, Optional.empty(), turn,
+        fixture.store().saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), turn,
                 emptyInput()), List.of(messageId), Optional.empty());
         fixture.store().saveModelReply(new StoredModelReply("reply-" + runId + "-t" + turn, requestId,
                 textMessage("回复 " + turn), List.of()), Optional.empty());
@@ -391,7 +391,7 @@ class StandardContextCompactorTest {
     private static void seedToolTurn(ContextExecutionFixture fixture, String runId, long turn, String body) {
         String messageId = fixture.appendUserMessage(body);
         String requestId = "mr-" + runId + "-t" + turn;
-        fixture.store().saveExecutorModelRequest(new ModelRequest(requestId, runId, Optional.empty(), turn,
+        fixture.store().saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), turn,
                 emptyInput()), List.of(messageId), Optional.empty());
         String replyId = "reply-" + runId + "-t" + turn;
         Message message = new Message(Message.Role.ASSISTANT, List.of(new ToolCallBlock("provider-tool",
@@ -409,7 +409,7 @@ class StandardContextCompactorTest {
     private static void seedCompactionTurn(ContextExecutionFixture fixture, String runId) {
         String messageId = fixture.appendUserMessage("先压缩上下文。");
         String requestId = "mr-" + runId + "-t1";
-        fixture.store().saveExecutorModelRequest(new ModelRequest(requestId, runId, Optional.empty(), 1,
+        fixture.store().saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), 1,
                 emptyInput()), List.of(messageId), Optional.empty());
         String replyId = "reply-" + runId + "-t1";
         Message message = new Message(Message.Role.ASSISTANT, List.of(new ToolCallBlock("provider-compact",
@@ -429,7 +429,7 @@ class StandardContextCompactorTest {
      * @param turn 请求序号
      */
     private static void seedRequest(ContextExecutionFixture fixture, String runId, long turn) {
-        fixture.store().saveExecutorModelRequest(new ModelRequest("mr-" + runId + "-t" + turn, runId,
+        fixture.store().saveExecutorTurn(new ModelRequest("mr-" + runId + "-t" + turn, runId,
                 Optional.empty(), turn, emptyInput()), List.of(), Optional.empty());
     }
 

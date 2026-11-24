@@ -209,7 +209,7 @@ class StandardAgentLoopToolTimeoutTest {
         String runId = run.runId();
         String callId = "call-" + runId + "-t1-b0";
         List<SessionMessage> pending = fixture.store.readPendingExecutorMessages(runId);
-        fixture.store.saveExecutorModelRequest(new ModelRequest("mr-" + runId + "-t1", runId, Optional.empty(), 1,
+        fixture.store.saveExecutorTurn(new ModelRequest("mr-" + runId + "-t1", runId, Optional.empty(), 1,
                 new ModelInput(fixture.settings.modelOptions().base(), "固定输入", List.of(), List.of())),
                 pending.stream().map(SessionMessage::id).toList(), Optional.empty());
         String replyId = "reply-" + runId + "-t1";
@@ -220,9 +220,9 @@ class StandardAgentLoopToolTimeoutTest {
                 List.of(new ToolCall(callId, replyId, 0))), Optional.empty());
         Sandbox.Registration registration = new Sandbox.Registration("sandbox-1", runId, "execution-1",
                 "container-1", "test-image", Optional.empty());
-        fixture.store.registerSandbox(new Sandbox.Environment(registration, fixture.workspace, List.of(),
+        fixture.store.saveSandboxRegistration(new Sandbox.Environment(registration, fixture.workspace, List.of(),
                 List.of()));
-        fixture.store.recordToolStart(new ToolAttempt(callId, "sandbox-1", 1, Instant.now()));
+        fixture.store.recordToolAttempt(new ToolAttempt(callId, Optional.of("sandbox-1"), 1, Instant.now()));
         return callId;
     }
 

@@ -240,6 +240,7 @@ public final class StandardAgentLoop implements AgentLoop {
             if (!activeVerification.id().equals(execution.verificationId().orElseThrow())) {
                 throw new IllegalStateException("执行描述与在途验收不一致: " + runId);
             }
+            verifications.markVerifierRunStarted(activeVerification.id());
             verification = Optional.of(activeVerification);
         } else if (progress.run().phase().orElse(null) != Run.Phase.WORK) {
             throw new IllegalStateException("Executor 执行时 run 不处于工作阶段: " + runId);
@@ -308,8 +309,8 @@ public final class StandardAgentLoop implements AgentLoop {
      */
     private Optional<ModelProgress> latestModelProgress(Execution execution) {
         return execution.verificationId().isPresent()
-                ? verifications.readLatestModelProgress(execution.verificationId().orElseThrow())
-                : store.readLatestExecutorModelProgress(execution.runId());
+                ? verifications.readLatestVerifierTurn(execution.verificationId().orElseThrow())
+                : store.readLatestExecutorTurn(execution.runId());
     }
 
     /**
@@ -405,13 +406,15 @@ public final class StandardAgentLoop implements AgentLoop {
             return handleReportCall(execution, reply, call, block, active);
         }
         if (route == ToolRoute.CONTEXT) {
-            // Harness 工具在进程内执行，不登记 Sandbox 启动记录；中断后按同一调用重做并行幂等
+            // 幂等的 Harness 工具在同一调用下重新执行。
+            store.recordInProcessToolAttempt(call.id());
             store.saveToolResult(harnessTools.execute(call.id(), block, execution,
                     settings.contextLimits(execution.verificationId()).toolResultExcerptChars()));
             return null;
         }
         if (route == ToolRoute.TASK) {
             // Task 工具同样在进程内执行；参数、绑定或重复写入问题以失败结果交回模型
+            store.recordInProcessToolAttempt(call.id());
             ToolResult result;
             try {
                 result = taskTools.execute(call.id(), block, execution);
@@ -483,6 +486,7 @@ public final class StandardAgentLoop implements AgentLoop {
         clearStopWaiting(runId);
         active.clearDefaultEnvironment();
         executions.remove(executionKey(execution));
+        store.recordInProcessToolAttempt(call.id());
         try {
             SubmissionResult result = coordinator.submit(
                     new Submission(runId, reply.id(), call.id(), delivery));
@@ -531,6 +535,7 @@ public final class StandardAgentLoop implements AgentLoop {
         clearStopWaiting(runId);
         active.clearDefaultEnvironment();
         executions.remove(executionKey(execution));
+        store.recordInProcessToolAttempt(call.id());
         ToolResult result = new ToolResult(call.id(), ToolResult.Status.SUCCESS,
                 "验收报告已提交: " + (report.passed() ? "通过" : "未通过") + "。", ToolResult.Source.HARNESS,
                 Optional.empty());
@@ -576,7 +581,7 @@ public final class StandardAgentLoop implements AgentLoop {
             throws InterruptedException {
         String runId = execution.runId();
         List<ToolAttempt> attempts = callAttempts(reply, call);
-        String lastSandboxId = attempts.getLast().sandboxId();
+        String lastSandboxId = attempts.getLast().sandboxId().orElseThrow();
         Optional<Environment> lastEnvironment = store.listSandboxEnvironments(runId).stream()
                 .filter(environment -> environment.registration().id().equals(lastSandboxId)).findFirst();
         if (lastEnvironment.isPresent()) {
@@ -593,6 +598,7 @@ public final class StandardAgentLoop implements AgentLoop {
             }
         }
         // 已有两次以上启动记录说明自动重放额度已经用过，只核对或按未知结果收尾
+        store.finishToolAttempt(call.id(), "OUTCOME_UNKNOWN", "旧环境已停止");
         boolean mayReplay = attempts.size() == 1;
         return settleByRecoveryPolicy(execution, reply, call, block, "恢复", mayReplay, null, onUpdate);
     }
@@ -627,8 +633,8 @@ public final class StandardAgentLoop implements AgentLoop {
         }
         Environment environment = prepared.environment();
         int attemptNumber = callAttempts(reply, call).size() + 1;
-        store.recordToolStart(
-                new ToolAttempt(call.id(), environment.registration().id(), attemptNumber, Instant.now()));
+        store.recordToolAttempt(
+                new ToolAttempt(call.id(), Optional.of(environment.registration().id()), attemptNumber, Instant.now()));
         if (execution.verificationId().isPresent()) {
             faultHook.reached(CrashPoint.AFTER_VERIFIER_TOOL_START_BEFORE_RESULT_COMMIT, call.id());
         }
@@ -636,6 +642,8 @@ public final class StandardAgentLoop implements AgentLoop {
         try {
             worker = sandbox.execute(environment.registration(), call.id(), block, timeout);
         } catch (TimeoutException | IOException failure) {
+            store.finishToolAttempt(call.id(), failure instanceof TimeoutException ? "TIMEOUT" : "FAILURE",
+                    failure.getMessage());
             return handleExecutionFailure(execution, reply, call, block, environment, allowSafeRetry, failure,
                     onUpdate);
         }
@@ -865,7 +873,7 @@ public final class StandardAgentLoop implements AgentLoop {
      * @throws InterruptedException 创建环境时线程被中断
      */
     private PreparedEnvironment createEnvironment(Environment environment) throws InterruptedException {
-        store.registerSandbox(environment);
+        store.saveSandboxRegistration(environment);
         String image = environment.registration().imageIdentity();
         try {
             if (sandbox.create(environment) == CreationResult.CREATED) {
@@ -1090,9 +1098,9 @@ public final class StandardAgentLoop implements AgentLoop {
         ModelRequest request = new ModelRequest(requestId(execution, nextTurn), runId,
                 execution.verificationId(), nextTurn, assembly.input());
         if (execution.verificationId().isPresent()) {
-            store.saveVerifierModelRequest(request);
+            store.saveVerifierTurn(request);
         } else {
-            store.saveExecutorModelRequest(request, assembly.includedMessageIds(), judgement);
+            store.saveExecutorTurn(request, assembly.includedMessageIds(), judgement);
         }
         return Optional.empty();
     }
@@ -1225,14 +1233,14 @@ public final class StandardAgentLoop implements AgentLoop {
                 return new AttemptOutcome(Optional.empty(), Optional.of(abortRun(runId,
                         "模型请求重试耗尽: " + request.id() + " 已尝试 " + attemptNumber + " 次")));
             }
-            attemptNumber = store.recordModelAttempt(request.id());
+            attemptNumber = store.incrementTurnAttemptCount(request.id());
             final int attempt = attemptNumber;
             AttemptResult result = adapter.complete(request, attempt,
                     update -> onUpdate.accept(
                             new ModelUpdate(runId, execution.verificationId(), request.id(), attempt, update)));
             if (result instanceof Success success) {
                 store.saveModelReply(storedReply(execution, request, success), success.inputTokens());
-                return new AttemptOutcome(store.readModelProgress(request.id()), Optional.empty());
+                return new AttemptOutcome(store.readTurnProgress(request.id()), Optional.empty());
             }
             Failure failure = (Failure) result;
             if (!failure.retryable()) {

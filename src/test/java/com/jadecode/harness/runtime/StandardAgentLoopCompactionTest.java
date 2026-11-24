@@ -310,7 +310,7 @@ class StandardAgentLoopCompactionTest {
             String replyText) {
         String messageId = fixture.appendUserMessage(body);
         String requestId = "mr-" + runId + "-t" + turn;
-        fixture.store().saveExecutorModelRequest(new ModelRequest(requestId, runId, Optional.empty(), turn,
+        fixture.store().saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), turn,
                 new ModelInput(fixture.settings().modelOptions().base(), "固定输入", List.of(), List.of())),
                 List.of(messageId), Optional.empty());
         fixture.store().saveModelReply(new StoredModelReply("reply-" + runId + "-t" + turn, requestId,
@@ -329,7 +329,7 @@ class StandardAgentLoopCompactionTest {
     private static void seedCompactionTurn(ContextExecutionFixture fixture, String runId, long turn, String body) {
         String messageId = fixture.appendUserMessage(body);
         String requestId = "mr-" + runId + "-t" + turn;
-        fixture.store().saveExecutorModelRequest(new ModelRequest(requestId, runId, Optional.empty(), turn,
+        fixture.store().saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), turn,
                 new ModelInput(fixture.settings().modelOptions().base(), "固定输入", List.of(), List.of())),
                 List.of(messageId), Optional.empty());
         String replyId = "reply-" + runId + "-t" + turn;
@@ -365,7 +365,7 @@ class StandardAgentLoopCompactionTest {
      * @return 已保存的输入快照
      */
     private static ModelInput latestInput(ContextExecutionFixture fixture, String runId) {
-        ModelProgress progress = fixture.store().readLatestExecutorModelProgress(runId).orElseThrow();
+        ModelProgress progress = fixture.store().readLatestExecutorTurn(runId).orElseThrow();
         return progress.request().input();
     }
 

@@ -49,11 +49,12 @@ class SqliteVerificationStoreTest {
             assertEquals(Optional.of(started.runId), fixture.verifications().findActive(started.runId)
                     .map(VerificationRun::runId));
             String requestId = "mr-run-1-t2";
-            fixture.store().saveExecutorModelRequest(new com.jadecode.harness.model.ModelRequest(requestId,
-                    started.runId, Optional.empty(), 2,
-                    new com.jadecode.harness.model.ModelInput(fixture.settings().modelOptions().base(), "固定输入",
-                            List.of(), List.of())),
-                    List.of(), Optional.empty());
+            assertThrows(IllegalStateException.class,
+                    () -> fixture.store().saveExecutorTurn(new com.jadecode.harness.model.ModelRequest(requestId,
+                            started.runId, Optional.empty(), 2,
+                            new com.jadecode.harness.model.ModelInput(fixture.settings().modelOptions().base(), "固定输入",
+                                    List.of(), List.of())),
+                            List.of(), Optional.empty()));
             assertThrows(NoSuchElementException.class,
                     () -> fixture.verifications().readHistory("verification-missing"));
         } catch (Exception failure) {

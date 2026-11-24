@@ -106,12 +106,14 @@ public interface HistoryReader {
      * 完整回复保留有序模型消息和基于原块下标的调用引用。工具结果按持久调用 ID 与原调用配对。
      *
      * @param runId 模型 turn 所属的 run ID
+     * @param verificationId Verifier Turn 所属的验收 ID，Executor Turn 为空
      * @param requestId 模型请求 ID，用于定位实际纳入该请求的消息
      * @param turnNumber 模型请求在对应 Executor 历史或该次 Verifier 历史中的序号
      * @param reply 已提交且位于读取范围内的完整回复
      * @param results 位于读取范围内的已提交工具结果，按原批次中的调用位置排列
      */
-    record ModelTurn(String runId, String requestId, long turnNumber, Optional<Evidence<StoredModelReply>> reply,
+    record ModelTurn(String runId, Optional<String> verificationId, String requestId, long turnNumber,
+            Optional<Evidence<StoredModelReply>> reply,
             List<Evidence<ToolResult>> results) {
     }
 

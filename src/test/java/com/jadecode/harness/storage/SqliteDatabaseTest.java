@@ -53,10 +53,10 @@ class SqliteDatabaseTest {
         try (SqliteDatabase database = SqliteDatabase.open(databaseFile)) {
             assertTrue(database.executionStore().listSessions().isEmpty());
         }
-        assertTrue(tableColumns(databaseFile, "runs").containsAll(
+        assertTrue(tableColumns(databaseFile, "executor_runs").containsAll(
                 Set.of("delivery_required", "delivery_generation")));
-        assertTrue(tableColumns(databaseFile, "sandbox_instances").contains("verification_id"));
-        assertTrue(indexNames(databaseFile, "sandbox_instances").contains("sandbox_instances_verification"));
+        assertTrue(tableColumns(databaseFile, "sandbox_registrations").contains("verifier_run_id"));
+        assertTrue(indexNames(databaseFile, "sandbox_registrations").contains("sandbox_registrations_verifier"));
         assertTrue(tableColumns(databaseFile, "sessions").containsAll(
                 Set.of("task_id", "rollout_registered_through")));
         assertTrue(tableColumns(databaseFile, "tasks").containsAll(
@@ -70,6 +70,29 @@ class SqliteDatabaseTest {
                 Set.of("request_id", "items")));
         assertTrue(tableColumns(databaseFile, "task_memory_notes").containsAll(
                 Set.of("status", "source_evidence_sequence", "reviewed_version")));
+    }
+
+    /**
+     * 拒绝打开旧结构数据库，保留其中所有原始记录。
+     *
+     * @throws Exception 临时数据库创建或查询失败
+     */
+    @Test
+    void rejectsPreviousSchemaWithoutChangingItsContents() throws Exception {
+        Path databaseFile = folder.resolve("old.db");
+        try (Connection db = DriverManager.getConnection("jdbc:sqlite:" + databaseFile);
+                Statement statement = db.createStatement()) {
+            statement.execute("CREATE TABLE runs (id TEXT PRIMARY KEY)");
+            statement.execute("INSERT INTO runs VALUES ('original-run')");
+        }
+        assertThrows(IllegalStateException.class, () -> SqliteDatabase.open(databaseFile));
+        try (Connection db = DriverManager.getConnection("jdbc:sqlite:" + databaseFile);
+                Statement statement = db.createStatement();
+                ResultSet rows = statement.executeQuery("SELECT id FROM runs")) {
+            assertTrue(rows.next());
+            assertEquals("original-run", rows.getString(1));
+        }
+        assertTrue(tableColumns(databaseFile, "executor_runs").isEmpty());
     }
 
     /**
@@ -95,7 +118,7 @@ class SqliteDatabaseTest {
             runId = receipt.runId();
             assertEquals(ExecutionStore.StartResult.STARTED, store.tryStartRun(runId));
             SessionMessage message = store.readPendingExecutorMessages(runId).getFirst();
-            store.saveExecutorModelRequest(new ModelRequest("mr-run-1-t1", runId, Optional.empty(), 1, input),
+            store.saveExecutorTurn(new ModelRequest("mr-run-1-t1", runId, Optional.empty(), 1, input),
                     List.of(message.id()), Optional.empty());
             Message reply = new Message(Message.Role.ASSISTANT, List.of(new ToolCallBlock("provider-read", "read_file",
                     JsonNodeFactory.instance.objectNode().put("path", "notes.txt"))), Optional.empty());
@@ -105,7 +128,7 @@ class SqliteDatabaseTest {
         try (SqliteDatabase reopened = SqliteDatabase.open(databaseFile)) {
             ExecutionStore store = reopened.executionStore();
             assertEquals(Run.Status.RUNNING, store.findRun(runId).orElseThrow().run().status());
-            ModelProgress progress = store.readModelProgress("mr-run-1-t1").orElseThrow();
+            ModelProgress progress = store.readTurnProgress("mr-run-1-t1").orElseThrow();
             assertEquals(1, progress.request().turnNumber());
             assertEquals(input, progress.request().input());
             assertEquals(1, progress.reply().orElseThrow().toolCalls().size());

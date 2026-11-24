@@ -87,24 +87,50 @@ final class ModelJson {
     }
 
     /**
-     * 将一条模型消息序列化为 JSON 文本。
+     * 保存助手回复的有序内容，工具指令的位置用占位节点表示。
      *
-     * @param message 含角色、有序内容块及可选来源的模型消息
-     * @return 保留角色、来源和内容块顺序的 JSON 文本
+     * @param message 助手消息
+     * @return 可通过工具调用表还原的内容块数组
      */
-    static String writeMessage(Message message) {
-        return messageNode(message).toString();
+    static String writeReplyContent(Message message) {
+        var content = NODES.arrayNode();
+        for (ContentBlock block : message.content()) {
+            if (block instanceof ToolCallBlock) {
+                content.addObject().put("type", "tool_call_reference");
+            } else {
+                content.add(writeBlock(block));
+            }
+        }
+        return content.toString();
     }
 
     /**
-     * 从 JSON 文本还原一条模型消息。
+     * 按原下标拼接回复正文和工具调用，复原模型产生的助手消息。
      *
-     * @param json 存储中保存的消息文本
-     * @return 保留原角色、来源和内容块的消息记录
-     * @throws IllegalStateException JSON 无法解析、缺少必需字段或枚举值未知
+     * @param json 保存有占位的内容块数组
+     * @param calls 以内容块下标索引的工具指令
+     * @return 完整的助手消息
+     * @throws IllegalStateException 内容块无效或工具引用缺失
      */
-    static Message readMessage(String json) {
-        return readMessageNode(requireObject(parse(json), "模型消息"));
+    static Message readReplyContent(String json, java.util.Map<Integer, ToolCallBlock> calls) {
+        JsonNode items = parse(json);
+        if (!items.isArray()) {
+            throw new IllegalStateException("回复内容必须为数组");
+        }
+        List<ContentBlock> content = new ArrayList<>();
+        for (JsonNode item : items) {
+            ObjectNode block = requireObject(item, "回复块");
+            if ("tool_call_reference".equals(requireText(block, "type"))) {
+                ToolCallBlock call = calls.get(content.size());
+                if (call == null) {
+                    throw new IllegalStateException("回复工具占位缺少对应记录");
+                }
+                content.add(call);
+            } else {
+                content.add(readBlock(block));
+            }
+        }
+        return new Message(Message.Role.ASSISTANT, content, Optional.empty());
     }
 
     /**
@@ -151,7 +177,7 @@ final class ModelJson {
      * @param options 本次请求选定的供应商、模型与请求配置
      * @return 保留路由、会话身份和输出上限的 JSON 对象节点
      */
-    private static ObjectNode writeOptions(Options options) {
+    static ObjectNode writeOptions(Options options) {
         ObjectNode node = NODES.objectNode();
         node.put("provider", options.provider());
         node.put("model", options.model());
@@ -171,7 +197,7 @@ final class ModelJson {
      * @return 保留原路由、会话身份和输出上限的请求选项
      * @throws IllegalStateException JSON 缺少必需字段
      */
-    private static Options readOptions(ObjectNode node) {
+    static Options readOptions(ObjectNode node) {
         return new Options(requireText(node, "provider"), requireText(node, "model"),
                 optionalText(node, "providerSessionId"), requireInt(node, "maxOutputTokens"));
     }

@@ -72,7 +72,7 @@ class LocalServiceScriptFailureTest {
         }
         try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
                 PreparedStatement query = connection.prepareStatement(
-                        "SELECT container_name FROM sandbox_instances")) {
+                        "SELECT container_name FROM sandbox_registrations")) {
             try (ResultSet rows = query.executeQuery()) {
                 while (rows.next()) {
                     command("docker", "rm", "-f", rows.getString(1));
@@ -154,7 +154,7 @@ class LocalServiceScriptFailureTest {
     private static void awaitAttempt(Path database, String callId) throws Exception {
         long deadline = System.nanoTime() + Duration.ofSeconds(60).toNanos();
         while (System.nanoTime() < deadline) {
-            if (scalarInt(database, "SELECT COUNT(*) FROM tool_attempts WHERE tool_call_id = ?", callId) > 0) {
+            if (scalarInt(database, "SELECT COUNT(*) FROM agent_tool_attempts WHERE tool_call_id = ?", callId) > 0) {
                 return;
             }
             Thread.sleep(100);
@@ -192,7 +192,8 @@ class LocalServiceScriptFailureTest {
      */
     private static Optional<String> runReason(Path database, String runId) throws Exception {
         try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
-                PreparedStatement query = connection.prepareStatement("SELECT status_reason FROM runs WHERE id = ?")) {
+                PreparedStatement query = connection
+                        .prepareStatement("SELECT status_reason FROM executor_runs WHERE id = ?")) {
             query.setString(1, runId);
             try (ResultSet rows = query.executeQuery()) {
                 rows.next();

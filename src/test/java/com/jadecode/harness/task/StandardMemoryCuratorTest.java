@@ -3,6 +3,7 @@ package com.jadecode.harness.task;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -31,15 +32,24 @@ import com.jadecode.harness.tool.ToolResult;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import java.nio.file.Path;
+import com.jadecode.harness.fixture.TaskSessions;
+import com.jadecode.harness.storage.SqliteDatabase;
 
 /**
  * 用固定模型回复核对 Memory Curator 的读取呈现边界和提交时机。
  */
 class StandardMemoryCuratorTest {
+
+    /** 每个用例独立保存整理进度的临时目录。 */
+    @TempDir
+    Path folder;
 
     /**
      * 同一回复中的 read_material 与 submit 不会立即生效；
@@ -52,8 +62,7 @@ class StandardMemoryCuratorTest {
         CurationAdapter adapter = new CurationAdapter(List.of(
                 reply(readCall("read-1", "note:note-1"), submitCall("submit-1", "note:note-1")),
                 reply(submitCall("submit-2", "note:note-1"))));
-        StandardMemoryCurator curator = new StandardMemoryCurator(adapter, settings());
-        Optional<CurationSubmission> submission = curator.curate(context());
+        Optional<CurationSubmission> submission = curate(adapter, settings());
         assertTrue(submission.isPresent());
         assertEquals(List.of("note:note-1"), submission.orElseThrow().reviewedMaterials());
         assertEquals(2, adapter.inputs().size());
@@ -83,14 +92,69 @@ class StandardMemoryCuratorTest {
         };
         CurationSettings settings = new CurationSettings(2, 3, 100_000, 0, 0, 0, "整理 Task 记忆。",
                 new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 512));
-        StandardMemoryCurator curator = new StandardMemoryCurator(adapter, settings);
-        CurationSubmission submission = curator.curate(context()).orElseThrow();
+        CurationSubmission submission = curate(adapter, settings).orElseThrow();
 
         assertEquals(List.of("note:note-1"), submission.reviewedMaterials());
         assertEquals(List.of(1, 2, 3, 1), attempts);
         assertEquals(List.of(1L, 1L, 1L, 2L), requests.stream().map(ModelRequest::turnNumber).toList());
         assertEquals(requests.get(0), requests.get(1));
         assertEquals(requests.get(0), requests.get(2));
+    }
+
+    /**
+     * 重新打开数据库，使用原请求和累计尝试数继续整理，并复用之前已提交的材料回执。
+     *
+     * @throws Exception 搭建持久执行上下文或模型调用失败
+     */
+    @Test
+    void resumesFixedTurnWithPersistedMaterialProgress() throws Exception {
+        Path file = folder.resolve("curator-recovery.db");
+        var interruptedRequest = new AtomicReference<ModelRequest>();
+        try (SqliteDatabase database = SqliteDatabase.open(file)) {
+            TaskSessions.create(database, folder.resolve("workspace"));
+            ModelAdapter model = (request, attempt, updates) -> {
+                if (request.turnNumber() == 1) {
+                    return reply(readCall("read-1", "note:note-1"));
+                }
+                interruptedRequest.set(request);
+                throw new InterruptedException("模拟服务停止");
+            };
+            var curator = new StandardMemoryCurator(model, settings(), database.curatorRunStore());
+            assertThrows(InterruptedException.class, () -> curator.curate(context()));
+        }
+        try (SqliteDatabase database = SqliteDatabase.open(file)) {
+            var changedSettings = new CurationSettings(1, 1, 100_000, 0, 0, 0,
+                    "重启后使用另一配置", settings().modelOptions());
+            ModelAdapter model = (request, attempt, updates) -> {
+                assertEquals(interruptedRequest.get(), request);
+                assertEquals(2, attempt);
+                return reply(submitCall("submit-1", "note:note-1"));
+            };
+            var curator = new StandardMemoryCurator(model, changedSettings, database.curatorRunStore());
+            assertEquals(List.of("note:note-1"), curator.curate(context()).orElseThrow().reviewedMaterials());
+            assertEquals(List.of("task-1"), database.taskStore().tasksWithUnfinishedCuration());
+            var replay = database.curatorRunStore().readReplayAfter(interruptedRequest.get().runId(), 0);
+            assertEquals(1, replay.stream().filter(entry -> entry.recordKind().equals("submission")).count());
+            long lastPosition = replay.getLast().commitPosition();
+            assertEquals(1, replay.stream().filter(entry -> entry.commitPosition() == lastPosition)
+                    .map(entry -> entry.createdAt()).distinct().count());
+        }
+    }
+
+    /**
+     * 用真实持久化存储运行测试模型。
+     *
+     * @param adapter 脚本化模型
+     * @param settings 整理设置
+     * @return 已接受的提交
+     * @throws InterruptedException 模型调用被中断
+     */
+    private Optional<CurationSubmission> curate(ModelAdapter adapter, CurationSettings settings)
+            throws InterruptedException {
+        try (SqliteDatabase database = SqliteDatabase.open(folder.resolve("curator.db"))) {
+            TaskSessions.create(database, folder.resolve("workspace"));
+            return new StandardMemoryCurator(adapter, settings, database.curatorRunStore()).curate(context());
+        }
     }
 
     /**
