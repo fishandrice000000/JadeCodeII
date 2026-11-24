@@ -80,7 +80,7 @@ class ApiError extends Error {
 }
 
 function emptyHistory() {
-  return { runs: [], messages: [], turns: [] };
+  return { runs: [], messages: [], turns: [], taskWaits: [], verificationRequests: [], verificationResults: [] };
 }
 
 function $(selector, root = document) {
@@ -313,7 +313,7 @@ async function loadSnapshotAndSubscribe(token = state.selectionToken, sessionId 
   if (!isCurrentSelection(token, sessionId)) {
     return false;
   }
-  state.history = snapshot.history || emptyHistory();
+  state.history = { ...emptyHistory(), ...snapshot.history };
   state.cursor = snapshot.cursor.commitPosition;
   const follow = state.followRun;
   if (follow && follow.sessionId === sessionId && findRun(follow.runId)) {
@@ -535,6 +535,19 @@ function mergeChanges(changes) {
     const rightRun = runOrder.get(right.runId) || 0;
     return leftRun - rightRun || left.turnNumber - right.turnNumber;
   });
+  state.history.taskWaits = mergeRunTimelineEvents(state.history.taskWaits, changes.taskWaits, "id");
+  state.history.verificationRequests = mergeRunTimelineEvents(
+    state.history.verificationRequests, changes.verificationRequests, "verificationId");
+  state.history.verificationResults = mergeRunTimelineEvents(
+    state.history.verificationResults, changes.verificationResults, "verificationId");
+}
+
+function mergeRunTimelineEvents(current, changes = [], idField) {
+  const byId = new Map(current.map((record) => [record[idField], record]));
+  for (const record of changes) {
+    byId.set(record[idField], record);
+  }
+  return [...byId.values()];
 }
 
 function removeCommittedPreviews(turns) {
@@ -1210,11 +1223,7 @@ function renderHistory() {
     }
     items.sort((left, right) => left.sequence - right.sequence
       || (left.kind === "message" ? -1 : 1));
-    for (const item of items) {
-      timeline.append(item.kind === "message"
-        ? renderMessage(item.value, run, requests)
-        : renderTurn(item.value));
-    }
+    renderRunTimeline(timeline, items, run, requests);
     section.append(timeline);
     container.append(section);
   }
@@ -1223,6 +1232,88 @@ function renderHistory() {
   } else {
     container.scrollTop = scrollTop;
   }
+}
+
+function renderRunTimeline(timeline, items, run, requests) {
+  const waits = new Map(state.history.taskWaits.filter((wait) => wait.runId === run.runId)
+    .map((wait) => [wait.id, wait]));
+  const verifications = new Map(state.history.verificationRequests.filter((entry) => entry.runId === run.runId)
+    .map((entry) => [entry.submissionToolCallId, entry]));
+  const results = new Map(state.history.verificationResults.filter((entry) => entry.runId === run.runId)
+    .map((entry) => [entry.verificationId, entry]));
+  const appendVerification = (entry) => {
+    timeline.append(renderVerificationRequest(entry));
+    verifications.delete(entry.submissionToolCallId);
+    const result = results.get(entry.verificationId);
+    if (result) {
+      timeline.append(renderVerificationResult(result));
+      results.delete(entry.verificationId);
+    }
+  };
+
+  for (const item of items) {
+    if (item.kind === "message") {
+      timeline.append(renderMessage(item.value, run, requests));
+      continue;
+    }
+    const turn = item.value;
+    for (const wait of waits.values()) {
+      if (wait.turnNumber === turn.turnNumber) {
+        timeline.append(renderTaskWait(wait));
+        waits.delete(wait.id);
+      }
+    }
+    timeline.append(renderTurn(turn));
+    for (const block of turn.reply?.reply.blocks || []) {
+      const verification = verifications.get(block.toolCallId);
+      if (verification) {
+        appendVerification(verification);
+      }
+    }
+  }
+  for (const wait of waits.values()) {
+    timeline.append(renderTaskWait(wait));
+  }
+  for (const verification of verifications.values()) {
+    appendVerification(verification);
+  }
+  for (const result of results.values()) {
+    timeline.append(renderVerificationResult(result));
+  }
+}
+
+function renderTaskWait(wait) {
+  const outcomes = {
+    ROUND_FINISHED: "维护轮结束",
+    TIMED_OUT: "等待超时",
+    SKIPPED: "跳过等待",
+    FAILED: "维护或读取失败",
+    INTERRUPTED: "等待被中断",
+  };
+  const triggers = {
+    INITIAL_CONTEXT_LOAD: "首次装入上下文",
+    CONTEXT_RELOAD: "重新装入上下文",
+    AFTER_COMPACTION: "压缩后刷新",
+  };
+  const version = wait.taskVersionUsed == null ? "" : ` · 采用 Task v${wait.taskVersionUsed}`;
+  return el("div", { className: "muted small", dataset: { testid: "task-context-wait", waitId: wait.id },
+    text: `turn ${wait.turnNumber} · ${triggers[wait.trigger]} · 等待 ${wait.waitedMs / 1000}s / ${wait.waitLimitMs / 1000}s · ${outcomes[wait.outcome]}${version}` });
+}
+
+function renderVerificationRequest(entry) {
+  return el("div", {
+    className: "muted small",
+    dataset: { testid: "verification-requested", verificationId: entry.verificationId },
+    text: `请求验收已受理 · ${entry.deliveryGoal}`,
+  });
+}
+
+function renderVerificationResult(entry) {
+  return el("div", {
+    className: "muted small",
+    dataset: { testid: "verification-result", verificationId: entry.verificationId },
+    text: `验收${entry.passed ? "通过" : "未通过"} · ${entry.summary}`,
+  });
 }
 
 function renderMessage(evidence, run, requests) {

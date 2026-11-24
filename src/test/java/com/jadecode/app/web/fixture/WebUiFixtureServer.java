@@ -17,6 +17,7 @@ import com.jadecode.harness.session.Session;
 import com.jadecode.harness.session.SessionMessage;
 import com.jadecode.harness.storage.ExecutionStore.MessageAcceptance;
 import com.jadecode.harness.storage.ExecutionStore.MessageReceipt;
+import com.jadecode.harness.storage.RunTimelineEvents;
 import com.jadecode.harness.storage.HistoryReader.CommittedUpdate;
 import com.jadecode.harness.storage.HistoryReader.Evidence;
 import com.jadecode.harness.storage.HistoryReader.HistorySnapshot;
@@ -890,8 +891,11 @@ public final class WebUiFixtureServer {
                 Optional<Run> latest = sessionRuns.isEmpty()
                         ? Optional.empty()
                         : Optional.of(sessionRuns.getLast());
-                return Optional.of(new HistorySnapshot(history(sessionId), latest,
-                        new ReplayCursor(sessionId, updates.cursor(sessionId))));
+                SessionHistory history = history(sessionId);
+                return Optional.of(new HistorySnapshot(
+                        new RunTimelineEvents(history.runs(), history.messages(), history.turns(),
+                                List.of(), List.of(), List.of()),
+                        latest, new ReplayCursor(sessionId, updates.cursor(sessionId))));
             }
         }
 
@@ -1129,7 +1133,9 @@ public final class WebUiFixtureServer {
          */
         synchronized void publish(String sessionId, SessionHistory changes) {
             long cursor = cursors.merge(sessionId, 1L, Long::sum);
-            CommittedUpdate update = new CommittedUpdate(new ReplayCursor(sessionId, cursor), changes);
+            CommittedUpdate update = new CommittedUpdate(new ReplayCursor(sessionId, cursor),
+                    new RunTimelineEvents(changes.runs(), changes.messages(), changes.turns(),
+                            List.of(), List.of(), List.of()));
             logs.computeIfAbsent(sessionId, key -> new ArrayList<>()).add(update);
             for (Connection connection : connections.getOrDefault(sessionId, Set.of())) {
                 connection.offer(new Committed(update));

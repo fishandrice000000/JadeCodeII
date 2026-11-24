@@ -35,6 +35,6 @@ public record TaskMaintenanceConfig(int contextWaitSeconds, int curationModelCal
      * @return 可由启动配置覆盖的 Task 维护预算
      */
     public static TaskMaintenanceConfig defaults() {
-        return new TaskMaintenanceConfig(30, 12, 2048, 4096);
+        return new TaskMaintenanceConfig(60, 12, 2048, 4096);
     }
 }

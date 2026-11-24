@@ -431,11 +431,11 @@ class StandardAgentRuntimeTest {
          *
          * @param sessionId Session ID
          * @param maxWait 最长等待时间
-         * @return 空值
+         * @return 测试使用的立即刷新结果
          */
         @Override
-        public Optional<TaskSnapshot> refreshForContext(String sessionId, Duration maxWait) {
-            return Optional.empty();
+        public ContextRefresh refreshForContext(String sessionId, Duration maxWait) {
+            return new ContextRefresh("task-1", 0, WaitOutcome.SKIPPED, Optional.empty());
         }
 
         /**

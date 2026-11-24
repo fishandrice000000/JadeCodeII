@@ -67,6 +67,7 @@ class LocalServiceConfigTest {
         assertEquals(folder.resolve("nested/state"), loaded.stateDirectory());
         assertEquals(ExecutionSettings.defaults(), loaded.execution());
         assertEquals(TaskMaintenanceConfig.defaults(), loaded.taskMaintenance());
+        assertEquals(60, loaded.taskMaintenance().contextWaitSeconds());
         DeepSeekModel model = (DeepSeekModel) loaded.modelSource();
         assertEquals(Provider.OPENCODE_GO, model.provider());
         assertEquals(LocalServiceConfig.DEFAULT_SANDBOX_IMAGE, loaded.defaultSandboxImage());

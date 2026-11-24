@@ -16,7 +16,7 @@ import com.jadecode.harness.storage.HistoryReader.Evidence;
 import com.jadecode.harness.storage.HistoryReader.HistorySnapshot;
 import com.jadecode.harness.storage.HistoryReader.ModelTurn;
 import com.jadecode.harness.storage.HistoryReader.ReplayCursor;
-import com.jadecode.harness.storage.HistoryReader.SessionHistory;
+import com.jadecode.harness.storage.RunTimelineEvents;
 import com.jadecode.harness.task.TaskStore.HistoryRange;
 import com.jadecode.harness.task.TaskStore.MemoryEdit;
 import com.jadecode.harness.task.TaskStore.MemoryItem;
@@ -201,23 +201,24 @@ final class WebViews {
     /**
      * 转换会话 History。
      *
-     * @param history 已提交 History
+     * @param timelineEvents 同一提交位置上的完整运行时间线
      * @return History 响应
      */
-    static WebDtos.HistoryView history(SessionHistory history) {
+    static WebDtos.HistoryView history(RunTimelineEvents timelineEvents) {
         List<WebDtos.RunView> runs = new ArrayList<>();
-        for (Run run : history.runs()) {
+        for (Run run : timelineEvents.runs()) {
             runs.add(run(run));
         }
         List<WebDtos.MessageEvidenceView> messages = new ArrayList<>();
-        for (Evidence<SessionMessage> message : history.messages()) {
+        for (Evidence<SessionMessage> message : timelineEvents.messages()) {
             messages.add(message(message));
         }
         List<WebDtos.TurnView> turns = new ArrayList<>();
-        for (ModelTurn turn : history.turns()) {
+        for (ModelTurn turn : timelineEvents.turns()) {
             turns.add(turn(turn));
         }
-        return new WebDtos.HistoryView(runs, messages, turns);
+        return new WebDtos.HistoryView(runs, messages, turns, timelineEvents.taskWaits(),
+                timelineEvents.verificationRequests(), timelineEvents.verificationResults());
     }
 
     /**
@@ -326,7 +327,7 @@ final class WebViews {
      * @return 快照响应
      */
     static WebDtos.SnapshotView snapshot(HistorySnapshot snapshot) {
-        return new WebDtos.SnapshotView(history(snapshot.history()),
+        return new WebDtos.SnapshotView(history(snapshot.timelineEvents()),
                 snapshot.latestRun().map(WebViews::run).orElse(null), cursor(snapshot.cursor()));
     }
 
@@ -389,21 +390,7 @@ final class WebViews {
      * @return 已提交事件响应
      */
     static WebDtos.CommittedEventView committed(CommittedUpdate update) {
-        SessionHistory changes = update.changes();
-        List<WebDtos.RunView> runs = new ArrayList<>();
-        for (Run run : changes.runs()) {
-            runs.add(run(run));
-        }
-        List<WebDtos.MessageEvidenceView> messages = new ArrayList<>();
-        for (Evidence<SessionMessage> message : changes.messages()) {
-            messages.add(message(message));
-        }
-        List<WebDtos.TurnView> turns = new ArrayList<>();
-        for (ModelTurn turn : changes.turns()) {
-            turns.add(turn(turn));
-        }
-        return new WebDtos.CommittedEventView(cursor(update.cursor()),
-                new WebDtos.ChangesView(runs, messages, turns));
+        return new WebDtos.CommittedEventView(cursor(update.cursor()), history(update.changes()));
     }
 
     /**

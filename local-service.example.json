@@ -12,7 +12,7 @@
     "retainedCompleteTurns": 2
   },
   "taskMaintenance": {
-    "contextWaitSeconds": 30,
+    "contextWaitSeconds": 60,
     "curationModelCallLimit": 12,
     "extractionOutputTokens": 2048,
     "curationOutputTokens": 4096

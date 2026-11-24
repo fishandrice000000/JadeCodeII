@@ -22,8 +22,12 @@ import com.jadecode.harness.storage.ExecutionStore.DeliveryJudgement;
 import com.jadecode.harness.storage.ExecutionStore.ModelProgress;
 import com.jadecode.harness.storage.ExecutionStore.RunProgress;
 import com.jadecode.harness.storage.ExecutionStore.ToolProgress;
+import com.jadecode.harness.storage.RunTimelineEvents.TaskContextWait;
+import com.jadecode.harness.storage.RunTimelineEvents.TaskWaitTrigger;
 import com.jadecode.harness.storage.HistoryReader;
 import com.jadecode.harness.task.TaskMaintainer;
+import com.jadecode.harness.task.TaskMaintainer.ContextRefresh;
+import com.jadecode.harness.task.TaskMaintainer.WaitOutcome;
 import com.jadecode.harness.task.TaskMaintenanceSettings;
 import com.jadecode.harness.task.TaskMemoryText;
 import com.jadecode.harness.task.TaskTools;
@@ -1046,7 +1050,9 @@ public final class StandardAgentLoop implements AgentLoop {
         if (execution.verificationId().isEmpty()) {
             if (latest.isEmpty() || !active.taskLoaded()) {
                 // 开始、重启续接和阶段切换后的首个请求装入最新完整快照
-                loadTaskContext(execution, active, true);
+                loadTaskContext(execution, active, nextTurn, latest.isEmpty()
+                        ? TaskWaitTrigger.INITIAL_CONTEXT_LOAD
+                        : TaskWaitTrigger.CONTEXT_RELOAD);
             } else {
                 reminder = taskReminder(execution, active);
             }
@@ -1072,7 +1078,7 @@ public final class StandardAgentLoop implements AgentLoop {
             ContextCompactor.Result compacted = compactor.compact(execution, settings.compactionAttemptLimit());
             if (compacted.status() == ContextCompactor.Status.COMMITTED && execution.verificationId().isEmpty()) {
                 // Compaction 成功提交后先补登记并装入最新 Task 快照，再重新组装
-                loadTaskContext(execution, active, true);
+                loadTaskContext(execution, active, nextTurn, TaskWaitTrigger.AFTER_COMPACTION);
             }
             assembly = assemble(execution, pending, verification, active.taskMemory());
         }
@@ -1112,34 +1118,40 @@ public final class StandardAgentLoop implements AgentLoop {
     }
 
     /**
-     * 装入最新 Task 快照。首次请求、重启续接和 Compaction 成功后使用等待刷新，其余请求只读版本。
+     * 等到刷新结束后记录本次阻塞时长，随后装入已发布的 Task 快照。
      *
      * @param execution 当前 Executor 执行描述
      * @param active 当前执行实例状态
-     * @param wait 是否等待维护追赶
+     * @param turnNumber 本次准备的模型 turn
+     * @param trigger 触发等待的上下文重组时点
      * @throws InterruptedException 等待维护时线程被中断
      */
-    private void loadTaskContext(Execution execution, ActiveExecution active, boolean wait)
+    private void loadTaskContext(Execution execution, ActiveExecution active, long turnNumber, TaskWaitTrigger trigger)
             throws InterruptedException {
-        if (execution.verificationId().isPresent()) {
+        ContextRefresh refresh;
+        try {
+            refresh = taskMaintainer.refreshForContext(execution.sessionId(), taskSettings.contextWait());
+        } catch (RuntimeException failure) {
+            LOGGER.log(Level.WARNING, "Task 记忆读取失败: " + execution.sessionId(), failure);
             return;
         }
+        Optional<TaskSnapshot> snapshot = refresh.snapshot();
         try {
-            Optional<TaskSnapshot> snapshot = wait
-                    ? taskMaintainer.refreshForContext(execution.sessionId(), taskSettings.contextWait())
-                    : taskMaintainer.readForSession(execution.sessionId());
-            if (snapshot.isPresent()) {
-                TaskSnapshot value = snapshot.orElseThrow();
-                active.replaceTaskMemory(TaskMemoryText.forContext(value, execution.workspace()),
-                        value.contentVersion());
-            } else {
-                active.clearTaskMemory();
-            }
-        } catch (InterruptedException interrupted) {
-            throw interrupted;
+            store.recordTaskContextWait(new TaskContextWait(UUID.randomUUID().toString(), execution.runId(),
+                    turnNumber, trigger, refresh.taskId(), taskSettings.contextWait().toMillis(), refresh.waitedMs(),
+                    refresh.outcome(), snapshot.map(TaskSnapshot::version).orElse(null),
+                    snapshot.map(TaskSnapshot::contentVersion).orElse(null)));
         } catch (RuntimeException failure) {
-            // Task 记忆是可选上下文；读取失败时沿用已装入内容，不阻塞 run
-            LOGGER.log(Level.WARNING, "Task 记忆读取失败: " + execution.sessionId(), failure);
+            LOGGER.log(Level.WARNING, "Task 等待记录保存失败: " + execution.runId(), failure);
+        }
+        if (refresh.outcome() == WaitOutcome.INTERRUPTED) {
+            throw new InterruptedException("等待 Task 维护时被中断");
+        }
+        if (snapshot.isPresent()) {
+            TaskSnapshot value = snapshot.orElseThrow();
+            active.replaceTaskMemory(TaskMemoryText.forContext(value, execution.workspace()), value.contentVersion());
+        } else if (refresh.outcome() != WaitOutcome.FAILED) {
+            active.clearTaskMemory();
         }
     }
 

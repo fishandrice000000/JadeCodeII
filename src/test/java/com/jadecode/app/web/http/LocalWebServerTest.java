@@ -18,6 +18,7 @@ import com.jadecode.harness.session.Session;
 import com.jadecode.harness.storage.ExecutionStore.MessageAcceptance;
 import com.jadecode.harness.storage.ExecutionStore.MessageReceipt;
 import com.jadecode.harness.storage.ExecutionStore.RequestConflict;
+import com.jadecode.harness.storage.RunTimelineEvents;
 import com.jadecode.harness.storage.HistoryReader.Evidence;
 import com.jadecode.harness.storage.HistoryReader.HistorySnapshot;
 import com.jadecode.harness.storage.HistoryReader.ReplayCursor;
@@ -251,7 +252,8 @@ class LocalWebServerTest {
         Run run = new Run("run-1", "session-1", 1, 1, Run.Status.RUNNING,
                 Optional.of(Run.Phase.WORK), Optional.empty());
         api.run = Optional.of(run);
-        api.snapshot = Optional.of(new HistorySnapshot(new SessionHistory(List.of(run), List.of(), List.of()),
+        api.snapshot = Optional.of(new HistorySnapshot(
+                new RunTimelineEvents(List.of(run), List.of(), List.of(), List.of(), List.of(), List.of()),
                 Optional.of(run), new ReplayCursor("session-1", 10)));
         api.pending = Optional.of(new PendingApproval("call-1", "run-1", Optional.empty(),
                 "shell", JsonNodeFactory.instance.objectNode().put("command", "make test"), List.of()));
@@ -548,6 +550,9 @@ class LocalWebServerTest {
 
         @Override
         public Optional<HistorySnapshot> readSnapshot(String sessionId) {
+            if (historyFailure != null) {
+                throw historyFailure;
+            }
             return snapshot;
         }
 

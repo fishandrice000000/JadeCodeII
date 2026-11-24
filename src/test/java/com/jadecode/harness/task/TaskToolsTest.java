@@ -333,11 +333,13 @@ class TaskToolsTest {
          *
          * @param sessionId Session ID
          * @param maxWait 最长等待时间
-         * @return 最新版本
+         * @return 测试使用的立即刷新结果
          */
         @Override
-        public Optional<TaskSnapshot> refreshForContext(String sessionId, Duration maxWait) {
-            return readForSession(sessionId);
+        public ContextRefresh refreshForContext(String sessionId, Duration maxWait) {
+            var snapshot = readForSession(sessionId);
+            return new ContextRefresh(snapshot.orElseThrow().taskId(), 0,
+                    maxWait.isZero() ? WaitOutcome.SKIPPED : WaitOutcome.ROUND_FINISHED, snapshot);
         }
 
         /**

@@ -250,9 +250,11 @@ class StandardTaskMaintainerTest {
             CompletableFuture<TaskSnapshot> future = maintainer.maintain(seed.session().taskId())
                     .toCompletableFuture();
             assertTrue(entered.await(5, TimeUnit.SECONDS));
-            Optional<TaskSnapshot> timedOut = maintainer.refreshForContext(seed.session().id(),
+            TaskMaintainer.ContextRefresh timedOut = maintainer.refreshForContext(seed.session().id(),
                     Duration.ofMillis(50));
-            assertEquals(1, timedOut.orElseThrow().version());
+            assertEquals(TaskMaintainer.WaitOutcome.TIMED_OUT, timedOut.outcome());
+            assertTrue(timedOut.waitedMs() >= 50);
+            assertEquals(1, timedOut.snapshot().orElseThrow().version());
             release.countDown();
             future.get(5, TimeUnit.SECONDS);
             assertEquals(2, maintainer.readForSession(seed.session().id()).orElseThrow().version());
@@ -316,8 +318,10 @@ class StandardTaskMaintainerTest {
                             List.of(request.range().throughEvidenceSequence()))))));
             StandardTaskMaintainer maintainer = fixture.maintainer(fixture.settings(100000), extractor,
                     defaultCurator(), Runnable::run);
-            Optional<TaskSnapshot> snapshot = maintainer.refreshForContext(second.session().id(),
+            TaskMaintainer.ContextRefresh refresh = maintainer.refreshForContext(second.session().id(),
                     Duration.ofSeconds(1));
+            assertEquals(TaskMaintainer.WaitOutcome.ROUND_FINISHED, refresh.outcome());
+            Optional<TaskSnapshot> snapshot = refresh.snapshot();
             assertTrue(snapshot.isPresent());
             List<String> topics = snapshot.orElseThrow().memory().stream().map(MemoryItem::topic).toList();
             assertTrue(topics.contains("进展-" + first.session().id()));

@@ -143,6 +143,10 @@ public final class SqliteVerificationStore implements VerificationStore {
             long position = db.nextCommitPosition(jdbc, run.sessionId());
             db.logCommitEntry(jdbc, run.sessionId(), position, CommitLogJson.RUN_KIND, run.id(),
                     CommitLogJson.writeRunView(verifying));
+            db.logCommitEntry(jdbc, run.sessionId(), position, CommitLogJson.VERIFICATION_REQUESTED_KIND,
+                    verification.id(), CommitLogJson.writeTimelineEvent(new RunTimelineEvents.VerificationRequested(
+                            run.id(), verification.id(), verification.submissionToolCallId(),
+                            verification.delivery().goal())));
             SqliteExecutionStore.logResultTurnView(db, jdbc, submissionResult.toolCallId(),
                     List.of(new Evidence<>(resultSequence, submissionResult)));
             return findById(jdbc, verification.id()).orElseThrow();
@@ -422,6 +426,9 @@ public final class SqliteVerificationStore implements VerificationStore {
             long position = db.nextCommitPosition(jdbc, run.sessionId());
             db.logCommitEntry(jdbc, run.sessionId(), position, CommitLogJson.RUN_KIND, run.id(),
                     CommitLogJson.writeRunView(next));
+            db.logCommitEntry(jdbc, run.sessionId(), position, CommitLogJson.VERIFICATION_RESULT_KIND,
+                    verification.id(), CommitLogJson.writeTimelineEvent(new RunTimelineEvents.VerificationResult(
+                            run.id(), verification.id(), report.passed(), report.summary())));
             return new ReportCommit(new Evidence<>(sequence, report), next);
         });
     }

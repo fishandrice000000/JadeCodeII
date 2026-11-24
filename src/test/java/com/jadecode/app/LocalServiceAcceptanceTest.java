@@ -152,6 +152,20 @@ class LocalServiceAcceptanceTest {
             assertEquals("ok\n", Files.readString(workspace.resolve("app.txt")));
             JsonNode task = awaitTaskVersion(address, 2);
             assertTrue(task.get("coveredHistory").size() > 0);
+            JsonNode history = json(send(HTTP, address, "GET", "/sessions/" + sessionId + "/snapshot",
+                    null, 200)).path("history");
+            JsonNode wait = history.path("taskWaits").get(0);
+            assertEquals(runId, wait.path("runId").asText());
+            assertEquals(1, wait.path("turnNumber").asInt());
+            assertEquals("SKIPPED", wait.path("outcome").asText());
+            assertEquals(0, wait.path("waitedMs").asLong());
+            JsonNode submission = history.path("verificationRequests").get(0);
+            JsonNode result = history.path("verificationResults").get(0);
+            assertEquals(runId, submission.path("runId").asText());
+            assertEquals(reports.get(0).path("report").path("verificationId").asText(),
+                    submission.path("verificationId").asText());
+            assertEquals(submission.path("verificationId").asText(), result.path("verificationId").asText());
+            assertTrue(result.path("passed").asBoolean());
         }
         try (SqliteDatabase database = SqliteDatabase.open(settings.databaseFile())) {
             for (String requestId : List.of("mr-run-1-t1", "vr-verification-call-run-1-t2-b0-t1")) {

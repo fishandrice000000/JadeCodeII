@@ -4,6 +4,9 @@ import com.fasterxml.jackson.annotation.JsonSubTypes;
 import com.fasterxml.jackson.annotation.JsonTypeInfo;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.jadecode.harness.storage.RunTimelineEvents.TaskContextWait;
+import com.jadecode.harness.storage.RunTimelineEvents.VerificationRequested;
+import com.jadecode.harness.storage.RunTimelineEvents.VerificationResult;
 import java.util.List;
 
 /**
@@ -306,8 +309,13 @@ public final class WebDtos {
      * @param runs 会话内的 run
      * @param messages 会话消息
      * @param turns Executor 模型 turn
+     * @param taskWaits 已记录的 Task 等待
+     * @param verificationRequests 已受理的验收请求
+     * @param verificationResults 已提交的验收结果
      */
-    public record HistoryView(List<RunView> runs, List<MessageEvidenceView> messages, List<TurnView> turns) {
+    public record HistoryView(List<RunView> runs, List<MessageEvidenceView> messages, List<TurnView> turns,
+            List<TaskContextWait> taskWaits, List<VerificationRequested> verificationRequests,
+            List<VerificationResult> verificationResults) {
     }
 
     /**
@@ -330,22 +338,12 @@ public final class WebDtos {
     }
 
     /**
-     * 保存一次提交对 run、消息和模型 turn 的变更视图。
-     *
-     * @param runs 新增或更新的 run
-     * @param messages 新增或更新的消息
-     * @param turns 新增或更新的模型 turn
-     */
-    public record ChangesView(List<RunView> runs, List<MessageEvidenceView> messages, List<TurnView> turns) {
-    }
-
-    /**
      * 保存一个已提交更新的游标和变更。
      *
      * @param cursor 应用该更新后的游标
      * @param changes 该次提交的变更视图
      */
-    public record CommittedEventView(CursorView cursor, ChangesView changes) {
+    public record CommittedEventView(CursorView cursor, HistoryView changes) {
     }
 
     /**

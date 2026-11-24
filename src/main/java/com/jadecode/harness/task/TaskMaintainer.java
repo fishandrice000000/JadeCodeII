@@ -26,12 +26,36 @@ public interface TaskMaintainer {
      *
      * @param sessionId 正在组装上下文的 Session ID
      * @param maxWait 允许等待后台维护的最长时间，零表示立即读取
-     * @return 已发布的 Task 和覆盖范围，Task 记录缺失时为空
+     * @return 等待结果和本次可采用的 Task 快照
      * @throws java.util.NoSuchElementException Session 不存在
      * @throws IllegalArgumentException 最长等待时间为负
-     * @throws InterruptedException 等待维护时执行线程被中断
      */
-    Optional<TaskSnapshot> refreshForContext(String sessionId, Duration maxWait) throws InterruptedException;
+    ContextRefresh refreshForContext(String sessionId, Duration maxWait);
+
+    /**
+     * 保存一次刷新实际等待的时长及结束时读取的快照。
+     *
+     * @param taskId Session 绑定的 Task
+     * @param waitedMs 实际阻塞等待的毫秒数
+     * @param outcome 等待结束原因
+     * @param snapshot 最新已发布快照，未采用快照时为空
+     */
+    record ContextRefresh(String taskId, long waitedMs, WaitOutcome outcome, Optional<TaskSnapshot> snapshot) {
+    }
+
+    /** 记录 Executor 结束等待时观察到的结果。 */
+    enum WaitOutcome {
+        /** 等待的维护轮已结束。 */
+        ROUND_FINISHED,
+        /** 已用尽等待预算，后台轮继续执行。 */
+        TIMED_OUT,
+        /** 等待上限为零，触发维护后直接读取快照。 */
+        SKIPPED,
+        /** 后台轮或快照读取失败，采用可用快照。 */
+        FAILED,
+        /** 执行线程被中断，调用方继续处理该中断。 */
+        INTERRUPTED
+    }
 
     /**
      * 查询该 Session 绑定 Task 的最新已发布版本，用于 Executor 的只读工具或版本检查。

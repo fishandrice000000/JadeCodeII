@@ -713,6 +713,25 @@ public final class SqliteExecutionStore implements ExecutionStore {
     }
 
     /**
+     * 在独立提交位置保存已结束的 Task 等待。run 归属决定回放的 Session。
+     *
+     * @param wait 本次等待的实际结果
+     * @throws NoSuchElementException 等待所属的 run 不存在
+     */
+    @Override
+    public void recordTaskContextWait(RunTimelineEvents.TaskContextWait wait) {
+        Objects.requireNonNull(wait, "wait");
+        database.write(db -> {
+            Connection jdbc = db.jdbc();
+            String sessionId = db.requireRunRow(jdbc, wait.runId()).run().sessionId();
+            long position = db.nextCommitPosition(jdbc, sessionId);
+            db.logCommitEntry(jdbc, sessionId, position, CommitLogJson.TASK_CONTEXT_WAIT_KIND,
+                    wait.id(), CommitLogJson.writeTimelineEvent(wait));
+            return null;
+        });
+    }
+
+    /**
      * 读取同一逻辑模型请求的固定输入、尝试次数以及已提交的完整回复。
      *
      * @param requestId 模型请求 ID

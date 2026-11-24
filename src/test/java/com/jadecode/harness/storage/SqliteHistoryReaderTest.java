@@ -23,6 +23,9 @@ import com.jadecode.harness.storage.HistoryReader.HistorySnapshot;
 import com.jadecode.harness.storage.HistoryReader.ModelTurn;
 import com.jadecode.harness.storage.HistoryReader.ReplayCursor;
 import com.jadecode.harness.storage.HistoryReader.SessionHistory;
+import com.jadecode.harness.storage.RunTimelineEvents.TaskContextWait;
+import com.jadecode.harness.storage.RunTimelineEvents.TaskWaitTrigger;
+import com.jadecode.harness.task.TaskMaintainer.WaitOutcome;
 import com.jadecode.harness.tool.ToolAttempt;
 import com.jadecode.harness.tool.ToolResult;
 import java.nio.file.Path;
@@ -99,6 +102,34 @@ class SqliteHistoryReaderTest {
     }
 
     /**
+     * 同一 turn 的两次等待在快照和游标补读中分别保留，无需已有模型请求。
+     */
+    @Test
+    void replaysEachTaskWaitOnceAroundSnapshotCursor() {
+        try (SqliteDatabase database = SqliteDatabase.open(folder.resolve("waits.db"))) {
+            SqliteExecutionStore store = database.executionStore();
+            SqliteHistoryReader reader = database.historyReader();
+            Session session = TaskSessions.create(database, folder.resolve("workspace"));
+            String runId = receipt(store.acceptUserMessage(session.id(), "req-1", "读取文件。", 8)).runId();
+            assertEquals(StartResult.STARTED, store.tryStartRun(runId));
+            TaskContextWait first = new TaskContextWait("wait-1", runId, 1, TaskWaitTrigger.INITIAL_CONTEXT_LOAD,
+                    session.taskId(), 60000, 19, WaitOutcome.ROUND_FINISHED, 1L, 1L);
+            store.recordTaskContextWait(first);
+            HistorySnapshot snapshot = reader.readSnapshot(session.id()).orElseThrow();
+            assertEquals(List.of(first), snapshot.timelineEvents().taskWaits());
+            TaskContextWait second = new TaskContextWait("wait-2", runId, 1, TaskWaitTrigger.AFTER_COMPACTION,
+                    session.taskId(), 60000, 60000, WaitOutcome.TIMED_OUT, 1L, 1L);
+            store.recordTaskContextWait(second);
+            List<CommittedUpdate> updates = reader.readUpdatesAfter(snapshot.cursor());
+            assertEquals(1, updates.size());
+            assertEquals(List.of(second), updates.getFirst().changes().taskWaits());
+            assertTrue(updates.getFirst().changes().turns().isEmpty());
+            assertEquals(List.of(first, second), reader.readSnapshot(session.id()).orElseThrow()
+                    .timelineEvents().taskWaits());
+        }
+    }
+
+    /**
      * 核对证据区间按上下界切片，完整回复与结果可以分开出现，无证据区间返回空历史。
      */
     @Test
@@ -150,7 +181,9 @@ class SqliteHistoryReaderTest {
             SqliteHistoryReader reader = story.reader();
             // 快照在同一读取位置提供完整历史、最近 run 和游标
             HistorySnapshot snapshot = reader.readSnapshot(story.sessionId()).orElseThrow();
-            assertEquals(reader.readHistory(story.sessionId()).orElseThrow(), snapshot.history());
+            RunTimelineEvents timeline = snapshot.timelineEvents();
+            assertEquals(reader.readHistory(story.sessionId()).orElseThrow(),
+                    new SessionHistory(timeline.runs(), timeline.messages(), timeline.turns()));
             assertEquals(story.runId(), snapshot.latestRun().orElseThrow().id());
             assertEquals(Run.Status.COMPLETED, snapshot.latestRun().orElseThrow().status());
             assertEquals(10, snapshot.cursor().commitPosition());
@@ -226,7 +259,7 @@ class SqliteHistoryReaderTest {
             store.saveModelReply(new StoredModelReply("executor-reply", executor.id(), submitted, List.of()),
                     Optional.empty());
             HistorySnapshot beforeVerification = reader.readSnapshot(session.id()).orElseThrow();
-            long lastExecutorEvidence = beforeVerification.history().turns().getLast().reply().orElseThrow()
+            long lastExecutorEvidence = beforeVerification.timelineEvents().turns().getLast().reply().orElseThrow()
                     .sequence();
 
             ModelRequest verifier = new ModelRequest("verifier-request", runId, Optional.of("verification-1"), 1,

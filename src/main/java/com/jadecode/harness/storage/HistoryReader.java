@@ -158,19 +158,19 @@ public interface HistoryReader {
     /**
      * 保存同一读取位置上的会话历史和回放起点。
      *
-     * @param history 该位置上可见的完整 Session History
+     * @param timelineEvents 该位置上可见的完整运行时间线
      * @param latestRun 会话最近受理的 run 状态，尚无 run 时为空
      * @param cursor 该快照已覆盖的提交位置
      */
-    record HistorySnapshot(SessionHistory history, Optional<Run> latestRun, ReplayCursor cursor) {
+    record HistorySnapshot(RunTimelineEvents timelineEvents, Optional<Run> latestRun, ReplayCursor cursor) {
     }
 
     /**
      * 表示一个提交在当前会话中造成的已持久化更新。
      *
      * @param cursor 应用该更新后到达的提交位置
-     * @param changes 该次提交新增或更新的 run、消息和模型 turn 的提交后视图
+     * @param changes 该次提交新增或更新的运行时间线记录
      */
-    record CommittedUpdate(ReplayCursor cursor, SessionHistory changes) {
+    record CommittedUpdate(ReplayCursor cursor, RunTimelineEvents changes) {
     }
 }

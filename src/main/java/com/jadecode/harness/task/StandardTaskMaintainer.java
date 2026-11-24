@@ -136,13 +136,12 @@ public final class StandardTaskMaintainer implements TaskMaintainer {
      *
      * @param sessionId 正在组装上下文的 Session ID
      * @param maxWait 允许等待后台维护的最长时间，零表示立即读取
-     * @return 已发布的 Task 和覆盖范围
+     * @return 实际阻塞时长、等待结束原因与已发布快照
      * @throws java.util.NoSuchElementException Session 不存在
      * @throws IllegalArgumentException 最长等待时间为负
-     * @throws InterruptedException 等待维护时执行线程被中断
      */
     @Override
-    public Optional<TaskSnapshot> refreshForContext(String sessionId, Duration maxWait) throws InterruptedException {
+    public ContextRefresh refreshForContext(String sessionId, Duration maxWait) {
         Objects.requireNonNull(sessionId, "sessionId");
         Objects.requireNonNull(maxWait, "maxWait");
         if (maxWait.isNegative()) {
@@ -150,17 +149,33 @@ public final class StandardTaskMaintainer implements TaskMaintainer {
         }
         Session session = executions.findSession(sessionId)
                 .orElseThrow(() -> new NoSuchElementException("Session " + sessionId));
-        CompletableFuture<TaskSnapshot> round = maintain(session.taskId()).toCompletableFuture();
+        String taskId = session.taskId();
+        CompletableFuture<TaskSnapshot> round = maintain(taskId).toCompletableFuture();
+        long waitedMs = 0;
+        WaitOutcome outcome = WaitOutcome.SKIPPED;
         if (!maxWait.isZero()) {
+            long start = System.nanoTime();
             try {
                 round.get(maxWait.toNanos(), TimeUnit.NANOSECONDS);
+                outcome = WaitOutcome.ROUND_FINISHED;
             } catch (TimeoutException timeout) {
                 // 超时后使用当时已发布的版本，后台继续完成本轮
+                outcome = WaitOutcome.TIMED_OUT;
             } catch (ExecutionException failure) {
-                LOGGER.log(Level.WARNING, "Task 维护失败，沿用已发布版本: " + session.taskId(), failure);
+                outcome = WaitOutcome.FAILED;
+                LOGGER.log(Level.WARNING, "Task 维护失败，沿用已发布版本: " + taskId, failure);
+            } catch (InterruptedException interrupted) {
+                return new ContextRefresh(taskId, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start),
+                        WaitOutcome.INTERRUPTED, Optional.empty());
             }
+            waitedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
         }
-        return store.findLatest(session.taskId());
+        try {
+            return new ContextRefresh(taskId, waitedMs, outcome, store.findLatest(taskId));
+        } catch (RuntimeException failure) {
+            LOGGER.log(Level.WARNING, "Task 记忆读取失败: " + taskId, failure);
+            return new ContextRefresh(taskId, waitedMs, WaitOutcome.FAILED, Optional.empty());
+        }
     }
 
     /**

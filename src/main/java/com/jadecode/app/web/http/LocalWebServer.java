@@ -262,8 +262,9 @@ public final class LocalWebServer implements AutoCloseable {
         switch (parts.get(2)) {
             case "history" -> {
                 requireMethod(method, "GET", "History 只支持 GET");
-                writeJson(exchange, 200, WebViews.history(api.readHistory(sessionId)
-                        .orElseThrow(() -> ApiException.notFound("Session 不存在"))));
+                var snapshot = api.readSnapshot(sessionId)
+                        .orElseThrow(() -> ApiException.notFound("Session 不存在"));
+                writeJson(exchange, 200, WebViews.history(snapshot.timelineEvents()));
             }
             case "snapshot" -> {
                 requireMethod(method, "GET", "快照只支持 GET");

@@ -4,6 +4,9 @@ import com.jadecode.harness.model.StoredModelReply;
 import com.jadecode.harness.session.Run;
 import com.jadecode.harness.session.SessionMessage;
 import com.jadecode.harness.storage.CommitLogJson.TurnView;
+import com.jadecode.harness.storage.RunTimelineEvents.TaskContextWait;
+import com.jadecode.harness.storage.RunTimelineEvents.VerificationRequested;
+import com.jadecode.harness.storage.RunTimelineEvents.VerificationResult;
 import com.jadecode.harness.storage.SqliteDatabase.ReplyRow;
 import com.jadecode.harness.tool.ToolResult;
 import java.sql.Connection;
@@ -196,8 +199,37 @@ public final class SqliteHistoryReader implements HistoryReader {
                 }
             }
             ReplayCursor cursor = new ReplayCursor(sessionId, db.currentCommitPosition(jdbc, sessionId));
-            return Optional.of(new HistorySnapshot(history, latestRun, cursor));
+            return Optional.of(new HistorySnapshot(readTimelineEvents(jdbc, cursor, history), latestRun, cursor));
         });
+    }
+
+    /**
+     * 读取快照游标覆盖的运行节点，保持与随后补读的范围衔接。
+     *
+     * @param jdbc 快照正在使用的连接
+     * @param cursor 快照覆盖的最后提交位置
+     * @param history 同一位置上的 run、消息和 Executor turn
+     * @return 同一位置上的完整运行时间线
+     * @throws SQLException 查询提交日志失败
+     */
+    private RunTimelineEvents readTimelineEvents(Connection jdbc, ReplayCursor cursor, SessionHistory history)
+            throws SQLException {
+        TimelineEventGroup group = new TimelineEventGroup();
+        try (PreparedStatement list = jdbc.prepareStatement(
+                "SELECT record_kind, record_json FROM session_commit_log WHERE session_id = ?"
+                        + " AND commit_position <= ? AND record_kind IN (?, ?, ?) ORDER BY commit_position")) {
+            list.setString(1, cursor.sessionId());
+            list.setLong(2, cursor.commitPosition());
+            list.setString(3, CommitLogJson.TASK_CONTEXT_WAIT_KIND);
+            list.setString(4, CommitLogJson.VERIFICATION_REQUESTED_KIND);
+            list.setString(5, CommitLogJson.VERIFICATION_RESULT_KIND);
+            try (ResultSet rows = list.executeQuery()) {
+                while (rows.next()) {
+                    group.add(rows.getString("record_kind"), rows.getString("record_json"));
+                }
+            }
+        }
+        return group.view(history.runs(), history.messages(), history.turns());
     }
 
     /**
@@ -241,7 +273,7 @@ public final class SqliteHistoryReader implements HistoryReader {
                         } else if (CommitLogJson.MODEL_TURN_KIND.equals(kind)) {
                             group.turns.add(CommitLogJson.readTurnView(json));
                         } else {
-                            throw new IllegalStateException("提交日志含未知记录种类: " + kind);
+                            group.timelineEvents.add(kind, json);
                         }
                     }
                 }
@@ -253,7 +285,7 @@ public final class SqliteHistoryReader implements HistoryReader {
                 group.messages.sort(Comparator.comparingLong(message -> message.value().number()));
                 group.turns.sort(Comparator.comparingLong(TurnView::runNumber)
                         .thenComparingLong(view -> view.turn().turnNumber()));
-                SessionHistory changes = new SessionHistory(group.runs, group.messages,
+                RunTimelineEvents changes = group.timelineEvents.view(group.runs, group.messages,
                         group.turns.stream().map(TurnView::turn).toList());
                 updates.add(new CommittedUpdate(new ReplayCursor(sessionId, entry.getKey()), changes));
             }
@@ -495,5 +527,52 @@ public final class SqliteHistoryReader implements HistoryReader {
 
         /** 该次提交新增或更新的模型 turn 视图。 */
         private final List<TurnView> turns = new ArrayList<>();
+
+        /** 该次提交新增的运行节点。 */
+        private final TimelineEventGroup timelineEvents = new TimelineEventGroup();
+    }
+
+    /** 收集同一读取范围中的 Task 等待及验收节点。 */
+    private static final class TimelineEventGroup {
+
+        /** 已解码的等待结果。 */
+        private final List<TaskContextWait> waits = new ArrayList<>();
+
+        /** 已解码的验收请求。 */
+        private final List<VerificationRequested> requested = new ArrayList<>();
+
+        /** 已解码的验收结果。 */
+        private final List<VerificationResult> results = new ArrayList<>();
+
+        /**
+         * 按日志记录种类将一条数据加入对应列表。
+         *
+         * @param kind 日志中的记录种类
+         * @param json 已提交的节点 JSON
+         * @throws IllegalStateException 记录种类未知或 JSON 无法解析
+         */
+        private void add(String kind, String json) {
+            switch (kind) {
+                case CommitLogJson.TASK_CONTEXT_WAIT_KIND ->
+                    waits.add(CommitLogJson.readTimelineEvent(json, TaskContextWait.class));
+                case CommitLogJson.VERIFICATION_REQUESTED_KIND ->
+                    requested.add(CommitLogJson.readTimelineEvent(json, VerificationRequested.class));
+                case CommitLogJson.VERIFICATION_RESULT_KIND ->
+                    results.add(CommitLogJson.readTimelineEvent(json, VerificationResult.class));
+                default -> throw new IllegalStateException("提交日志含未知记录种类: " + kind);
+            }
+        }
+
+        /**
+         * 将已读取的 Task 等待和验收节点与业务 History 视图放入同一时间线。
+         *
+         * @param runs 同一范围的 run 视图
+         * @param messages 同一范围的消息
+         * @param turns 同一范围的 Executor 模型 turn
+         * @return 按记录种类保存的不可变回放内容
+         */
+        private RunTimelineEvents view(List<Run> runs, List<Evidence<SessionMessage>> messages, List<ModelTurn> turns) {
+            return new RunTimelineEvents(runs, messages, turns, waits, requested, results);
+        }
     }
 }

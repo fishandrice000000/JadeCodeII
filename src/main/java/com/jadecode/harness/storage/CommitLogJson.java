@@ -35,6 +35,15 @@ final class CommitLogJson {
     /** 提交日志中模型 turn 记录视图的种类标识。 */
     static final String MODEL_TURN_KIND = "model_turn";
 
+    /** Task 等待结束的回放记录种类。 */
+    static final String TASK_CONTEXT_WAIT_KIND = "task_context_wait";
+
+    /** 验收已受理的回放记录种类。 */
+    static final String VERIFICATION_REQUESTED_KIND = "verification_requested";
+
+    /** 验收报告已提交的回放记录种类。 */
+    static final String VERIFICATION_RESULT_KIND = "verification_result";
+
     /** 解析已保存 JSON 文本使用的映射器。 */
     private static final JsonMapper JSON = new JsonMapper();
 
@@ -43,6 +52,33 @@ final class CommitLogJson {
 
     /** 工具类隐藏构造器，只提供静态转换。 */
     private CommitLogJson() {
+    }
+
+    /**
+     * 把带类型的运行节点转换成日志保存的 JSON 文本。
+     *
+     * @param event 已固定的 Task 等待、验收受理或验收结果记录
+     * @return 运行节点的 JSON 文本
+     */
+    static String writeTimelineEvent(Record event) {
+        return JSON.valueToTree(event).toString();
+    }
+
+    /**
+     * 按调用方依据记录种类选择的类型还原运行节点。
+     *
+     * @param <T> 运行节点类型
+     * @param json 数据库中保存的 JSON 文本
+     * @param type 对应记录种类的 Java 类型
+     * @return 已提交的运行节点
+     * @throws IllegalStateException JSON 无法按该类型解析
+     */
+    static <T extends Record> T readTimelineEvent(String json, Class<T> type) {
+        try {
+            return JSON.treeToValue(requireObject(json, type.getSimpleName()), type);
+        } catch (JsonProcessingException invalid) {
+            throw new IllegalStateException("无法解析运行节点: " + type.getSimpleName(), invalid);
+        }
     }
 
     /**

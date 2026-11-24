@@ -160,6 +160,14 @@ public interface ExecutionStore {
     void recordWaitingReason(String runId, Optional<String> reason);
 
     /**
+     * 将已结束的 Task 等待追加为会话回放节点。
+     *
+     * @param wait 等待所属的 run、等待结果和所用快照
+     * @throws java.util.NoSuchElementException 等待所属的 run 不存在
+     */
+    void recordTaskContextWait(RunTimelineEvents.TaskContextWait wait);
+
+    /**
      * 读取进程重启后需要处理的进行中 run 及已登记中止意图的排队 run。
      * 先返回尚待完成中止的 run，再返回其余进行中 run，各组按受理顺序排列。
      * 进行中 run 沿用原有执行资格。
