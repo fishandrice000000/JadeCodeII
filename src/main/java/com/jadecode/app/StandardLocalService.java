@@ -173,7 +173,10 @@ public final class StandardLocalService implements LocalService {
             Files.createDirectories(settings.stateDirectory());
             Files.createDirectories(settings.verificationCopies());
             ServiceModel model = ServiceModel.create(settings.modelSource());
-            Map<Path, WorkspaceExecution> workspaces = normalizeWorkspaces(settings.workspaces());
+            DockerSandbox sandbox = new DockerSandbox();
+            String defaultImage = sandbox.resolveImageIdentity(settings.defaultSandboxImage());
+            Map<Path, WorkspaceExecution> workspaces = resolveWorkspaceImages(
+                    normalizeWorkspaces(settings.workspaces()), sandbox);
             runtimeExecutor = Executors.newVirtualThreadPerTaskExecutor();
             maintenanceExecutor = Executors.newVirtualThreadPerTaskExecutor();
             database = SqliteDatabase.open(settings.databaseFile(), faultHook);
@@ -190,8 +193,7 @@ public final class StandardLocalService implements LocalService {
             ToolCatalog executorCatalog = StandardToolCatalogs.executor(coding, contextTools, taskTools);
             ToolCatalog verifierCatalog = StandardToolCatalogs.verifier(coding, contextTools);
             AgentRuntimeSettings wiredSettings = runtimeSettings(settings, model, database.databaseId(), workspaces,
-                    Map.of(AgentRole.EXECUTOR, executorCatalog, AgentRole.VERIFIER, verifierCatalog));
-            DockerSandbox sandbox = new DockerSandbox();
+                    defaultImage, Map.of(AgentRole.EXECUTOR, executorCatalog, AgentRole.VERIFIER, verifierCatalog));
             EnvironmentStopper stopper = new EnvironmentStopper(sandbox,
                     settings.execution().stopAttemptTimeout(), settings.execution().stopRetryDelays(),
                     EnvironmentStopper.Delayer::sleep);
@@ -361,17 +363,45 @@ public final class StandardLocalService implements LocalService {
     }
 
     /**
+     * 把每个 Workspace 的项目镜像解析为不可变镜像 ID。相同镜像只查询一次。
+     *
+     * @param configured 已解析实际路径的 Workspace 配置
+     * @param sandbox 提供镜像查询的 Docker Sandbox
+     * @return 使用不可变镜像 ID 的 Workspace 配置
+     * @throws IOException 镜像不存在或无法查询
+     * @throws InterruptedException 查询期间线程被中断
+     */
+    private static Map<Path, WorkspaceExecution> resolveWorkspaceImages(Map<Path, WorkspaceExecution> configured,
+            DockerSandbox sandbox) throws IOException, InterruptedException {
+        Map<String, String> resolved = new LinkedHashMap<>();
+        Map<Path, WorkspaceExecution> result = new LinkedHashMap<>();
+        for (Map.Entry<Path, WorkspaceExecution> entry : configured.entrySet()) {
+            WorkspaceExecution project = entry.getValue();
+            String image = resolved.get(project.image());
+            if (image == null) {
+                image = sandbox.resolveImageIdentity(project.image());
+                resolved.put(project.image(), image);
+            }
+            result.put(entry.getKey(), new WorkspaceExecution(image, project.cacheMounts(),
+                    project.preapprovedShellCommands()));
+        }
+        return Map.copyOf(result);
+    }
+
+    /**
      * 构造 Runtime 数值和执行配置。
      *
      * @param settings 服务设置
      * @param model 已创建的模型来源
      * @param databaseId 数据库持久身份
-     * @param workspaces 已解析的 Workspace 配置
+     * @param workspaces 已解析镜像的 Workspace 配置
+     * @param defaultImage 已解析的默认镜像 ID
      * @param catalogs 角色工具目录
      * @return 正式 Runtime 设置
      */
     private static AgentRuntimeSettings runtimeSettings(Settings settings, ServiceModel model, String databaseId,
-            Map<Path, WorkspaceExecution> workspaces, Map<AgentRole, ToolCatalog> catalogs) {
+            Map<Path, WorkspaceExecution> workspaces, String defaultImage,
+            Map<AgentRole, ToolCatalog> catalogs) {
         ExecutionSettings execution = settings.execution();
         return new AgentRuntimeSettings(execution.executorReplyLimit(), execution.modelAttempts(),
                 execution.compactionAttempts(),
@@ -379,7 +409,7 @@ public final class StandardLocalService implements LocalService {
                 EXECUTOR_INSTRUCTIONS,
                 new ContextAssembler.Limits(execution.inputWindowTokens(), execution.compactionThresholdTokens(),
                         TOOL_RESULT_EXCERPT_CHARS),
-                settings.defaultSandboxImage(), workspaces, execution.toolTimeout(),
+                defaultImage, workspaces, execution.toolTimeout(),
                 execution.verifierReplyMinimum(), execution.verifierReplyRatio(), VERIFIER_INSTRUCTIONS,
                 catalogs);
     }

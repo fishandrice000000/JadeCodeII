@@ -349,6 +349,32 @@ public final class DockerSandbox implements Sandbox {
     }
 
     /**
+     * 把镜像标签或名称解析成本地不可变镜像 ID。正式服务在装配时用它固定环境定义，
+     * 避免同名标签重新构建后改变已登记 run 或验收实例使用的镜像。
+     *
+     * @param image 镜像标签、名称或 ID
+     * @return docker 报告的 {@code sha256:...} 镜像 ID
+     * @throws IllegalArgumentException 镜像引用为空白
+     * @throws IOException 镜像不存在或无法查询
+     * @throws InterruptedException 查询期间执行线程被中断
+     */
+    public String resolveImageIdentity(String image) throws IOException, InterruptedException {
+        Objects.requireNonNull(image, "image");
+        if (image.isBlank()) {
+            throw new IllegalArgumentException("镜像引用不能为空");
+        }
+        CommandResult result = run(List.of(dockerBinary, "image", "inspect", "--format", "{{.Id}}", image));
+        if (result.exitCode() != 0) {
+            throw new IOException("无法解析镜像 " + image + ": " + excerpt(result.stderr()));
+        }
+        String id = result.stdout().strip();
+        if (id.isBlank()) {
+            throw new IOException("镜像检查未返回 ID: " + image);
+        }
+        return id;
+    }
+
+    /**
      * 判断本地是否存在指定镜像标识。
      *
      * @param imageIdentity 镜像标识

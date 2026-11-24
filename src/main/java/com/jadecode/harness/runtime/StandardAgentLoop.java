@@ -799,11 +799,16 @@ public final class StandardAgentLoop implements AgentLoop {
         if (existing.isPresent()) {
             return new PreparedEnvironment(existing.orElseThrow(), Optional.empty());
         }
-        Environment definition = registeredDefaultDefinition(execution)
-                .orElseGet(() -> new Environment(
-                        new Registration("definition", execution.runId(), active.executionId(), "definition",
-                                settings.workspaceExecution(execution.workspace()).image(), Optional.empty()),
-                        execution.workingDirectory(), cacheMountsFor(execution), List.of()));
+        Optional<Environment> defaultDefinition = registeredDefaultDefinition(execution);
+        String image = defaultDefinition.map(environment -> environment.registration().imageIdentity())
+                .or(() -> registeredImageIdentity(execution))
+                .orElseGet(() -> settings.workspaceExecution(execution.workspace()).image());
+        Environment definition = new Environment(
+                new Registration("definition", execution.runId(), active.executionId(), "definition", image,
+                        Optional.empty()),
+                execution.workingDirectory(), defaultDefinition.map(Environment::cacheMounts)
+                        .orElseGet(() -> cacheMountsFor(execution)),
+                List.of());
         String sandboxId = active.nextSandboxId();
         Registration registration = new Registration(sandboxId, execution.runId(), active.executionId(),
                 "jadecodeii-" + sandboxId, definition.registration().imageIdentity(), Optional.empty());
@@ -838,6 +843,7 @@ public final class StandardAgentLoop implements AgentLoop {
                 .or(() -> registeredDefaultDefinition(execution));
         String sandboxId = active.nextSandboxId() + "-net-" + call.id();
         String image = definition.map(environment -> environment.registration().imageIdentity())
+                .or(() -> registeredImageIdentity(execution))
                 .orElseGet(() -> settings.workspaceExecution(execution.workspace()).image());
         Registration registration = new Registration(sandboxId, execution.runId(), active.executionId(),
                 "jadecodeii-" + sandboxId, image, Optional.of(call.id()));
@@ -976,6 +982,19 @@ public final class StandardAgentLoop implements AgentLoop {
         return store.listSandboxEnvironments(execution.runId(), execution.verificationId()).stream()
                 .filter(environment -> environment.registration().networkToolCallId().isEmpty())
                 .filter(environment -> environment.networkTargets().isEmpty())
+                .findFirst();
+    }
+
+    /**
+     * 读取该 run 和角色已登记的任意环境镜像 ID。首次建立的是临时联网环境时，
+     * 后续默认环境仍沿用同一不可变镜像，不随当前标签配置改变。
+     *
+     * @param execution 当前执行描述
+     * @return 已登记环境的镜像 ID，该角色尚无环境登记时为空
+     */
+    private Optional<String> registeredImageIdentity(Execution execution) {
+        return store.listSandboxEnvironments(execution.runId(), execution.verificationId()).stream()
+                .map(environment -> environment.registration().imageIdentity())
                 .findFirst();
     }
 

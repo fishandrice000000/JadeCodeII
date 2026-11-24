@@ -1,0 +1,603 @@
+package com.jadecode.app;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.json.JsonMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.jadecode.app.LocalService.ScriptedModel;
+import com.jadecode.app.LocalService.Settings;
+import com.jadecode.harness.runtime.WorkspaceExecution;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+/**
+ * 正式服务的不可变镜像续接验收：标签改指后旧 run 沿用登记镜像，新 run 使用当前解析结果。
+ */
+class LocalServiceImageIdentityTest {
+
+    /** 基础执行镜像。 */
+    private static final String IMAGE = "jadecodeii-sandbox:dev";
+
+    /** 第二个本地镜像，用于模拟重新构建后的标签。 */
+    private static final String IMAGE_B = "jadecodeii-eval-python:dev";
+
+    /** JSON 映射器。 */
+    private static final JsonMapper JSON = new JsonMapper();
+
+    /** HTTP 客户端。 */
+    private static final HttpClient HTTP = HttpClient.newHttpClient();
+
+    /** 测试临时目录。 */
+    @TempDir
+    Path folder;
+
+    /** 本次测试创建的镜像标签和容器，按需清理。 */
+    private final List<String> imageTags = new ArrayList<>();
+
+    /**
+     * 确认两个基础镜像可用。
+     *
+     * @throws Exception Docker 检查失败
+     */
+    @BeforeAll
+    static void requireDockerImages() throws Exception {
+        for (String image : List.of(IMAGE, IMAGE_B)) {
+            Process process = new ProcessBuilder("docker", "image", "inspect", image).start();
+            assertTrue(process.waitFor(60, TimeUnit.SECONDS), "docker 命令不可用");
+            assertEquals(0, process.exitValue(), "缺少镜像 " + image);
+        }
+    }
+
+    /**
+     * 删除测试标签和数据库登记对应的容器，避免污染后续用例。
+     */
+    @AfterEach
+    void cleanup() {
+        for (String tag : imageTags) {
+            command("docker", "rmi", "-f", tag);
+        }
+        imageTags.clear();
+    }
+
+    /**
+     * 旧 run 挂起在审批时标签改指镜像 B；重启批准后旧 run 使用登记镜像 A，新 run 使用 B。
+     *
+     * @throws Exception 服务、HTTP 或 Docker 操作失败
+     */
+    @Test
+    void registeredImageSurvivesTagRetarget() throws Exception {
+        String suffix = UUID.randomUUID().toString().substring(0, 8);
+        String tagA = "jcii-image-a:" + suffix;
+        String tagB = "jcii-image-b:" + suffix;
+        command("docker", "tag", IMAGE, tagA);
+        command("docker", "tag", IMAGE_B, tagB);
+        imageTags.add(tagA);
+        imageTags.add(tagB);
+        String imageA = imageId(tagA);
+        String imageB = imageId(tagB);
+
+        Path workspace = Files.createDirectories(folder.resolve("workspace")).toRealPath();
+        Path script = writeScript();
+        Settings settings = new Settings(folder.resolve("state"), 0, new ScriptedModel(script),
+                ExecutionSettings.defaults(), tagA,
+                Map.of(workspace, new WorkspaceExecution(tagA, List.of(), List.of())));
+        String sessionId;
+        String runId;
+        String firstContainer;
+        try (StandardLocalService first = new StandardLocalService()) {
+            URI address = first.start(settings);
+            JsonNode session = json(send(address, "POST", "/sessions",
+                    "{\"workspace\":" + JSON.writeValueAsString(workspace.toString())
+                            + ",\"newTask\":{\"goal\":\"不可变镜像验收\",\"constraints\":[]}}",
+                    201));
+            sessionId = session.get("sessionId").asText();
+            runId = submit(address, sessionId, "request-1");
+            awaitApproval(address, runId);
+            assertEquals(imageA, latestDefaultImage(settings.databaseFile(), runId));
+            firstContainer = latestDefaultContainer(settings.databaseFile(), runId);
+        }
+
+        // 标签从 A 改指 B；旧 run 的登记仍保存 A 的不可变 ID。
+        command("docker", "tag", tagB, tagA);
+        try (StandardLocalService second = new StandardLocalService()) {
+            URI address = second.start(settings);
+            JsonNode pending = awaitApproval(address, runId);
+            send(address, "POST", "/tool-calls/" + pending.get("toolCallId").asText() + "/decision",
+                    "{\"decision\":\"APPROVED\"}", 200);
+            String oldContainer = awaitDefaultContainer(settings.databaseFile(), runId, firstContainer);
+            assertEquals(imageA, dockerImageOf(oldContainer));
+            assertEquals(imageA, latestDefaultImage(settings.databaseFile(), runId));
+            awaitCompleted(address, runId);
+
+            send(address, "PUT", "/sessions/" + sessionId + "/mode", "{\"mode\":\"YOLO\"}", 200);
+            String secondRun = submit(address, sessionId, "request-2");
+            String newContainer = awaitDefaultContainer(settings.databaseFile(), secondRun, oldContainer);
+            assertEquals(imageB, dockerImageOf(newContainer));
+            awaitCompleted(address, secondRun);
+            assertEquals(imageB, latestDefaultImage(settings.databaseFile(), secondRun));
+        }
+        cleanupContainers(settings.databaseFile());
+    }
+
+    /**
+     * 原 run 登记的镜像被删除后重启，批准原调用时 Executor 以实际缺失镜像 ID 中止。
+     *
+     * @throws Exception 服务、HTTP 或 Docker 操作失败
+     */
+    @Test
+    void missingRegisteredImageAbortsExecutorWithOriginalId() throws Exception {
+        String suffix = UUID.randomUUID().toString().substring(0, 8);
+        String tagA = "jcii-missing-a:" + suffix;
+        String source = "jcii-missing-source-" + suffix;
+        command("docker", "create", "--name", source, IMAGE, "sleep", "infinity");
+        command("docker", "commit", source, tagA);
+        command("docker", "rm", "-f", source);
+        imageTags.add(tagA);
+        String imageA = imageId(tagA);
+        Path workspace = Files.createDirectories(folder.resolve("missing-workspace")).toRealPath();
+        Path script = writeScript();
+        Settings settings = new Settings(folder.resolve("missing-state"), 0, new ScriptedModel(script),
+                ExecutionSettings.defaults(), tagA,
+                Map.of(workspace, new WorkspaceExecution(tagA, List.of(), List.of())));
+        String runId;
+        String firstContainer;
+        try (StandardLocalService first = new StandardLocalService()) {
+            URI address = first.start(settings);
+            JsonNode session = json(send(address, "POST", "/sessions",
+                    "{\"workspace\":" + JSON.writeValueAsString(workspace.toString())
+                            + ",\"newTask\":{\"goal\":\"缺失镜像验收\",\"constraints\":[]}}",
+                    201));
+            String sessionId = session.get("sessionId").asText();
+            runId = submit(address, sessionId, "request-missing");
+            awaitApproval(address, runId);
+            assertEquals(imageA, latestDefaultImage(settings.databaseFile(), runId));
+            firstContainer = latestDefaultContainer(settings.databaseFile(), runId);
+        }
+        // 删除旧容器与只由本用例引用的镜像，标签配置改用仍存在的执行镜像。
+        command("docker", "rm", "-f", firstContainer);
+        command("docker", "rmi", "-f", tagA);
+        imageTags.remove(tagA);
+        Settings restarted = new Settings(folder.resolve("missing-state"), 0, new ScriptedModel(script),
+                ExecutionSettings.defaults(), IMAGE,
+                Map.of(workspace, new WorkspaceExecution(IMAGE, List.of(), List.of())));
+        try (StandardLocalService second = new StandardLocalService()) {
+            URI address = second.start(restarted);
+            JsonNode pending = awaitApproval(address, runId);
+            send(address, "POST", "/tool-calls/" + pending.get("toolCallId").asText() + "/decision",
+                    "{\"decision\":\"APPROVED\"}", 200);
+            awaitAborted(address, runId);
+            String reason = runReason(restarted.databaseFile(), runId).orElse("");
+            assertTrue(reason.contains(imageA), reason);
+        }
+        cleanupContainers(restarted.databaseFile());
+    }
+
+    /**
+     * 轮询 run 中止。
+     *
+     * @param address 服务地址
+     * @param runId run ID
+     * @throws Exception 请求或等待失败
+     */
+    private static void awaitAborted(URI address, String runId) throws Exception {
+        long deadline = System.nanoTime() + Duration.ofSeconds(90).toNanos();
+        while (System.nanoTime() < deadline) {
+            JsonNode run = json(send(address, "GET", "/runs/" + runId, null, 200));
+            if ("ABORTED".equals(run.get("status").asText())) {
+                return;
+            }
+            Thread.sleep(200);
+        }
+        throw new AssertionError("等待 run 中止超时");
+    }
+
+    /**
+     * 读取 run 中止原因。
+     *
+     * @param database SQLite 文件
+     * @param runId run ID
+     * @return 原因
+     * @throws Exception 查询失败
+     */
+    private static java.util.Optional<String> runReason(Path database, String runId) throws Exception {
+        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
+                PreparedStatement query = connection.prepareStatement("SELECT status_reason FROM runs WHERE id = ?")) {
+            query.setString(1, runId);
+            try (ResultSet rows = query.executeQuery()) {
+                rows.next();
+                return java.util.Optional.ofNullable(rows.getString(1));
+            }
+        }
+    }
+
+    /**
+     * 写出镜像续接脚本：第一个 run 的先写入建立默认环境，再等待 Shell 审批；
+     * 第二个 run 使用新标签解析出的镜像。
+     *
+     * @return 脚本路径
+     * @throws Exception 写入失败
+     */
+    private Path writeScript() throws Exception {
+        ObjectNode root = JSON.createObjectNode();
+        ObjectNode requests = root.putObject("requests");
+        requests.set("delivery-run-1-t1", JSON.createArrayNode().add(decision("provider-d1")));
+        requests.set("mr-run-1-t1", JSON.createArrayNode().add(write("provider-write", "first.txt")));
+        requests.set("mr-run-1-t2", JSON.createArrayNode().add(shell("provider-shell", "sleep 5")));
+        requests.set("mr-run-1-t3", JSON.createArrayNode().add(text("旧 run 完成")));
+        requests.set("delivery-run-2-t1", JSON.createArrayNode().add(decision("provider-d2")));
+        requests.set("mr-run-2-t1", JSON.createArrayNode().add(shell("provider-shell-2", "sleep 5")));
+        requests.set("mr-run-2-t2", JSON.createArrayNode().add(text("新 run 完成")));
+        Path script = folder.resolve("image-script.json");
+        Files.writeString(script, root.toPrettyString(), StandardCharsets.UTF_8);
+        return script;
+    }
+
+    /**
+     * 轮询审批请求。
+     *
+     * @param address 服务地址
+     * @param runId run ID
+     * @return 审批 JSON
+     * @throws Exception 请求或等待失败
+     */
+    private static JsonNode awaitApproval(URI address, String runId) throws Exception {
+        long deadline = System.nanoTime() + Duration.ofSeconds(60).toNanos();
+        while (System.nanoTime() < deadline) {
+            HttpResponse<String> response = rawSend(address, "GET", "/runs/" + runId + "/approvals/pending", null);
+            if (response.statusCode() == 200) {
+                return JSON.readTree(response.body());
+            }
+            if (response.statusCode() != 204) {
+                throw new AssertionError("审批查询失败: " + response.statusCode() + " " + response.body());
+            }
+            Thread.sleep(100);
+        }
+        throw new AssertionError("等待审批超时");
+    }
+
+    /**
+     * 轮询 run 完成。
+     *
+     * @param address 服务地址
+     * @param runId run ID
+     * @throws Exception 请求或等待失败
+     */
+    private static void awaitCompleted(URI address, String runId) throws Exception {
+        long deadline = System.nanoTime() + Duration.ofSeconds(90).toNanos();
+        while (System.nanoTime() < deadline) {
+            JsonNode run = json(send(address, "GET", "/runs/" + runId, null, 200));
+            if ("COMPLETED".equals(run.get("status").asText())) {
+                return;
+            }
+            if ("ABORTED".equals(run.get("status").asText())) {
+                throw new AssertionError("run 中止: " + run.get("reason"));
+            }
+            Thread.sleep(200);
+        }
+        throw new AssertionError("等待 run 完成超时");
+    }
+
+    /**
+     * 提交消息。
+     *
+     * @param address 服务地址
+     * @param sessionId Session ID
+     * @param requestId 请求 ID
+     * @return run ID
+     * @throws Exception 请求失败
+     */
+    private static String submit(URI address, String sessionId, String requestId) throws Exception {
+        JsonNode accepted = json(send(address, "POST", "/sessions/" + sessionId + "/messages",
+                "{\"requestId\":" + JSON.writeValueAsString(requestId)
+                        + ",\"body\":\"执行镜像续接测试。\"}",
+                202));
+        return accepted.get("runId").asText();
+    }
+
+    /**
+     * 读取最新的默认环境镜像。
+     *
+     * @param database SQLite 文件
+     * @param runId run ID
+     * @return 镜像 ID
+     * @throws Exception 查询失败
+     */
+    private static String latestDefaultImage(Path database, String runId) throws Exception {
+        return scalar(database, "SELECT image_identity FROM sandbox_instances WHERE run_id = ? "
+                + "AND network_tool_call_id IS NULL ORDER BY rowid DESC LIMIT 1", runId);
+    }
+
+    /**
+     * 在 run 重新建立默认环境后读取其容器名。
+     *
+     * @param database SQLite 文件
+     * @param runId run ID
+     * @param previous 重启前的容器名
+     * @return 新的容器名
+     * @throws Exception 查询或等待失败
+     */
+    private static String awaitDefaultContainer(Path database, String runId, String previous) throws Exception {
+        long deadline = System.nanoTime() + Duration.ofSeconds(60).toNanos();
+        while (System.nanoTime() < deadline) {
+            try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
+                    PreparedStatement query = connection.prepareStatement(
+                            "SELECT container_name FROM sandbox_instances WHERE run_id = ? "
+                                    + "AND network_tool_call_id IS NULL ORDER BY rowid DESC LIMIT 1")) {
+                query.setString(1, runId);
+                try (ResultSet rows = query.executeQuery()) {
+                    if (rows.next()) {
+                        String container = rows.getString(1);
+                        if (!container.equals(previous) && dockerExists("container", container)) {
+                            return container;
+                        }
+                    }
+                }
+            }
+            Thread.sleep(100);
+        }
+        throw new AssertionError("等待恢复后的默认容器登记超时");
+    }
+
+    /**
+     * 检查 Docker 资源是否存在。
+     *
+     * @param kind container 或 network
+     * @param name 名称
+     * @return 存在时为 true
+     * @throws Exception 检查失败
+     */
+    private static boolean dockerExists(String kind, String name) throws Exception {
+        Process process = new ProcessBuilder("docker", kind, "inspect", name)
+                .redirectErrorStream(true).start();
+        process.waitFor(30, TimeUnit.SECONDS);
+        return process.exitValue() == 0;
+    }
+
+    /**
+     * 读取最新的默认环境容器名。
+     *
+     * @param database SQLite 文件
+     * @param runId run ID
+     * @return 容器名
+     * @throws Exception 查询失败
+     */
+    private static String latestDefaultContainer(Path database, String runId) throws Exception {
+        return scalar(database, "SELECT container_name FROM sandbox_instances WHERE run_id = ? "
+                + "AND network_tool_call_id IS NULL ORDER BY rowid DESC LIMIT 1", runId);
+    }
+
+    /**
+     * 查询字符串列。
+     *
+     * @param database SQLite 文件
+     * @param sql SQL
+     * @param parameter 参数
+     * @return 列值
+     * @throws Exception 查询失败
+     */
+    private static String scalar(Path database, String sql, String parameter) throws Exception {
+        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
+                PreparedStatement query = connection.prepareStatement(sql)) {
+            query.setString(1, parameter);
+            try (ResultSet rows = query.executeQuery()) {
+                assertTrue(rows.next());
+                return rows.getString(1);
+            }
+        }
+    }
+
+    /**
+     * 读取容器实际镜像 ID。
+     *
+     * @param container 容器名
+     * @return 镜像 ID
+     * @throws Exception 查询失败
+     */
+    private static String dockerImageOf(String container) throws Exception {
+        return dockerOutput("inspect", "--format", "{{.Image}}", container);
+    }
+
+    /**
+     * 读取镜像 ID。
+     *
+     * @param image 镜像标签
+     * @return 镜像 ID
+     * @throws Exception 查询失败
+     */
+    private static String imageId(String image) throws Exception {
+        return dockerOutput("image", "inspect", "--format", "{{.Id}}", image);
+    }
+
+    /**
+     * 清理数据库登记的容器。
+     *
+     * @param database SQLite 文件
+     * @throws Exception 清理失败
+     */
+    private static void cleanupContainers(Path database) throws Exception {
+        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
+                PreparedStatement query = connection.prepareStatement(
+                        "SELECT container_name FROM sandbox_instances")) {
+            try (ResultSet rows = query.executeQuery()) {
+                while (rows.next()) {
+                    String container = rows.getString(1);
+                    command("docker", "rm", "-f", container);
+                    command("docker", "rm", "-f", container + "-proxy");
+                }
+            }
+        }
+    }
+
+    /**
+     * 执行 docker 命令并返回标准输出。
+     *
+     * @param arguments 命令参数
+     * @return 标准输出
+     * @throws Exception 执行失败
+     */
+    private static String dockerOutput(String... arguments) throws Exception {
+        List<String> command = new ArrayList<>(List.of("docker"));
+        command.addAll(List.of(arguments));
+        Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
+        String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8).strip();
+        assertTrue(process.waitFor(60, TimeUnit.SECONDS), "docker 命令超时");
+        assertEquals(0, process.exitValue(), "docker 命令失败: " + output);
+        return output;
+    }
+
+    /**
+     * 执行命令并忽略失败。
+     *
+     * @param arguments 命令参数
+     */
+    private static void command(String... arguments) {
+        try {
+            Process process = new ProcessBuilder(arguments).redirectErrorStream(true)
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
+            process.waitFor(60, TimeUnit.SECONDS);
+        } catch (Exception ignored) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * 构造交付判定。
+     *
+     * @param providerId 供应商 ID
+     * @return 尝试
+     */
+    private static ObjectNode decision(String providerId) {
+        ObjectNode block = JSON.createObjectNode().put("type", "toolCall").put("providerCallId", providerId)
+                .put("name", "record_delivery_decision");
+        block.set("arguments", JSON.createObjectNode().put("requiresDelivery", false).put("reason", "镜像验收"));
+        return attempt(block);
+    }
+
+    /**
+     * 构造写文件尝试。
+     *
+     * @param providerId 供应商 ID
+     * @param path 路径
+     * @return 尝试
+     */
+    private static ObjectNode write(String providerId, String path) {
+        ObjectNode arguments = JSON.createObjectNode().put("path", path).put("content", "ok\n");
+        ObjectNode block = JSON.createObjectNode().put("type", "toolCall")
+                .put("providerCallId", providerId).put("name", "write_file");
+        block.set("arguments", arguments);
+        return attempt(block);
+    }
+
+    /**
+     * 构造 Shell 尝试。
+     *
+     * @param providerId 供应商 ID
+     * @param command 命令
+     * @return 尝试
+     */
+    private static ObjectNode shell(String providerId, String command) {
+        ObjectNode arguments = JSON.createObjectNode().put("command", command);
+        ObjectNode block = JSON.createObjectNode().put("type", "toolCall")
+                .put("providerCallId", providerId).put("name", "shell");
+        block.set("arguments", arguments);
+        return attempt(block);
+    }
+
+    /**
+     * 构造文本尝试。
+     *
+     * @param text 文本
+     * @return 尝试
+     */
+    private static ObjectNode text(String text) {
+        return attempt(JSON.createObjectNode().put("type", "text").put("text", text));
+    }
+
+    /**
+     * 构造成功尝试。
+     *
+     * @param block 内容块
+     * @return 尝试
+     */
+    private static ObjectNode attempt(ObjectNode block) {
+        ArrayNode content = JSON.createArrayNode().add(block);
+        ObjectNode attempt = JSON.createObjectNode();
+        ObjectNode reply = attempt.putObject("reply");
+        reply.set("content", content);
+        reply.put("inputTokens", 12);
+        reply.put("stopReason", "end_turn");
+        return attempt;
+    }
+
+    /**
+     * 发送请求。
+     *
+     * @param address 地址
+     * @param method 方法
+     * @param path 路径
+     * @param body 正文
+     * @param status 状态码
+     * @return 响应
+     * @throws Exception 请求失败
+     */
+    private static HttpResponse<String> send(URI address, String method, String path, String body, int status)
+            throws Exception {
+        HttpResponse<String> response = rawSend(address, method, path, body);
+        assertEquals(status, response.statusCode(), response.body());
+        return response;
+    }
+
+    /**
+     * 发送请求，不校验状态码。
+     *
+     * @param address 地址
+     * @param method 方法
+     * @param path 路径
+     * @param body 正文
+     * @return 响应
+     * @throws Exception 请求失败
+     */
+    private static HttpResponse<String> rawSend(URI address, String method, String path, String body) throws Exception {
+        HttpRequest.Builder builder = HttpRequest.newBuilder(address.resolve(path)).timeout(Duration.ofSeconds(30));
+        if (body == null) {
+            builder.GET();
+        } else {
+            builder.header("Content-Type", "application/json")
+                    .method(method, HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8));
+        }
+        return HTTP.send(builder.build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    /**
+     * 解析 JSON。
+     *
+     * @param response 响应
+     * @return JSON
+     * @throws Exception 解析失败
+     */
+    private static JsonNode json(HttpResponse<String> response) throws Exception {
+        return JSON.readTree(response.body());
+    }
+}
