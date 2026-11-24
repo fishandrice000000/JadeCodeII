@@ -15,7 +15,7 @@ JadeCode II 是面向长程 Coding 任务的 Java Agent Harness 学习项目。�
 mvn -B clean verify
 ```
 
-测试覆盖持久化事务、模型协议转换、工具断点、Runtime 恢复、上下文压缩、Verifier、Task 记忆、HTTP/SSE、正式服务装配和进程故障注入。测试包含需要本机 Docker 的 Sandbox 与故障验收用例。真实模型评估只在设置对应凭据时执行。
+测试覆盖持久化事务、模型协议转换、工具断点、Runtime 恢复、上下文压缩、Verifier、Task 记忆、HTTP/SSE、正式服务装配和进程故障注入。测试包含需要本机 Docker 的 Sandbox 与故障验收用例。真实模型评估只在显式入口同时提供开关、服务 JSON 和对应凭据时执行。
 
 ## 正式本地服务
 
@@ -40,15 +40,21 @@ java -cp "target/classes:$(cat target/test-classpath.txt)" com.jadecode.app.Loca
 cd web-tests && npm run test:real
 ```
 
-该入口创建两份独立临时状态目录和 Workspace，启动端口为 `0` 的真实服务，并从 `JADECODEII_SERVICE_URL` 读取实际地址。成功时删除临时目录，失败时保留日志和证据目录。
+该入口创建两份独立临时状态目录和 Workspace，启动端口为 `0` 的真实服务，并从 `JADECODEII_SERVICE_URL` 读取实际地址。浏览器用例和按 SQLite 登记执行的 Docker 清理都成功时才删除临时目录；任一失败会保留 SQLite、日志和证据路径并返回非零。
 
-真实模型评估需要显式设置 `OPENCODE_GO_API_KEY`：
+清理失败路径可单独验证：
 
 ```sh
-scripts/evaluate-real-model.sh
+cd web-tests && npm run test:cleanup-probe
 ```
 
-评估运行两个独立任务，输出到本地 `docs/specs/implementations/09-real-model-*.md`。
+真实模型评估必须显式指定服务 JSON，并由其中的 `model.provider` 选择凭据变量：
+
+```sh
+scripts/evaluate-real-model.sh local-service.json
+```
+
+OpenCode Go 读取 `OPENCODE_GO_API_KEY`，DeepSeek 官方读取 `DEEPSEEK_API_KEY`。普通 `mvn clean verify` 即使继承了这些变量也会跳过在线评估；只有入口传入的专用开关和配置路径才会执行。评估运行两个独立任务，输出到本地 `docs/specs/implementations/09-real-model-*.md`。
 
 ## Web 工作台
 
