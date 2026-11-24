@@ -1,6 +1,7 @@
 package com.jadecode.app;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -40,9 +41,6 @@ class LocalServiceImageIdentityTest {
     /** 基础执行镜像。 */
     private static final String IMAGE = "jadecodeii-sandbox:dev";
 
-    /** 第二个本地镜像，用于模拟重新构建后的标签。 */
-    private static final String IMAGE_B = "jadecodeii-eval-python:dev";
-
     /** JSON 映射器。 */
     private static final JsonMapper JSON = new JsonMapper();
 
@@ -53,28 +51,39 @@ class LocalServiceImageIdentityTest {
     @TempDir
     Path folder;
 
-    /** 本次测试创建的镜像标签和容器，按需清理。 */
+    /** 本次测试创建的镜像标签。 */
     private final List<String> imageTags = new ArrayList<>();
 
+    /** 本次测试使用的数据库，用于在失败时清理登记容器。 */
+    private final List<Path> databases = new ArrayList<>();
+
     /**
-     * 确认两个基础镜像可用。
+     * 确认基础镜像可用。
      *
      * @throws Exception Docker 检查失败
      */
     @BeforeAll
-    static void requireDockerImages() throws Exception {
-        for (String image : List.of(IMAGE, IMAGE_B)) {
-            Process process = new ProcessBuilder("docker", "image", "inspect", image).start();
-            assertTrue(process.waitFor(60, TimeUnit.SECONDS), "docker 命令不可用");
-            assertEquals(0, process.exitValue(), "缺少镜像 " + image);
-        }
+    static void requireDockerImage() throws Exception {
+        Process process = new ProcessBuilder("docker", "image", "inspect", IMAGE).start();
+        assertTrue(process.waitFor(60, TimeUnit.SECONDS), "docker 命令不可用");
+        assertEquals(0, process.exitValue(), "缺少镜像 " + IMAGE);
     }
 
     /**
-     * 删除测试标签和数据库登记对应的容器，避免污染后续用例。
+     * 删除数据库登记的容器、测试标签，避免污染后续用例。
      */
     @AfterEach
     void cleanup() {
+        for (Path database : databases) {
+            try {
+                cleanupContainers(database);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            } catch (Exception ignored) {
+                // 测试失败路径的清理尽力而为，后续断言负责报告原始问题。
+            }
+        }
+        databases.clear();
         for (String tag : imageTags) {
             command("docker", "rmi", "-f", tag);
         }
@@ -92,17 +101,18 @@ class LocalServiceImageIdentityTest {
         String tagA = "jcii-image-a:" + suffix;
         String tagB = "jcii-image-b:" + suffix;
         command("docker", "tag", IMAGE, tagA);
-        command("docker", "tag", IMAGE_B, tagB);
         imageTags.add(tagA);
         imageTags.add(tagB);
         String imageA = imageId(tagA);
-        String imageB = imageId(tagB);
+        String imageB = createDerivedImage(tagB, suffix);
+        assertNotEquals(imageA, imageB, "派生镜像必须是不同于基础镜像的不可变 ID");
 
         Path workspace = Files.createDirectories(folder.resolve("workspace")).toRealPath();
         Path script = writeScript();
         Settings settings = new Settings(folder.resolve("state"), 0, new ScriptedModel(script),
                 ExecutionSettings.defaults(), tagA,
                 Map.of(workspace, new WorkspaceExecution(tagA, List.of(), List.of())));
+        databases.add(settings.databaseFile());
         String sessionId;
         String runId;
         String firstContainer;
@@ -150,17 +160,14 @@ class LocalServiceImageIdentityTest {
     void missingRegisteredImageAbortsExecutorWithOriginalId() throws Exception {
         String suffix = UUID.randomUUID().toString().substring(0, 8);
         String tagA = "jcii-missing-a:" + suffix;
-        String source = "jcii-missing-source-" + suffix;
-        command("docker", "create", "--name", source, IMAGE, "sleep", "infinity");
-        command("docker", "commit", source, tagA);
-        command("docker", "rm", "-f", source);
         imageTags.add(tagA);
-        String imageA = imageId(tagA);
+        String imageA = createDerivedImage(tagA, suffix);
         Path workspace = Files.createDirectories(folder.resolve("missing-workspace")).toRealPath();
         Path script = writeScript();
         Settings settings = new Settings(folder.resolve("missing-state"), 0, new ScriptedModel(script),
                 ExecutionSettings.defaults(), tagA,
                 Map.of(workspace, new WorkspaceExecution(tagA, List.of(), List.of())));
+        databases.add(settings.databaseFile());
         String runId;
         String firstContainer;
         try (StandardLocalService first = new StandardLocalService()) {
@@ -230,6 +237,25 @@ class LocalServiceImageIdentityTest {
                 return java.util.Optional.ofNullable(rows.getString(1));
             }
         }
+    }
+
+    /**
+     * 从标准 Sandbox 镜像创建临时容器并提交带唯一标签的派生镜像。
+     *
+     * @param tag 目标镜像标签
+     * @param suffix 本次测试的唯一后缀
+     * @return 派生镜像的不可变 ID
+     * @throws Exception Docker 操作失败
+     */
+    private static String createDerivedImage(String tag, String suffix) throws Exception {
+        String source = "jcii-image-source-" + suffix;
+        command("docker", "create", "--name", source, IMAGE, "sleep", "infinity");
+        try {
+            command("docker", "commit", "--change", "LABEL jadecodeii.test.image=" + suffix, source, tag);
+        } finally {
+            command("docker", "rm", "-f", source);
+        }
+        return imageId(tag);
     }
 
     /**
