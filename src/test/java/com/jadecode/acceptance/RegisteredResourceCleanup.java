@@ -1,5 +1,9 @@
 package com.jadecode.acceptance;
 
+import com.jadecode.harness.tool.DockerSandbox;
+import com.jadecode.harness.tool.Sandbox;
+import com.jadecode.harness.tool.Sandbox.Registration;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -8,11 +12,12 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.TimeUnit;
+import java.util.Optional;
 
 /**
- * 按验收数据库登记的容器名清理本次服务创建的容器、代理和临时网络。
- * 供浏览器验收运行器在服务退出后执行，避免失败用例遗留 Docker 资源。
+ * 按验收数据库登记的 Sandbox 身份清理本次服务创建的容器、代理和临时网络。
+ * 供浏览器验收运行器在服务退出后执行，清理失败会保留数据库和日志供定位，
+ * 不能把 Docker 删除失败静默当作清理成功。
  */
 public final class RegisteredResourceCleanup {
 
@@ -21,51 +26,74 @@ public final class RegisteredResourceCleanup {
     }
 
     /**
-     * 读取 SQLite 登记并清理对应 Docker 资源。
+     * 读取 SQLite 登记并清理对应 Docker 资源。数据库不存在、无法读取或任一登记清理失败时返回非零状态。
      *
      * @param args 第一个参数为 SQLite 数据库路径
-     * @throws Exception 数据库无法读取
      */
-    public static void main(String[] args) throws Exception {
+    public static void main(String[] args) {
         if (args.length != 1) {
-            throw new IllegalArgumentException("用法: RegisteredResourceCleanup <database>");
+            System.err.println("用法: RegisteredResourceCleanup <database>");
+            System.exit(2);
         }
         Path database = Path.of(args[0]).toAbsolutePath().normalize();
-        if (!Files.isRegularFile(database)) {
+        List<String> failures;
+        try {
+            failures = clean(database, new DockerSandbox());
+        } catch (Exception failure) {
+            System.err.println("资源清理无法执行: " + failure.getMessage());
+            System.exit(2);
             return;
         }
-        List<String> containers = new ArrayList<>();
-        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
-                PreparedStatement query = connection.prepareStatement(
-                        "SELECT container_name FROM sandbox_instances")) {
-            try (ResultSet rows = query.executeQuery()) {
-                while (rows.next()) {
-                    containers.add(rows.getString(1));
-                }
+        if (!failures.isEmpty()) {
+            for (String failure : failures) {
+                System.err.println("资源清理失败: " + failure);
             }
+            System.exit(1);
+            return;
         }
-        for (String container : containers) {
-            command("docker", "rm", "-f", container);
-            command("docker", "rm", "-f", container + "-proxy");
-            command("docker", "network", "rm", container + "-net");
-            command("docker", "network", "rm", container + "-egress");
-        }
+        System.out.println("已按 SQLite 登记清理全部 Sandbox 资源: " + database);
     }
 
     /**
-     * 执行清理命令并忽略单个资源已不存在的情况。
+     * 按 SQLite 中保存的 Sandbox 登记逐条调用 {@link DockerSandbox#remove(Registration)}。
+     * 单条失败时记录容器名和原因并继续处理其余登记，返回全部失败信息。
      *
-     * @param command 命令及参数
+     * @param database 已保存 Sandbox 登记的 SQLite 文件
+     * @param sandbox 清理使用的 Sandbox 实现
+     * @return 按登记顺序收集的失败信息；全部成功时为空列表
+     * @throws IOException 数据库不存在或无法读取登记
+     * @throws Exception 数据库查询或清理过程发生未分类异常
      */
-    private static void command(String... command) {
-        try {
-            Process process = new ProcessBuilder(command).redirectErrorStream(true)
-                    .redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
-            process.waitFor(30, TimeUnit.SECONDS);
-        } catch (Exception ignored) {
-            if (ignored instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
+    static List<String> clean(Path database, Sandbox sandbox) throws Exception {
+        if (!Files.isRegularFile(database)) {
+            throw new IOException("数据库不存在: " + database);
+        }
+        List<Registration> registrations = new ArrayList<>();
+        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
+                PreparedStatement query = connection.prepareStatement(
+                        "SELECT id, run_id, execution_id, container_name, image_identity, network_tool_call_id "
+                                + "FROM sandbox_instances ORDER BY rowid");
+                ResultSet rows = query.executeQuery()) {
+            while (rows.next()) {
+                registrations.add(new Registration(rows.getString("id"), rows.getString("run_id"),
+                        rows.getString("execution_id"), rows.getString("container_name"),
+                        rows.getString("image_identity"),
+                        Optional.ofNullable(rows.getString("network_tool_call_id"))));
             }
         }
+        List<String> failures = new ArrayList<>();
+        for (Registration registration : registrations) {
+            try {
+                sandbox.remove(registration);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                failures.add(registration.containerName() + ": 清理等待被中断");
+            } catch (Exception failure) {
+                String detail = failure.getMessage() == null ? failure.getClass().getSimpleName()
+                        : failure.getMessage();
+                failures.add(registration.containerName() + ": " + detail);
+            }
+        }
+        return List.copyOf(failures);
     }
 }
