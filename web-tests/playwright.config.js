@@ -2,7 +2,7 @@ import { defineConfig } from "@playwright/test";
 
 export default defineConfig({
   testDir: "./tests",
-  testIgnore: "real-service.spec.js",
+  testIgnore: "real-service-*.spec.js",
   timeout: 30_000,
   expect: {
     timeout: 6_000,

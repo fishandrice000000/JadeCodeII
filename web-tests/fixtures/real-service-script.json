@@ -71,7 +71,7 @@
               "providerCallId": "provider-shell-2",
               "name": "shell",
               "arguments": {
-                "command": "sleep 30"
+                "command": "sleep 8"
               }
             }
           ]
@@ -112,6 +112,18 @@
       }
     ],
     "mr-run-3-t2": [
+      {
+        "reply": {
+          "content": [
+            {
+              "type": "text",
+              "text": "后台执行完成"
+            }
+          ]
+        }
+      }
+    ],
+    "mr-run-2-t2": [
       {
         "reply": {
           "content": [

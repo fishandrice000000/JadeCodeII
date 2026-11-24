@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "test": "playwright test",
-    "test:real": "playwright test -c playwright.real.config.js"
+    "test:real": "node run-real-tests.mjs"
   },
   "devDependencies": {
     "@playwright/test": "1.55.0"
