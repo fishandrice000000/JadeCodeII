@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.jadecode.harness.context.ContextAssembler;
+import com.jadecode.harness.context.HarnessContextTools;
 import com.jadecode.harness.fixture.ContextExecutionFixture;
 import com.jadecode.harness.fixture.TaskTestSupport;
 import com.jadecode.harness.model.ContentBlock.TextBlock;
@@ -24,7 +25,10 @@ import com.jadecode.harness.session.SessionMessage;
 import com.jadecode.harness.storage.ExecutionStore;
 import com.jadecode.harness.storage.HistoryReader.Evidence;
 import com.jadecode.harness.storage.HistoryReader.SessionHistory;
+import com.jadecode.harness.storage.RunTimelineEvents.TaskContextWait;
+import com.jadecode.harness.storage.RunTimelineEvents.TaskWaitTrigger;
 import com.jadecode.harness.storage.SqliteTaskStore;
+import com.jadecode.harness.task.TaskMaintainer.WaitOutcome;
 import com.jadecode.harness.task.TaskStore.HistoryRange;
 import com.jadecode.harness.task.TaskStore.MemoryEdit;
 import com.jadecode.harness.task.TaskStore.MemoryItem;
@@ -144,6 +148,59 @@ class TaskMemoryContextTest {
     }
 
     /**
+     * 压缩后刷新失败时，等待记录与下一请求沿用的 Task 快照一致。
+     *
+     * @throws Exception 执行测试 run 失败
+     */
+    @Test
+    void waitTraceKeepsThePreviouslyLoadedVersionOnRefreshFailure() throws Exception {
+        ScriptedModelAdapter adapter = new ScriptedModelAdapter(Map.of(
+                "mr-run-1-t1", List.of(toolCallReply(HarnessContextTools.COMPACT_CONTEXT)),
+                "mr-run-1-t2", List.of(textReply("完成"))), textReply("摘要"));
+        try (ContextExecutionFixture fixture = new ContextExecutionFixture(folder,
+                new ContextAssembler.Limits(200_000, 160_000, 4000), 0,
+                database -> database.contextSummaryStore(), adapter)) {
+            ContextExecutionFixture.StartedRun started = fixture.startRun("开始。", 8);
+            SqliteTaskStore store = fixture.database().taskStore();
+            Session session = started.session();
+            publishMemory(store, session, "原共享内容", "当前内容", "其他内容");
+            TaskSnapshot original = store.findLatest(session.taskId()).orElseThrow();
+            fixture.configureTask(new StoreMaintainer(store, fixture.database().executionStore()) {
+
+                /** 当前 run 已进入的刷新次数。 */
+                private int refreshes;
+
+                /**
+                 * 首次成功装入快照，后续模拟发布期间的读取失败。
+                 *
+                 * @param sessionId Session ID
+                 * @param maxWait 最长等待时间
+                 * @return 该次刷新结果
+                 */
+                @Override
+                public ContextRefresh refreshForContext(String sessionId, Duration maxWait) {
+                    if (++refreshes == 1) {
+                        return super.refreshForContext(sessionId, maxWait);
+                    }
+                    return new ContextRefresh(session.taskId(), 17, WaitOutcome.FAILED, Optional.empty());
+                }
+            }, TaskTestSupport.DEFAULT_SETTINGS);
+            fixture.advance(started.execution());
+
+            TaskContextWait wait = fixture.history().readSnapshot(session.id()).orElseThrow().timelineEvents()
+                    .taskWaits().stream().filter(entry -> entry.trigger() == TaskWaitTrigger.AFTER_COMPACTION)
+                    .findFirst().orElseThrow();
+            assertEquals(2, wait.turnNumber());
+            assertEquals(WaitOutcome.FAILED, wait.outcome());
+            assertEquals(17, wait.waitedMs());
+            assertEquals(original.version(), wait.taskVersionUsed());
+            assertEquals(original.contentVersion(), wait.taskContentVersionUsed());
+            assertTrue(fixture.store().readModelProgress("mr-run-1-t2").orElseThrow().request()
+                    .input().systemInstructions().contains("原共享内容"));
+        }
+    }
+
+    /**
      * 打开测试设施。
      *
      * @param adapter 模型适配器
@@ -233,7 +290,7 @@ class TaskMemoryContextTest {
     }
 
     /** 直接读取 TaskStore 的维护器。 */
-    private static final class StoreMaintainer implements TaskMaintainer {
+    private static class StoreMaintainer implements TaskMaintainer {
 
         /** Task 存储。 */
         private final TaskStore store;
