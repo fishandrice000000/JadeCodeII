@@ -9,6 +9,7 @@ import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.task.MemoryCurator.CurationContext;
 import com.jadecode.harness.task.MemoryCurator.CurationSubmission;
 import com.jadecode.harness.task.MemoryCurator.SummaryMaterial;
+import com.jadecode.harness.task.TaskReadPage.Cursor;
 import com.jadecode.harness.task.TaskStore.MemoryEdit;
 import com.jadecode.harness.task.TaskStore.MemoryItem;
 import com.jadecode.harness.task.TaskStore.MemoryNote;
@@ -23,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.IntFunction;
 
 /**
  * Memory Curator 的受限工具集，固定到本轮基线版本和冻结材料。
@@ -63,8 +65,11 @@ final class TaskCuratorTools {
     /** 本轮材料标识的稳定顺序。 */
     private final List<String> materialOrder = new ArrayList<>();
 
-    /** 已实际呈现正文的材料条目标记。 */
+    /** 工具已完整返回正文的材料条目标记。 */
     private final Map<String, Set<Integer>> readItems = new HashMap<>();
+
+    /** 已返回但尚未读完的条目，从正文开头连续读到的字符位置。 */
+    private final Map<String, Map<Integer, Integer>> partialReads = new HashMap<>();
 
     /** 工具已完整返回正文、但尚未随模型请求呈现的材料标识。 */
     private final Set<String> completedMaterials = new LinkedHashSet<>();
@@ -104,13 +109,13 @@ final class TaskCuratorTools {
     List<ModelInput.ToolDefinition> definitions() {
         return List.of(
                 new ModelInput.ToolDefinition(READ_TASK,
-                        "读取基线版本的定义、覆盖范围和记忆条目。用 offset 和 limit 分段读取记忆。",
+                        "读取基线版本的定义、覆盖范围和记忆条目。按回执给出的 offset 和 charOffset 续读记忆。",
                         pageSchema()),
                 new ModelInput.ToolDefinition(LIST_MATERIALS,
-                        "列出本轮冻结的 rollout 摘要和候选笔记索引。列表本身不能作为已审阅依据。",
+                        "列出本轮冻结的 rollout 摘要和候选笔记索引。按回执给出的 offset 和 charOffset 续读，列表本身不能作为已审阅依据。",
                         pageSchema()),
                 new ModelInput.ToolDefinition(READ_MATERIAL,
-                        "按材料标识读取候选事实及其证据。用 offset 和 limit 分段读取。",
+                        "按材料标识读取候选事实及其证据。按回执给出的 offset 和 charOffset 续读正文。",
                         readMaterialSchema()),
                 new ModelInput.ToolDefinition(SUBMIT_TASK_MEMORY,
                         "提交基线版本、显式记忆改动和本轮实际审阅的材料标识。提交由 Harness 校验并发布。",
@@ -169,41 +174,28 @@ final class TaskCuratorTools {
      *
      * @param callId 调用 ID
      * @param arguments 参数
-     * @return 读取结果
+     * @return 带续读位置的读取结果
      */
     private ToolResult readTask(String callId, ObjectNode arguments) {
-        int offset = intArgument(arguments, "offset", 0, 0);
-        int limit = intArgument(arguments, "limit", DEFAULT_PAGE_SIZE, 1);
         List<MemoryItem> memory = context.base().memory();
-        int start = Math.min(offset, memory.size());
-        int end = start + Math.min(limit, memory.size() - start);
-        StringBuilder text = new StringBuilder();
-        text.append("Task ").append(context.base().taskId()).append(" 基线版本 ")
+        StringBuilder header = new StringBuilder();
+        header.append("Task ").append(context.base().taskId()).append(" 基线版本 ")
                 .append(context.base().version()).append("（内容版本 ")
-                .append(context.base().contentVersion()).append("）\n")
+                .append(context.base().contentVersion()).append("）。\n")
                 .append("共享目标:\n").append(context.base().definition().goal()).append('\n')
                 .append("共享约束:\n");
         if (context.base().definition().constraints().isEmpty()) {
-            text.append("（无）\n");
+            header.append("（无）\n");
         } else {
             for (String constraint : context.base().definition().constraints()) {
-                text.append("- ").append(constraint).append('\n');
+                header.append("- ").append(constraint).append('\n');
             }
         }
-        text.append("覆盖范围:\n").append(TaskCurationPrompts.coverage(context.base().coveredHistory()));
-        text.append("记忆条目 (").append(start).append("..").append(Math.max(start, end - 1)).append(" / ")
-                .append(memory.size()).append("):\n");
-        if (start >= memory.size()) {
-            text.append("（无）\n");
-        } else {
-            for (int index = start; index < end; index++) {
-                text.append(TaskCurationPrompts.memoryItem(index, memory.get(index)));
-            }
-        }
-        if (end < memory.size()) {
-            text.append("下一页: offset=").append(end).append('\n');
-        }
-        return success(callId, limited(text.toString()));
+        header.append("覆盖范围:\n").append(TaskCurationPrompts.coverage(context.base().coveredHistory()))
+                .append("记忆条目 ").append(memory.size()).append(" 条。\n");
+        TaskReadPage page = readPage(arguments, readCursor(arguments), header.toString(), memory.size(), "（无）\n",
+                index -> TaskCurationPrompts.memoryItem(index, memory.get(index)));
+        return success(callId, page.text());
     }
 
     /**
@@ -211,51 +203,43 @@ final class TaskCuratorTools {
      *
      * @param callId 调用 ID
      * @param arguments 参数
-     * @return 列表结果
+     * @return 带续读位置的列表结果
      */
     private ToolResult listMaterials(String callId, ObjectNode arguments) {
-        int offset = intArgument(arguments, "offset", 0, 0);
-        int limit = intArgument(arguments, "limit", DEFAULT_PAGE_SIZE, 1);
-        int start = Math.min(offset, materialOrder.size());
-        int end = start + Math.min(limit, materialOrder.size() - start);
-        StringBuilder text = new StringBuilder();
-        text.append("本轮材料 (").append(start).append("..").append(Math.max(start, end - 1)).append(" / ")
-                .append(materialOrder.size()).append("):\n");
-        if (start >= materialOrder.size()) {
-            text.append("（无）\n");
-        } else {
-            for (int index = start; index < end; index++) {
-                String materialId = materialOrder.get(index);
-                SummaryMaterial summary = summaries.get(materialId);
-                if (summary != null) {
-                    text.append(materialId).append(" | 摘要 | Session ")
-                            .append(summary.request().range().sessionId()).append(" | Workspace ")
-                            .append(summary.workspace()).append(" | 区间 #")
-                            .append(summary.request().range().afterEvidenceSequence()).append("..#")
-                            .append(summary.request().range().throughEvidenceSequence()).append(" | 条目 ")
-                            .append(summary.summary().items().size()).append('\n');
-                    text.append("  主题: ").append(topics(summary.summary().items())).append('\n');
-                } else {
-                    MemoryNote note = notes.get(materialId);
-                    text.append(materialId).append(" | 笔记 | Session ").append(note.sessionId())
-                            .append(" | scope ").append(TaskCurationPrompts.scopeLabel(note.candidate().scope()))
-                            .append(" | 条目 1\n");
-                    text.append("  主题: ").append(note.candidate().topic()).append('\n');
-                }
-            }
-        }
-        if (end < materialOrder.size()) {
-            text.append("下一页: offset=").append(end).append('\n');
-        }
-        return success(callId, limited(text.toString()));
+        String header = "本轮材料 " + materialOrder.size() + " 份。\n";
+        TaskReadPage page = readPage(arguments, readCursor(arguments), header, materialOrder.size(), "（无）\n",
+                index -> materialListing(materialOrder.get(index)));
+        return success(callId, page.text());
     }
 
     /**
-     * 读取单份材料正文并按页记录实际呈现的条目。
+     * 格式化单条材料索引的来源、范围和主题。
+     *
+     * @param materialId 本轮冻结材料的标识
+     * @return 材料索引文本
+     */
+    private String materialListing(String materialId) {
+        SummaryMaterial summary = summaries.get(materialId);
+        if (summary != null) {
+            return materialId + " | 摘要 | Session " + summary.request().range().sessionId()
+                    + " | Workspace " + summary.workspace() + " | 区间 #"
+                    + summary.request().range().afterEvidenceSequence() + "..#"
+                    + summary.request().range().throughEvidenceSequence() + " | 条目 "
+                    + summary.summary().items().size() + "\n  主题: " + topics(summary.summary().items()) + "\n";
+        }
+        MemoryNote note = notes.get(materialId);
+        return materialId + " | 笔记 | Session " + note.sessionId()
+                + " | scope " + TaskCurationPrompts.scopeLabel(note.candidate().scope())
+                + " | 条目 1\n  主题: " + note.candidate().topic() + "\n";
+    }
+
+    /**
+     * 按条目及字符位置读取材料正文，累计可以作为审阅依据的完整条目。
      *
      * @param callId 调用 ID
      * @param arguments 参数
-     * @return 读取结果
+     * @return 带续读位置的读取结果
+     * @throws IllegalArgumentException 材料不在本轮范围内，或续读位置跳过了未返回的正文
      */
     private ToolResult readMaterial(String callId, ObjectNode arguments) {
         String materialId = textArgument(arguments, "materialId");
@@ -265,10 +249,12 @@ final class TaskCuratorTools {
             throw new IllegalArgumentException("材料不属于本轮范围: " + materialId);
         }
         List<MemoryItem> items = summary == null ? List.of(note.candidate()) : summary.summary().items();
-        int offset = intArgument(arguments, "offset", 0, 0);
-        int limit = intArgument(arguments, "limit", DEFAULT_PAGE_SIZE, 1);
-        int start = Math.min(offset, items.size());
-        int end = start + Math.min(limit, items.size() - start);
+        Cursor start = readCursor(arguments);
+        Set<Integer> completed = readItems.computeIfAbsent(materialId, ignored -> new LinkedHashSet<>());
+        Map<Integer, Integer> partial = partialReads.computeIfAbsent(materialId, ignored -> new HashMap<>());
+        if (start.charOffset() > partial.getOrDefault(start.offset(), 0) && !completed.contains(start.offset())) {
+            throw new IllegalArgumentException("charOffset 跳过了未读正文，请从条目开头或已返回的续读位置读取");
+        }
         StringBuilder header = new StringBuilder();
         header.append("材料 ").append(materialId).append(summary == null ? "（候选笔记）" : "（rollout 摘要）")
                 .append('\n');
@@ -278,59 +264,61 @@ final class TaskCuratorTools {
         } else {
             header.append("来源 Session ").append(summary.request().range().sessionId()).append('\n')
                     .append("Workspace ").append(summary.workspace()).append('\n')
-                    .append("区间 #").append(summary.request().range().afterEvidenceSequence()).append("..#")
-                    .append(summary.request().range().throughEvidenceSequence()).append('\n');
+                    .append("区间 #").append(summary.request().range().afterEvidenceSequence())
+                    .append("..#").append(summary.request().range().throughEvidenceSequence()).append('\n');
         }
         header.append("条目 ").append(items.size()).append('\n');
-        StringBuilder body = new StringBuilder();
-        List<Integer> included = new ArrayList<>();
-        int index = start;
-        boolean truncated = false;
-        while (index < end) {
-            String itemText = TaskCurationPrompts.memoryItem(index, items.get(index));
-            if (settings.readChars() > 0
-                    && header.length() + body.length() + itemText.length() > settings.readChars()) {
-                truncated = true;
-                break;
-            }
-            body.append(itemText);
-            included.add(index);
-            index++;
+        TaskReadPage page = readPage(arguments, start, header.toString(), items.size(), "（无新增事实）\n",
+                index -> TaskCurationPrompts.memoryItem(index, items.get(index)));
+        Cursor next = page.next();
+        for (int index = start.offset(); index < next.offset(); index++) {
+            completed.add(index);
+            partial.remove(index);
         }
-        if (items.isEmpty()) {
-            body.append("（无新增事实）\n");
+        if (next.charOffset() > 0 && !completed.contains(next.offset())) {
+            partial.merge(next.offset(), next.charOffset(), Math::max);
         }
-        StringBuilder text = new StringBuilder(header).append(body);
-        if (truncated) {
-            text.append("（本次读取达到字符上限，请使用 offset=").append(index).append(" 继续）\n");
-        } else if (index < items.size()) {
-            text.append("下一页: offset=").append(index).append('\n');
+        // 空摘要也须实际读取一次完整说明。审阅资格在下次发送包含该回执的模型请求时生效
+        if (completed.size() == Math.max(1, items.size())) {
+            completedMaterials.add(materialId);
         }
-        recordReadItems(materialId, items.size(), included);
-        return success(callId, text.toString());
+        return success(callId, page.text());
     }
 
     /**
-     * 记录本次实际呈现的材料条目，并在全部条目呈现后把材料标为已读。
+     * 读取工具的条目和字符位置，缺省从第一条开头读取。
      *
-     * @param materialId 材料标识
-     * @param total 材料条目总数
-     * @param included 本次实际呈现的条目下标
+     * @param arguments 工具参数
+     * @return 本页开始位置
      */
-    private void recordReadItems(String materialId, int total, List<Integer> included) {
-        Set<Integer> read = readItems.computeIfAbsent(materialId, ignored -> new LinkedHashSet<>());
-        read.addAll(included);
-        if (total == 0) {
-            // 空摘要没有条目，读取一次即可视为已呈现
-            completedMaterials.add(materialId);
-            return;
+    private static Cursor readCursor(ObjectNode arguments) {
+        return new Cursor(intArgument(arguments, "offset", 0, 0), intArgument(arguments, "charOffset", 0, 0));
+    }
+
+    /**
+     * 按回执字符数和条目数分页。页头随首条正文读取，空列表时可单独续读页头。
+     * 没有字符上限时，后续页也附带完整页头。
+     *
+     * @param arguments 工具参数，用于读取分页条数
+     * @param start 本页开始位置
+     * @param header 列表或材料的固定页头
+     * @param total 正文条目数
+     * @param empty 无条目时显示的正文
+     * @param render 根据条目下标生成正文
+     * @return 本页正文及下一次续读位置
+     * @throws IllegalArgumentException 读取位置无效，或字符上限无法容纳正文和续读位置
+     */
+    private TaskReadPage readPage(ObjectNode arguments, Cursor start, String header, int total, String empty,
+            IntFunction<String> render) {
+        int limit = intArgument(arguments, "limit", DEFAULT_PAGE_SIZE, 1);
+        TaskReadPage page = TaskReadPage.read(start, limit, Math.max(1, total), settings.readChars(), index -> {
+            String item = total == 0 ? empty : render.apply(index);
+            return index == 0 ? header + item : item;
+        });
+        if (settings.readChars() == 0 && start.offset() > 0) {
+            return new TaskReadPage(header + page.text(), page.next());
         }
-        for (int index = 0; index < total; index++) {
-            if (!read.contains(index)) {
-                return;
-            }
-        }
-        completedMaterials.add(materialId);
+        return page;
     }
 
     /**
@@ -420,19 +408,6 @@ final class TaskCuratorTools {
      */
     private static ToolResult failure(String callId, String message) {
         return new ToolResult(callId, ToolResult.Status.FAILURE, message, ToolResult.Source.HARNESS, Optional.empty());
-    }
-
-    /**
-     * 按配置截断工具输出。
-     *
-     * @param text 完整输出
-     * @return 截断后的输出
-     */
-    private String limited(String text) {
-        if (settings.readChars() <= 0 || text.length() <= settings.readChars()) {
-            return text;
-        }
-        return text.substring(0, settings.readChars()) + "\n（输出已截断，请使用 offset/limit 分段读取）\n";
     }
 
     /**
@@ -586,7 +561,10 @@ final class TaskCuratorTools {
         schema.put("type", "object");
         ObjectNode properties = schema.putObject("properties");
         properties.putObject("offset").put("type", "integer").put("minimum", 0);
-        properties.putObject("limit").put("type", "integer").put("minimum", 1);
+        properties.putObject("limit").put("type", "integer").put("minimum", 1)
+                .put("description", "本页最多读取的条目数");
+        properties.putObject("charOffset").put("type", "integer").put("minimum", 0)
+                .put("description", "当前条目内的续读位置，按上一页回执填写，读取新条目时省略");
         schema.putArray("required");
         return schema;
     }
@@ -597,13 +575,9 @@ final class TaskCuratorTools {
      * @return 参数对象 Schema
      */
     private static ObjectNode readMaterialSchema() {
-        ObjectNode schema = NODES.objectNode();
-        schema.put("type", "object");
-        ObjectNode properties = schema.putObject("properties");
-        properties.putObject("materialId").put("type", "string");
-        properties.putObject("offset").put("type", "integer").put("minimum", 0);
-        properties.putObject("limit").put("type", "integer").put("minimum", 1);
-        schema.putArray("required").add("materialId");
+        ObjectNode schema = pageSchema();
+        ((ObjectNode) schema.get("properties")).putObject("materialId").put("type", "string");
+        ((ArrayNode) schema.get("required")).add("materialId");
         return schema;
     }
 

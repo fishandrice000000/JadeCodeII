@@ -337,9 +337,9 @@ class StandardTaskMaintainerTest {
     void existingTopicBudgetKeepsRegisteredGroupExtractable() throws Exception {
         try (Fixture fixture = new Fixture(folder)) {
             Seed seed = fixture.seedSession("session-a", 1, "第 ");
-            // 246 tokens 是裁剪已有主题后接近上限的窗口；未裁剪的 50 个主题会超出该窗口
+            // 260 tokens 容纳包含事实条数上限的指令和裁剪后的主题，50 个完整主题会超出该窗口
             TaskMaintenanceSettings settings = new TaskMaintenanceSettings(Duration.ofSeconds(2),
-                    new ExtractionSettings(1, 246, 4000, 30, 20, "提炼 Task 记忆。", options()),
+                    new ExtractionSettings(1, 260, 4000, 30, 20, "提炼 Task 记忆。", options()),
                     new CurationSettings(12, 3, 100_000, 0, 0, 0, "整理 Task 记忆。", options()));
             FakeExtractor failing = new FakeExtractor(ignored -> Optional.empty());
             fixture.maintainer(settings, failing, defaultCurator(), Runnable::run)

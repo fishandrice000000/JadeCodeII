@@ -99,15 +99,16 @@ class StandardTaskMemoryExtractorTest {
     }
 
     /**
-     * 结构化工具 Schema 要求每条事实至少引用一个证据序号，外层空数组仍合法。
+     * 模型收到事实条数上限。Schema 要求每条事实至少引用一个证据序号，外层空数组仍合法。
      *
      * @throws Exception 创建目录或写入数据失败
      */
     @Test
     void recordSchemaRequiresEvidencePerItem() throws Exception {
         try (Fixture fixture = new Fixture(folder)) {
-            ObjectNode schema = TaskRolloutPrompts.prepare(fixture.contextA(), fixture.settings()).input()
-                    .tools().getFirst().inputSchema();
+            ModelInput input = TaskRolloutPrompts.prepare(fixture.contextA(), fixture.settings()).input();
+            assertTrue(input.systemInstructions().contains("最多记录 " + fixture.settings().maxSummaryItems() + " 条事实"));
+            ObjectNode schema = input.tools().getFirst().inputSchema();
             JsonNode item = schema.path("properties").path("items").path("items");
             List<String> required = new ArrayList<>();
             item.path("required").forEach(node -> required.add(node.asText()));

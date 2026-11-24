@@ -78,7 +78,7 @@ final class TaskRolloutPrompts {
         ModelInput.Options options = new ModelInput.Options(settings.modelOptions().provider(),
                 settings.modelOptions().model(), Optional.of("task-" + context.base().taskId()),
                 settings.modelOptions().maxOutputTokens());
-        ModelInput input = new ModelInput(options, settings.instructions(), List.of(message),
+        ModelInput input = new ModelInput(options, instructions(settings), List.of(message),
                 List.of(RECORD_DEFINITION));
         return new Prompt(input, evidence.stream().sorted().toList());
     }
@@ -91,12 +91,22 @@ final class TaskRolloutPrompts {
      * @return 不含历史说明的估算输入 token 数
      */
     static int fixedTokens(RolloutContext context, TaskMaintenanceSettings.ExtractionSettings settings) {
-        return estimateText(settings.instructions())
+        return estimateText(instructions(settings))
                 + estimateText(RECORD_DEFINITION.name() + RECORD_DEFINITION.description()
                         + RECORD_DEFINITION.inputSchema())
                 + estimateText(headerPrefix(context))
                 + Math.max(settings.existingTopicBudgetTokens(), estimateText(NO_TOPICS))
                 + estimateText(headerSuffix());
+    }
+
+    /**
+     * 将每份摘要可以保留的事实条数告知模型。规划和发送使用相同指令。
+     *
+     * @param settings 提炼配置
+     * @return 包含本次事实条数上限的系统指令
+     */
+    private static String instructions(TaskMaintenanceSettings.ExtractionSettings settings) {
+        return settings.instructions() + "\n本段历史最多记录 " + settings.maxSummaryItems() + " 条事实，请优先保留有证据且有长期价值的结论。";
     }
 
     /**

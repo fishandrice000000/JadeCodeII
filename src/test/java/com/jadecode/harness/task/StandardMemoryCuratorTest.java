@@ -27,10 +27,13 @@ import com.jadecode.harness.task.TaskStore.MemoryNote;
 import com.jadecode.harness.task.TaskStore.Scope;
 import com.jadecode.harness.task.TaskStore.TaskDefinition;
 import com.jadecode.harness.task.TaskStore.TaskSnapshot;
+import com.jadecode.harness.tool.ToolResult;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.Consumer;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -88,6 +91,95 @@ class StandardMemoryCuratorTest {
         assertEquals(List.of(1L, 1L, 1L, 2L), requests.stream().map(ModelRequest::turnNumber).toList());
         assertEquals(requests.get(0), requests.get(1));
         assertEquals(requests.get(0), requests.get(2));
+    }
+
+    /**
+     * 材料必须从头读齐，最后一页随下一次模型请求呈现后才能提交审阅。
+     */
+    @Test
+    void materialReviewRequiresAllFragmentsAndAnotherModelRequest() {
+        CurationContext context = longContext();
+        CurationSettings budgets = new CurationSettings(12, 3, 100_000, 0, 96, 2, "整理 Task 记忆。",
+                settings().modelOptions());
+        assertTrue(TaskCurationPrompts.systemInstructions(budgets).contains("最多包含 2 条记忆改动"));
+        TaskCuratorTools tools = new TaskCuratorTools(context, budgets);
+        ToolCallBlock read = readCall("read-1", "note:note-1");
+        ToolCallBlock submit = submitCall("submit-1", "note:note-1");
+        ToolCallBlock skip = new ToolCallBlock("skip", read.name(), read.arguments().deepCopy().put("charOffset", 50));
+        assertEquals(ToolResult.Status.FAILURE, tools.execute(skip).status());
+
+        String full = new TaskCuratorTools(context, settings()).execute(read).output();
+        assertEquals(full, readAllPages(tools, read, budgets.readChars(), () -> {
+            tools.promotePendingReads();
+            assertEquals(ToolResult.Status.FAILURE, tools.execute(submit).status());
+        }));
+        assertEquals(ToolResult.Status.FAILURE, tools.execute(submit).status());
+        tools.promotePendingReads();
+        assertEquals(ToolResult.Status.SUCCESS, tools.execute(submit).status());
+    }
+
+    /**
+     * 基线和材料列表的长页头及长条目都能续读，回执连同续读提示一起受字符上限约束。
+     */
+    @Test
+    void baselineAndMaterialListCanReadPastAnOversizedPage() {
+        CurationContext context = longContext();
+        CurationSettings budgets = new CurationSettings(12, 3, 100_000, 0, 50, 0, "整理 Task 记忆。",
+                settings().modelOptions());
+        TaskCuratorTools tools = new TaskCuratorTools(context, budgets);
+        TaskCuratorTools unlimited = new TaskCuratorTools(context, settings());
+        for (String name : List.of(TaskCuratorTools.READ_TASK, TaskCuratorTools.LIST_MATERIALS)) {
+            ToolCallBlock call = new ToolCallBlock("read", name, JsonNodeFactory.instance.objectNode());
+            assertEquals(unlimited.execute(call).output(), readAllPages(tools, call, budgets.readChars(), () -> {
+            }));
+        }
+    }
+
+    /**
+     * 构造含长页头、单条超长正文和补充平面字符的冻结材料。
+     *
+     * @return Curator 输入
+     */
+    private static CurationContext longContext() {
+        MemoryItem item = new MemoryItem("候选主题".repeat(25), Scope.shared(),
+                "长正文😀继续读取".repeat(27), List.of(1L));
+        TaskSnapshot base = new TaskSnapshot("task-1", 1, 1,
+                new TaskDefinition("较长的任务定义".repeat(20), List.of()), List.of(item), List.of());
+        return new CurationContext(base, List.of(), List.of(new MemoryNote("note-1", "session-1", item)));
+    }
+
+    /**
+     * 用回执中的位置逐页重建完整正文。
+     *
+     * @param tools 本轮工具
+     * @param first 第一次读取调用
+     * @param maxChars 回执字符上限
+     * @param onPartial 每个未完页读完后检查的行为
+     * @return 按页拼接的正文
+     */
+    private static String readAllPages(TaskCuratorTools tools, ToolCallBlock first, int maxChars, Runnable onPartial) {
+        Pattern footer = Pattern.compile("\n下一页: offset=(\\d+)(?:, charOffset=(\\d+))?\n$");
+        ObjectNode arguments = first.arguments().deepCopy();
+        StringBuilder body = new StringBuilder();
+        for (int count = 0; count < 100; count++) {
+            ToolResult result = tools.execute(new ToolCallBlock(first.providerCallId(), first.name(), arguments));
+            assertEquals(ToolResult.Status.SUCCESS, result.status(), result.output());
+            assertTrue(result.output().length() <= maxChars);
+            Matcher matcher = footer.matcher(result.output());
+            if (!matcher.find()) {
+                return body.append(result.output()).toString();
+            }
+            assertTrue(matcher.start() > 0);
+            assertFalse(Character.isHighSurrogate(result.output().charAt(matcher.start() - 1)));
+            body.append(result.output(), 0, matcher.start());
+            int offset = Integer.parseInt(matcher.group(1));
+            int charOffset = matcher.group(2) == null ? 0 : Integer.parseInt(matcher.group(2));
+            assertTrue(offset > arguments.path("offset").asInt()
+                    || offset == arguments.path("offset").asInt() && charOffset > arguments.path("charOffset").asInt());
+            arguments.put("offset", offset).put("charOffset", charOffset);
+            onPartial.run();
+        }
+        throw new AssertionError("续读没有到达末尾");
     }
 
     /**

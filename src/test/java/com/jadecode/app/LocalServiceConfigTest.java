@@ -1,6 +1,7 @@
 package com.jadecode.app;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.jadecode.app.LocalService.DeepSeekModel;
@@ -42,7 +43,9 @@ class LocalServiceConfigTest {
                         Duration.ofSeconds(3), List.of(Duration.ofSeconds(1), Duration.ofSeconds(2)),
                         Map.of(RequestRole.EXECUTOR, 6144, RequestRole.VERIFIER, 4096, RequestRole.DELIVERY, 3072),
                         1024, 256, 0),
-                new TaskMaintenanceConfig(0, 5, 1024, OptionalInt.of(100_000), 3072), "image:test",
+                new TaskMaintenanceConfig(0, OptionalInt.of(100_000), 1024, 14_000, 6_000, 25,
+                        OptionalInt.of(200_000), 3072, 5, 7, 500, 2),
+                "image:test",
                 Map.of(workspace, new WorkspaceExecution("image:project",
                         List.of(new CacheMount(workspace.resolve("cache"), "/cache")), List.of("make test"))));
         Path config = folder.resolve("service.json");
@@ -90,7 +93,7 @@ class LocalServiceConfigTest {
                   "stateDirectory": "state",
                   "model": {"type": "scripted", "scriptFile": "script.json"},
                   "execution": {"maxOutputTokens": {"verifier": 6000}, "retainedCompleteTurns": 0},
-                  "taskMaintenance": {"contextWaitSeconds": 0, "curationOutputTokens": 3000}
+                  "taskMaintenance": {"contextWaitSeconds": 0, "curationOutputTokens": 3000, "curationMaxEdits": 9}
                 }
                 """, StandardCharsets.UTF_8);
         Settings settings = LocalServiceConfig.load(config);
@@ -99,7 +102,12 @@ class LocalServiceConfigTest {
         assertEquals(32_768, settings.execution().summaryOutputTokens());
         assertEquals(4000, settings.execution().toolResultExcerptChars());
         assertEquals(0, settings.execution().retainedCompleteTurns());
-        assertEquals(new TaskMaintenanceConfig(0, 12, 32_768, OptionalInt.empty(), 3000), settings.taskMaintenance());
+        assertEquals(new TaskMaintenanceConfig(0, OptionalInt.empty(), 32_768, 16_000, 8_000, 50,
+                OptionalInt.empty(), 3000, 12, 0, 0, 9), settings.taskMaintenance());
+        LocalServiceConfig.write(config, settings);
+        String written = Files.readString(config);
+        assertFalse(written.contains("extractionInputWindowTokens"));
+        assertFalse(written.contains("curationInputWindowTokens"));
     }
 
     /**
@@ -123,6 +131,13 @@ class LocalServiceConfigTest {
                 "\"taskMaintenance\": {\"curationTurnLimit\": 0}",
                 "\"taskMaintenance\": {\"extractionOutputTokens\": 0}",
                 "\"taskMaintenance\": {\"curationOutputTokens\": 1.5}",
+                "\"taskMaintenance\": {\"extractionToolResultExcerptChars\": 0}",
+                "\"taskMaintenance\": {\"extractionExistingTopicBudgetTokens\": 0}",
+                "\"taskMaintenance\": {\"extractionMaxSummaryItems\": 0}",
+                "\"taskMaintenance\": {\"curationInputWindowTokens\": 0}",
+                "\"taskMaintenance\": {\"curationToolCallLimit\": -1}",
+                "\"taskMaintenance\": {\"curationReadChars\": -1}",
+                "\"taskMaintenance\": {\"curationMaxEdits\": -1}",
                 "\"taskMaintenance\": {\"contextWait\": 0}")) {
             Files.writeString(config, """
                     {"stateDirectory":"state","model":{"type":"scripted","scriptFile":"script.json"},%s}

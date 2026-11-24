@@ -14,19 +14,19 @@ final class TaskCurationPrompts {
     }
 
     /**
-     * 生成固定协议指令和用户配置的整理指令。
+     * 生成整理协议、配置的指令，以及本轮适用的提交条数上限。
      *
      * @param settings 整理配置
      * @return 系统指令
      */
     static String systemInstructions(TaskMaintenanceSettings.CurationSettings settings) {
-        return """
+        String instructions = """
                 你是 JadeCode II 的 Task Memory Curator。你的职责是整理跨 Session 共享的 Task 记忆，\
                 而不是执行编码任务，也不能修改用户设定的共享目标与约束。
 
                 必须遵守以下协议：
                 1. 使用 read_task 查看基线版本的定义、覆盖范围和记忆；使用 list_materials 查看本轮材料索引；\
-                使用 read_material 读取材料正文。只看到索引不能把材料标记为已审阅。
+                使用 read_material 读取材料正文。按回执给出的 offset 和 charOffset 续读。只看到索引或一部分正文不能把材料标记为已审阅。
                 2. 记忆条目以 (topic, scope) 定位。更新保持身份；改名或换作用域使用移除加新增；\
                 归并到已有条目可以使用更新加移除。同一身份在一次提交中只能操作一次。
                 3. 新增和更新必须给出正文和至少一项证据；移除必须说明理由并给出至少一项依据。\
@@ -44,6 +44,10 @@ final class TaskCurationPrompts {
 
                 补充整理要求：
                 """ + settings.instructions();
+        if (settings.maxEdits() > 0) {
+            instructions += "\n单次提交最多包含 " + settings.maxEdits() + " 条记忆改动，请在提交前筛选。";
+        }
+        return instructions;
     }
 
     /**

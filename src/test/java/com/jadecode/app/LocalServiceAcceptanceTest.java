@@ -113,7 +113,7 @@ class LocalServiceAcceptanceTest {
     }
 
     /**
-     * 通过正式服务走完验收和 Task 维护，并核对 Executor、Verifier 快照记录的独立模型输出额度。
+     * 通过正式服务核对 Executor、Verifier 的独立输出额度，以及能容纳长材料的 Curator 独立输入窗口。
      *
      * @throws Exception 启动、HTTP 或轮询失败
      */
@@ -126,8 +126,19 @@ class LocalServiceAcceptanceTest {
                 {
                   "stateDirectory": "verification-state",
                   "model": {"type": "scripted", "scriptFile": "verification-script.json"},
-                  "execution": {"maxOutputTokens": {"executor": 6144, "verifier": 4096}},
-                  "taskMaintenance": {"contextWaitSeconds": 0, "curationTurnLimit": 2}
+                  "execution": {"inputWindowTokens": 4000, "maxOutputTokens": {"executor": 6144, "verifier": 4096}},
+                  "taskMaintenance": {
+                    "contextWaitSeconds": 0,
+                    "extractionInputWindowTokens": 30000,
+                    "extractionToolResultExcerptChars": 12000,
+                    "extractionExistingTopicBudgetTokens": 5000,
+                    "extractionMaxSummaryItems": 20,
+                    "curationInputWindowTokens": 10000,
+                    "curationTurnLimit": 2,
+                    "curationToolCallLimit": 2,
+                    "curationReadChars": 24000,
+                    "curationMaxEdits": 1
+                  }
                 }
                 """, StandardCharsets.UTF_8);
         Settings settings = LocalServiceConfig.load(configFile);
@@ -284,7 +295,7 @@ class LocalServiceAcceptanceTest {
     }
 
     /**
-     * 添加空 Task 摘要和 Curator 提交，驱动 Task 维护发布覆盖。
+     * 添加长 Task 摘要和 Curator 提交。材料读入后需要超过执行输入上限的整理窗口。
      *
      * @param requests 普通请求对象
      * @param root 脚本根对象
@@ -293,7 +304,11 @@ class LocalServiceAcceptanceTest {
         ArrayNode extraction = JSON.createArrayNode();
         ObjectNode record = JSON.createObjectNode().put("type", "toolCall").put("providerCallId", "provider-task")
                 .put("name", "record_task_memory");
-        record.set("arguments", JSON.createObjectNode().set("items", JSON.createArrayNode()));
+        ObjectNode extractionArguments = JSON.createObjectNode();
+        ObjectNode material = extractionArguments.putArray("items").addObject()
+                .put("topic", "长验收材料").put("scope", "shared").put("text", "验收材料".repeat(5000));
+        material.putArray("evidenceSequences").add(1);
+        record.set("arguments", extractionArguments);
         extraction.add(record);
         requests.set("task-rollout-1", JSON.createArrayNode().add(attempt(extraction)));
         ArrayNode curator = root.putArray("curator");

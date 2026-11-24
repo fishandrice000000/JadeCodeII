@@ -34,22 +34,41 @@ java -cp "target/classes:$(cat target/test-classpath.txt)" com.jadecode.app.Loca
 
 服务会打印实际回环地址。`stateDirectory` 下固定保存 `jadecodeii.db` 和 `verification-copies/`；重启使用同一目录。关闭使用 `Ctrl+C`，未结束的 run 保留断点供下次启动恢复。
 
-| 可选配置 | 默认值 | 作用 |
+**执行配置**
+
+| `execution` 下的键 | 默认值 | 作用 |
 | --- | --- | --- |
-| `execution.maxOutputTokens.executor` | 32768 | Executor 单请求的输出 token 上限 |
-| `execution.maxOutputTokens.verifier` | 32768 | Verifier 单请求的输出 token 上限 |
-| `execution.maxOutputTokens.delivery` | 32768 | 交付判定单请求的输出 token 上限 |
-| `execution.modelAttempts` | 3 | 同一模型请求的尝试次数上限，含首次，适用于上下文摘要和 Task 维护 |
-| `execution.inputWindowTokens` | 1000000 | 执行请求配置的输入上限，实际窗口还受模型额度约束 |
-| `execution.compactionThresholdTokens` | 模型总窗口的 90% | 自动压缩的输入估算门限，实际值至多等于该角色的有效输入窗口 |
-| `execution.summaryOutputTokens` | 32768 | 每次上下文摘要请求的输出 token 上限 |
-| `execution.toolResultExcerptChars` | 4000 | 工具结果正文片段和按需回读的回执字符额度，回执页头也占用额度 |
-| `execution.retainedCompleteTurns` | 2 | 压缩时保留在摘要之外的最近完整 turn 数，0 表示允许压缩全部符合条件的完整 turn |
-| `taskMaintenance.contextWaitSeconds` | 60 | Executor 重组上下文时等待 Task 新版本的最长秒数，0 表示立即读取已发布版本，后台仍会维护 |
-| `taskMaintenance.curationTurnLimit` | 12 | Curator 每轮可处理的完整模型回复数，单个 turn 的重试沿用 `execution.modelAttempts` |
-| `taskMaintenance.extractionInputWindowTokens` | 继承 `execution.inputWindowTokens` | 提炼输入配置上限，应用模型预算后的窗口同时约束历史分组和请求发送 |
-| `taskMaintenance.extractionOutputTokens` | 32768 | rollout 提炼请求的输出 token 上限 |
-| `taskMaintenance.curationOutputTokens` | 32768 | Curator 单请求的输出 token 上限 |
+| `executorReplyLimit` | 40 | 新 run 的 Executor 完整回复数上限 |
+| `verifierReplyMinimum` | 10 | 单次验收的 Verifier 完整回复数下限 |
+| `verifierReplyRatio` | 0.5 | 单次验收按 Executor 额度乘以比例后向下取整，再和 Verifier 下限取较大值。结果与 Executor 额度相同时调整一个单位 |
+| `modelAttempts` | 3 | 单个逻辑模型请求的尝试次数上限，含首次。Executor、Verifier、交付判定、上下文摘要、Task 提炼和 Curator 共用该上限 |
+| `inputWindowTokens` | 1000000 | 请求配置的输入 token 上限，实际窗口还受模型额度约束 |
+| `compactionThresholdTokens` | 模型总窗口的 90% | 自动压缩的输入估算门限，实际值至多等于该角色的有效输入窗口 |
+| `maxOutputTokens` | 各键 32768 | 按 `executor`、`verifier` 和 `delivery` 设置单请求输出 token 上限 |
+| `summaryOutputTokens` | 32768 | 每次上下文摘要请求的输出 token 上限 |
+| `toolResultExcerptChars` | 4000 | 工具结果正文片段和按需回读的回执字符额度，回执页头也占用额度 |
+| `retainedCompleteTurns` | 2 | 压缩时保留在摘要之外的最近完整 turn 数，0 表示允许压缩全部符合条件的完整 turn |
+| `toolTimeoutSeconds` | 120 | 未显式指定时的单工具等待时限，单位秒 |
+| `maxShellTimeoutSeconds` | 3600 | Shell 可显式指定的单工具时限上限，单位秒 |
+| `stopAttemptTimeoutSeconds` | 5 | 单次 Sandbox 停止确认限时，单位秒 |
+| `stopRetryDelaysSeconds` | `[5, 10, 20, 40, 80]` | Sandbox 停止确认失败后按顺序重试的等待时间，单位秒 |
+
+**Task 维护配置**
+
+| `taskMaintenance` 下的键 | 默认值 | 作用 |
+| --- | --- | --- |
+| `contextWaitSeconds` | 60 | Executor 重组上下文时等待 Task 新版本的最长秒数，0 表示立即读取已发布版本，后台仍会维护 |
+| `extractionInputWindowTokens` | 继承 `execution.inputWindowTokens` | 提炼输入 token 上限，按提炼输出预算计算有效窗口，约束历史分组和请求发送 |
+| `extractionOutputTokens` | 32768 | rollout 提炼请求的输出 token 上限 |
+| `extractionToolResultExcerptChars` | 16000 | 提炼输入中每条工具结果的正文片段字符数 |
+| `extractionExistingTopicBudgetTokens` | 8000 | 提炼输入为已有记忆主题预留的估算 token 数 |
+| `extractionMaxSummaryItems` | 50 | 每份 rollout 摘要最多保留的事实条数 |
+| `curationInputWindowTokens` | 继承 `execution.inputWindowTokens` | Curator 输入 token 上限，显式配置可独立取值，并按其输出预算计算有效窗口 |
+| `curationOutputTokens` | 32768 | Curator 单请求的输出 token 上限 |
+| `curationTurnLimit` | 12 | Curator 每轮可处理的完整模型回复数，单个 turn 的重试沿用 `execution.modelAttempts` |
+| `curationToolCallLimit` | 0 | 每轮整理的工具调用数上限，提交调用也计入，0 表示无额外上限 |
+| `curationReadChars` | 0 | 单次成功读取回执的字符上限，含续读提示，0 表示无额外上限 |
+| `curationMaxEdits` | 0 | 单次整理提交的最大记忆改动条数，0 表示无额外上限 |
 
 `execution.maxOutputTokens` 是按请求用途填写的 JSON 对象，省略的键各自使用默认值。计算有效输入窗口时，从模型总窗口中扣除输出预留和 3% 的估算余量。输出预留取模型总窗口的 5% 和该类请求输出上限两者中较大的值。服务重启后，新组装的请求使用当前配置，重试已保存的请求时沿用原输入快照。
 

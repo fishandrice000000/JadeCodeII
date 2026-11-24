@@ -56,9 +56,6 @@ import java.util.concurrent.TimeUnit;
  */
 public final class StandardLocalService implements LocalService {
 
-    /** Task 提炼单条工具结果进入输入的字符上限。 */
-    private static final int EXTRACTION_TOOL_RESULT_EXCERPT_CHARS = 4000;
-
     /** 关闭时等待后台任务退出的上限。 */
     private static final Duration SHUTDOWN_TIMEOUT = Duration.ofSeconds(60);
 
@@ -419,7 +416,7 @@ public final class StandardLocalService implements LocalService {
     }
 
     /**
-     * 为执行循环和 Task 维护器构造共用设置。提炼窗口缺省时继承执行窗口，两类请求均按各自
+     * 为执行循环和 Task 维护器构造共用设置。提炼和整理的窗口缺省时继承执行窗口，两类请求均按各自
      * 的输出预算计算有效输入上限，并使用执行配置的单请求尝试次数。
      *
      * @param base 服务模型基础配置
@@ -437,13 +434,16 @@ public final class StandardLocalService implements LocalService {
         int extractionWindow = ServiceModel.TOKEN_LIMITS.inputWindow(
                 maintenance.extractionInputWindowTokens().orElse(execution.inputWindowTokens()),
                 maintenance.extractionOutputTokens());
-        int curationWindow = ServiceModel.TOKEN_LIMITS.inputWindow(execution.inputWindowTokens(),
+        int curationWindow = ServiceModel.TOKEN_LIMITS.inputWindow(
+                maintenance.curationInputWindowTokens().orElse(execution.inputWindowTokens()),
                 maintenance.curationOutputTokens());
         ExtractionSettings extraction = new ExtractionSettings(execution.modelAttempts(),
-                extractionWindow, EXTRACTION_TOOL_RESULT_EXCERPT_CHARS, 2000, 50,
+                extractionWindow, maintenance.extractionToolResultExcerptChars(),
+                maintenance.extractionExistingTopicBudgetTokens(), maintenance.extractionMaxSummaryItems(),
                 EXTRACTION_INSTRUCTIONS, extractionOptions);
         CurationSettings curation = new CurationSettings(maintenance.curationTurnLimit(), execution.modelAttempts(),
-                curationWindow, 0, 0, 0, CURATION_INSTRUCTIONS, curationOptions);
+                curationWindow, maintenance.curationToolCallLimit(), maintenance.curationReadChars(),
+                maintenance.curationMaxEdits(), CURATION_INSTRUCTIONS, curationOptions);
         return new TaskMaintenanceSettings(Duration.ofSeconds(maintenance.contextWaitSeconds()), extraction, curation);
     }
 

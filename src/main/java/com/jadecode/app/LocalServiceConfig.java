@@ -175,7 +175,7 @@ public final class LocalServiceConfig {
     }
 
     /**
-     * 把 Task 的等待时间、调用次数和输出预算转换为 JSON。
+     * 把 Task 的等待时间与提炼、整理预算转换为 JSON。省略未覆盖的输入上限。
      *
      * @param taskMaintenance Task 维护配置
      * @return 使用整数保存预算的 JSON 对象
@@ -183,11 +183,19 @@ public final class LocalServiceConfig {
     private static ObjectNode taskMaintenanceTree(TaskMaintenanceConfig taskMaintenance) {
         ObjectNode node = NODES.objectNode();
         node.put("contextWaitSeconds", taskMaintenance.contextWaitSeconds());
-        node.put("curationTurnLimit", taskMaintenance.curationTurnLimit());
-        node.put("extractionOutputTokens", taskMaintenance.extractionOutputTokens());
         taskMaintenance.extractionInputWindowTokens()
                 .ifPresent(value -> node.put("extractionInputWindowTokens", value));
+        node.put("extractionOutputTokens", taskMaintenance.extractionOutputTokens());
+        node.put("extractionToolResultExcerptChars", taskMaintenance.extractionToolResultExcerptChars());
+        node.put("extractionExistingTopicBudgetTokens", taskMaintenance.extractionExistingTopicBudgetTokens());
+        node.put("extractionMaxSummaryItems", taskMaintenance.extractionMaxSummaryItems());
+        taskMaintenance.curationInputWindowTokens()
+                .ifPresent(value -> node.put("curationInputWindowTokens", value));
         node.put("curationOutputTokens", taskMaintenance.curationOutputTokens());
+        node.put("curationTurnLimit", taskMaintenance.curationTurnLimit());
+        node.put("curationToolCallLimit", taskMaintenance.curationToolCallLimit());
+        node.put("curationReadChars", taskMaintenance.curationReadChars());
+        node.put("curationMaxEdits", taskMaintenance.curationMaxEdits());
         return node;
     }
 
@@ -340,14 +348,24 @@ public final class LocalServiceConfig {
         if (!node.isObject()) {
             throw new IllegalArgumentException("taskMaintenance 必须是 JSON 对象");
         }
-        requireAllowed(node, Set.of("contextWaitSeconds", "curationTurnLimit", "extractionOutputTokens",
-                "extractionInputWindowTokens", "curationOutputTokens"), "taskMaintenance");
+        requireAllowed(node, Set.of("contextWaitSeconds", "extractionInputWindowTokens", "extractionOutputTokens",
+                "extractionToolResultExcerptChars", "extractionExistingTopicBudgetTokens", "extractionMaxSummaryItems",
+                "curationInputWindowTokens", "curationOutputTokens", "curationTurnLimit", "curationToolCallLimit",
+                "curationReadChars", "curationMaxEdits"), "taskMaintenance");
         return new TaskMaintenanceConfig(
                 optionalInt(node, "contextWaitSeconds", defaults.contextWaitSeconds()),
-                optionalInt(node, "curationTurnLimit", defaults.curationTurnLimit()),
-                optionalInt(node, "extractionOutputTokens", defaults.extractionOutputTokens()),
                 optionalPositiveInt(node, "extractionInputWindowTokens"),
-                optionalInt(node, "curationOutputTokens", defaults.curationOutputTokens()));
+                optionalInt(node, "extractionOutputTokens", defaults.extractionOutputTokens()),
+                optionalInt(node, "extractionToolResultExcerptChars", defaults.extractionToolResultExcerptChars()),
+                optionalInt(node, "extractionExistingTopicBudgetTokens",
+                        defaults.extractionExistingTopicBudgetTokens()),
+                optionalInt(node, "extractionMaxSummaryItems", defaults.extractionMaxSummaryItems()),
+                optionalPositiveInt(node, "curationInputWindowTokens"),
+                optionalInt(node, "curationOutputTokens", defaults.curationOutputTokens()),
+                optionalInt(node, "curationTurnLimit", defaults.curationTurnLimit()),
+                optionalInt(node, "curationToolCallLimit", defaults.curationToolCallLimit()),
+                optionalInt(node, "curationReadChars", defaults.curationReadChars()),
+                optionalInt(node, "curationMaxEdits", defaults.curationMaxEdits()));
     }
 
     /**
