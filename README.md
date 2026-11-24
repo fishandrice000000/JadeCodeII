@@ -42,11 +42,13 @@ cd web-tests && npm run test:real
 
 该入口创建两份独立临时状态目录和 Workspace，启动端口为 `0` 的真实服务，并从 `JADECODEII_SERVICE_URL` 读取实际地址。成功时删除临时目录，失败时保留日志和证据目录。
 
-真实模型评估需要设置 `OPENCODE_GO_API_KEY`：
+真实模型评估需要显式设置 `OPENCODE_GO_API_KEY`：
 
 ```sh
-mvn -B -Dtest=RealModelEvaluationTest test
+scripts/evaluate-real-model.sh
 ```
+
+评估运行两个独立任务，输出到本地 `docs/specs/implementations/09-real-model-*.md`。
 
 ## Web 工作台
 
