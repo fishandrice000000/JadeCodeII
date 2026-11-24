@@ -27,7 +27,7 @@ class LocalServiceConfigTest {
     Path folder;
 
     /**
-     * 写出再读取后保持状态目录、模型来源、执行参数和 Workspace 配置。
+     * 写出再读取后保持状态目录、模型来源、执行参数、Task 预算和 Workspace 配置。
      *
      * @throws Exception 文件读写失败
      */
@@ -37,8 +37,10 @@ class LocalServiceConfigTest {
         Path script = Files.writeString(folder.resolve("script.json"), "{}", StandardCharsets.UTF_8);
         Settings original = new Settings(folder.resolve("state"), 0, new LocalService.ScriptedModel(script),
                 new ExecutionSettings(12, 5, 0.4, 4, 3, 200_000, 150_000, Duration.ofSeconds(30), 120,
-                        Duration.ofSeconds(3), List.of(Duration.ofSeconds(1), Duration.ofSeconds(2))),
-                "image:test", Map.of(workspace, new WorkspaceExecution("image:project",
+                        Duration.ofSeconds(3), List.of(Duration.ofSeconds(1), Duration.ofSeconds(2)),
+                        6144, 1024, 256, 0),
+                new TaskMaintenanceConfig(0, 5, 1024, 3072), "image:test",
+                Map.of(workspace, new WorkspaceExecution("image:project",
                         List.of(new CacheMount(workspace.resolve("cache"), "/cache")), List.of("make test"))));
         Path config = folder.resolve("service.json");
         LocalServiceConfig.write(config, original);
@@ -47,7 +49,7 @@ class LocalServiceConfigTest {
     }
 
     /**
-     * 省略 execution 时使用默认值，并支持相对状态目录和 DeepSeek 供应商。
+     * 省略 execution 和 taskMaintenance 时使用默认值，并支持相对状态目录和 DeepSeek 供应商。
      *
      * @throws Exception 文件读写失败
      */
@@ -64,10 +66,60 @@ class LocalServiceConfigTest {
         Settings loaded = LocalServiceConfig.load(config);
         assertEquals(folder.resolve("nested/state"), loaded.stateDirectory());
         assertEquals(ExecutionSettings.defaults(), loaded.execution());
+        assertEquals(TaskMaintenanceConfig.defaults(), loaded.taskMaintenance());
         DeepSeekModel model = (DeepSeekModel) loaded.modelSource();
         assertEquals(Provider.OPENCODE_GO, model.provider());
         assertEquals(LocalServiceConfig.DEFAULT_SANDBOX_IMAGE, loaded.defaultSandboxImage());
         assertEquals(Map.of(), loaded.workspaces());
+    }
+
+    /**
+     * 部分覆盖时各模型预算独立取值，零等待和零保留 turn 可经 JSON 传入。
+     *
+     * @throws Exception 文件读写失败
+     */
+    @Test
+    void readsIndependentBudgetsAndAllowsZeroWaitAndRetention() throws Exception {
+        Path config = folder.resolve("partial.json");
+        Files.writeString(config, """
+                {
+                  "stateDirectory": "state",
+                  "model": {"type": "scripted", "scriptFile": "script.json"},
+                  "execution": {"maxOutputTokens": 6000, "retainedCompleteTurns": 0},
+                  "taskMaintenance": {"contextWaitSeconds": 0, "curationOutputTokens": 3000}
+                }
+                """, StandardCharsets.UTF_8);
+        Settings settings = LocalServiceConfig.load(config);
+        assertEquals(6000, settings.execution().maxOutputTokens());
+        assertEquals(2048, settings.execution().summaryOutputTokens());
+        assertEquals(4000, settings.execution().toolResultExcerptChars());
+        assertEquals(0, settings.execution().retainedCompleteTurns());
+        assertEquals(new TaskMaintenanceConfig(0, 12, 2048, 3000), settings.taskMaintenance());
+    }
+
+    /**
+     * 拒绝无效预算和未知的 Task 维护字段。
+     *
+     * @throws Exception 文件写入失败
+     */
+    @Test
+    void rejectsInvalidBudgets() throws Exception {
+        Path config = folder.resolve("invalid-budget.json");
+        for (String fields : List.of(
+                "\"execution\": {\"maxOutputTokens\": 0}",
+                "\"execution\": {\"summaryOutputTokens\": 0}",
+                "\"execution\": {\"toolResultExcerptChars\": 0}",
+                "\"execution\": {\"retainedCompleteTurns\": -1}",
+                "\"taskMaintenance\": {\"contextWaitSeconds\": -1}",
+                "\"taskMaintenance\": {\"curationModelCallLimit\": 0}",
+                "\"taskMaintenance\": {\"extractionOutputTokens\": 0}",
+                "\"taskMaintenance\": {\"curationOutputTokens\": 1.5}",
+                "\"taskMaintenance\": {\"contextWait\": 0}")) {
+            Files.writeString(config, """
+                    {"stateDirectory":"state","model":{"type":"scripted","scriptFile":"script.json"},%s}
+                    """.formatted(fields), StandardCharsets.UTF_8);
+            assertThrows(IllegalArgumentException.class, () -> LocalServiceConfig.load(config), fields);
+        }
     }
 
     /**

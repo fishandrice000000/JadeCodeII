@@ -103,7 +103,7 @@ class LocalServiceNetworkAcceptanceTest {
         Path certificates = generateCertificates(targetA, targetB);
         Path script = writeScript(targetA, targetB);
         Settings settings = new Settings(folder.resolve("state"), 0, new ScriptedModel(script),
-                ExecutionSettings.defaults(), IMAGE,
+                ExecutionSettings.defaults(), TaskMaintenanceConfig.defaults(), IMAGE,
                 Map.of(workspace, new WorkspaceExecution(IMAGE,
                         List.of(new CacheMount(certificates, "/certs")), List.of())));
         try (StandardLocalService service = new StandardLocalService()) {

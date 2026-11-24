@@ -5,6 +5,18 @@
     "type": "deepseek",
     "provider": "opencode-go"
   },
+  "execution": {
+    "maxOutputTokens": 8192,
+    "summaryOutputTokens": 2048,
+    "toolResultExcerptChars": 4000,
+    "retainedCompleteTurns": 2
+  },
+  "taskMaintenance": {
+    "contextWaitSeconds": 30,
+    "curationModelCallLimit": 12,
+    "extractionOutputTokens": 2048,
+    "curationOutputTokens": 4096
+  },
   "defaultSandboxImage": "jadecodeii-sandbox:dev",
   "workspaces": {}
 }

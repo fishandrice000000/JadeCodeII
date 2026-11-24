@@ -29,8 +29,9 @@ import java.util.Set;
 
 /**
  * 从 JSON 文件读取和写出本地服务的启动设置。
- * 文件中的相对路径按配置文件所在目录解析。执行参数可以省略，省略时使用
- * {@link ExecutionSettings#defaults()}；Workspace 条目可以省略，省略时使用基础镜像且不挂载缓存。
+ * 文件中的相对路径按配置文件所在目录解析。执行和 Task 维护字段缺省时分别使用
+ * {@link ExecutionSettings#defaults()} 和 {@link TaskMaintenanceConfig#defaults()}。
+ * Workspace 条目可以省略，省略时使用基础镜像且不挂载缓存。
  */
 public final class LocalServiceConfig {
 
@@ -69,15 +70,16 @@ public final class LocalServiceConfig {
             throw new IllegalArgumentException("服务配置必须是 JSON 对象: " + config);
         }
         Path base = config.getParent() == null ? Path.of("").toAbsolutePath() : config.getParent();
-        requireAllowed(root, Set.of("stateDirectory", "port", "model", "execution", "defaultSandboxImage",
-                "workspaces"), "服务配置");
+        requireAllowed(root, Set.of("stateDirectory", "port", "model", "execution", "taskMaintenance",
+                "defaultSandboxImage", "workspaces"), "服务配置");
         Path stateDirectory = resolve(base, requireText(root, "stateDirectory", "服务配置"));
         int port = optionalInt(root, "port", 0);
         ModelSource model = readModel(root.get("model"), base);
         ExecutionSettings execution = readExecution(root.get("execution"));
+        TaskMaintenanceConfig taskMaintenance = readTaskMaintenance(root.get("taskMaintenance"));
         String defaultImage = optionalText(root, "defaultSandboxImage", DEFAULT_SANDBOX_IMAGE);
         Map<Path, WorkspaceExecution> workspaces = readWorkspaces(root.get("workspaces"), base, defaultImage);
-        return new Settings(stateDirectory, port, model, execution, defaultImage, workspaces);
+        return new Settings(stateDirectory, port, model, execution, taskMaintenance, defaultImage, workspaces);
     }
 
     /**
@@ -111,6 +113,7 @@ public final class LocalServiceConfig {
         root.put("port", settings.port());
         root.set("model", modelTree(settings.modelSource()));
         root.set("execution", executionTree(settings.execution()));
+        root.set("taskMaintenance", taskMaintenanceTree(settings.taskMaintenance()));
         root.put("defaultSandboxImage", settings.defaultSandboxImage());
         ObjectNode workspaces = root.putObject("workspaces");
         settings.workspaces().forEach((workspace, project) -> workspaces.set(workspace.toString(),
@@ -159,6 +162,25 @@ public final class LocalServiceConfig {
         node.put("stopAttemptTimeoutSeconds", execution.stopAttemptTimeout().toSeconds());
         ArrayNode delays = node.putArray("stopRetryDelaysSeconds");
         execution.stopRetryDelays().forEach(delay -> delays.add(delay.toSeconds()));
+        node.put("maxOutputTokens", execution.maxOutputTokens());
+        node.put("summaryOutputTokens", execution.summaryOutputTokens());
+        node.put("toolResultExcerptChars", execution.toolResultExcerptChars());
+        node.put("retainedCompleteTurns", execution.retainedCompleteTurns());
+        return node;
+    }
+
+    /**
+     * 把 Task 的等待时间、调用次数和输出预算转换为 JSON。
+     *
+     * @param taskMaintenance Task 维护配置
+     * @return 使用整数保存预算的 JSON 对象
+     */
+    private static ObjectNode taskMaintenanceTree(TaskMaintenanceConfig taskMaintenance) {
+        ObjectNode node = NODES.objectNode();
+        node.put("contextWaitSeconds", taskMaintenance.contextWaitSeconds());
+        node.put("curationModelCallLimit", taskMaintenance.curationModelCallLimit());
+        node.put("extractionOutputTokens", taskMaintenance.extractionOutputTokens());
+        node.put("curationOutputTokens", taskMaintenance.curationOutputTokens());
         return node;
     }
 
@@ -235,7 +257,8 @@ public final class LocalServiceConfig {
         requireAllowed(node, Set.of("executorReplyLimit", "verifierReplyMinimum", "verifierReplyRatio",
                 "modelAttempts", "compactionAttempts", "inputWindowTokens", "compactionThresholdTokens",
                 "toolTimeoutSeconds", "maxShellTimeoutSeconds", "stopAttemptTimeoutSeconds",
-                "stopRetryDelaysSeconds"), "execution");
+                "stopRetryDelaysSeconds", "maxOutputTokens", "summaryOutputTokens", "toolResultExcerptChars",
+                "retainedCompleteTurns"), "execution");
         List<Duration> delays = defaults.stopRetryDelays();
         JsonNode delayNode = node.get("stopRetryDelaysSeconds");
         if (delayNode != null) {
@@ -262,7 +285,35 @@ public final class LocalServiceConfig {
                 optionalInt(node, "maxShellTimeoutSeconds", defaults.maxShellTimeoutSeconds()),
                 Duration.ofSeconds(optionalLong(node, "stopAttemptTimeoutSeconds",
                         defaults.stopAttemptTimeout().toSeconds())),
-                delays);
+                delays,
+                optionalInt(node, "maxOutputTokens", defaults.maxOutputTokens()),
+                optionalInt(node, "summaryOutputTokens", defaults.summaryOutputTokens()),
+                optionalInt(node, "toolResultExcerptChars", defaults.toolResultExcerptChars()),
+                optionalInt(node, "retainedCompleteTurns", defaults.retainedCompleteTurns()));
+    }
+
+    /**
+     * 读取 Task 维护参数，为缺省字段保留服务默认预算。
+     *
+     * @param node Task 维护配置节点，缺省时为空
+     * @return 已校验的 Task 维护配置
+     * @throws IllegalArgumentException 节点不是对象、字段未知或预算无效
+     */
+    private static TaskMaintenanceConfig readTaskMaintenance(JsonNode node) {
+        TaskMaintenanceConfig defaults = TaskMaintenanceConfig.defaults();
+        if (node == null) {
+            return defaults;
+        }
+        if (!node.isObject()) {
+            throw new IllegalArgumentException("taskMaintenance 必须是 JSON 对象");
+        }
+        requireAllowed(node, Set.of("contextWaitSeconds", "curationModelCallLimit", "extractionOutputTokens",
+                "curationOutputTokens"), "taskMaintenance");
+        return new TaskMaintenanceConfig(
+                optionalInt(node, "contextWaitSeconds", defaults.contextWaitSeconds()),
+                optionalInt(node, "curationModelCallLimit", defaults.curationModelCallLimit()),
+                optionalInt(node, "extractionOutputTokens", defaults.extractionOutputTokens()),
+                optionalInt(node, "curationOutputTokens", defaults.curationOutputTokens()));
     }
 
     /**

@@ -1,6 +1,5 @@
 package com.jadecode.app;
 
-import com.jadecode.app.LocalService.Settings;
 import com.jadecode.app.web.http.LocalWebServer;
 import com.jadecode.app.web.service.StandardSessionApi;
 import com.jadecode.app.web.service.StandardSessionUpdates;
@@ -55,21 +54,6 @@ import java.util.concurrent.TimeUnit;
  * 最后关闭数据库；未结束的 run 保留持久断点供下一次启动恢复。
  */
 public final class StandardLocalService implements LocalService {
-
-    /** 工具结果进入模型输入的片段字符数。 */
-    private static final int TOOL_RESULT_EXCERPT_CHARS = 4000;
-
-    /** 摘要请求的输出上限。 */
-    private static final int SUMMARY_OUTPUT_TOKENS = 2048;
-
-    /** Task 提炼请求的输出上限。 */
-    private static final int EXTRACTION_OUTPUT_TOKENS = 2048;
-
-    /** Memory Curator 请求的输出上限。 */
-    private static final int CURATION_OUTPUT_TOKENS = 4096;
-
-    /** 每次压缩保留的最近完整 turn 数。 */
-    private static final int RETAINED_COMPLETE_TURNS = 2;
 
     /** Task 提炼单条工具结果进入输入的字符上限。 */
     private static final int EXTRACTION_TOOL_RESULT_EXCERPT_CHARS = 4000;
@@ -172,7 +156,8 @@ public final class StandardLocalService implements LocalService {
         try {
             Files.createDirectories(settings.stateDirectory());
             Files.createDirectories(settings.verificationCopies());
-            ServiceModel model = ServiceModel.create(settings.modelSource());
+            ExecutionSettings execution = settings.execution();
+            ServiceModel model = ServiceModel.create(settings.modelSource(), execution.maxOutputTokens());
             DockerSandbox sandbox = new DockerSandbox();
             String defaultImage = sandbox.resolveImageIdentity(settings.defaultSandboxImage());
             Map<Path, WorkspaceExecution> workspaces = resolveWorkspaceImages(
@@ -185,24 +170,25 @@ public final class StandardLocalService implements LocalService {
             } catch (IllegalStateException conflict) {
                 throw new IOException("模型来源与未结束的 run 冲突", conflict);
             }
-            StandardCodingTools coding = new StandardCodingTools(settings.execution().maxShellTimeoutSeconds());
+            StandardCodingTools coding = new StandardCodingTools(execution.maxShellTimeoutSeconds());
             HarnessContextTools contextTools = new HarnessContextTools(database.historyReader());
-            StandardTaskMaintainer maintainer = taskMaintainer(database, model,
-                    taskSettings(model.baseOptions(), settings.execution()));
+            TaskMaintenanceSettings taskSettings = taskSettings(model.baseOptions(), execution,
+                    settings.taskMaintenance());
+            StandardTaskMaintainer maintainer = taskMaintainer(database, model, taskSettings);
             TaskTools taskTools = new TaskTools(database.taskStore(), maintainer);
             ToolCatalog executorCatalog = StandardToolCatalogs.executor(coding, contextTools, taskTools);
             ToolCatalog verifierCatalog = StandardToolCatalogs.verifier(coding, contextTools);
             AgentRuntimeSettings wiredSettings = runtimeSettings(settings, model, database.databaseId(), workspaces,
                     defaultImage, Map.of(AgentRole.EXECUTOR, executorCatalog, AgentRole.VERIFIER, verifierCatalog));
             EnvironmentStopper stopper = new EnvironmentStopper(sandbox,
-                    settings.execution().stopAttemptTimeout(), settings.execution().stopRetryDelays(),
+                    execution.stopAttemptTimeout(), execution.stopRetryDelays(),
                     EnvironmentStopper.Delayer::sleep);
             StandardContextAssembler assembler = new StandardContextAssembler(
                     database.historyReader(), database.contextSummaryStore());
             StandardContextCompactor compactor = new StandardContextCompactor(
                     database.historyReader(), database.contextSummaryStore(), model.adapter(),
-                    wiredSettings.modelOptions(), SUMMARY_OUTPUT_TOKENS, SUMMARY_INSTRUCTIONS,
-                    wiredSettings.contextLimits(), RETAINED_COMPLETE_TURNS);
+                    wiredSettings.modelOptions(), execution.summaryOutputTokens(), SUMMARY_INSTRUCTIONS,
+                    wiredSettings.contextLimits(), execution.retainedCompleteTurns());
             StandardVerificationCoordinator coordinator = new StandardVerificationCoordinator(
                     database.executionStore(), database.verificationStore(), database.historyReader(),
                     new FileSystemVerificationWorkspace(settings.verificationCopies(), databaseExclusions(settings)),
@@ -211,8 +197,7 @@ public final class StandardLocalService implements LocalService {
                     database.toolAuthorizationStore(), model.adapter(), assembler, compactor, contextTools, sandbox,
                     new CodingToolAuthorizationPolicy(coding, wiredSettings.preapprovedShellCommands()), coding,
                     coding, stopper, wiredSettings, database.historyReader(), database.verificationStore(),
-                    coordinator, maintainer, taskTools, taskSettings(model.baseOptions(), settings.execution()),
-                    faultHook);
+                    coordinator, maintainer, taskTools, taskSettings, faultHook);
             StandardAgentRuntime runtime = new StandardAgentRuntime(database.executionStore(),
                     database.toolAuthorizationStore(), loop, stopper, coordinator, database.verificationStore(),
                     wiredSettings, maintainer, runtimeExecutor, faultHook);
@@ -408,29 +393,33 @@ public final class StandardLocalService implements LocalService {
                 new ExecutionModelOptions(model.baseOptions(), databaseId),
                 EXECUTOR_INSTRUCTIONS,
                 new ContextAssembler.Limits(execution.inputWindowTokens(), execution.compactionThresholdTokens(),
-                        TOOL_RESULT_EXCERPT_CHARS),
+                        execution.toolResultExcerptChars()),
                 defaultImage, workspaces, execution.toolTimeout(),
                 execution.verifierReplyMinimum(), execution.verifierReplyRatio(), VERIFIER_INSTRUCTIONS,
                 catalogs);
     }
 
     /**
-     * 构造 Task 提炼与 Curator 配置。
+     * 为执行循环和 Task 维护器构造共用设置。提炼沿用执行配置的尝试次数和输入窗口，
+     * 两个维护角色继承服务的模型路由并分别使用自己的输出上限。
      *
      * @param base 服务模型基础配置
      * @param execution 执行数值配置
+     * @param maintenance Task 等待和模型预算
      * @return Task 维护配置
      */
-    private static TaskMaintenanceSettings taskSettings(ModelInput.Options base, ExecutionSettings execution) {
+    private static TaskMaintenanceSettings taskSettings(ModelInput.Options base, ExecutionSettings execution,
+            TaskMaintenanceConfig maintenance) {
         ModelInput.Options extractionOptions = new ModelInput.Options(base.provider(), base.model(),
-                Optional.empty(), EXTRACTION_OUTPUT_TOKENS);
+                Optional.empty(), maintenance.extractionOutputTokens());
         ModelInput.Options curationOptions = new ModelInput.Options(base.provider(), base.model(),
-                Optional.empty(), CURATION_OUTPUT_TOKENS);
+                Optional.empty(), maintenance.curationOutputTokens());
         ExtractionSettings extraction = new ExtractionSettings(execution.modelAttempts(),
                 execution.inputWindowTokens(), EXTRACTION_TOOL_RESULT_EXCERPT_CHARS, 2000, 50,
-                EXTRACTION_OUTPUT_TOKENS, EXTRACTION_INSTRUCTIONS, extractionOptions);
-        CurationSettings curation = new CurationSettings(12, 0, 0, 0, CURATION_INSTRUCTIONS, curationOptions);
-        return new TaskMaintenanceSettings(Duration.ofSeconds(30), extraction, curation);
+                EXTRACTION_INSTRUCTIONS, extractionOptions);
+        CurationSettings curation = new CurationSettings(maintenance.curationModelCallLimit(), 0, 0, 0,
+                CURATION_INSTRUCTIONS, curationOptions);
+        return new TaskMaintenanceSettings(Duration.ofSeconds(maintenance.contextWaitSeconds()), extraction, curation);
     }
 
     /**

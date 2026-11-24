@@ -335,7 +335,7 @@ class StandardTaskMaintainerTest {
             Seed seed = fixture.seedSession("session-a", 1, "第 ");
             // 246 tokens 是裁剪已有主题后接近上限的窗口；未裁剪的 50 个主题会超出该窗口
             TaskMaintenanceSettings settings = new TaskMaintenanceSettings(Duration.ofSeconds(2),
-                    new ExtractionSettings(1, 246, 4000, 30, 20, 512, "提炼 Task 记忆。", options()),
+                    new ExtractionSettings(1, 246, 4000, 30, 20, "提炼 Task 记忆。", options()),
                     new CurationSettings(12, 0, 0, 0, "整理 Task 记忆。", options()));
             FakeExtractor failing = new FakeExtractor(ignored -> Optional.empty());
             fixture.maintainer(settings, failing, defaultCurator(), Runnable::run)
@@ -563,7 +563,7 @@ class StandardTaskMaintainerTest {
                     ignored -> Optional.of(new RolloutSummary(request.id(), List.of())));
             TaskMaintenanceSettings settings = new TaskMaintenanceSettings(Duration.ofSeconds(2),
                     fixture.extraction(100000),
-                    new CurationSettings(TaskMaintenanceSettings.DEFAULT_CURATION_MODEL_CALL_LIMIT, 0, 0, 0,
+                    new CurationSettings(2, 0, 0, 0,
                             "整理 Task 记忆。", options()));
             ToolCallBlock call = new ToolCallBlock("provider-read", TaskCuratorTools.READ_TASK,
                     JsonNodeFactory.instance.objectNode());
@@ -859,7 +859,7 @@ class StandardTaskMaintainerTest {
          * @return 配置
          */
         private ExtractionSettings extraction(int window) {
-            return new ExtractionSettings(1, window, 4000, 200, 20, 512, "提炼 Task 记忆。", options());
+            return new ExtractionSettings(1, window, 4000, 200, 20, "提炼 Task 记忆。", options());
         }
 
         /**

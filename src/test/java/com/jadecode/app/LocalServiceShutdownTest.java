@@ -71,7 +71,7 @@ class LocalServiceShutdownTest {
         Path workspace = Files.createDirectories(folder.resolve("workspace")).toRealPath();
         Path script = writeScript();
         Settings settings = new Settings(folder.resolve("state"), 0, new ScriptedModel(script),
-                ExecutionSettings.defaults(), IMAGE,
+                ExecutionSettings.defaults(), TaskMaintenanceConfig.defaults(), IMAGE,
                 Map.of(workspace, new WorkspaceExecution(IMAGE, List.of(), List.of())));
         String runId;
         String container;

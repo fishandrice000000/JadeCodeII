@@ -18,11 +18,16 @@ import java.util.Objects;
  * @param maxShellTimeoutSeconds Shell 可显式指定的单次限时上限
  * @param stopAttemptTimeout 单次 Sandbox 停止确认限时
  * @param stopRetryDelays 停止确认失败后各次重试的等待时间
+ * @param maxOutputTokens Executor、Verifier 和交付判定的单请求输出 token 上限
+ * @param summaryOutputTokens 上下文摘要的单请求输出 token 上限
+ * @param toolResultExcerptChars 工具结果正文片段和按需回读的回执字符额度
+ * @param retainedCompleteTurns 压缩时保留在摘要之外的最近完整 turn 数
  */
 public record ExecutionSettings(int executorReplyLimit, int verifierReplyMinimum, double verifierReplyRatio,
         int modelAttempts, int compactionAttempts, int inputWindowTokens, int compactionThresholdTokens,
         Duration toolTimeout, int maxShellTimeoutSeconds, Duration stopAttemptTimeout,
-        List<Duration> stopRetryDelays) {
+        List<Duration> stopRetryDelays, int maxOutputTokens, int summaryOutputTokens, int toolResultExcerptChars,
+        int retainedCompleteTurns) {
 
     /**
      * 校验运行参数并固定停止确认的重试等待序列。
@@ -38,7 +43,11 @@ public record ExecutionSettings(int executorReplyLimit, int verifierReplyMinimum
      * @param maxShellTimeoutSeconds Shell 显式限时上限
      * @param stopAttemptTimeout 单次停止确认限时
      * @param stopRetryDelays 按顺序使用的重试等待时间
-     * @throws IllegalArgumentException 额度、尝试次数、比例或时限无效，或压缩阈值超出输入窗口
+     * @param maxOutputTokens Executor、Verifier 和交付判定的单请求输出 token 上限
+     * @param summaryOutputTokens 上下文摘要的单请求输出 token 上限
+     * @param toolResultExcerptChars 工具结果正文片段和按需回读的回执字符额度
+     * @param retainedCompleteTurns 压缩时保留在摘要之外的最近完整 turn 数
+     * @throws IllegalArgumentException 额度、尝试次数、比例或时限无效，压缩阈值超出输入窗口，或保留 turn 数为负
      */
     public ExecutionSettings {
         Objects.requireNonNull(toolTimeout, "toolTimeout");
@@ -56,6 +65,12 @@ public record ExecutionSettings(int executorReplyLimit, int verifierReplyMinimum
                 || stopRetryDelays.stream().anyMatch(delay -> delay.isZero() || delay.isNegative())) {
             throw new IllegalArgumentException("执行与停止确认时限必须为正数");
         }
+        if (maxOutputTokens < 1 || summaryOutputTokens < 1 || toolResultExcerptChars < 1) {
+            throw new IllegalArgumentException("模型输出上限和工具结果片段额度必须为正数");
+        }
+        if (retainedCompleteTurns < 0) {
+            throw new IllegalArgumentException("压缩保留的完整 turn 数不能为负");
+        }
     }
 
     /**
@@ -66,6 +81,7 @@ public record ExecutionSettings(int executorReplyLimit, int verifierReplyMinimum
     public static ExecutionSettings defaults() {
         return new ExecutionSettings(40, 10, 0.5, 3, 2, 1_000_000, 900_000, Duration.ofSeconds(120), 3600,
                 Duration.ofSeconds(5), List.of(Duration.ofSeconds(5), Duration.ofSeconds(10),
-                        Duration.ofSeconds(20), Duration.ofSeconds(40), Duration.ofSeconds(80)));
+                        Duration.ofSeconds(20), Duration.ofSeconds(40), Duration.ofSeconds(80)),
+                8192, 2048, 4000, 2);
     }
 }

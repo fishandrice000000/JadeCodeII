@@ -19,7 +19,7 @@ import java.util.concurrent.CompletionStage;
 public final class TaskTestSupport {
 
     /** 测试默认提炼配置。 */
-    public static final ExtractionSettings EXTRACTION = new ExtractionSettings(2, 60000, 4000, 200, 20, 512,
+    public static final ExtractionSettings EXTRACTION = new ExtractionSettings(2, 60000, 4000, 200, 20,
             "提炼 Task 记忆。", new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 512));
 
     /** 测试默认整理配置。 */

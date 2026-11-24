@@ -34,6 +34,19 @@ java -cp "target/classes:$(cat target/test-classpath.txt)" com.jadecode.app.Loca
 
 服务会打印实际回环地址。`stateDirectory` 下固定保存 `jadecodeii.db` 和 `verification-copies/`；重启使用同一目录。关闭使用 `Ctrl+C`，未结束的 run 保留断点供下次启动恢复。
 
+| 可选配置 | 默认值 | 作用 |
+| --- | --- | --- |
+| `execution.maxOutputTokens` | 8192 | Executor、Verifier 和交付判定的单请求输出 token 上限 |
+| `execution.summaryOutputTokens` | 2048 | 每次上下文摘要请求的输出 token 上限 |
+| `execution.toolResultExcerptChars` | 4000 | 工具结果正文片段和按需回读的回执字符额度，回执页头也占用额度 |
+| `execution.retainedCompleteTurns` | 2 | 压缩时保留在摘要之外的最近完整 turn 数，0 表示允许压缩全部符合条件的完整 turn |
+| `taskMaintenance.contextWaitSeconds` | 30 | Executor 重组上下文时等待 Task 新版本的最长秒数，0 表示立即读取已发布版本，后台仍会维护 |
+| `taskMaintenance.curationModelCallLimit` | 12 | Curator 每轮可发起的模型尝试总数，包含重试 |
+| `taskMaintenance.extractionOutputTokens` | 2048 | rollout 提炼请求的输出 token 上限 |
+| `taskMaintenance.curationOutputTokens` | 4096 | Curator 单请求的输出 token 上限 |
+
+各输出上限独立生效。服务重启后，新组装的请求使用当前配置，重试已保存的请求时沿用原输入快照。
+
 真实服务浏览器验收：
 
 ```sh

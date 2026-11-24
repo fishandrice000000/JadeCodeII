@@ -34,9 +34,6 @@ public final class ServiceModel {
     /** OpenCode Go 使用的模型 ID。 */
     private static final String OPENCODE_GO_MODEL = "deepseek-v4.1-flash";
 
-    /** 新请求默认输出上限。 */
-    private static final int DEFAULT_MAX_OUTPUT_TOKENS = 8192;
-
     /** 用于数据库来源核对的脚本来源前缀。 */
     private static final String SCRIPT_SOURCE_PREFIX = "script:";
 
@@ -66,16 +63,17 @@ public final class ServiceModel {
      * 按服务设置创建模型来源。真实来源从环境变量读取所选 Provider 的凭据。
      *
      * @param source 服务选择的模型来源
+     * @param maxOutputTokens Executor、Verifier 和交付判定的单请求输出 token 上限
      * @return 可用于新请求和重启来源核对的模型来源
      * @throws IOException 脚本文件无法读取或解析
      * @throws IllegalArgumentException 请求的模型来源或凭据配置无效
      */
-    static ServiceModel create(ModelSource source) throws IOException {
+    static ServiceModel create(ModelSource source, int maxOutputTokens) throws IOException {
         Objects.requireNonNull(source, "source");
         if (source instanceof ScriptedModel scripted) {
             ScriptedModelScript script = ScriptedModelScript.load(scripted.scriptFile());
             ModelInput.Options options = new ModelInput.Options("scripted", "scripted-model", Optional.empty(),
-                    DEFAULT_MAX_OUTPUT_TOKENS);
+                    maxOutputTokens);
             return new ServiceModel(SCRIPT_SOURCE_PREFIX + script.digest(), script, options);
         }
         DeepSeekModel deepSeek = (DeepSeekModel) source;
@@ -92,7 +90,7 @@ public final class ServiceModel {
         AnthropicModelAdapter adapter = new AnthropicModelAdapter(
                 List.of(new Endpoint(providerId, baseUrl, apiKey, auth)));
         ModelInput.Options options = new ModelInput.Options(providerId, modelId, Optional.empty(),
-                DEFAULT_MAX_OUTPUT_TOKENS);
+                maxOutputTokens);
         return new ServiceModel("deepseek:" + providerId + ":" + modelId, adapter, options);
     }
 

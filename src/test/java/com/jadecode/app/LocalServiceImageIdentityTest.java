@@ -110,7 +110,7 @@ class LocalServiceImageIdentityTest {
         Path workspace = Files.createDirectories(folder.resolve("workspace")).toRealPath();
         Path script = writeScript();
         Settings settings = new Settings(folder.resolve("state"), 0, new ScriptedModel(script),
-                ExecutionSettings.defaults(), tagA,
+                ExecutionSettings.defaults(), TaskMaintenanceConfig.defaults(), tagA,
                 Map.of(workspace, new WorkspaceExecution(tagA, List.of(), List.of())));
         databases.add(settings.databaseFile());
         String sessionId;
@@ -165,7 +165,7 @@ class LocalServiceImageIdentityTest {
         Path workspace = Files.createDirectories(folder.resolve("missing-workspace")).toRealPath();
         Path script = writeScript();
         Settings settings = new Settings(folder.resolve("missing-state"), 0, new ScriptedModel(script),
-                ExecutionSettings.defaults(), tagA,
+                ExecutionSettings.defaults(), TaskMaintenanceConfig.defaults(), tagA,
                 Map.of(workspace, new WorkspaceExecution(tagA, List.of(), List.of())));
         databases.add(settings.databaseFile());
         String runId;
@@ -187,7 +187,7 @@ class LocalServiceImageIdentityTest {
         command("docker", "rmi", "-f", tagA);
         imageTags.remove(tagA);
         Settings restarted = new Settings(folder.resolve("missing-state"), 0, new ScriptedModel(script),
-                ExecutionSettings.defaults(), IMAGE,
+                ExecutionSettings.defaults(), TaskMaintenanceConfig.defaults(), IMAGE,
                 Map.of(workspace, new WorkspaceExecution(IMAGE, List.of(), List.of())));
         try (StandardLocalService second = new StandardLocalService()) {
             URI address = second.start(restarted);

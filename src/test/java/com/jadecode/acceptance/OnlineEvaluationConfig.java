@@ -17,7 +17,8 @@ import java.util.function.Function;
 /**
  * 在线真实模型评估的显式开关和配置装配。
  * 测试只有显式启用后才读取服务 JSON；模型 Provider 和凭据名称由配置及
- * {@link ServiceModel} 的同一套供应商映射决定，评估任务自行覆盖临时状态目录和 Workspace。
+ * {@link ServiceModel} 的同一套供应商映射决定，评估任务自行覆盖状态目录、监听端口和 Workspace 环境，
+ * 并沿用服务 JSON 的执行和 Task 维护预算。
  */
 final class OnlineEvaluationConfig {
 
@@ -126,7 +127,8 @@ final class OnlineEvaluationConfig {
                     + "（Provider: " + ServiceModel.displayName(provider) + "）");
         }
         Files.createDirectories(stateDirectory);
-        Settings settings = new Settings(stateDirectory, 0, configured.modelSource(), configured.execution(), IMAGE,
+        Settings settings = new Settings(stateDirectory, 0, configured.modelSource(), configured.execution(),
+                configured.taskMaintenance(), IMAGE,
                 Map.of(workspace, new WorkspaceExecution(IMAGE, List.of(), List.of())));
         return new Loaded(settings, provider, ServiceModel.displayName(provider), ServiceModel.modelId(provider));
     }

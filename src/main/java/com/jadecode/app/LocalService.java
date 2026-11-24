@@ -40,11 +40,13 @@ public interface LocalService extends AutoCloseable {
      * @param port HTTP 在回环地址上监听的端口，零表示由系统分配
      * @param modelSource 此次服务选择的脚本或真实模型来源
      * @param execution 执行、推理和工具等待的数值配置
+     * @param taskMaintenance Task 等待和维护模型预算
      * @param defaultSandboxImage 未登记 Workspace 使用的基础 Worker 镜像
      * @param workspaces 按实际 Workspace 路径登记的项目执行配置
      */
     record Settings(Path stateDirectory, int port, ModelSource modelSource, ExecutionSettings execution,
-            String defaultSandboxImage, Map<Path, WorkspaceExecution> workspaces) {
+            TaskMaintenanceConfig taskMaintenance, String defaultSandboxImage,
+            Map<Path, WorkspaceExecution> workspaces) {
 
         /**
          * 固定服务启动参数，校验端口和基础镜像。
@@ -53,6 +55,7 @@ public interface LocalService extends AutoCloseable {
          * @param port 回环监听端口，零表示由系统分配
          * @param modelSource 本次服务的模型来源
          * @param execution 执行、推理和工具等待的数值配置
+         * @param taskMaintenance Task 等待和维护模型预算
          * @param defaultSandboxImage 未登记 Workspace 使用的基础 Worker 镜像
          * @param workspaces 已显式配置的项目环境
          * @throws IllegalArgumentException 端口越界或基础镜像为空白
@@ -61,6 +64,7 @@ public interface LocalService extends AutoCloseable {
             stateDirectory = stateDirectory.toAbsolutePath().normalize();
             Objects.requireNonNull(modelSource, "modelSource");
             Objects.requireNonNull(execution, "execution");
+            Objects.requireNonNull(taskMaintenance, "taskMaintenance");
             if (port < 0 || port > 65535) {
                 throw new IllegalArgumentException("端口必须在 0 到 65535 之间");
             }

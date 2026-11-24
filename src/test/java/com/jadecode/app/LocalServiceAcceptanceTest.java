@@ -10,6 +10,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.jadecode.app.LocalService.ScriptedModel;
 import com.jadecode.app.LocalService.Settings;
 import com.jadecode.harness.runtime.WorkspaceExecution;
+import com.jadecode.harness.storage.SqliteDatabase;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -68,7 +69,7 @@ class LocalServiceAcceptanceTest {
         Path scriptFile = folder.resolve("script.json");
         Files.writeString(scriptFile, script().toPrettyString(), StandardCharsets.UTF_8);
         Settings settings = new Settings(folder.resolve("state"), 0, new ScriptedModel(scriptFile),
-                ExecutionSettings.defaults(), IMAGE,
+                ExecutionSettings.defaults(), TaskMaintenanceConfig.defaults(), IMAGE,
                 Map.of(workspace, new WorkspaceExecution(IMAGE, List.of(), List.of())));
         Path configFile = folder.resolve("service.json");
         LocalServiceConfig.write(configFile, settings);
@@ -112,7 +113,7 @@ class LocalServiceAcceptanceTest {
     }
 
     /**
-     * 通过正式服务走完 Executor 提交验收、Verifier 读取副本并提交报告，以及 Task 维护发布覆盖。
+     * 通过正式服务走完验收和 Task 维护，并核对 Executor、Verifier 快照记录的模型输出额度。
      *
      * @throws Exception 启动、HTTP 或轮询失败
      */
@@ -121,9 +122,15 @@ class LocalServiceAcceptanceTest {
         Path workspace = Files.createDirectories(folder.resolve("workspace")).toRealPath();
         Path scriptFile = folder.resolve("verification-script.json");
         Files.writeString(scriptFile, verificationScript().toPrettyString(), StandardCharsets.UTF_8);
-        Settings settings = new Settings(folder.resolve("verification-state"), 0, new ScriptedModel(scriptFile),
-                ExecutionSettings.defaults(), IMAGE,
-                Map.of(workspace, new WorkspaceExecution(IMAGE, List.of(), List.of())));
+        Path configFile = Files.writeString(folder.resolve("service.json"), """
+                {
+                  "stateDirectory": "verification-state",
+                  "model": {"type": "scripted", "scriptFile": "verification-script.json"},
+                  "execution": {"maxOutputTokens": 6144},
+                  "taskMaintenance": {"contextWaitSeconds": 0, "curationModelCallLimit": 2}
+                }
+                """, StandardCharsets.UTF_8);
+        Settings settings = LocalServiceConfig.load(configFile);
         try (StandardLocalService service = new StandardLocalService()) {
             URI address = service.start(settings);
             JsonNode session = json(send(HTTP, address, "POST", "/sessions",
@@ -145,6 +152,12 @@ class LocalServiceAcceptanceTest {
             assertEquals("ok\n", Files.readString(workspace.resolve("app.txt")));
             JsonNode task = awaitTaskVersion(address, 2);
             assertTrue(task.get("coveredHistory").size() > 0);
+        }
+        try (SqliteDatabase database = SqliteDatabase.open(settings.databaseFile())) {
+            for (String requestId : List.of("mr-run-1-t1", "vr-verification-call-run-1-t2-b0-t1")) {
+                var request = database.executionStore().readModelProgress(requestId).orElseThrow().request();
+                assertEquals(6144, request.input().options().maxOutputTokens(), requestId);
+            }
         }
     }
 

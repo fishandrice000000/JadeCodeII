@@ -12,6 +12,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.jadecode.app.ExecutionSettings;
 import com.jadecode.app.LocalService.ScriptedModel;
 import com.jadecode.app.LocalService.Settings;
+import com.jadecode.app.TaskMaintenanceConfig;
 import com.jadecode.harness.FaultHook.CrashPoint;
 import com.jadecode.harness.runtime.WorkspaceExecution;
 import java.net.URI;
@@ -171,7 +172,7 @@ class FirstReleaseFileRecoveryTest {
      */
     private Settings settings(Path workspace, Path script) {
         return new Settings(folder.resolve("state"), 0, new ScriptedModel(script),
-                ExecutionSettings.defaults(), IMAGE,
+                ExecutionSettings.defaults(), TaskMaintenanceConfig.defaults(), IMAGE,
                 Map.of(workspace, new WorkspaceExecution(IMAGE, List.of(), List.of())));
     }
 
