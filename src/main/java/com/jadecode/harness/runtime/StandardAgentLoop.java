@@ -287,10 +287,11 @@ public final class StandardAgentLoop implements AgentLoop {
                 }
             }
             current = latestModelProgress(execution).orElseThrow();
-            Optional<ModelProgress> completed = driveAttempts(execution, current, onUpdate);
-            if (completed.isEmpty()) {
-                return StopReason.ABORTED;
+            AttemptOutcome completed = driveAttempts(execution, current, onUpdate);
+            if (completed.stop().isPresent()) {
+                return completed.stop().orElseThrow();
             }
+            current = completed.progress().orElseThrow();
             // 循环回到回复处理：最终答复或工具批次
         }
     }
@@ -1194,22 +1195,21 @@ public final class StandardAgentLoop implements AgentLoop {
      * @param execution 本次推进使用的会话、角色历史、工作目录和回复额度
      * @param current 等待完整回复的模型请求进度
      * @param onUpdate 接收当前执行角色的实时模型片段
-     * @return 已提交完整回复的请求进度，因重试耗尽或请求失败中止时为空
+     * @return 成功提交后的请求进度，或中止流程实际返回的停止原因
      * @throws InterruptedException 发送模型请求时线程被中断
      */
-    private Optional<ModelProgress> driveAttempts(Execution execution, ModelProgress current,
+    private AttemptOutcome driveAttempts(Execution execution, ModelProgress current,
             Consumer<ModelUpdate> onUpdate) throws InterruptedException {
         String runId = execution.runId();
         ModelRequest request = current.request();
         int attemptNumber = current.attemptCount();
         while (true) {
             if (abortPending(runId)) {
-                completeAbort(runId);
-                return Optional.empty();
+                return new AttemptOutcome(Optional.empty(), Optional.of(completeAbort(runId)));
             }
             if (attemptNumber >= settings.modelRetryLimit()) {
-                abortRun(runId, "模型请求重试耗尽: " + request.id() + " 已尝试 " + attemptNumber + " 次");
-                return Optional.empty();
+                return new AttemptOutcome(Optional.empty(), Optional.of(abortRun(runId,
+                        "模型请求重试耗尽: " + request.id() + " 已尝试 " + attemptNumber + " 次")));
             }
             attemptNumber = store.recordModelAttempt(request.id());
             final int attempt = attemptNumber;
@@ -1218,15 +1218,24 @@ public final class StandardAgentLoop implements AgentLoop {
                             new ModelUpdate(runId, execution.verificationId(), request.id(), attempt, update)));
             if (result instanceof Success success) {
                 store.saveModelReply(storedReply(execution, request, success), success.inputTokens());
-                return store.readModelProgress(request.id());
+                return new AttemptOutcome(store.readModelProgress(request.id()), Optional.empty());
             }
             Failure failure = (Failure) result;
             if (!failure.retryable()) {
-                abortRun(runId, "模型请求失败: " + failure.kind() + ": " + failure.message());
-                return Optional.empty();
+                return new AttemptOutcome(Optional.empty(), Optional.of(abortRun(runId,
+                        "模型请求失败: " + failure.kind() + ": " + failure.message())));
             }
             // 可重试错误沿用原输入再尝试，期间新到达的消息留给下一次新的模型请求
         }
+    }
+
+    /**
+     * 保存一次模型尝试推进的结果：成功时携带已提交进度，中止时携带实际收尾结论。
+     *
+     * @param progress 成功提交后读取的请求进度
+     * @param stop 中止流程实际返回的停止原因
+     */
+    private record AttemptOutcome(Optional<ModelProgress> progress, Optional<StopReason> stop) {
     }
 
     /**

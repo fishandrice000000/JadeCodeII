@@ -38,8 +38,8 @@ import java.util.regex.Pattern;
 /**
  * 从 JSON 文件加载固定模型回复和分类错误。
  * 普通请求按持久请求 ID 和尝试序号匹配；Memory Curator 请求按 Task ID、turn 和尝试序号匹配，
- * 不依赖每轮随机生成的 round ID。脚本漏配、重复配置或匹配到多个位置时抛出带实际请求位置的异常，
- * 避免验收使用默认回复掩盖脚本错误。
+ * 不依赖每轮随机生成的 round ID。脚本漏配、重复配置或匹配到多个位置时返回带实际请求位置的
+ * 不可重试 {@link Failure}，由 Runtime 走既有中止流程，避免验收使用默认回复掩盖脚本错误。
  */
 public final class ScriptedModelScript implements ModelAdapter {
 
@@ -120,9 +120,8 @@ public final class ScriptedModelScript implements ModelAdapter {
      * @param request 由 Harness 固定的请求位置和输入
      * @param attemptNumber Runtime 本次发起前已提交的尝试序号，从一开始
      * @param onUpdate 接收本次尝试的展示片段
-     * @return 配置的完整回复或错误
+     * @return 配置的完整回复，或带实际请求位置的不可重试分类错误
      * @throws IllegalArgumentException 尝试序号小于一
-     * @throws IllegalStateException 脚本缺少该请求或尝试，或匹配位置不唯一
      */
     @Override
     public AttemptResult complete(ModelRequest request, int attemptNumber, Consumer<StreamUpdate> onUpdate) {
@@ -131,7 +130,13 @@ public final class ScriptedModelScript implements ModelAdapter {
         if (attemptNumber < 1) {
             throw new IllegalArgumentException("Attempt numbering starts at one");
         }
-        List<AttemptResult> attempts = lookup(request, attemptNumber);
+        List<AttemptResult> attempts;
+        try {
+            attempts = lookup(request, attemptNumber);
+        } catch (IllegalStateException mismatch) {
+            // 脚本漏配、歧义和尝试越界属于不可重试的验收配置错误，交回 Runtime 收尾。
+            return new Failure(FailureKind.INVALID_RESPONSE, false, mismatch.getMessage());
+        }
         AttemptResult result = attempts.get(attemptNumber - 1);
         if (result instanceof Success success) {
             for (ContentBlock block : success.reply().content()) {

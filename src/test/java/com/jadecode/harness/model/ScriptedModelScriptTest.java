@@ -1,11 +1,13 @@
 package com.jadecode.harness.model;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.jadecode.harness.model.ModelAdapter.AttemptResult;
+import com.jadecode.harness.model.ModelAdapter.Failure;
+import com.jadecode.harness.model.ModelAdapter.FailureKind;
 import com.jadecode.harness.model.ModelAdapter.Success;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -69,17 +71,20 @@ class ScriptedModelScriptTest {
                 ]}}
                 """, StandardCharsets.UTF_8);
         ScriptedModelScript loaded = ScriptedModelScript.load(script);
-        IllegalStateException missing = assertThrows(IllegalStateException.class,
-                () -> loaded.complete(request("mr-run-9-t3"), 1, update -> {
+        Failure missing = assertInstanceOf(Failure.class,
+                loaded.complete(request("mr-run-9-t3"), 1, update -> {
                 }));
-        assertTrue(missing.getMessage().contains("mr-run-9-t3"));
-        assertTrue(missing.getMessage().contains("turn=3"));
-        assertTrue(missing.getMessage().contains("attempt=1"));
-        IllegalStateException exhausted = assertThrows(IllegalStateException.class,
-                () -> loaded.complete(request("mr-run-1-t1"), 2, update -> {
+        assertEquals(FailureKind.INVALID_RESPONSE, missing.kind());
+        assertFalse(missing.retryable());
+        assertTrue(missing.message().contains("mr-run-9-t3"));
+        assertTrue(missing.message().contains("turn=3"));
+        assertTrue(missing.message().contains("attempt=1"));
+        Failure exhausted = assertInstanceOf(Failure.class,
+                loaded.complete(request("mr-run-1-t1"), 2, update -> {
                 }));
-        assertTrue(exhausted.getMessage().contains("attempt=2"));
-        assertTrue(exhausted.getMessage().contains("configured=1"));
+        assertFalse(exhausted.retryable());
+        assertTrue(exhausted.message().contains("attempt=2"));
+        assertTrue(exhausted.message().contains("configured=1"));
     }
 
     /**
@@ -102,10 +107,12 @@ class ScriptedModelScriptTest {
                 }
                 """, StandardCharsets.UTF_8);
         ScriptedModelScript loaded = ScriptedModelScript.load(script);
-        IllegalStateException ambiguous = assertThrows(IllegalStateException.class,
-                () -> loaded.complete(request("curation-task-1-t1"), 1, update -> {
+        Failure ambiguous = assertInstanceOf(Failure.class,
+                loaded.complete(request("curation-task-1-t1"), 1, update -> {
                 }));
-        assertTrue(ambiguous.getMessage().contains("多个位置"));
+        assertEquals(FailureKind.INVALID_RESPONSE, ambiguous.kind());
+        assertFalse(ambiguous.retryable());
+        assertTrue(ambiguous.message().contains("多个位置"));
     }
 
     /**
