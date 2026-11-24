@@ -1,5 +1,7 @@
 package com.jadecode.harness.context;
 
+import com.jadecode.harness.model.ModelInputTokenEstimator;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -188,7 +190,7 @@ class StandardContextCompactorTest {
             ContextSummary committed = result.summary().orElseThrow();
             assertFalse(committed.coveredThroughRequestId().equals("mr-run-1-t4"));
             ModelInput input = adapter.requests().getFirst().input();
-            assertTrue(ContextTokenEstimator.estimateInput(input) <= narrow.inputWindowTokens());
+            assertTrue(ModelInputTokenEstimator.estimateInput(input) <= narrow.inputWindowTokens());
             String body = textOf(input.messages().getFirst());
             assertTrue(body.contains("要求 1"));
             assertFalse(body.contains("要求 4"));

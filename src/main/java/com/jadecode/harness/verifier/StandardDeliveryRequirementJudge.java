@@ -12,6 +12,7 @@ import com.jadecode.harness.model.ModelAdapter.AttemptResult;
 import com.jadecode.harness.model.ModelAdapter.Failure;
 import com.jadecode.harness.model.ModelAdapter.Success;
 import com.jadecode.harness.model.ModelInput;
+import com.jadecode.harness.model.ModelInputTokenEstimator;
 import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.runtime.AgentLoop.Execution;
 import com.jadecode.harness.runtime.AgentRuntimeSettings;
@@ -75,7 +76,7 @@ public final class StandardDeliveryRequirementJudge {
 
     /**
      * 判断本批新用户消息是否要求交付。
-     * 没有新用户消息时返回空值，不发起模型请求。判定失败时返回要求交付的回退结论。
+     * 没有新用户消息时返回空值。输入超窗或判定失败时返回要求交付的回退结论。
      *
      * @param execution 正在准备 Executor 请求的执行描述
      * @param nextTurn 即将保存的 Executor 请求序号
@@ -100,6 +101,11 @@ public final class StandardDeliveryRequirementJudge {
         ModelRequest request = new ModelRequest("delivery-" + execution.runId() + "-t" + nextTurn,
                 execution.runId(), Optional.empty(), nextTurn,
                 input(execution.sessionId(), committed, newUserMessages));
+        int estimatedTokens = ModelInputTokenEstimator.estimateInput(request.input());
+        if (estimatedTokens > settings.deliveryInputWindowTokens()) {
+            return Optional.of(new DeliveryJudgement(true, "交付判定输入超过窗口，按需要验收处理: 估算 "
+                    + estimatedTokens + " tokens，窗口 " + settings.deliveryInputWindowTokens() + " tokens", 0));
+        }
         String lastFailure = "响应没有给出有效的结构化结论";
         int attempts = 0;
         for (int attempt = 1; attempt <= settings.modelRetryLimit(); attempt++) {
@@ -121,7 +127,7 @@ public final class StandardDeliveryRequirementJudge {
             }
         }
         return Optional.of(new DeliveryJudgement(true,
-                "交付判定失败，按需要验收处理: " + lastFailure, Math.max(1, attempts)));
+                "交付判定失败，按需要验收处理: " + lastFailure, attempts));
     }
 
     /**

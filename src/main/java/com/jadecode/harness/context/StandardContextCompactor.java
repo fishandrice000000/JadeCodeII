@@ -1,5 +1,7 @@
 package com.jadecode.harness.context;
 
+import com.jadecode.harness.model.ModelInputTokenEstimator;
+
 import com.jadecode.harness.context.ContextSummaryStore.ContextSummary;
 import com.jadecode.harness.model.ContentBlock;
 import com.jadecode.harness.model.ContentBlock.TextBlock;
@@ -27,7 +29,6 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Set;
 
 /**
  * 按完整工具批次边界压缩已提交 History，发布新的 Context Summary 与累计覆盖端点。
@@ -48,10 +49,6 @@ public final class StandardContextCompactor implements ContextCompactor {
 
     /** 尚无上一份摘要时填入的占位文本。 */
     private static final String NO_SUMMARY = "（无）";
-
-    /** 表示输出未完成、摘要不可发布的供应商结束原因。 */
-    private static final Set<String> TRUNCATED_STOP_REASONS = Set.of("max_tokens",
-            "model_context_window_exceeded");
 
     /** 读取已提交 History 的读取器。 */
     private final HistoryReader history;
@@ -156,7 +153,7 @@ public final class StandardContextCompactor implements ContextCompactor {
             int end = boundaries.get(index);
             String transcript = transcript(turns.subList(base + 1, end + 1), includedByRequest, runsById);
             ModelInput input = summaryInput(execution, latest, transcript);
-            if (ContextTokenEstimator.estimateInput(input) > limits.inputWindowTokens()) {
+            if (ModelInputTokenEstimator.estimateInput(input) > limits.inputWindowTokens()) {
                 // 当前前缀放不进摘要请求窗口，改选更短的完整 turn 前缀
                 continue;
             }
@@ -248,7 +245,7 @@ public final class StandardContextCompactor implements ContextCompactor {
             AttemptResult result = adapter.complete(request, attempt, update -> {
             });
             if (result instanceof Success success) {
-                if (success.stopReason().filter(TRUNCATED_STOP_REASONS::contains).isPresent()) {
+                if (success.truncated()) {
                     // 输出被供应商截断，摘要会丢失已在原始 History 中的信息；同一输入重试仍会截断
                     return new Result(Status.FAILED, summaries.findLatest(sessionId, execution.verificationId()));
                 }

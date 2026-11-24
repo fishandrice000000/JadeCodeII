@@ -372,7 +372,7 @@ public interface ExecutionStore {
      *
      * @param required 本批新用户消息要求实际交付时为 true
      * @param reason 判定依据或判定失败后的回退说明
-     * @param attemptCount 取得该结论使用的模型尝试次数
+     * @param attemptCount 取得该结论使用的模型尝试次数，输入超窗回退时为零
      */
     record DeliveryJudgement(boolean required, String reason, int attemptCount) {
 
@@ -381,13 +381,13 @@ public interface ExecutionStore {
          *
          * @param required 本批新用户消息要求实际交付时为 true
          * @param reason 判定依据或判定失败后的回退说明
-         * @param attemptCount 取得该结论使用的模型尝试次数
-         * @throws IllegalArgumentException 尝试次数小于一
+         * @param attemptCount 取得该结论使用的模型尝试次数，输入超窗回退时为零
+         * @throws IllegalArgumentException 尝试次数为负
          */
         public DeliveryJudgement {
             Objects.requireNonNull(reason, "reason");
-            if (attemptCount < 1) {
-                throw new IllegalArgumentException("Delivery judgement attempts must be positive");
+            if (attemptCount < 0) {
+                throw new IllegalArgumentException("交付判定尝试次数不能为负");
             }
         }
     }

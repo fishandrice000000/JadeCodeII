@@ -1,5 +1,7 @@
 package com.jadecode.harness.context;
 
+import com.jadecode.harness.model.ModelInputTokenEstimator;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -195,7 +197,7 @@ class StandardContextAssemblerTest {
             Assembly within = assemble(fixture, started.execution(), pending, wide);
             assertEquals(WindowStatus.WITHIN_THRESHOLD, within.windowStatus());
             assertEquals(pending.stream().map(SessionMessage::id).toList(), within.includedMessageIds());
-            assertEquals(ContextTokenEstimator.estimateInput(within.input()), within.estimatedInputTokens());
+            assertEquals(ModelInputTokenEstimator.estimateInput(within.input()), within.estimatedInputTokens());
 
             int estimated = within.estimatedInputTokens();
             Assembly recommended = assemble(fixture, started.execution(), pending,
@@ -423,7 +425,7 @@ class StandardContextAssemblerTest {
             List<Message> previous = fixture.history().readMeasuredInput(requestId).orElseThrow().input().messages();
             assertEquals(Optional.of(1000), fixture.history().readMeasuredInput(requestId).orElseThrow()
                     .inputTokens());
-            int added = ContextTokenEstimator.estimateMessages(
+            int added = ModelInputTokenEstimator.estimateMessages(
                     assembly.input().messages().subList(previous.size(), assembly.input().messages().size()));
             assertEquals(1000 + added, assembly.estimatedInputTokens());
 
@@ -432,12 +434,12 @@ class StandardContextAssemblerTest {
                     fixture.settings().modelOptions().base(), "另一套指令",
                     fixture.settings().toolCatalog(AgentRole.EXECUTOR).definitions(), List.of(),
                     Optional.empty(), wide, Optional.empty()));
-            assertEquals(ContextTokenEstimator.estimateInput(changed.input()), changed.estimatedInputTokens());
+            assertEquals(ModelInputTokenEstimator.estimateInput(changed.input()), changed.estimatedInputTokens());
             // 摘要替换历史前缀后同样重新估算整份输入
             assertTrue(fixture.summaries().publish(new ContextSummary(fixture.session().id(), Optional.empty(),
                     requestId, "S"), Optional.empty()));
             Assembly compacted = assemble(fixture, run.execution(), List.of(), wide);
-            assertEquals(ContextTokenEstimator.estimateInput(compacted.input()), compacted.estimatedInputTokens());
+            assertEquals(ModelInputTokenEstimator.estimateInput(compacted.input()), compacted.estimatedInputTokens());
         }
     }
 

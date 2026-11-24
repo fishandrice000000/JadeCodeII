@@ -9,6 +9,7 @@ import com.jadecode.harness.model.ModelAdapter.AttemptResult;
 import com.jadecode.harness.model.ModelAdapter.Failure;
 import com.jadecode.harness.model.ModelAdapter.Success;
 import com.jadecode.harness.model.ModelInput;
+import com.jadecode.harness.model.ModelInputTokenEstimator;
 import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.session.SessionMessage;
 import com.jadecode.harness.tool.ToolResult;
@@ -16,7 +17,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Set;
 import java.util.UUID;
 import java.util.logging.Logger;
 
@@ -29,10 +29,6 @@ public final class StandardMemoryCurator implements MemoryCurator {
 
     /** 记录整理失败和额度耗尽。 */
     private static final Logger LOGGER = Logger.getLogger(StandardMemoryCurator.class.getName());
-
-    /** 表示供应商截断输出、不能作为完整提交的结束原因。 */
-    private static final Set<String> TRUNCATED_STOP_REASONS = Set.of("max_tokens",
-            "model_context_window_exceeded");
 
     /** 发送整理请求的模型适配器。 */
     private final ModelAdapter adapter;
@@ -72,24 +68,27 @@ public final class StandardMemoryCurator implements MemoryCurator {
         ModelInput.Options options = new ModelInput.Options(settings.modelOptions().provider(),
                 settings.modelOptions().model(), Optional.of("task-curation-" + taskId + "-" + roundId),
                 settings.modelOptions().maxOutputTokens());
-        int calls = 0;
         int toolCalls = 0;
-        int turn = 1;
-        while (calls < settings.modelCallLimit()) {
+        for (int turn = 1; turn <= settings.turnLimit(); turn++) {
             // 只有已经随上一次模型请求送入正文的材料，才能在本轮提交中作为已审阅依据
             tools.promotePendingReads();
             ModelInput input = new ModelInput(options, TaskCurationPrompts.systemInstructions(settings),
                     List.copyOf(messages), definitions);
+            int estimatedTokens = ModelInputTokenEstimator.estimateInput(input);
+            if (estimatedTokens > settings.inputWindowTokens()) {
+                LOGGER.warning("Memory Curator 输入超过窗口: task=" + taskId + " turn=" + turn
+                        + " input=" + estimatedTokens + " limit=" + settings.inputWindowTokens());
+                return Optional.empty();
+            }
             // 请求身份按 Task 与 turn 稳定，脚本不需要知道每轮随机生成的会话标识
             ModelRequest request = new ModelRequest("curation-" + taskId + "-t" + turn,
                     "task-" + taskId, Optional.empty(), turn, input);
-            SuccessWithCalls outcome = driveAttempt(request, calls);
-            if (outcome == null) {
+            Optional<Success> outcome = driveAttempt(request);
+            if (outcome.isEmpty()) {
                 return Optional.empty();
             }
-            calls = outcome.attempts();
-            Success success = outcome.reply();
-            if (success.stopReason().filter(TRUNCATED_STOP_REASONS::contains).isPresent()) {
+            Success success = outcome.orElseThrow();
+            if (success.truncated()) {
                 LOGGER.warning("Memory Curator 输出被截断: task=" + taskId + " turn=" + turn);
                 return Optional.empty();
             }
@@ -118,45 +117,32 @@ public final class StandardMemoryCurator implements MemoryCurator {
                 messages.add(new Message(Message.Role.USER,
                         List.of(new ToolResultContent(block.providerCallId(), output)), Optional.empty()));
             }
-            turn++;
         }
-        LOGGER.warning("Memory Curator 模型调用额度耗尽: task=" + taskId + " limit=" + settings.modelCallLimit());
+        LOGGER.warning("Memory Curator turn 额度耗尽: task=" + taskId + " limit=" + settings.turnLimit());
         return Optional.empty();
     }
 
     /**
-     * 发送一次逻辑整理请求，按配置在可重试失败时累计调用次数。
+     * 发送一次逻辑整理请求。重试沿用同一请求和输入，直到成功、遇到不可重试失败或耗尽尝试额度。
      *
-     * @param request 逻辑请求
-     * @param calls 已发起的调用次数
-     * @return 成功回复和累计调用次数，失败或额度耗尽时为空
+     * @param request 本次 turn 的固定模型请求
+     * @return 成功回复，失败或额度耗尽时为空
      * @throws InterruptedException 模型调用被中断
      */
-    private SuccessWithCalls driveAttempt(ModelRequest request, int calls) throws InterruptedException {
-        int attempt = 1;
-        while (calls < settings.modelCallLimit()) {
+    private Optional<Success> driveAttempt(ModelRequest request) throws InterruptedException {
+        for (int attempt = 1; attempt <= settings.attemptLimit(); attempt++) {
             AttemptResult result = adapter.complete(request, attempt, update -> {
             });
-            calls++;
             if (result instanceof Success success) {
-                return new SuccessWithCalls(success, calls);
+                return Optional.of(success);
             }
             Failure failure = (Failure) result;
-            if (!failure.retryable()) {
-                LOGGER.warning("Memory Curator 模型调用失败: " + failure.message());
-                return null;
+            if (!failure.retryable() || attempt == settings.attemptLimit()) {
+                LOGGER.warning("Memory Curator 模型调用失败: request=" + request.id()
+                        + " attempt=" + attempt + " reason=" + failure.message());
+                return Optional.empty();
             }
-            attempt++;
         }
-        return null;
-    }
-
-    /**
-     * 保存成功回复及已发起的调用次数。
-     *
-     * @param reply 成功回复
-     * @param attempts 已发起的调用次数
-     */
-    private record SuccessWithCalls(Success reply, int attempts) {
+        return Optional.empty();
     }
 }

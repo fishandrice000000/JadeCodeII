@@ -15,6 +15,7 @@ import com.jadecode.harness.fixture.SharedExecutionScenario;
 import com.jadecode.harness.model.ContentBlock.TextBlock;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
 import com.jadecode.harness.model.ExecutionModelOptions;
+import com.jadecode.harness.model.ExecutionModelOptions.RequestRole;
 import com.jadecode.harness.model.Message;
 import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.ModelRequest;
@@ -38,6 +39,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.Set;
@@ -133,6 +135,7 @@ class SqliteExecutionStoreTest {
     void persistsModelSourceAndNamespaceAcrossRestart() {
         Path file = folder.resolve("store.db");
         ModelInput.Options route = new ModelInput.Options("opencode-go", "deepseek-v4.1-flash", Optional.empty(), 64);
+        var outputLimits = Map.of(RequestRole.EXECUTOR, 64, RequestRole.VERIFIER, 96, RequestRole.DELIVERY, 128);
         String databaseId;
         String runId;
         ModelInput.Options executor;
@@ -142,18 +145,23 @@ class SqliteExecutionStoreTest {
             Session session = TaskSessions.create(database, folder.resolve("workspace"));
             runId = receipt(database.executionStore().acceptUserMessage(session.id(), "request", "继续。", 8)).runId();
             databaseId = database.databaseId();
-            ExecutionModelOptions options = new ExecutionModelOptions(route, databaseId);
+            ExecutionModelOptions options = new ExecutionModelOptions(route, databaseId, outputLimits);
             executor = options.forRole(session.id(), Optional.empty());
-            assertNotEquals(executor, new ExecutionModelOptions(route, unrelated.databaseId())
+            assertNotEquals(executor, new ExecutionModelOptions(route, unrelated.databaseId(), outputLimits)
                     .forRole(session.id(), Optional.empty()));
-            assertNotEquals(executor, options.forDeliveryJudgement(session.id()));
-            assertNotEquals(executor, options.forRole(session.id(), Optional.of("verification-1")));
+            assertEquals(64, executor.maxOutputTokens());
+            assertEquals(128, options.forDeliveryJudgement(session.id()).maxOutputTokens());
+            assertEquals(96, options.forRole(session.id(), Optional.of("verification-1")).maxOutputTokens());
+            assertNotEquals(executor.providerSessionId(),
+                    options.forDeliveryJudgement(session.id()).providerSessionId());
+            assertNotEquals(executor.providerSessionId(),
+                    options.forRole(session.id(), Optional.of("verification-1")).providerSessionId());
             assertNotEquals(options.forRole(session.id(), Optional.of("verification-1")),
                     options.forRole(session.id(), Optional.of("verification-2")));
         }
         try (SqliteDatabase database = SqliteDatabase.open(file)) {
             assertEquals(databaseId, database.databaseId());
-            assertEquals(executor, new ExecutionModelOptions(route, database.databaseId())
+            assertEquals(executor, new ExecutionModelOptions(route, database.databaseId(), outputLimits)
                     .forRole("session-1", Optional.empty()));
             database.bindModelSource("opencode-go:deepseek-v4.1-flash");
             assertThrows(IllegalStateException.class, () -> database.bindModelSource("deepseek-official"));

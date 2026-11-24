@@ -1,5 +1,7 @@
 package com.jadecode.harness.context;
 
+import com.jadecode.harness.model.ModelInputTokenEstimator;
+
 import com.jadecode.harness.context.ContextSummaryStore.ContextSummary;
 import com.jadecode.harness.model.ContentBlock.TextBlock;
 import com.jadecode.harness.model.ContentBlock.ToolResultContent;
@@ -122,26 +124,26 @@ public final class StandardContextAssembler implements ContextAssembler {
     private int estimate(ModelInput input, List<ModelTurn> turns) {
         Optional<ModelTurn> lastCompleted = lastCompletedTurn(turns);
         if (lastCompleted.isEmpty()) {
-            return ContextTokenEstimator.estimateInput(input);
+            return ModelInputTokenEstimator.estimateInput(input);
         }
         Optional<HistoryReader.MeasuredInput> measured = history.readMeasuredInput(
                 lastCompleted.orElseThrow().requestId());
         if (measured.isEmpty() || measured.orElseThrow().inputTokens().isEmpty()) {
-            return ContextTokenEstimator.estimateInput(input);
+            return ModelInputTokenEstimator.estimateInput(input);
         }
         ModelInput previous = measured.orElseThrow().input();
         if (!previous.options().provider().equals(input.options().provider())
                 || !previous.options().model().equals(input.options().model())
                 || !previous.systemInstructions().equals(input.systemInstructions())
                 || !previous.tools().equals(input.tools())) {
-            return ContextTokenEstimator.estimateInput(input);
+            return ModelInputTokenEstimator.estimateInput(input);
         }
         List<Message> previousMessages = previous.messages();
         if (previousMessages.size() > input.messages().size()
                 || !previousMessages.equals(input.messages().subList(0, previousMessages.size()))) {
-            return ContextTokenEstimator.estimateInput(input);
+            return ModelInputTokenEstimator.estimateInput(input);
         }
-        long added = ContextTokenEstimator.estimateMessages(
+        long added = ModelInputTokenEstimator.estimateMessages(
                 input.messages().subList(previousMessages.size(), input.messages().size()));
         long total = measured.orElseThrow().inputTokens().orElseThrow() + added;
         return (int) Math.min(Integer.MAX_VALUE, total);

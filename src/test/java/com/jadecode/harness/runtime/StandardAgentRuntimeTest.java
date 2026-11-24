@@ -602,12 +602,14 @@ class StandardAgentRuntimeTest {
                     wait -> {
                     });
             StandardCodingTools tools = new StandardCodingTools(3600);
-            AgentRuntimeSettings settings = new AgentRuntimeSettings(replyLimit, 2, 2,
+            AgentRuntimeSettings settings = new AgentRuntimeSettings(replyLimit, 2,
                     new ExecutionModelOptions(
                             new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
-                            "test-database"),
+                            "test-database", ExecutionModelOptions.uniformOutputLimits(64)),
                     "在当前 Workspace 内处理用户请求。",
-                    new com.jadecode.harness.context.ContextAssembler.Limits(100000, 80000, 4000), "test-image",
+                    new com.jadecode.harness.context.ContextAssembler.Limits(100000, 80000, 4000),
+                    new com.jadecode.harness.context.ContextAssembler.Limits(100000, 80000, 4000),
+                    100_000, "test-image",
                     Map.of(), Duration.ofSeconds(30), 10, 0.5, "独立 Verifier。",
                     Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(tools.definitions()), AgentRole.VERIFIER,
                             TestCatalogs.verifier(tools.definitions())));

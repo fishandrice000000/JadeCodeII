@@ -75,10 +75,11 @@ class AgentRuntimeSettingsTest {
      * @return 运行设置
      */
     private static AgentRuntimeSettings settings(Map<AgentRole, ToolCatalog> catalogs) {
-        return new AgentRuntimeSettings(8, 2, 2,
+        return new AgentRuntimeSettings(8, 2,
                 new ExecutionModelOptions(new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
-                        "test-database"),
-                "执行角色", new ContextAssembler.Limits(1000, 800, 100), "test-image", Map.of(),
+                        "test-database", ExecutionModelOptions.uniformOutputLimits(64)),
+                "执行角色", new ContextAssembler.Limits(1000, 800, 100), new ContextAssembler.Limits(1000, 800, 100),
+                100_000, "test-image", Map.of(),
                 Duration.ofSeconds(30), 10, 0.5, "验收角色", catalogs);
     }
 }

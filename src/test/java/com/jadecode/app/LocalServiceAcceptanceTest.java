@@ -113,7 +113,7 @@ class LocalServiceAcceptanceTest {
     }
 
     /**
-     * 通过正式服务走完验收和 Task 维护，并核对 Executor、Verifier 快照记录的模型输出额度。
+     * 通过正式服务走完验收和 Task 维护，并核对 Executor、Verifier 快照记录的独立模型输出额度。
      *
      * @throws Exception 启动、HTTP 或轮询失败
      */
@@ -126,8 +126,8 @@ class LocalServiceAcceptanceTest {
                 {
                   "stateDirectory": "verification-state",
                   "model": {"type": "scripted", "scriptFile": "verification-script.json"},
-                  "execution": {"maxOutputTokens": 6144},
-                  "taskMaintenance": {"contextWaitSeconds": 0, "curationModelCallLimit": 2}
+                  "execution": {"maxOutputTokens": {"executor": 6144, "verifier": 4096}},
+                  "taskMaintenance": {"contextWaitSeconds": 0, "curationTurnLimit": 2}
                 }
                 """, StandardCharsets.UTF_8);
         Settings settings = LocalServiceConfig.load(configFile);
@@ -168,10 +168,10 @@ class LocalServiceAcceptanceTest {
             assertTrue(result.path("passed").asBoolean());
         }
         try (SqliteDatabase database = SqliteDatabase.open(settings.databaseFile())) {
-            for (String requestId : List.of("mr-run-1-t1", "vr-verification-call-run-1-t2-b0-t1")) {
-                var request = database.executionStore().readModelProgress(requestId).orElseThrow().request();
-                assertEquals(6144, request.input().options().maxOutputTokens(), requestId);
-            }
+            assertEquals(6144, database.executionStore().readModelProgress("mr-run-1-t1")
+                    .orElseThrow().request().input().options().maxOutputTokens());
+            assertEquals(4096, database.executionStore().readModelProgress("vr-verification-call-run-1-t2-b0-t1")
+                    .orElseThrow().request().input().options().maxOutputTokens());
         }
     }
 

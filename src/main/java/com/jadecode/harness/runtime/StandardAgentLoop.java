@@ -407,7 +407,7 @@ public final class StandardAgentLoop implements AgentLoop {
         if (route == ToolRoute.CONTEXT) {
             // Harness 工具在进程内执行，不登记 Sandbox 启动记录；中断后按同一调用重做并行幂等
             store.saveToolResult(harnessTools.execute(call.id(), block, execution,
-                    settings.contextLimits().toolResultExcerptChars()));
+                    settings.contextLimits(execution.verificationId()).toolResultExcerptChars()));
             return null;
         }
         if (route == ToolRoute.TASK) {
@@ -1075,7 +1075,7 @@ public final class StandardAgentLoop implements AgentLoop {
         if (harnessTools.compactionRequested(execution)
                 || assembly.windowStatus() != WindowStatus.WITHIN_THRESHOLD) {
             // 主动请求只在紧邻批次后触发一次；端点仍按完整批次、保留数与窗口规则选择
-            ContextCompactor.Result compacted = compactor.compact(execution, settings.compactionAttemptLimit());
+            ContextCompactor.Result compacted = compactor.compact(execution, settings.modelRetryLimit());
             if (compacted.status() == ContextCompactor.Status.COMMITTED && execution.verificationId().isEmpty()) {
                 // Compaction 成功提交后先补登记并装入最新 Task 快照，再重新组装
                 loadTaskContext(execution, active, nextTurn, TaskWaitTrigger.AFTER_COMPACTION);
@@ -1085,7 +1085,7 @@ public final class StandardAgentLoop implements AgentLoop {
         if (assembly.windowStatus() == WindowStatus.OVER_LIMIT) {
             return Optional.of(abortRun(runId, "上下文超过模型窗口限制: 估算 "
                     + assembly.estimatedInputTokens() + " tokens，窗口 "
-                    + settings.contextLimits().inputWindowTokens() + " tokens"));
+                    + settings.contextLimits(execution.verificationId()).inputWindowTokens() + " tokens"));
         }
         ModelRequest request = new ModelRequest(requestId(execution, nextTurn), runId,
                 execution.verificationId(), nextTurn, assembly.input());
@@ -1114,7 +1114,7 @@ public final class StandardAgentLoop implements AgentLoop {
         return assembler.assemble(new ContextAssembler.Request(execution,
                 settings.modelOptions().forRole(execution.sessionId(), execution.verificationId()),
                 instructions, execution.toolCatalog().definitions(), pending, memory,
-                settings.contextLimits(), verification));
+                settings.contextLimits(execution.verificationId()), verification));
     }
 
     /**

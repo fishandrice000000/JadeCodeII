@@ -22,6 +22,9 @@ import java.util.Optional;
  */
 public final class ServiceModel {
 
+    /** DeepSeek V4.1 Flash 在当前接入路线使用的总窗口与共同输出上限，脚本测试沿用相同预算基线。 */
+    static final ModelTokenLimits TOKEN_LIMITS = new ModelTokenLimits(1_000_000, 384_000);
+
     /** DeepSeek 官方 Anthropic 兼容接口地址。 */
     private static final String DEEPSEEK_BASE_URL = "https://api.deepseek.com/anthropic";
 
@@ -63,7 +66,7 @@ public final class ServiceModel {
      * 按服务设置创建模型来源。真实来源从环境变量读取所选 Provider 的凭据。
      *
      * @param source 服务选择的模型来源
-     * @param maxOutputTokens Executor、Verifier 和交付判定的单请求输出 token 上限
+     * @param maxOutputTokens Executor 的单请求输出 token 上限
      * @return 可用于新请求和重启来源核对的模型来源
      * @throws IOException 脚本文件无法读取或解析
      * @throws IllegalArgumentException 请求的模型来源或凭据配置无效

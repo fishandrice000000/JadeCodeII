@@ -340,7 +340,7 @@ class StandardTaskMaintainerTest {
             // 246 tokens 是裁剪已有主题后接近上限的窗口；未裁剪的 50 个主题会超出该窗口
             TaskMaintenanceSettings settings = new TaskMaintenanceSettings(Duration.ofSeconds(2),
                     new ExtractionSettings(1, 246, 4000, 30, 20, "提炼 Task 记忆。", options()),
-                    new CurationSettings(12, 0, 0, 0, "整理 Task 记忆。", options()));
+                    new CurationSettings(12, 3, 100_000, 0, 0, 0, "整理 Task 记忆。", options()));
             FakeExtractor failing = new FakeExtractor(ignored -> Optional.empty());
             fixture.maintainer(settings, failing, defaultCurator(), Runnable::run)
                     .maintain(seed.session().taskId()).toCompletableFuture().get();
@@ -555,10 +555,10 @@ class StandardTaskMaintainerTest {
     }
 
     /**
-     * Curator 模型调用额度耗尽时保持已发布版本和待处理材料。
+     * Curator turn 额度耗尽时保持已发布版本和待处理材料。
      */
     @Test
-    void curatorModelCallLimitLeavesMaterialsPending() throws Exception {
+    void curatorTurnLimitLeavesMaterialsPending() throws Exception {
         try (Fixture fixture = new Fixture(folder)) {
             Seed seed = fixture.seedSession("session-a", 1, "第 ");
             RolloutRequest request = fixture.store().registerRolloutGroups(seed.session().id(),
@@ -567,7 +567,7 @@ class StandardTaskMaintainerTest {
                     ignored -> Optional.of(new RolloutSummary(request.id(), List.of())));
             TaskMaintenanceSettings settings = new TaskMaintenanceSettings(Duration.ofSeconds(2),
                     fixture.extraction(100000),
-                    new CurationSettings(2, 0, 0, 0,
+                    new CurationSettings(2, 3, 100_000, 0, 0, 0,
                             "整理 Task 记忆。", options()));
             ToolCallBlock call = new ToolCallBlock("provider-read", TaskCuratorTools.READ_TASK,
                     JsonNodeFactory.instance.objectNode());
@@ -853,7 +853,7 @@ class StandardTaskMaintainerTest {
          */
         private TaskMaintenanceSettings settings(int window) {
             return new TaskMaintenanceSettings(Duration.ofSeconds(2), extraction(window),
-                    new CurationSettings(12, 0, 0, 0, "整理 Task 记忆。", options()));
+                    new CurationSettings(12, 3, 100_000, 0, 0, 0, "整理 Task 记忆。", options()));
         }
 
         /**

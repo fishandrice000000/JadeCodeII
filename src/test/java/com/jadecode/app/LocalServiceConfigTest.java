@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import com.jadecode.app.LocalService.DeepSeekModel;
 import com.jadecode.app.LocalService.Provider;
 import com.jadecode.app.LocalService.Settings;
+import com.jadecode.harness.model.ExecutionModelOptions.RequestRole;
 import com.jadecode.harness.runtime.WorkspaceExecution;
 import com.jadecode.harness.tool.Sandbox.CacheMount;
 import java.nio.charset.StandardCharsets;
@@ -14,6 +15,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalInt;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -36,10 +38,11 @@ class LocalServiceConfigTest {
         Path workspace = Files.createDirectories(folder.resolve("workspace")).toRealPath();
         Path script = Files.writeString(folder.resolve("script.json"), "{}", StandardCharsets.UTF_8);
         Settings original = new Settings(folder.resolve("state"), 0, new LocalService.ScriptedModel(script),
-                new ExecutionSettings(12, 5, 0.4, 4, 3, 200_000, 150_000, Duration.ofSeconds(30), 120,
+                new ExecutionSettings(12, 5, 0.4, 4, 200_000, OptionalInt.of(150_000), Duration.ofSeconds(30), 120,
                         Duration.ofSeconds(3), List.of(Duration.ofSeconds(1), Duration.ofSeconds(2)),
-                        6144, 1024, 256, 0),
-                new TaskMaintenanceConfig(0, 5, 1024, 3072), "image:test",
+                        Map.of(RequestRole.EXECUTOR, 6144, RequestRole.VERIFIER, 4096, RequestRole.DELIVERY, 3072),
+                        1024, 256, 0),
+                new TaskMaintenanceConfig(0, 5, 1024, OptionalInt.of(100_000), 3072), "image:test",
                 Map.of(workspace, new WorkspaceExecution("image:project",
                         List.of(new CacheMount(workspace.resolve("cache"), "/cache")), List.of("make test"))));
         Path config = folder.resolve("service.json");
@@ -86,16 +89,17 @@ class LocalServiceConfigTest {
                 {
                   "stateDirectory": "state",
                   "model": {"type": "scripted", "scriptFile": "script.json"},
-                  "execution": {"maxOutputTokens": 6000, "retainedCompleteTurns": 0},
+                  "execution": {"maxOutputTokens": {"verifier": 6000}, "retainedCompleteTurns": 0},
                   "taskMaintenance": {"contextWaitSeconds": 0, "curationOutputTokens": 3000}
                 }
                 """, StandardCharsets.UTF_8);
         Settings settings = LocalServiceConfig.load(config);
-        assertEquals(6000, settings.execution().maxOutputTokens());
-        assertEquals(2048, settings.execution().summaryOutputTokens());
+        assertEquals(Map.of(RequestRole.EXECUTOR, 32_768, RequestRole.VERIFIER, 6000,
+                RequestRole.DELIVERY, 32_768), settings.execution().maxOutputTokens());
+        assertEquals(32_768, settings.execution().summaryOutputTokens());
         assertEquals(4000, settings.execution().toolResultExcerptChars());
         assertEquals(0, settings.execution().retainedCompleteTurns());
-        assertEquals(new TaskMaintenanceConfig(0, 12, 2048, 3000), settings.taskMaintenance());
+        assertEquals(new TaskMaintenanceConfig(0, 12, 32_768, OptionalInt.empty(), 3000), settings.taskMaintenance());
     }
 
     /**
@@ -108,11 +112,15 @@ class LocalServiceConfigTest {
         Path config = folder.resolve("invalid-budget.json");
         for (String fields : List.of(
                 "\"execution\": {\"maxOutputTokens\": 0}",
+                "\"execution\": {\"maxOutputTokens\": {\"executor\": 0}}",
+                "\"execution\": {\"maxOutputTokens\": {\"delivery\": 1.5}}",
+                "\"execution\": {\"maxOutputTokens\": {\"verifier\": null}}",
+                "\"execution\": {\"maxOutputTokens\": {\"unknown\": 4096}}",
                 "\"execution\": {\"summaryOutputTokens\": 0}",
                 "\"execution\": {\"toolResultExcerptChars\": 0}",
                 "\"execution\": {\"retainedCompleteTurns\": -1}",
                 "\"taskMaintenance\": {\"contextWaitSeconds\": -1}",
-                "\"taskMaintenance\": {\"curationModelCallLimit\": 0}",
+                "\"taskMaintenance\": {\"curationTurnLimit\": 0}",
                 "\"taskMaintenance\": {\"extractionOutputTokens\": 0}",
                 "\"taskMaintenance\": {\"curationOutputTokens\": 1.5}",
                 "\"taskMaintenance\": {\"contextWait\": 0}")) {
@@ -121,6 +129,19 @@ class LocalServiceConfigTest {
                     """.formatted(fields), StandardCharsets.UTF_8);
             assertThrows(IllegalArgumentException.class, () -> LocalServiceConfig.load(config), fields);
         }
+    }
+
+    /**
+     * 有效窗口应用模型输出预留、估算余量和显式输入上限。
+     */
+    @Test
+    void derivesInputBudgetFromRequestedOutput() {
+        ModelTokenLimits limits = ServiceModel.TOKEN_LIMITS;
+        assertEquals(900_000, limits.defaultCompactionThreshold());
+        assertEquals(920_000, limits.inputWindow(1_000_000, 32_768));
+        assertEquals(890_000, limits.inputWindow(1_000_000, 80_000));
+        assertEquals(100_000, limits.inputWindow(100_000, 80_000));
+        assertThrows(IllegalArgumentException.class, () -> limits.inputWindow(1_000_000, 384_001));
     }
 
     /**

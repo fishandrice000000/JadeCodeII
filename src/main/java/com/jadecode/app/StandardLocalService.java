@@ -12,6 +12,7 @@ import com.jadecode.harness.context.HarnessContextTools;
 import com.jadecode.harness.context.StandardContextAssembler;
 import com.jadecode.harness.context.StandardContextCompactor;
 import com.jadecode.harness.model.ExecutionModelOptions;
+import com.jadecode.harness.model.ExecutionModelOptions.RequestRole;
 import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.runtime.AgentRole;
 import com.jadecode.harness.runtime.AgentRuntimeSettings;
@@ -157,7 +158,8 @@ public final class StandardLocalService implements LocalService {
             Files.createDirectories(settings.stateDirectory());
             Files.createDirectories(settings.verificationCopies());
             ExecutionSettings execution = settings.execution();
-            ServiceModel model = ServiceModel.create(settings.modelSource(), execution.maxOutputTokens());
+            ServiceModel model = ServiceModel.create(settings.modelSource(),
+                    execution.maxOutputTokens().get(RequestRole.EXECUTOR));
             DockerSandbox sandbox = new DockerSandbox();
             String defaultImage = sandbox.resolveImageIdentity(settings.defaultSandboxImage());
             Map<Path, WorkspaceExecution> workspaces = resolveWorkspaceImages(
@@ -188,7 +190,7 @@ public final class StandardLocalService implements LocalService {
             StandardContextCompactor compactor = new StandardContextCompactor(
                     database.historyReader(), database.contextSummaryStore(), model.adapter(),
                     wiredSettings.modelOptions(), execution.summaryOutputTokens(), SUMMARY_INSTRUCTIONS,
-                    wiredSettings.contextLimits(), execution.retainedCompleteTurns());
+                    contextLimits(execution, execution.summaryOutputTokens()), execution.retainedCompleteTurns());
             StandardVerificationCoordinator coordinator = new StandardVerificationCoordinator(
                     database.executionStore(), database.verificationStore(), database.historyReader(),
                     new FileSystemVerificationWorkspace(settings.verificationCopies(), databaseExclusions(settings)),
@@ -383,30 +385,48 @@ public final class StandardLocalService implements LocalService {
      * @param defaultImage 已解析的默认镜像 ID
      * @param catalogs 角色工具目录
      * @return 正式 Runtime 设置
+     * @throws IllegalArgumentException 输出上限超出模型能力或无法为输入保留空间
      */
     private static AgentRuntimeSettings runtimeSettings(Settings settings, ServiceModel model, String databaseId,
             Map<Path, WorkspaceExecution> workspaces, String defaultImage,
             Map<AgentRole, ToolCatalog> catalogs) {
         ExecutionSettings execution = settings.execution();
         return new AgentRuntimeSettings(execution.executorReplyLimit(), execution.modelAttempts(),
-                execution.compactionAttempts(),
-                new ExecutionModelOptions(model.baseOptions(), databaseId),
+                new ExecutionModelOptions(model.baseOptions(), databaseId, execution.maxOutputTokens()),
                 EXECUTOR_INSTRUCTIONS,
-                new ContextAssembler.Limits(execution.inputWindowTokens(), execution.compactionThresholdTokens(),
-                        execution.toolResultExcerptChars()),
+                contextLimits(execution, execution.maxOutputTokens().get(RequestRole.EXECUTOR)),
+                contextLimits(execution, execution.maxOutputTokens().get(RequestRole.VERIFIER)),
+                ServiceModel.TOKEN_LIMITS.inputWindow(execution.inputWindowTokens(),
+                        execution.maxOutputTokens().get(RequestRole.DELIVERY)),
                 defaultImage, workspaces, execution.toolTimeout(),
                 execution.verifierReplyMinimum(), execution.verifierReplyRatio(), VERIFIER_INSTRUCTIONS,
                 catalogs);
     }
 
     /**
-     * 为执行循环和 Task 维护器构造共用设置。提炼沿用执行配置的尝试次数和输入窗口，
-     * 两个维护角色继承服务的模型路由并分别使用自己的输出上限。
+     * 根据请求输出上限和模型额度计算有效输入窗口与压缩门限。
+     *
+     * @param execution 服务的输入窗口、压缩门限和工具结果片段设置
+     * @param outputTokens 本类模型请求的输出上限
+     * @return 当前请求类别的上下文组装限制
+     * @throws IllegalArgumentException 输出上限超出模型能力或无法为输入保留空间
+     */
+    private static ContextAssembler.Limits contextLimits(ExecutionSettings execution, int outputTokens) {
+        int window = ServiceModel.TOKEN_LIMITS.inputWindow(execution.inputWindowTokens(), outputTokens);
+        int threshold = execution.compactionThresholdTokens()
+                .orElseGet(ServiceModel.TOKEN_LIMITS::defaultCompactionThreshold);
+        return new ContextAssembler.Limits(window, Math.min(window, threshold), execution.toolResultExcerptChars());
+    }
+
+    /**
+     * 为执行循环和 Task 维护器构造共用设置。提炼窗口缺省时继承执行窗口，两类请求均按各自
+     * 的输出预算计算有效输入上限，并使用执行配置的单请求尝试次数。
      *
      * @param base 服务模型基础配置
      * @param execution 执行数值配置
      * @param maintenance Task 等待和模型预算
      * @return Task 维护配置
+     * @throws IllegalArgumentException 输出上限超出模型能力或无法为输入保留空间
      */
     private static TaskMaintenanceSettings taskSettings(ModelInput.Options base, ExecutionSettings execution,
             TaskMaintenanceConfig maintenance) {
@@ -414,11 +434,16 @@ public final class StandardLocalService implements LocalService {
                 Optional.empty(), maintenance.extractionOutputTokens());
         ModelInput.Options curationOptions = new ModelInput.Options(base.provider(), base.model(),
                 Optional.empty(), maintenance.curationOutputTokens());
+        int extractionWindow = ServiceModel.TOKEN_LIMITS.inputWindow(
+                maintenance.extractionInputWindowTokens().orElse(execution.inputWindowTokens()),
+                maintenance.extractionOutputTokens());
+        int curationWindow = ServiceModel.TOKEN_LIMITS.inputWindow(execution.inputWindowTokens(),
+                maintenance.curationOutputTokens());
         ExtractionSettings extraction = new ExtractionSettings(execution.modelAttempts(),
-                execution.inputWindowTokens(), EXTRACTION_TOOL_RESULT_EXCERPT_CHARS, 2000, 50,
+                extractionWindow, EXTRACTION_TOOL_RESULT_EXCERPT_CHARS, 2000, 50,
                 EXTRACTION_INSTRUCTIONS, extractionOptions);
-        CurationSettings curation = new CurationSettings(maintenance.curationModelCallLimit(), 0, 0, 0,
-                CURATION_INSTRUCTIONS, curationOptions);
+        CurationSettings curation = new CurationSettings(maintenance.curationTurnLimit(), execution.modelAttempts(),
+                curationWindow, 0, 0, 0, CURATION_INSTRUCTIONS, curationOptions);
         return new TaskMaintenanceSettings(Duration.ofSeconds(maintenance.contextWaitSeconds()), extraction, curation);
     }
 

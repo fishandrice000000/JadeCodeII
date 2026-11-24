@@ -88,6 +88,15 @@ public interface ModelAdapter {
             }
         }
 
+        /**
+         * 判断供应商是否因为输出额度或模型上下文窗口提前结束生成。
+         *
+         * @return 供应商已声明这两种结束原因之一时为真
+         */
+        public boolean truncated() {
+            return stopReason.filter(reason -> reason.equals("max_tokens")
+                    || reason.equals("model_context_window_exceeded")).isPresent();
+        }
     }
 
     /**

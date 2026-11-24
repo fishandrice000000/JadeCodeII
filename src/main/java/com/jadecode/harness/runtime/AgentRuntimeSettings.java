@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * 保存 Runtime 与执行循环推进一个 run 所需的本地设置。
@@ -22,10 +23,11 @@ import java.util.Objects;
  *
  * @param defaultExecutorReplyLimit 新建 run 时使用的 Executor 完整回复额度
  * @param modelRetryLimit 同一个逻辑模型请求允许的最大尝试次数，跨重启累计
- * @param compactionAttemptLimit 一次自动或主动压缩允许的摘要生成尝试次数
  * @param modelOptions 为新请求派生角色路由和供应商会话身份的配置
  * @param executorSystemInstructions Executor 组装输入时使用的系统指令
- * @param contextLimits 上下文组装的窗口与片段限制
+ * @param contextLimits Executor 上下文组装的窗口与片段限制
+ * @param verifierContextLimits Verifier 上下文组装的窗口与片段限制
+ * @param deliveryInputWindowTokens 交付判定的输入窗口
  * @param defaultSandboxImage 未登记 Workspace 使用的基础镜像
  * @param workspaces 按原 Workspace 实际路径指定的项目执行配置
  * @param toolTimeout 未显式指定时限时等待单次工具执行回执的时限
@@ -34,9 +36,10 @@ import java.util.Objects;
  * @param verifierSystemInstructions Verifier 组装输入时使用的系统指令
  * @param toolCatalogs Executor 与 Verifier 的完整工具目录
  */
-public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetryLimit, int compactionAttemptLimit,
+public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetryLimit,
         ExecutionModelOptions modelOptions, String executorSystemInstructions,
-        ContextAssembler.Limits contextLimits, String defaultSandboxImage,
+        ContextAssembler.Limits contextLimits, ContextAssembler.Limits verifierContextLimits,
+        int deliveryInputWindowTokens, String defaultSandboxImage,
         Map<Path, WorkspaceExecution> workspaces, Duration toolTimeout, int verifierReplyLimitMinimum,
         double verifierReplyRatio, String verifierSystemInstructions, Map<AgentRole, ToolCatalog> toolCatalogs) {
 
@@ -45,10 +48,11 @@ public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetry
      *
      * @param defaultExecutorReplyLimit 新建 run 时使用的 Executor 完整回复额度
      * @param modelRetryLimit 同一个逻辑模型请求允许的最大尝试次数
-     * @param compactionAttemptLimit 一次自动或主动压缩允许的摘要生成尝试次数
      * @param modelOptions 为新请求派生角色路由和供应商会话身份的配置
      * @param executorSystemInstructions Executor 组装输入时使用的系统指令
-     * @param contextLimits 上下文组装的窗口与片段限制
+     * @param contextLimits Executor 上下文组装的窗口与片段限制
+     * @param verifierContextLimits Verifier 上下文组装的窗口与片段限制
+     * @param deliveryInputWindowTokens 交付判定的输入窗口
      * @param defaultSandboxImage 未登记 Workspace 使用的基础镜像
      * @param workspaces 按原 Workspace 实际路径指定的项目执行配置
      * @param toolTimeout 未显式指定时限时等待单次工具执行回执的时限
@@ -64,6 +68,7 @@ public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetry
         Objects.requireNonNull(modelOptions, "modelOptions");
         Objects.requireNonNull(executorSystemInstructions, "executorSystemInstructions");
         Objects.requireNonNull(contextLimits, "contextLimits");
+        Objects.requireNonNull(verifierContextLimits, "verifierContextLimits");
         Objects.requireNonNull(toolTimeout, "toolTimeout");
         Objects.requireNonNull(verifierSystemInstructions, "verifierSystemInstructions");
         Objects.requireNonNull(toolCatalogs, "toolCatalogs");
@@ -72,8 +77,8 @@ public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetry
         }
         workspaces = Map.copyOf(workspaces);
         toolCatalogs = Map.copyOf(toolCatalogs);
-        if (defaultExecutorReplyLimit < 1 || modelRetryLimit < 1 || compactionAttemptLimit < 1) {
-            throw new IllegalArgumentException("Reply, retry and compaction limits must be positive");
+        if (defaultExecutorReplyLimit < 1 || modelRetryLimit < 1 || deliveryInputWindowTokens < 1) {
+            throw new IllegalArgumentException("回复额度、模型尝试次数和交付判定输入窗口必须为正数");
         }
         if (verifierReplyLimitMinimum < 1 || !Double.isFinite(verifierReplyRatio) || verifierReplyRatio <= 0) {
             throw new IllegalArgumentException("Verifier 回复额度下限和比例必须为正数");
@@ -111,6 +116,16 @@ public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetry
                 throw new IllegalArgumentException("Verifier 工具目录不能登记 Task 工具: " + taskTool);
             }
         }
+    }
+
+    /**
+     * 按当前执行身份选取 Executor 或 Verifier 的输入窗口。
+     *
+     * @param verificationId 当前验收 ID，Executor 请求为空
+     * @return 当前角色的上下文组装限制
+     */
+    public ContextAssembler.Limits contextLimits(Optional<String> verificationId) {
+        return verificationId.isPresent() ? verifierContextLimits : contextLimits;
     }
 
     /**

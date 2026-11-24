@@ -13,6 +13,8 @@ import com.jadecode.harness.model.ContentBlock.ToolResultContent;
 import com.jadecode.harness.model.Message;
 import com.jadecode.harness.model.ModelAdapter;
 import com.jadecode.harness.model.ModelAdapter.AttemptResult;
+import com.jadecode.harness.model.ModelAdapter.Failure;
+import com.jadecode.harness.model.ModelAdapter.FailureKind;
 import com.jadecode.harness.model.ModelAdapter.StreamUpdate;
 import com.jadecode.harness.model.ModelAdapter.Success;
 import com.jadecode.harness.model.ModelInput;
@@ -57,6 +59,38 @@ class StandardMemoryCuratorTest {
     }
 
     /**
+     * 两次请求失败只消耗单请求尝试额度，Curator 仍可在第二个完整 turn 提交。
+     *
+     * @throws Exception 整理过程被中断
+     */
+    @Test
+    void retriesWithinTurnWithoutSpendingTurnSlots() throws Exception {
+        List<ModelRequest> requests = new ArrayList<>();
+        List<Integer> attempts = new ArrayList<>();
+        ModelAdapter adapter = (request, attempt, updates) -> {
+            requests.add(request);
+            attempts.add(attempt);
+            if (request.turnNumber() == 2) {
+                return reply(submitCall("submit-1", "note:note-1"));
+            }
+            if (attempt < 3) {
+                return new Failure(FailureKind.REQUEST_FAILED, true, "临时失败");
+            }
+            return reply(readCall("read-1", "note:note-1"));
+        };
+        CurationSettings settings = new CurationSettings(2, 3, 100_000, 0, 0, 0, "整理 Task 记忆。",
+                new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 512));
+        StandardMemoryCurator curator = new StandardMemoryCurator(adapter, settings);
+        CurationSubmission submission = curator.curate(context()).orElseThrow();
+
+        assertEquals(List.of("note:note-1"), submission.reviewedMaterials());
+        assertEquals(List.of(1, 2, 3, 1), attempts);
+        assertEquals(List.of(1L, 1L, 1L, 2L), requests.stream().map(ModelRequest::turnNumber).toList());
+        assertEquals(requests.get(0), requests.get(1));
+        assertEquals(requests.get(0), requests.get(2));
+    }
+
+    /**
      * 构造本轮冻结输入。
      *
      * @return Curator 输入
@@ -75,7 +109,7 @@ class StandardMemoryCuratorTest {
      * @return 配置
      */
     private static CurationSettings settings() {
-        return new CurationSettings(12, 0, 0, 0, "整理 Task 记忆。",
+        return new CurationSettings(12, 3, 100_000, 0, 0, 0, "整理 Task 记忆。",
                 new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 512));
     }
 

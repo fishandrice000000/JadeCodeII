@@ -1,5 +1,7 @@
 package com.jadecode.harness.task;
 
+import com.jadecode.harness.model.ModelInputTokenEstimator;
+
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
@@ -33,10 +35,6 @@ public final class StandardTaskMemoryExtractor implements TaskMemoryExtractor {
     /** 记录输入超窗等提炼失败的日志。 */
     private static final Logger LOGGER = Logger.getLogger(StandardTaskMemoryExtractor.class.getName());
 
-    /** 表示供应商截断输出、不可作为完整摘要的结束原因。 */
-    private static final Set<String> TRUNCATED_STOP_REASONS = Set.of("max_tokens",
-            "model_context_window_exceeded");
-
     /** 发送提炼请求的模型适配器。 */
     private final ModelAdapter adapter;
 
@@ -68,7 +66,7 @@ public final class StandardTaskMemoryExtractor implements TaskMemoryExtractor {
         Objects.requireNonNull(request, "request");
         Objects.requireNonNull(context, "context");
         TaskRolloutPrompts.Prompt prompt = TaskRolloutPrompts.prepare(context, settings);
-        int estimated = TaskRolloutPrompts.estimateInput(prompt.input());
+        int estimated = ModelInputTokenEstimator.estimateInput(prompt.input());
         if (estimated > settings.inputWindowTokens()) {
             // 分组规划已尽量保证单组可放入窗口；单 turn 过大时保持请求待处理
             LOGGER.warning("rollout 提炼输入超过窗口: request=" + request.id() + " 估算=" + estimated
@@ -82,7 +80,7 @@ public final class StandardTaskMemoryExtractor implements TaskMemoryExtractor {
             AttemptResult result = adapter.complete(modelRequest, attempt, update -> {
             });
             if (result instanceof Success success) {
-                if (success.stopReason().filter(TRUNCATED_STOP_REASONS::contains).isPresent()) {
+                if (success.truncated()) {
                     // 截断输出会丢失已提供证据，重试同一输入仍不可靠
                     return Optional.empty();
                 }

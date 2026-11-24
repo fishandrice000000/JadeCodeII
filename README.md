@@ -36,16 +36,22 @@ java -cp "target/classes:$(cat target/test-classpath.txt)" com.jadecode.app.Loca
 
 | 可选配置 | 默认值 | 作用 |
 | --- | --- | --- |
-| `execution.maxOutputTokens` | 8192 | Executor、Verifier 和交付判定的单请求输出 token 上限 |
-| `execution.summaryOutputTokens` | 2048 | 每次上下文摘要请求的输出 token 上限 |
+| `execution.maxOutputTokens.executor` | 32768 | Executor 单请求的输出 token 上限 |
+| `execution.maxOutputTokens.verifier` | 32768 | Verifier 单请求的输出 token 上限 |
+| `execution.maxOutputTokens.delivery` | 32768 | 交付判定单请求的输出 token 上限 |
+| `execution.modelAttempts` | 3 | 同一模型请求的尝试次数上限，含首次，适用于上下文摘要和 Task 维护 |
+| `execution.inputWindowTokens` | 1000000 | 执行请求配置的输入上限，实际窗口还受模型额度约束 |
+| `execution.compactionThresholdTokens` | 模型总窗口的 90% | 自动压缩的输入估算门限，实际值至多等于该角色的有效输入窗口 |
+| `execution.summaryOutputTokens` | 32768 | 每次上下文摘要请求的输出 token 上限 |
 | `execution.toolResultExcerptChars` | 4000 | 工具结果正文片段和按需回读的回执字符额度，回执页头也占用额度 |
 | `execution.retainedCompleteTurns` | 2 | 压缩时保留在摘要之外的最近完整 turn 数，0 表示允许压缩全部符合条件的完整 turn |
 | `taskMaintenance.contextWaitSeconds` | 60 | Executor 重组上下文时等待 Task 新版本的最长秒数，0 表示立即读取已发布版本，后台仍会维护 |
-| `taskMaintenance.curationModelCallLimit` | 12 | Curator 每轮可发起的模型尝试总数，包含重试 |
-| `taskMaintenance.extractionOutputTokens` | 2048 | rollout 提炼请求的输出 token 上限 |
-| `taskMaintenance.curationOutputTokens` | 4096 | Curator 单请求的输出 token 上限 |
+| `taskMaintenance.curationTurnLimit` | 12 | Curator 每轮可处理的完整模型回复数，单个 turn 的重试沿用 `execution.modelAttempts` |
+| `taskMaintenance.extractionInputWindowTokens` | 继承 `execution.inputWindowTokens` | 提炼输入配置上限，应用模型预算后的窗口同时约束历史分组和请求发送 |
+| `taskMaintenance.extractionOutputTokens` | 32768 | rollout 提炼请求的输出 token 上限 |
+| `taskMaintenance.curationOutputTokens` | 32768 | Curator 单请求的输出 token 上限 |
 
-各输出上限独立生效。服务重启后，新组装的请求使用当前配置，重试已保存的请求时沿用原输入快照。
+`execution.maxOutputTokens` 是按请求用途填写的 JSON 对象，省略的键各自使用默认值。计算有效输入窗口时，从模型总窗口中扣除输出预留和 3% 的估算余量。输出预留取模型总窗口的 5% 和该类请求输出上限两者中较大的值。服务重启后，新组装的请求使用当前配置，重试已保存的请求时沿用原输入快照。
 
 运行历史显示 Executor 实际等待 Task 的时长、结束原因和采用的版本，也显示验收受理和验收结果。Verifier 内部 turn 仍按对应验收保留。
 

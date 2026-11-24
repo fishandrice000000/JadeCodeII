@@ -1,5 +1,7 @@
 package com.jadecode.harness.task;
 
+import com.jadecode.harness.model.ModelInputTokenEstimator;
+
 import com.jadecode.harness.session.Run;
 import com.jadecode.harness.session.SessionMessage;
 import com.jadecode.harness.storage.HistoryReader.Evidence;
@@ -149,14 +151,14 @@ final class TaskRolloutPlanner {
                 continue;
             }
             String text = TaskRolloutPrompts.turnBlock(turn, messages, runs, settings.toolResultExcerptChars());
-            blocks.add(new Block(text, TaskRolloutPrompts.estimateText(text), end, true));
+            blocks.add(new Block(text, ModelInputTokenEstimator.estimateText(text), end, true));
         }
         for (Evidence<VerificationReport> report : reports) {
             if (report.sequence() <= cursor || report.sequence() > available) {
                 continue;
             }
             String text = TaskRolloutPrompts.reportBlock(report);
-            blocks.add(new Block(text, TaskRolloutPrompts.estimateText(text), report.sequence(), false));
+            blocks.add(new Block(text, ModelInputTokenEstimator.estimateText(text), report.sequence(), false));
         }
         for (Evidence<SessionMessage> message : history.messages()) {
             if (message.sequence() <= cursor || message.sequence() > available) {
@@ -167,7 +169,7 @@ final class TaskRolloutPlanner {
             }
             String text = TaskRolloutPrompts.messageBlock(message);
             if (!text.isEmpty()) {
-                blocks.add(new Block(text, TaskRolloutPrompts.estimateText(text), message.sequence(), false));
+                blocks.add(new Block(text, ModelInputTokenEstimator.estimateText(text), message.sequence(), false));
             }
         }
         return List.copyOf(blocks);

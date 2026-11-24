@@ -12,6 +12,7 @@ import com.jadecode.app.LocalService.ModelSource;
 import com.jadecode.app.LocalService.Provider;
 import com.jadecode.app.LocalService.ScriptedModel;
 import com.jadecode.app.LocalService.Settings;
+import com.jadecode.harness.model.ExecutionModelOptions.RequestRole;
 import com.jadecode.harness.runtime.WorkspaceExecution;
 import com.jadecode.harness.tool.Sandbox.CacheMount;
 import java.io.IOException;
@@ -20,11 +21,13 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.OptionalInt;
 import java.util.Set;
 
 /**
@@ -154,15 +157,17 @@ public final class LocalServiceConfig {
         node.put("verifierReplyMinimum", execution.verifierReplyMinimum());
         node.put("verifierReplyRatio", execution.verifierReplyRatio());
         node.put("modelAttempts", execution.modelAttempts());
-        node.put("compactionAttempts", execution.compactionAttempts());
         node.put("inputWindowTokens", execution.inputWindowTokens());
-        node.put("compactionThresholdTokens", execution.compactionThresholdTokens());
+        execution.compactionThresholdTokens().ifPresent(value -> node.put("compactionThresholdTokens", value));
         node.put("toolTimeoutSeconds", execution.toolTimeout().toSeconds());
         node.put("maxShellTimeoutSeconds", execution.maxShellTimeoutSeconds());
         node.put("stopAttemptTimeoutSeconds", execution.stopAttemptTimeout().toSeconds());
         ArrayNode delays = node.putArray("stopRetryDelaysSeconds");
         execution.stopRetryDelays().forEach(delay -> delays.add(delay.toSeconds()));
-        node.put("maxOutputTokens", execution.maxOutputTokens());
+        ObjectNode outputLimits = node.putObject("maxOutputTokens");
+        for (RequestRole role : RequestRole.values()) {
+            outputLimits.put(role.name().toLowerCase(Locale.ROOT), execution.maxOutputTokens().get(role));
+        }
         node.put("summaryOutputTokens", execution.summaryOutputTokens());
         node.put("toolResultExcerptChars", execution.toolResultExcerptChars());
         node.put("retainedCompleteTurns", execution.retainedCompleteTurns());
@@ -178,8 +183,10 @@ public final class LocalServiceConfig {
     private static ObjectNode taskMaintenanceTree(TaskMaintenanceConfig taskMaintenance) {
         ObjectNode node = NODES.objectNode();
         node.put("contextWaitSeconds", taskMaintenance.contextWaitSeconds());
-        node.put("curationModelCallLimit", taskMaintenance.curationModelCallLimit());
+        node.put("curationTurnLimit", taskMaintenance.curationTurnLimit());
         node.put("extractionOutputTokens", taskMaintenance.extractionOutputTokens());
+        taskMaintenance.extractionInputWindowTokens()
+                .ifPresent(value -> node.put("extractionInputWindowTokens", value));
         node.put("curationOutputTokens", taskMaintenance.curationOutputTokens());
         return node;
     }
@@ -255,9 +262,10 @@ public final class LocalServiceConfig {
             throw new IllegalArgumentException("execution 必须是 JSON 对象");
         }
         requireAllowed(node, Set.of("executorReplyLimit", "verifierReplyMinimum", "verifierReplyRatio",
-                "modelAttempts", "compactionAttempts", "inputWindowTokens", "compactionThresholdTokens",
+                "modelAttempts", "inputWindowTokens", "compactionThresholdTokens",
                 "toolTimeoutSeconds", "maxShellTimeoutSeconds", "stopAttemptTimeoutSeconds",
-                "stopRetryDelaysSeconds", "maxOutputTokens", "summaryOutputTokens", "toolResultExcerptChars",
+                "stopRetryDelaysSeconds", "maxOutputTokens",
+                "summaryOutputTokens", "toolResultExcerptChars",
                 "retainedCompleteTurns"), "execution");
         List<Duration> delays = defaults.stopRetryDelays();
         JsonNode delayNode = node.get("stopRetryDelaysSeconds");
@@ -278,18 +286,43 @@ public final class LocalServiceConfig {
                 optionalInt(node, "verifierReplyMinimum", defaults.verifierReplyMinimum()),
                 optionalDouble(node, "verifierReplyRatio", defaults.verifierReplyRatio()),
                 optionalInt(node, "modelAttempts", defaults.modelAttempts()),
-                optionalInt(node, "compactionAttempts", defaults.compactionAttempts()),
                 optionalInt(node, "inputWindowTokens", defaults.inputWindowTokens()),
-                optionalInt(node, "compactionThresholdTokens", defaults.compactionThresholdTokens()),
+                optionalPositiveInt(node, "compactionThresholdTokens"),
                 Duration.ofSeconds(optionalLong(node, "toolTimeoutSeconds", defaults.toolTimeout().toSeconds())),
                 optionalInt(node, "maxShellTimeoutSeconds", defaults.maxShellTimeoutSeconds()),
                 Duration.ofSeconds(optionalLong(node, "stopAttemptTimeoutSeconds",
                         defaults.stopAttemptTimeout().toSeconds())),
                 delays,
-                optionalInt(node, "maxOutputTokens", defaults.maxOutputTokens()),
+                readOutputLimits(node.get("maxOutputTokens"), defaults.maxOutputTokens()),
                 optionalInt(node, "summaryOutputTokens", defaults.summaryOutputTokens()),
                 optionalInt(node, "toolResultExcerptChars", defaults.toolResultExcerptChars()),
                 optionalInt(node, "retainedCompleteTurns", defaults.retainedCompleteTurns()));
+    }
+
+    /**
+     * 读取按请求用途指定的输出上限。省略的用途各自沿用默认值。
+     *
+     * @param node maxOutputTokens 对象
+     * @param defaults 各请求用途的默认上限
+     * @return 应用显式覆盖后的完整映射
+     * @throws IllegalArgumentException 配置不是对象、存在未知用途或上限不是整数
+     */
+    private static Map<RequestRole, Integer> readOutputLimits(JsonNode node, Map<RequestRole, Integer> defaults) {
+        if (node == null) {
+            return defaults;
+        }
+        if (!node.isObject()) {
+            throw new IllegalArgumentException("execution.maxOutputTokens 必须是 JSON 对象");
+        }
+        requireAllowed(node, Set.of("executor", "verifier", "delivery"), "execution.maxOutputTokens");
+        Map<RequestRole, Integer> limits = new EnumMap<>(defaults);
+        for (RequestRole role : RequestRole.values()) {
+            String key = role.name().toLowerCase(Locale.ROOT);
+            if (node.has(key)) {
+                limits.put(role, optionalInt(node, key, 0));
+            }
+        }
+        return limits;
     }
 
     /**
@@ -307,12 +340,13 @@ public final class LocalServiceConfig {
         if (!node.isObject()) {
             throw new IllegalArgumentException("taskMaintenance 必须是 JSON 对象");
         }
-        requireAllowed(node, Set.of("contextWaitSeconds", "curationModelCallLimit", "extractionOutputTokens",
-                "curationOutputTokens"), "taskMaintenance");
+        requireAllowed(node, Set.of("contextWaitSeconds", "curationTurnLimit", "extractionOutputTokens",
+                "extractionInputWindowTokens", "curationOutputTokens"), "taskMaintenance");
         return new TaskMaintenanceConfig(
                 optionalInt(node, "contextWaitSeconds", defaults.contextWaitSeconds()),
-                optionalInt(node, "curationModelCallLimit", defaults.curationModelCallLimit()),
+                optionalInt(node, "curationTurnLimit", defaults.curationTurnLimit()),
                 optionalInt(node, "extractionOutputTokens", defaults.extractionOutputTokens()),
+                optionalPositiveInt(node, "extractionInputWindowTokens"),
                 optionalInt(node, "curationOutputTokens", defaults.curationOutputTokens()));
     }
 
@@ -475,6 +509,25 @@ public final class LocalServiceConfig {
             throw new IllegalArgumentException("字段 " + field + " 必须是整数");
         }
         return value.asInt();
+    }
+
+    /**
+     * 读取可选的正整数覆盖值，保留配置省略状态。
+     *
+     * @param parent 父对象
+     * @param field 字段名
+     * @return 显式提供的正数，省略时为空
+     * @throws IllegalArgumentException 显式值不为正整数
+     */
+    private static OptionalInt optionalPositiveInt(JsonNode parent, String field) {
+        if (!parent.hasNonNull(field)) {
+            return OptionalInt.empty();
+        }
+        int value = optionalInt(parent, field, 0);
+        if (value < 1) {
+            throw new IllegalArgumentException("字段 " + field + " 必须为正整数");
+        }
+        return OptionalInt.of(value);
     }
 
     /**

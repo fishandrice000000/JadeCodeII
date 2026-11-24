@@ -6,16 +6,20 @@
     "provider": "opencode-go"
   },
   "execution": {
-    "maxOutputTokens": 8192,
-    "summaryOutputTokens": 2048,
+    "maxOutputTokens": {
+      "executor": 32768,
+      "verifier": 32768,
+      "delivery": 32768
+    },
+    "summaryOutputTokens": 32768,
     "toolResultExcerptChars": 4000,
     "retainedCompleteTurns": 2
   },
   "taskMaintenance": {
     "contextWaitSeconds": 60,
-    "curationModelCallLimit": 12,
-    "extractionOutputTokens": 2048,
-    "curationOutputTokens": 4096
+    "curationTurnLimit": 12,
+    "extractionOutputTokens": 32768,
+    "curationOutputTokens": 32768
   },
   "defaultSandboxImage": "jadecodeii-sandbox:dev",
   "workspaces": {}

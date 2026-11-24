@@ -1,5 +1,7 @@
 package com.jadecode.harness.task;
 
+import static com.jadecode.harness.model.ModelInputTokenEstimator.estimateText;
+
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -7,7 +9,6 @@ import com.jadecode.harness.model.ContentBlock;
 import com.jadecode.harness.model.ContentBlock.TextBlock;
 import com.jadecode.harness.model.ContentBlock.ThinkingBlock;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
-import com.jadecode.harness.model.ContentBlock.ToolResultContent;
 import com.jadecode.harness.model.Message;
 import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.StoredModelReply;
@@ -44,9 +45,6 @@ final class TaskRolloutPrompts {
 
     /** 内部结构化输出工具名。 */
     static final String RECORD_TOOL = "record_task_memory";
-
-    /** 每段文本折算 token 时使用的字符数。 */
-    private static final int CHARS_PER_TOKEN = 4;
 
     /** 已有主题为空时的占位文本。 */
     private static final String NO_TOPICS = "（无）\n";
@@ -86,45 +84,12 @@ final class TaskRolloutPrompts {
     }
 
     /**
-     * 估算固定输入占用的 token，不含历史说明。
+     * 估算系统指令、工具定义、主题和任务标题的占用。
      *
      * @param context 提炼材料
      * @param settings 提炼配置
-     * @return 系统指令、工具定义和任务标题的估算占用
+     * @return 不含历史说明的估算输入 token 数
      */
-    static int estimateInput(ModelInput input) {
-        int total = estimateText(input.systemInstructions());
-        for (Message message : input.messages()) {
-            for (ContentBlock block : message.content()) {
-                total += estimateText(blockText(block));
-            }
-        }
-        for (ModelInput.ToolDefinition tool : input.tools()) {
-            total += estimateText(tool.name() + tool.description() + tool.inputSchema());
-        }
-        return total;
-    }
-
-    /**
-     * 读取一个内容块用于估算的文本。
-     *
-     * @param block 内容块
-     * @return 计入输入的文本
-     */
-    private static String blockText(ContentBlock block) {
-        if (block instanceof TextBlock text) {
-            return text.text();
-        }
-        if (block instanceof ThinkingBlock thinking) {
-            return thinking.payload().toString();
-        }
-        if (block instanceof ToolCallBlock call) {
-            return call.providerCallId() + call.name() + call.arguments();
-        }
-        ToolResultContent result = (ToolResultContent) block;
-        return result.providerCallId() + result.content();
-    }
-
     static int fixedTokens(RolloutContext context, TaskMaintenanceSettings.ExtractionSettings settings) {
         return estimateText(settings.instructions())
                 + estimateText(RECORD_DEFINITION.name() + RECORD_DEFINITION.description()
@@ -132,19 +97,6 @@ final class TaskRolloutPrompts {
                 + estimateText(headerPrefix(context))
                 + Math.max(settings.existingTopicBudgetTokens(), estimateText(NO_TOPICS))
                 + estimateText(headerSuffix());
-    }
-
-    /**
-     * 按字符数估算一段文本的 token 占用。
-     *
-     * @param text 待估算文本
-     * @return 折算后的 token 数
-     */
-    static int estimateText(String text) {
-        if (text.isEmpty()) {
-            return 0;
-        }
-        return (text.length() + CHARS_PER_TOKEN - 1) / CHARS_PER_TOKEN;
     }
 
     /**

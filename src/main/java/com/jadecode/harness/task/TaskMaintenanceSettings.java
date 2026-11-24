@@ -75,31 +75,38 @@ public record TaskMaintenanceSettings(Duration contextWait, ExtractionSettings e
      * 保存 Memory Curator 的调用上限、读取配置和指令。
      * 工具调用次数、单次读取字符数和改动条数为零时表示不施加整理层的额外上限。
      *
-     * @param modelCallLimit 每轮最多发起的模型调用次数
+     * @param turnLimit 每轮最多处理的完整模型回复数
+     * @param attemptLimit 单个逻辑请求的模型尝试上限，包含首次
+     * @param inputWindowTokens 单次请求组装后允许的输入 token 上限
      * @param toolCallLimit 每轮最多执行的工具调用次数，零表示不限制
      * @param readChars 单次工具读取返回的最大字符数，零表示不限制
      * @param maxEdits 单次提交最多包含的改动条数，零表示不限制
      * @param instructions Memory Curator 使用的系统指令
      * @param modelOptions Memory Curator 使用的供应商、模型与请求配置
      */
-    public record CurationSettings(int modelCallLimit, int toolCallLimit, int readChars, int maxEdits,
+    public record CurationSettings(int turnLimit, int attemptLimit, int inputWindowTokens, int toolCallLimit,
+            int readChars,
+            int maxEdits,
             String instructions, ModelInput.Options modelOptions) {
 
         /**
          * 保存 Memory Curator 配置。
          *
-         * @param modelCallLimit 每轮最多发起的模型调用次数
+         * @param turnLimit 每轮最多处理的完整模型回复数
+         * @param attemptLimit 单个逻辑请求的模型尝试上限，包含首次
+         * @param inputWindowTokens 单次请求组装后允许的输入 token 上限
          * @param toolCallLimit 每轮最多执行的工具调用次数
          * @param readChars 单次工具读取返回的最大字符数
          * @param maxEdits 单次提交最多包含的改动条数
          * @param instructions Memory Curator 系统指令
          * @param modelOptions Memory Curator 模型配置
-         * @throws IllegalArgumentException 模型调用上限小于一、其他上限为负，或指令为空白
+         * @throws IllegalArgumentException 模型 turn、尝试或输入上限小于一，其他上限为负，或指令为空白
          */
         public CurationSettings {
             Objects.requireNonNull(instructions, "instructions");
             Objects.requireNonNull(modelOptions, "modelOptions");
-            if (modelCallLimit < 1 || toolCallLimit < 0 || readChars < 0 || maxEdits < 0) {
+            if (turnLimit < 1 || attemptLimit < 1 || inputWindowTokens < 1
+                    || toolCallLimit < 0 || readChars < 0 || maxEdits < 0) {
                 throw new IllegalArgumentException("Task curation limits are invalid");
             }
             if (instructions.isBlank()) {

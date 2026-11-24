@@ -191,7 +191,9 @@ public final class ContextExecutionFixture implements AutoCloseable {
     private void buildRuntime() {
         assembler = new StandardContextAssembler(history, summaries);
         compactor = new StandardContextCompactor(history, summaries, adapter,
-                new ExecutionModelOptions(SUMMARY_OPTIONS, "test-database"), SUMMARY_OUTPUT_TOKENS,
+                new ExecutionModelOptions(SUMMARY_OPTIONS, "test-database",
+                        ExecutionModelOptions.uniformOutputLimits(SUMMARY_OPTIONS.maxOutputTokens())),
+                SUMMARY_OUTPUT_TOKENS,
                 SUMMARY_INSTRUCTIONS, limits, retainedCompleteTurns);
         harnessTools = new HarnessContextTools(history);
         taskTools = new TaskTools(database.taskStore(), taskMaintainer);
@@ -199,9 +201,11 @@ public final class ContextExecutionFixture implements AutoCloseable {
         List<ModelInput.ToolDefinition> tools = new ArrayList<>(codingTools.definitions());
         tools.addAll(harnessTools.definitions());
         tools.addAll(taskTools.definitions());
-        settings = new AgentRuntimeSettings(8, 2, 2, new ExecutionModelOptions(SUMMARY_OPTIONS, "test-database"),
+        settings = new AgentRuntimeSettings(8, 2, new ExecutionModelOptions(SUMMARY_OPTIONS, "test-database",
+                ExecutionModelOptions.uniformOutputLimits(SUMMARY_OPTIONS.maxOutputTokens())),
                 "在当前 Workspace 内处理用户请求。",
-                limits, "test-image", Map.of(), Duration.ofSeconds(30), 10, 0.5,
+                limits, limits,
+                100_000, "test-image", Map.of(), Duration.ofSeconds(30), 10, 0.5,
                 "独立 Verifier。", Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(List.copyOf(tools)),
                         AgentRole.VERIFIER, TestCatalogs.verifier(List.copyOf(tools))));
         loop = new StandardAgentLoop(store, database.toolAuthorizationStore(), new DeliveryDecisionAdapter(adapter),

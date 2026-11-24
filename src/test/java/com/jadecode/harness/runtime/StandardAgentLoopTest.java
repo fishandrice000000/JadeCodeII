@@ -441,11 +441,12 @@ class StandardAgentLoopTest {
             database = SqliteDatabase.open(folder.resolve("store.db"));
             store = database.executionStore();
             assembler = new LinearContextAssembler(database.historyReader());
-            settings = new AgentRuntimeSettings(8, 2, 2,
+            settings = new AgentRuntimeSettings(8, 2,
                     new ExecutionModelOptions(
                             new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
-                            "test-database"),
-                    "在当前 Workspace 内处理用户请求。", new Limits(100000, 80000, 4000), "test-image",
+                            "test-database", ExecutionModelOptions.uniformOutputLimits(64)),
+                    "在当前 Workspace 内处理用户请求。", new Limits(100000, 80000, 4000), new Limits(100000, 80000, 4000),
+                    100_000, "test-image",
                     Map.of(), Duration.ofSeconds(30), 10, 0.5, "独立 Verifier。",
                     Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(List.of()), AgentRole.VERIFIER,
                             TestCatalogs.verifier(List.of())));
