@@ -2,6 +2,7 @@ package com.jadecode.acceptance;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -172,7 +173,7 @@ class FirstReleaseFaultBaselineTest {
         ObjectNode requests = requests(root);
         requests.set("delivery-run-1-t1", JSON.createArrayNode().add(decision(false)));
         requests.set("mr-run-1-t1", JSON.createArrayNode().add(shellAttempt("provider-timeout",
-                "(sleep 3; echo late > late.txt) & sleep 10", 1)));
+                "(echo started > started.txt; sleep 5; echo late > late.txt) & sleep 10", 3)));
         requests.set("mr-run-1-t2", JSON.createArrayNode()
                 .add(writeAttempt("provider-after", "after.txt", "after\n", null)));
         requests.set("mr-run-1-t3", JSON.createArrayNode().add(text("超时后重建完成")));
@@ -182,16 +183,32 @@ class FirstReleaseFaultBaselineTest {
             String sessionId = createNewTaskSession(address, workspace);
             setMode(address, sessionId, "YOLO");
             String runId = submit(address, sessionId, "request-1", "执行超时命令");
+            awaitFile(workspace.resolve("started.txt"), Duration.ofSeconds(10));
             awaitStatus(address, runId, "COMPLETED");
+            // 跨过原定延迟写入时点，确认旧容器的后台子进程没有继续产生副作用。
+            Thread.sleep(4_000);
             assertFalse(Files.exists(workspace.resolve("late.txt")), "超时子进程不应继续写入");
             assertEquals("after\n", Files.readString(workspace.resolve("after.txt")));
             assertEquals("OUTCOME_UNKNOWN", result(settings.databaseFile(), "call-run-1-t1-b0")
                     .orElseThrow().status());
             assertEquals("SUCCESS", result(settings.databaseFile(), "call-run-1-t2-b0")
                     .orElseThrow().status());
-            assertTrue(scalarInt(settings.databaseFile(),
-                    "SELECT COUNT(*) FROM sandbox_instances WHERE run_id = ?", runId) >= 2,
-                    "后续调用应重建 Sandbox");
+            String firstContainer = scalarString(settings.databaseFile(),
+                    "SELECT container_name FROM sandbox_instances WHERE run_id = ? "
+                            + "AND network_tool_call_id IS NULL ORDER BY rowid LIMIT 1",
+                    runId);
+            String secondContainer = scalarString(settings.databaseFile(),
+                    "SELECT container_name FROM sandbox_instances WHERE run_id = ? "
+                            + "AND network_tool_call_id IS NULL ORDER BY rowid DESC LIMIT 1",
+                    runId);
+            String firstImage = scalarString(settings.databaseFile(),
+                    "SELECT image_identity FROM sandbox_instances WHERE container_name = ?", firstContainer);
+            String secondImage = scalarString(settings.databaseFile(),
+                    "SELECT image_identity FROM sandbox_instances WHERE container_name = ?", secondContainer);
+            assertNotEquals(firstContainer, secondContainer);
+            assertEquals(firstImage, secondImage);
+            assertFalse(dockerRunning(firstContainer), "旧容器应停止");
+            assertFalse(dockerRunning(secondContainer), "完成时应清理新容器");
         }
     }
 
@@ -255,9 +272,14 @@ class FirstReleaseFaultBaselineTest {
                 .add(toolAttempt("provider-verifier-read", "read_file",
                         JSON.createObjectNode().put("path", "app.txt"))));
         requests.set("vr-verification-call-run-1-t2-b0-t2", JSON.createArrayNode()
+                .add(shellAttempt("provider-verifier-build", "echo verified > VERIFY_ARTIFACT.txt", null)));
+        requests.set("vr-verification-call-run-1-t2-b0-t3", JSON.createArrayNode()
+                .add(shellAttempt("provider-verifier-hold", "echo hold", null)));
+        requests.set("vr-verification-call-run-1-t2-b0-t4", JSON.createArrayNode()
                 .add(reportAttempt()));
         addTaskMaintenance(requests, root);
-        Settings settings = settings("verifier", workspace, writeScript(root, "verifier"));
+        Settings settings = settings("verifier", workspace, writeScript(root, "verifier"),
+                List.of("echo verified > VERIFY_ARTIFACT.txt"));
         String verificationId;
         String copyPath;
         try (ProcessFirstReleaseFixture fixture = new ProcessFirstReleaseFixture()) {
@@ -276,8 +298,26 @@ class FirstReleaseFaultBaselineTest {
                     "SELECT tool_call_id FROM tool_attempts WHERE tool_call_id LIKE 'vcall-%' LIMIT 1", null);
             assertEquals(1, attempts(settings.databaseFile(), callId));
             assertFalse(result(settings.databaseFile(), callId).isPresent());
+            String oldContainer = scalarString(settings.databaseFile(),
+                    "SELECT container_name FROM sandbox_instances WHERE verification_id = ? "
+                            + "AND network_tool_call_id IS NULL ORDER BY rowid LIMIT 1",
+                    verificationId);
+            assertTrue(dockerRunning(oldContainer));
+            int quota = scalarInt(settings.databaseFile(),
+                    "SELECT reply_limit FROM verifications WHERE id = ?", verificationId);
 
             URI restarted = fixture.start(settings);
+            Path copy = Path.of(copyPath);
+            awaitFile(copy.resolve("VERIFY_ARTIFACT.txt"), Duration.ofSeconds(60));
+            assertFalse(Files.exists(workspace.resolve("VERIFY_ARTIFACT.txt")),
+                    "验收产物应只出现在副本");
+            JsonNode approval = awaitApproval(restarted, runId);
+            assertEquals("vcall-verification-call-run-1-t2-b0-t3-b0", approval.get("toolCallId").asText());
+            assertEquals(quota, scalarInt(settings.databaseFile(),
+                    "SELECT reply_limit FROM verifications WHERE id = ?", verificationId));
+            assertFalse(dockerRunning(oldContainer), "重启后旧 Verifier 容器应停止");
+            send(restarted, "POST", "/tool-calls/" + approval.get("toolCallId").asText() + "/decision",
+                    "{\"decision\":\"APPROVED\"}", 200);
             awaitStatus(restarted, runId, "COMPLETED");
             assertEquals(verificationId, scalarString(settings.databaseFile(),
                     "SELECT id FROM verifications WHERE run_id = ?", runId));
@@ -290,6 +330,47 @@ class FirstReleaseFaultBaselineTest {
             assertEquals(1, reports.size());
             assertTrue(reports.get(0).get("report").get("passed").asBoolean());
         }
+    }
+
+    /**
+     * 等待文件出现。
+     *
+     * @param file 目标文件
+     * @param timeout 等待上限
+     * @throws Exception 等待失败
+     */
+    private static void awaitFile(Path file, Duration timeout) throws Exception {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        while (System.nanoTime() < deadline) {
+            if (Files.isRegularFile(file)) {
+                return;
+            }
+            Thread.sleep(100);
+        }
+        throw new AssertionError("等待文件超时: " + file);
+    }
+
+    /**
+     * 轮询待审批项。
+     *
+     * @param address 服务地址
+     * @param runId run ID
+     * @return 审批 JSON
+     * @throws Exception 请求或等待失败
+     */
+    private static JsonNode awaitApproval(URI address, String runId) throws Exception {
+        long deadline = System.nanoTime() + Duration.ofSeconds(60).toNanos();
+        while (System.nanoTime() < deadline) {
+            HttpResponse<String> response = rawSend(address, "GET", "/runs/" + runId + "/approvals/pending", null);
+            if (response.statusCode() == 200) {
+                return JSON.readTree(response.body());
+            }
+            if (response.statusCode() != 204) {
+                throw new AssertionError("审批查询失败: " + response.statusCode() + " " + response.body());
+            }
+            Thread.sleep(100);
+        }
+        throw new AssertionError("等待审批超时");
     }
 
     /**
@@ -312,9 +393,22 @@ class FirstReleaseFaultBaselineTest {
      * @return 设置
      */
     private Settings settings(String name, Path workspace, Path script) {
+        return settings(name, workspace, script, List.of());
+    }
+
+    /**
+     * 构造带 Workspace 预授权命令的服务设置。
+     *
+     * @param name 状态目录名
+     * @param workspace Workspace
+     * @param script 脚本
+     * @param preapproved 预授权命令
+     * @return 设置
+     */
+    private Settings settings(String name, Path workspace, Path script, List<String> preapproved) {
         return new Settings(folder.resolve("state-" + name), 0, new ScriptedModel(script),
                 ExecutionSettings.defaults(), IMAGE,
-                Map.of(workspace, new WorkspaceExecution(IMAGE, List.of(), List.of())));
+                Map.of(workspace, new WorkspaceExecution(IMAGE, List.of(), preapproved)));
     }
 
     /**
@@ -435,6 +529,29 @@ class FirstReleaseFaultBaselineTest {
             Thread.sleep(200);
         }
         throw new AssertionError("等待 Task 版本超时");
+    }
+
+    /**
+     * 发送请求但不校验状态码。
+     *
+     * @param address 服务地址
+     * @param method 方法
+     * @param path 路径
+     * @param body 正文
+     * @return 响应
+     * @throws Exception 请求失败
+     */
+    private static HttpResponse<String> rawSend(URI address, String method, String path, String body)
+            throws Exception {
+        HttpRequest.Builder builder = HttpRequest.newBuilder(address.resolve(path))
+                .timeout(Duration.ofSeconds(30));
+        if (body == null) {
+            builder.GET();
+        } else {
+            builder.header("Content-Type", "application/json")
+                    .method(method, HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8));
+        }
+        return HTTP.send(builder.build(), HttpResponse.BodyHandlers.ofString());
     }
 
     /**
