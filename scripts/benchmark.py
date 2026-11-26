@@ -1,0 +1,551 @@
+#!/usr/bin/env python3
+"""通过正式 JadeCode II 服务运行并归档独立的 Benchmark 试次。"""
+
+import argparse
+import csv
+import fcntl
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import uuid
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+
+import benchmark_metrics as metrics
+
+
+ROOT = Path(__file__).resolve().parents[1]
+CLASSPATH_FILE = ROOT / "target/benchmark-classpath.txt"
+DEFAULT_RESULTS = ROOT / "docs/parameters-tune/results"
+TERMINAL = {"COMPLETED", "ABORTED"}
+HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def write_json(path, data):
+    # 同一路径可被汇总器读取，替换完成时始终是一份完整的 JSON。
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as temp:
+        temporary = Path(temp.name)
+        try:
+            json.dump(data, temp, ensure_ascii=False, indent=2)
+            temp.write("\n")
+            temp.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def git(repo, *args, stdout=subprocess.PIPE, env=None):
+    return subprocess.run(["git", "-C", str(repo), *args], env=env, stdout=stdout, check=True,
+                          timeout=90).stdout
+
+
+def prepare_checkout(repository, base, destination):
+    destination.mkdir()
+    with tempfile.TemporaryFile() as archive:
+        git(repository, "archive", "--format=tar", base, stdout=archive)
+        archive.seek(0)
+        with tarfile.open(fileobj=archive) as contents:
+            contents.extractall(destination, filter="data")
+
+
+def start_workspace(repository, base, destination):
+    prepare_checkout(repository, base, destination)
+    git(destination, "init", "-q")
+    git(destination, "add", "--force", "-A")
+    git(destination, "-c", "user.name=JadeCode II Benchmark", "-c", "user.email=benchmark@jadecode.invalid",
+        "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
+        "commit", "-q", "--allow-empty", "-m", "Benchmark base")
+    return git(destination, "rev-parse", "HEAD").decode().strip()
+
+
+def save_patch(workspace, baseline, index, path):
+    env = {**os.environ, "GIT_INDEX_FILE": str(index)}
+    git(workspace, "read-tree", baseline, env=env)
+    git(workspace, "add", "-A", env=env)
+    with path.open("wb") as output:
+        git(workspace, "diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv",
+            "--src-prefix=a/", "--dst-prefix=b/", baseline, env=env, stdout=output)
+
+
+def request(address, method, path, payload=None):
+    body = json.dumps(payload, ensure_ascii=False).encode() if payload is not None else None
+    headers = {"Content-Type": "application/json"} if body is not None else {}
+    with HTTP.open(urllib.request.Request(address + path, body, headers, method=method), timeout=5) as response:
+        return json.load(response)
+
+
+def service_address(process, log, seconds):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
+            if match := re.fullmatch(r"JADECODEII_SERVICE_URL=(http://127\.0\.0\.1:[0-9]+)", line):
+                return match[1]
+        if process.poll() is not None:
+            raise RuntimeError(f"JadeCode II 启动退出 {process.returncode}，详见 service.log")
+        time.sleep(0.1)
+    raise TimeoutError("等待 JadeCode II 启动超时")
+
+
+def await_run(process, address, run_id, seconds):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError("服务在 run 终态前退出")
+        result = request(address, "GET", f"/runs/{run_id}")
+        if result["status"] in TERMINAL:
+            return result
+        time.sleep(0.25)
+    raise TimeoutError(f"等待 {run_id} 终态超时")
+
+
+def abort_run(process, address, run_id):
+    try:
+        request(address, "POST", f"/runs/{run_id}/abort", {"reason": "Benchmark 停止等待"})
+    except urllib.error.HTTPError as error:
+        if error.code == 409:
+            return
+        raise
+    await_run(process, address, run_id, 15)
+
+
+def run_sessions(case, workspace, process, address, progress, seconds):
+    for prompt in case["prompts"]:
+        task = {"existingTaskId": progress["taskId"]} if progress["taskId"] else {
+            "newTask": {"goal": case["goal"], "constraints": case.get("constraints", [])}
+        }
+        session = request(address, "POST", "/sessions", {"workspace": str(workspace), **task})
+        session_id = session["sessionId"]
+        progress["taskId"] = session["taskId"]
+        request(address, "PUT", f"/sessions/{session_id}/mode", {"mode": "YOLO"})
+        accepted = request(address, "POST", f"/sessions/{session_id}/messages",
+                           {"requestId": str(uuid.uuid4()), "body": prompt})
+        run_id = accepted["runId"]
+        progress["runs"].append({"sessionId": session_id, "runId": run_id})
+        terminal = await_run(process, address, run_id, seconds)
+        progress["runs"][-1].update(terminal)
+        if terminal["status"] == "ABORTED":
+            break
+
+
+def observe_task(database, progress, seconds):
+    """在最后一个 Session 后检查前序 Session 的目标证据是否已发布。"""
+    if len(progress["runs"]) < 2:
+        return None
+    started = time.monotonic()
+    previous = progress["runs"][:-1]
+    with closing(metrics.open_trace(database)) as db:
+        targets = [(run["sessionId"], metrics.evidence_end(db, run["runId"])) for run in previous]
+        while True:
+            coverage = [{"sessionId": session, "targetEvidence": cutoff,
+                         **metrics.task_coverage(db, session, cutoff)}
+                        for session, cutoff in targets if cutoff is not None]
+            elapsed = time.monotonic() - started
+            covered = all(item["coveredTarget"] for item in coverage)
+            if covered or elapsed >= seconds:
+                status = "NO_EVIDENCE"
+                if coverage:
+                    status = "COVERED" if covered else "UNOBSERVED"
+                return {"observedMs": round(elapsed * 1000), "coverage": coverage,
+                        "status": status}
+            time.sleep(min(0.2, seconds - elapsed))
+
+
+def stop_service(process):
+    if process is None:
+        return
+    if process.poll() is not None:
+        if process.returncode != 0:
+            raise RuntimeError(f"服务退出码 {process.returncode}")
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=10)
+        raise RuntimeError("服务关闭超时并已终止")
+    if process.returncode not in (0, -15, 143):
+        raise RuntimeError(f"服务关闭退出码 {process.returncode}")
+
+
+def java(*args):
+    classpath = os.pathsep.join([str(ROOT / "target/classes"), str(ROOT / "target/test-classes"),
+                                 CLASSPATH_FILE.read_text(encoding="utf-8").strip()])
+    return ["java", "-cp", classpath, *map(str, args)]
+
+
+def remove_sandbox_registrations(database, log):
+    with closing(metrics.open_trace(database)) as db:
+        if not db.execute("SELECT 1 FROM sandbox_registrations LIMIT 1").fetchone():
+            return
+    with log.open("ab") as output:
+        subprocess.run(java("com.jadecode.acceptance.RegisteredResourceCleanup", database),
+                       stdout=output, stderr=subprocess.STDOUT, timeout=90, check=True)
+
+
+def grade(case, archive, scratch, seconds):
+    patch = archive / "patch.diff"
+    grader = case["grader"]
+    log = archive / "grader.log"
+    env = {key: value for key, value in os.environ.items()
+           if key not in {"DEEPSEEK_API_KEY", "OPENCODE_GO_API_KEY", "JADECODEII_CONFIG"}}
+    if grader["kind"] == "swebench":
+        if patch.stat().st_size == 0:
+            log.write_text("SWE-bench 收到空补丁。\n", encoding="utf-8")
+            return "FAILED"
+        dataset = Path(grader["datasetFile"]).read_bytes()
+        if hashlib.sha256(dataset).hexdigest() != grader["datasetSha256"]:
+            raise ValueError("SWE-bench 数据在试次开始后发生变化")
+        instance = swebench_instance(dataset, grader["instanceId"])
+        pinned_dataset = archive / "swebench-instance.json"
+        write_json(pinned_dataset, [instance])
+        predictions = archive / "predictions.jsonl"
+        prediction = {"instance_id": grader["instanceId"], "model_name_or_path": "jadecodeii",
+                      "model_patch": patch.read_text(encoding="utf-8")}
+        predictions.write_text(json.dumps(prediction) + "\n", encoding="utf-8")
+        command = [
+            grader.get("python", sys.executable), "-m", "swebench.harness.run_evaluation",
+            "--dataset_name", str(pinned_dataset), "--instance_ids", grader["instanceId"],
+            "--predictions_path", str(predictions), "--max_workers", "1", "--run_id", archive.name,
+            "--timeout", str(max(1, int(seconds))),
+        ]
+        completed = run_grader(command, archive, log, env, seconds + 120)
+        report = archive / "logs/evaluation" / archive.name / "jadecodeii" / grader["instanceId"] / "report.json"
+        if completed != 0 or not report.is_file():
+            return "ERROR"
+        detail = read_json(report)[grader["instanceId"]]
+        if detail.get("infra_failure"):
+            return "ERROR"
+        return "PASSED" if detail["resolved"] else "FAILED"
+    clean_tree = scratch / "grader-workspace"
+    prepare_checkout(case["repository"], case["baseCommit"], clean_tree)
+    if patch.stat().st_size:
+        try:
+            git(clean_tree, "apply", "--binary", str(patch), env=env)
+        except subprocess.CalledProcessError:
+            log.write_text("最终补丁无法应用到干净的起始代码。\n", encoding="utf-8")
+            return "FAILED"
+    env["JADECODEII_BENCHMARK_CASE"] = case["id"]
+    completed = run_grader(grader["command"], clean_tree, log, env, seconds)
+    return {0: "PASSED", 1: "FAILED"}.get(completed, "ERROR")
+
+
+def run_grader(command, directory, log, env, seconds):
+    with log.open("wb") as output:
+        with subprocess.Popen(command, cwd=directory, env=env, stdout=output, stderr=subprocess.STDOUT,
+                              start_new_session=True) as process:
+            try:
+                return process.wait(timeout=seconds)
+            except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                raise
+
+
+def result_status(result, case):
+    if result.get("runTimeout"):
+        return "RUN_TIMEOUT"
+    if result["trace"] is None or any(error["stage"] in {"prepare", "run"} for error in result["errors"]):
+        return "INCOMPLETE"
+    if len(result["runs"]) != len(case["prompts"]) or any(
+            run.get("status") != "COMPLETED" for run in result["runs"]):
+        return "RUN_ABORTED"
+    if case.get("requireVerification", False):
+        last_id = result["runs"][-1]["runId"]
+        run = next(run for task in result["trace"]["tasks"] for run in task["runs"] if run["id"] == last_id)
+        rounds = run["verifications"]
+        if not rounds or rounds[-1]["passed"] != 1:
+            return "VERIFICATION_MISSING"
+    if result["graderStatus"] == "FAILED":
+        return "TEST_FAILED"
+    return "PASSED" if result["graderStatus"] == "PASSED" else "GRADER_ERROR"
+
+
+def record_error(result, stage, error):
+    result["errors"].append({"stage": stage, "type": type(error).__name__, "message": str(error)})
+
+
+def run_trial(args, case, batch):
+    archive = batch / uuid.uuid4().hex
+    archive.mkdir(mode=0o700)
+    scratch = Path(tempfile.mkdtemp(prefix="jadecodeii-benchmark-"))
+    workspace = scratch / "workspace"
+    database = scratch / "state/jadecodeii.db"
+    service_config = scratch / "service.json"
+    log = archive / "service.log"
+    log.touch()
+    result = {"trialId": archive.name, "caseId": case["id"], "profile": args.profile,
+              "taskId": None, "runs": [], "taskObservation": None, "graderStatus": "NOT_RUN",
+              "trace": None, "errors": []}
+    manifest = {"trialId": archive.name, "startedAt": datetime.now(timezone.utc).isoformat(),
+                "case": case, "profile": args.profile, "serviceTemplate": str(args.service),
+                "runTimeoutSeconds": args.run_timeout, "observationSeconds": args.observe,
+                "gradeTimeoutSeconds": args.grade_timeout}
+    write_json(archive / "manifest.json", manifest)
+    process = None
+    address = None
+    baseline = None
+    stage = "prepare"
+    interrupted = False
+    cleanup_failed = False
+    try:
+        manifest["jadecodeCommit"] = git(ROOT, "rev-parse", "HEAD").decode().strip()
+        manifest["jadecodeWorktreeDirty"] = bool(git(ROOT, "status", "--porcelain"))
+        baseline = start_workspace(case["repository"], case["baseCommit"], workspace)
+        with log.open("ab") as output:
+            process = subprocess.Popen(
+                java("com.jadecode.acceptance.BenchmarkServiceMain", args.service, service_config,
+                     case["repository"], workspace, case.get("image", ""), str(args.allow_real_model).lower()),
+                cwd=ROOT, stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+        address = service_address(process, log, args.startup_timeout)
+        stage = "run"
+        run_sessions(case, workspace, process, address, result, args.run_timeout)
+        stage = "observe"
+        result["taskObservation"] = observe_task(database, result, args.observe)
+    except (Exception, KeyboardInterrupt) as error:
+        interrupted = isinstance(error, KeyboardInterrupt)
+        record_error(result, stage, error)
+        result["runTimeout"] = stage == "run" and isinstance(error, TimeoutError)
+        if stage == "run" and result["runs"]:
+            last = result["runs"][-1]
+            if "status" not in last and process.poll() is None:
+                try:
+                    abort_run(process, address, last["runId"])
+                except (OSError, RuntimeError) as failure:
+                    record_error(result, "abort", failure)
+    finally:
+        try:
+            stop_service(process)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as failure:
+            record_error(result, "shutdown", failure)
+            cleanup_failed = True
+        try:
+            if service_config.is_file():
+                manifest["effectiveServiceConfig"] = read_json(service_config)
+                script_file = manifest["effectiveServiceConfig"]["model"].get("scriptFile")
+                if script_file and Path(script_file).is_file():
+                    with open(script_file, "rb") as script:
+                        manifest["scriptSha256"] = hashlib.file_digest(script, "sha256").hexdigest()
+        except (OSError, ValueError, KeyError) as failure:
+            record_error(result, "config_archive", failure)
+        if database.is_file():
+            try:
+                metrics.snapshot(database, archive / "trace.sqlite")
+                result["trace"] = metrics.collect(archive / "trace.sqlite")
+            except (OSError, ValueError, sqlite3.Error) as failure:
+                record_error(result, "trace", failure)
+                cleanup_failed = True
+            try:
+                remove_sandbox_registrations(database, log)
+            except (OSError, sqlite3.Error, subprocess.SubprocessError) as failure:
+                record_error(result, "cleanup", failure)
+                cleanup_failed = True
+        if baseline and result["runs"]:
+            try:
+                save_patch(workspace, baseline, scratch / "patch.index", archive / "patch.diff")
+                if not interrupted:
+                    result["graderStatus"] = grade(case, archive, scratch, args.grade_timeout)
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError, KeyboardInterrupt) as failure:
+                interrupted = interrupted or isinstance(failure, KeyboardInterrupt)
+                record_error(result, "grader", failure)
+                result["graderStatus"] = "ERROR"
+        if not cleanup_failed:
+            try:
+                shutil.rmtree(scratch)
+            except OSError as failure:
+                record_error(result, "cleanup", failure)
+                cleanup_failed = True
+        if cleanup_failed:
+            result["retainedWorkDirectory"] = str(scratch)
+        if result["trace"] is not None:
+            # SQLite 是终态来源，覆盖超时或 HTTP 返回前已提交的状态。
+            by_run = {run["id"]: run for task in result["trace"]["tasks"] for run in task["runs"]}
+            for run in result["runs"]:
+                if stored := by_run.get(run["runId"]):
+                    run.update(status=stored["status"], reason=stored["status_reason"])
+        result.setdefault("runTimeout", False)
+        result["status"] = result_status(result, case)
+        manifest["finishedAt"] = datetime.now(timezone.utc).isoformat()
+        write_json(archive / "manifest.json", manifest)
+        write_json(archive / "result.json", result)
+    print(f"{case['id']} {archive.name} {result['status']} {archive}", flush=True)
+    if interrupted:
+        raise KeyboardInterrupt
+    return result
+
+
+def summary_row(result):
+    tasks = (result["trace"] or {}).get("tasks", [])
+    runs = [run for task in tasks for run in task["runs"]]
+    verifications = [verifier for run in runs for verifier in run["verifications"]]
+    curations = [curator for task in tasks for curator in task["curations"]]
+    observation = result["taskObservation"] or {}
+    last = runs[-1] if runs else {}
+    return {
+        "trial_id": result["trialId"], "case_id": result["caseId"], "profile": result["profile"],
+        "status": result["status"], "grader_status": result["graderStatus"],
+        "final_run_id": last.get("id"), "final_run_reason": last.get("status_reason"),
+        "final_run_elapsed_ms": last.get("total_ms"), "final_executor_work_ms": last.get("work_ms"),
+        "executor_replies": sum(run["model"]["replies"] for run in runs),
+        "verifier_replies": sum(verifier["model"]["replies"] for verifier in verifications),
+        "verifications": len(verifications), "curator_replies": sum(run["model"]["replies"] for run in curations),
+        "curator_runs": len(curations),
+        "executor_quota_aborts": sum(run["quota_exhausted"] for run in runs),
+        "verifier_quota_aborts": sum(run["quota_exhausted"] for run in verifications),
+        "curator_quota_aborts": sum(run["quota_exhausted"] for run in curations),
+        "task_wait_ms": sum(wait["waitedMs"] for run in runs for wait in run["task_waits"]),
+        "task_wait_timeouts": sum(wait["outcome"] == "TIMED_OUT" for run in runs for wait in run["task_waits"]),
+        "task_observation": observation.get("status"),
+        "errors": "; ".join(error["stage"] + "=" + error["message"] for error in result["errors"]),
+    }
+
+
+def summarize(batch):
+    with (batch / ".summary.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        write_summary(batch)
+
+
+def write_summary(batch):
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=batch, delete=False) as output:
+        temporary = Path(output.name)
+        try:
+            fields = list(summary_row({"trace": None, "taskObservation": None, "trialId": "",
+                                       "caseId": "", "profile": "", "status": "", "graderStatus": "", "errors": []}))
+            writer = csv.DictWriter(output, fieldnames=fields)
+            writer.writeheader()
+            for manifest_file in sorted(batch.glob("*/manifest.json")):
+                result_file = manifest_file.with_name("result.json")
+                if result_file.is_file():
+                    writer.writerow(summary_row(read_json(result_file)))
+                else:
+                    manifest = read_json(manifest_file)
+                    writer.writerow({"trial_id": manifest["trialId"], "case_id": manifest["case"]["id"],
+                                     "profile": manifest["profile"], "status": "UNFINISHED"})
+            output.close()
+            temporary.replace(batch / "summary.csv")
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def resolve_path(config, value):
+    return (config.parent / value).resolve(strict=True)
+
+
+def swebench_instance(dataset, instance_id):
+    instance = next((row for row in json.loads(dataset) if row["instance_id"] == instance_id), None)
+    if instance is None:
+        raise ValueError("本地 SWE-bench 数据集中没有配置的 instanceId")
+    return instance
+
+
+def read_case(path):
+    case = read_json(path)
+    case["repository"] = str(resolve_path(path, case["repository"]))
+    grader = case["grader"]
+    if grader["kind"] == "swebench":
+        dataset = resolve_path(path, grader["datasetFile"])
+        grader["datasetFile"] = str(dataset)
+        content = dataset.read_bytes()
+        grader["datasetSha256"] = hashlib.sha256(content).hexdigest()
+        instance = swebench_instance(content, grader["instanceId"])
+        case["baseCommit"] = instance["base_commit"]
+        case["prompts"] = [instance["problem_statement"] + "\n\n完成修改后提交正式验收。"]
+        case["requireVerification"] = True
+    elif grader["kind"] == "command":
+        command = grader["command"]
+        if not isinstance(command, list) or not command or not all(isinstance(arg, str) for arg in command):
+            raise ValueError("grader.command 必须为非空的字符串数组")
+        grader["command"] = [arg.replace("{caseDir}", str(path.parent)) for arg in command]
+    else:
+        raise ValueError("grader.kind 必须为 command 或 swebench")
+    prompts = case["prompts"]
+    if not isinstance(prompts, list) or not prompts or not all(isinstance(p, str) and p.strip() for p in prompts):
+        raise ValueError("prompts 必须为非空的消息数组")
+    if not isinstance(case["goal"], str) or not case["goal"].strip():
+        raise ValueError("goal 必须为非空字符串")
+    case["baseCommit"] = git(case["repository"], "rev-parse", "--verify", "--end-of-options",
+                             case["baseCommit"] + "^{commit}").decode().strip()
+    return case
+
+
+def positive_seconds(value):
+    seconds = float(value)
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise argparse.ArgumentTypeError("时限必须是有限正数")
+    return seconds
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    run = commands.add_parser("run", help="启动正式服务并执行一组试次")
+    run.add_argument("--case", type=Path, action="append", required=True)
+    run.add_argument("--service", type=Path, required=True)
+    run.add_argument("--batch", type=Path, required=True, help=f"批次目录，单段名称默认放在 {DEFAULT_RESULTS}")
+    run.add_argument("--profile", required=True, help="用于区分默认、宽额度等配置")
+    run.add_argument("--repeat", type=int, default=1)
+    run.add_argument("--allow-real-model", action="store_true")
+    run.add_argument("--offline", action="store_true", help="构建 Java 入口时使用 Maven 离线模式")
+    run.add_argument("--startup-timeout", type=positive_seconds, default=45)
+    run.add_argument("--run-timeout", type=positive_seconds, default=1800)
+    run.add_argument("--grade-timeout", type=positive_seconds, default=1800)
+    run.add_argument("--observe", type=positive_seconds, default=180)
+    read = commands.add_parser("collect", help="从已有 SQLite 快照重新导出执行指标")
+    read.add_argument("trace", type=Path)
+    merge = commands.add_parser("summarize", help="从批次中所有试次重新生成 summary.csv")
+    merge.add_argument("batch", type=Path)
+    args = parser.parse_args()
+    if args.action == "collect":
+        print(json.dumps(metrics.collect(args.trace.resolve()), ensure_ascii=False, indent=2))
+        return 0
+    if args.action == "summarize":
+        summarize(args.batch)
+        return 0
+    if args.repeat < 1:
+        parser.error("--repeat 必须大于零")
+    args.service = args.service.resolve(strict=True)
+    cases = [read_case(path.resolve(strict=True)) for path in args.case]
+    batch = args.batch if args.batch.is_absolute() or len(args.batch.parts) > 1 else DEFAULT_RESULTS / args.batch
+    batch = batch.resolve()
+    batch.mkdir(mode=0o700, parents=True, exist_ok=True)
+    subprocess.run(["mvn", *(["-o"] if args.offline else []), "-q", "-DskipTests", "test-compile",
+                    "dependency:build-classpath", "-Dmdep.outputFile=target/benchmark-classpath.txt"],
+                   cwd=ROOT, check=True)
+    statuses = []
+    try:
+        for _ in range(args.repeat):
+            for case in cases:
+                statuses.append(run_trial(args, case, batch))
+    finally:
+        summarize(batch)
+    return 2 if any(item["errors"] or item["graderStatus"] == "ERROR" for item in statuses) else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

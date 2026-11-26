@@ -1,0 +1,182 @@
+"""从 JadeCode II 执行数据库提取可重算的 Benchmark 指标。"""
+
+import json
+import sqlite3
+from contextlib import closing
+
+
+def open_trace(path):
+    db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+    db.row_factory = sqlite3.Row
+    return db
+
+
+def snapshot(source, destination):
+    with closing(open_trace(source)) as live, closing(sqlite3.connect(destination)) as saved:
+        live.backup(saved)
+
+
+def rows(db, sql, *args):
+    return [dict(row) for row in db.execute(sql, args)]
+
+
+def duration(start, finish):
+    return finish - start if start is not None and finish is not None else None
+
+
+def evidence_end(db, run_id):
+    """定位上一 Session 交付后应纳入 Task 维护的最后一条证据。"""
+    return db.execute("""
+        WITH executor_replies AS (
+            SELECT m.id, m.evidence_sequence
+            FROM executor_turns t JOIN model_replies m ON m.executor_turn_id = t.id
+            WHERE t.executor_run_id = ?
+        )
+        SELECT max(evidence_sequence) FROM (
+            SELECT evidence_sequence FROM session_input_messages WHERE original_executor_run_id = ?
+            UNION ALL SELECT evidence_sequence FROM executor_replies
+            UNION ALL
+            SELECT r.evidence_sequence
+            FROM executor_replies m
+            JOIN agent_tool_calls c ON c.model_reply_id = m.id
+            JOIN agent_tool_results r ON r.tool_call_id = c.id
+            UNION ALL
+            SELECT r.evidence_sequence
+            FROM verifier_runs v JOIN verifier_reports r ON r.verifier_run_id = v.id
+            WHERE v.executor_run_id = ?
+        )
+    """, (run_id, run_id, run_id)).fetchone()[0]
+
+
+def task_coverage(db, session_id, target):
+    through = 0
+    versions = []
+    for request in db.execute("""
+        SELECT after_evidence_sequence, through_evidence_sequence, completed_version
+        FROM task_rollout_requests WHERE session_id = ? ORDER BY after_evidence_sequence
+    """, (session_id,)):
+        if request["after_evidence_sequence"] > through or request["completed_version"] is None:
+            break
+        through = request["through_evidence_sequence"]
+        versions.append(request["completed_version"])
+        if through >= target:
+            break
+    return {"coveredThrough": through, "publishedVersions": sorted(set(versions)),
+            "coveredTarget": through >= target}
+
+
+def model_usage(db, role, run_id):
+    # 角色由代码固定，三个 Turn 表及其外键采用相同的命名规则。
+    return rows(db, f"""
+        SELECT count(t.id) AS turns, count(m.id) AS replies,
+               coalesce(sum(t.attempt_count), 0) AS attempts,
+               coalesce(sum(max(t.attempt_count - 1, 0)), 0) AS retries,
+               count(m.input_tokens) AS measured_input_replies,
+               sum(m.input_tokens) AS measured_input_tokens
+        FROM {role}_turns t LEFT JOIN model_replies m ON m.{role}_turn_id = t.id
+        WHERE t.{role}_run_id = ?
+    """, run_id)[0]
+
+
+def work_duration(db, run):
+    states = rows(db, """
+        SELECT json_extract(record_json, '$.status') AS status,
+               json_extract(record_json, '$.phase') AS phase, created_at
+        FROM session_replay_entries
+        WHERE session_id = ? AND record_kind = 'run' AND record_id = ?
+        ORDER BY commit_position
+    """, run["session_id"], run["id"])
+    if run["finished_at"] is None:
+        return None
+    if run["started_at"] is None:
+        return 0
+    return sum(after["created_at"] - before["created_at"] for before, after in zip(states, states[1:])
+               if before["status"] == "RUNNING" and before["phase"] == "WORK")
+
+
+def read_runs(db, task_id):
+    runs = rows(db, """
+        SELECT e.* FROM executor_runs e JOIN sessions s ON s.id = e.session_id
+        WHERE s.task_id = ? ORDER BY e.accepted_order
+    """, task_id)
+    for run in runs:
+        run.update(
+            queued_ms=duration(run["accepted_at"], run["started_at"]),
+            total_ms=duration(run["accepted_at"], run["finished_at"]),
+            running_ms=duration(run["started_at"], run["finished_at"]),
+            work_ms=work_duration(db, run),
+            model=model_usage(db, "executor", run["id"]),
+            quota_exhausted=run["status"] == "ABORTED" and run["status_reason"] == "回复额度已用尽",
+        )
+        verifications = rows(db, """
+            SELECT v.id, v.status, v.status_reason, v.reply_limit, v.accepted_at, v.started_at, v.finished_at,
+                   r.passed, r.summary
+            FROM verifier_runs v LEFT JOIN verifier_reports r ON r.verifier_run_id = v.id
+            WHERE v.executor_run_id = ? ORDER BY v.created_order
+        """, run["id"])
+        for verification in verifications:
+            verification.update(
+                elapsed_ms=duration(verification["accepted_at"], verification["finished_at"]),
+                running_ms=duration(verification["started_at"], verification["finished_at"]),
+                model=model_usage(db, "verifier", verification["id"]),
+                quota_exhausted=verification["status"] == "ABORTED"
+                and run["status_reason"] == "Verifier 回复额度已用尽",
+            )
+        run["verifications"] = verifications
+        run["sandboxes"] = rows(db, """
+            SELECT s.id, s.verifier_run_id, s.image_identity, s.network_tool_call_id
+            FROM sandbox_registrations s LEFT JOIN verifier_runs v ON v.id = s.verifier_run_id
+            WHERE coalesce(s.executor_run_id, v.executor_run_id) = ? ORDER BY s.registered_at, s.id
+        """, run["id"])
+        run["task_waits"] = [
+            {**json.loads(row["record_json"]), "recordedAt": row["created_at"]}
+            for row in db.execute("""
+                SELECT record_json, created_at FROM session_replay_entries
+                WHERE session_id = ? AND record_kind = 'task_context_wait'
+                  AND json_extract(record_json, '$.runId') = ? ORDER BY commit_position
+            """, (run["session_id"], run["id"]))
+        ]
+        run["tool_readbacks"] = rows(db, """
+            SELECT t.turn_no, c.id, c.tool_name, c.arguments_json, r.status,
+                   r.committed_at, (SELECT sum(a.finished_at - a.started_at)
+                                    FROM agent_tool_attempts a WHERE a.tool_call_id = c.id) AS attempt_ms
+            FROM executor_turns t JOIN model_replies m ON m.executor_turn_id = t.id
+            JOIN agent_tool_calls c ON c.model_reply_id = m.id
+            LEFT JOIN agent_tool_results r ON r.tool_call_id = c.id
+            WHERE t.executor_run_id = ? AND c.tool_name IN ('read_task_memory', 'read_tool_result')
+            ORDER BY t.turn_no, c.block_index
+        """, run["id"])
+    return runs
+
+
+def collect(path):
+    with closing(open_trace(path)) as db:
+        tasks = rows(db, "SELECT id, current_version FROM tasks ORDER BY created_order")
+        for task in tasks:
+            task["runs"] = read_runs(db, task["id"])
+            curations = rows(db, """
+                SELECT c.id, c.base_version, c.status, c.status_reason, c.reply_limit,
+                       c.started_at, c.finished_at, c.publication_status, c.publication_reason,
+                       c.published_version, p.created_at AS publication_at
+                FROM curator_runs c LEFT JOIN curator_run_replay_entries p
+                  ON p.curator_run_id = c.id AND p.record_kind = 'publication'
+                WHERE c.task_id = ? ORDER BY c.started_at, c.id
+            """, task["id"])
+            for curation in curations:
+                curation["elapsed_ms"] = duration(curation["started_at"], curation["finished_at"])
+                curation["model"] = model_usage(db, "curator", curation["id"])
+                curation["quota_exhausted"] = curation["status"] == "ABORTED" and (
+                    curation["status_reason"] or "").startswith("Memory Curator turn 额度耗尽:")
+            task["curations"] = curations
+        routes = rows(db, """
+            WITH inputs AS (
+                SELECT input_snapshot FROM executor_turns
+                UNION ALL SELECT input_snapshot FROM verifier_turns
+                UNION ALL SELECT input_snapshot FROM curator_turns
+            )
+            SELECT DISTINCT json_extract(input_snapshot, '$.options.provider') AS provider,
+                            json_extract(input_snapshot, '$.options.model') AS model
+            FROM inputs ORDER BY provider, model
+        """)
+        return {"schemaVersion": db.execute("PRAGMA user_version").fetchone()[0],
+                "modelRoutes": routes, "tasks": tasks}
