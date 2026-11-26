@@ -2,7 +2,7 @@
 
 [SWE-bench Worker 镜像定义](Dockerfile.swebench)复用官方判分镜像中预装的依赖，并以 JadeCode Worker 启动。Agent 使用独立导出的 `/workspace`。
 
-pytest 构建生成的版本模块从官方镜像提取。Worker 启动时把它放进 Git 忽略的 Workspace 路径，使该起始提交可以离线运行 pytest。
+pytest 构建生成的版本模块从官方镜像提取。Worker 启动时把它放进 Git 忽略的 Workspace 路径，使该起始提交可以离线运行 pytest。pytest Worker 禁用字节码写入，验收副本只需读取 Workspace 中的源文件与测试材料。
 
 从仓库根目录构建本轮镜像。先通过 `scripts/build-sandbox-image.sh` 准备基础 Worker 镜像，再执行以下命令。
 
