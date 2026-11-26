@@ -20,6 +20,8 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -311,6 +313,7 @@ def run_trial(args, case, batch):
               "trace": None, "errors": []}
     manifest = {"trialId": archive.name, "startedAt": datetime.now(timezone.utc).isoformat(),
                 "case": case, "profile": args.profile, "serviceTemplate": str(args.service),
+                "parallelCases": args.parallel_cases,
                 "runTimeoutSeconds": args.run_timeout, "observationSeconds": args.observe,
                 "gradeTimeoutSeconds": args.grade_timeout}
     write_json(archive / "manifest.json", manifest)
@@ -522,6 +525,27 @@ def positive_seconds(value):
     return seconds
 
 
+def run_trials(args, cases, batch):
+    if args.parallel_cases == 1:
+        return [run_trial(args, case, batch) for _ in range(args.repeat) for case in cases]
+
+    ready = deque((case, args.repeat) for case in cases)
+    active = {}
+    statuses = []
+    with ThreadPoolExecutor(max_workers=args.parallel_cases) as pool:
+        while ready or active:
+            while ready and len(active) < args.parallel_cases:
+                case, remaining = ready.popleft()
+                active[pool.submit(run_trial, args, case, batch)] = (case, remaining)
+            finished, _ = wait(active, return_when=FIRST_COMPLETED)
+            for future in finished:
+                case, remaining = active.pop(future)
+                statuses.append(future.result())
+                if remaining > 1:
+                    ready.append((case, remaining - 1))
+    return statuses
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
@@ -531,6 +555,7 @@ def main():
     run.add_argument("--batch", type=Path, required=True, help=f"批次目录，单段名称默认放在 {DEFAULT_RESULTS}")
     run.add_argument("--profile", required=True, help="用于区分默认、宽额度等配置")
     run.add_argument("--repeat", type=int, default=1)
+    run.add_argument("--parallel-cases", type=int, default=1, help="同时运行的不同题目数，同一道题的试次依次执行")
     run.add_argument("--allow-real-model", action="store_true")
     run.add_argument("--offline", action="store_true", help="构建 Java 入口时使用 Maven 离线模式")
     run.add_argument("--startup-timeout", type=positive_seconds, default=45)
@@ -550,19 +575,21 @@ def main():
         return 0
     if args.repeat < 1:
         parser.error("--repeat 必须大于零")
+    if args.parallel_cases < 1:
+        parser.error("--parallel-cases 必须大于零")
     args.service = args.service.resolve(strict=True)
     cases = [read_case(path.resolve(strict=True)) for path in args.case]
+    args.parallel_cases = min(args.parallel_cases, len(cases))
+    if args.parallel_cases > 1 and len({case["id"] for case in cases}) != len(cases):
+        parser.error("并发批次每个 case ID 只可传入一次")
     batch = args.batch if args.batch.is_absolute() or len(args.batch.parts) > 1 else DEFAULT_RESULTS / args.batch
     batch = batch.resolve()
     batch.mkdir(mode=0o700, parents=True, exist_ok=True)
     subprocess.run(["mvn", *(["-o"] if args.offline else []), "-q", "-DskipTests", "test-compile",
                     "dependency:build-classpath", "-Dmdep.outputFile=target/benchmark-classpath.txt"],
                    cwd=ROOT, check=True)
-    statuses = []
     try:
-        for _ in range(args.repeat):
-            for case in cases:
-                statuses.append(run_trial(args, case, batch))
+        statuses = run_trials(args, cases, batch)
     finally:
         summarize(batch)
     return 2 if any(item["errors"] or item["graderStatus"] == "ERROR" for item in statuses) else 0
