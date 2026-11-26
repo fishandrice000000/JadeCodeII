@@ -1,11 +1,12 @@
 ARG SWE_IMAGE
 FROM ${SWE_IMAGE}
-COPY --from=jadecodeii-sandbox:dev /usr/local/bin/jadecode-worker /usr/local/bin/jadecode-worker
+COPY --from=jadecodeii-sandbox:dev /usr/local/bin/jadecode-worker /usr/local/bin/jadecode-worker.bin
 RUN if [ -f /testbed/src/_pytest/_version.py ]; then \
         install -D -m 0644 /testbed/src/_pytest/_version.py /opt/jadecodeii-benchmark/pytest-version.py; \
     fi && rm -rf /testbed /root/.cache
-COPY eval/images/worker-entrypoint.sh /usr/local/bin/jadecode-benchmark-worker
+COPY eval/images/worker-entrypoint.sh /usr/local/bin/jadecode-worker
 ENV PATH=/opt/miniconda3/envs/testbed/bin:$PATH
 ENV PYTHONPATH=/workspace/src:/workspace
+ENV PYTHONDONTWRITEBYTECODE=1
 WORKDIR /workspace
-ENTRYPOINT ["/usr/local/bin/jadecode-benchmark-worker"]
+ENTRYPOINT ["/usr/local/bin/jadecode-worker"]
