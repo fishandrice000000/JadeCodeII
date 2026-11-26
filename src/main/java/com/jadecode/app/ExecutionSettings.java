@@ -95,15 +95,18 @@ public record ExecutionSettings(int executorReplyLimit, int verifierReplyMinimum
 
     /**
      * 提供首版接线与代表性任务评估使用的初始值。
+     * 工具结果片段的字符额度取模型总窗口 token 数的百分之一，向下取整且至少为一。
      *
      * @return 一份可由启动配置覆盖的运行参数
      */
     public static ExecutionSettings defaults() {
-        return new ExecutionSettings(40, 10, 0.5, 3, ServiceModel.TOKEN_LIMITS.contextWindowTokens(), 5, 3, 90,
+        int contextWindowTokens = ServiceModel.TOKEN_LIMITS.contextWindowTokens();
+        int toolResultExcerptChars = Math.max(1, contextWindowTokens / 100);
+        return new ExecutionSettings(40, 10, 0.5, 3, contextWindowTokens, 5, 3, 90,
                 OptionalInt.empty(),
                 Duration.ofSeconds(120), 3600,
                 Duration.ofSeconds(5), List.of(Duration.ofSeconds(5), Duration.ofSeconds(10),
                         Duration.ofSeconds(20), Duration.ofSeconds(40), Duration.ofSeconds(80)),
-                ExecutionModelOptions.uniformOutputLimits(32_768), 32_768, 4000, 2);
+                ExecutionModelOptions.uniformOutputLimits(32_768), 32_768, toolResultExcerptChars, 2);
     }
 }

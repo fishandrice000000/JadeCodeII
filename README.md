@@ -49,7 +49,7 @@ java -cp "target/classes:$(cat target/test-classpath.txt)" com.jadecode.app.Loca
 | `compactionThresholdTokens` | 由 `compactionThresholdPercent` 计算 | 显式填写时覆盖比例门限，实际值至多等于该角色的有效输入窗口 |
 | `maxOutputTokens` | 各键 32768 | 按 `executor`、`verifier` 和 `delivery` 设置单请求输出 token 上限 |
 | `summaryOutputTokens` | 32768 | 每次上下文摘要请求的输出 token 上限 |
-| `toolResultExcerptChars` | 4000 | 工具结果正文片段和按需回读的回执字符额度，回执页头也占用额度 |
+| `toolResultExcerptChars` | 模型总上下文窗口 token 数的 1%，向下取整且至少为 1（当前为 10485 字符） | 工具结果正文片段和按需回读的回执字符额度，回执页头也占用额度 |
 | `retainedCompleteTurns` | 2 | 压缩时保留在摘要之外的最近完整 turn 数，0 表示允许压缩全部符合条件的完整 turn |
 | `toolTimeoutSeconds` | 120 | 未显式指定时的单工具等待时限，单位秒 |
 | `maxShellTimeoutSeconds` | 3600 | Shell 可显式指定的单工具时限上限，单位秒 |

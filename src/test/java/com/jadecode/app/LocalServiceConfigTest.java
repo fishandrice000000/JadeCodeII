@@ -94,6 +94,7 @@ class LocalServiceConfigTest {
 
     /**
      * 部分覆盖时各模型预算独立取值，零等待和零保留 turn 可经 JSON 传入。
+     * 省略工具结果片段额度时，按模型总窗口计算默认值。
      *
      * @throws Exception 文件读写失败
      */
@@ -104,7 +105,8 @@ class LocalServiceConfigTest {
                 {
                   "stateDirectory": "state",
                   "model": {"type": "scripted", "scriptFile": "script.json"},
-                  "execution": {"maxOutputTokens": {"verifier": 6000}, "retainedCompleteTurns": 0,
+                  "execution": {"inputWindowTokens": 200000,
+                                "maxOutputTokens": {"verifier": 6000}, "retainedCompleteTurns": 0,
                                 "outputReservePercent": 0, "estimationMarginPercent": 0,
                                 "compactionThresholdPercent": 100},
                   "taskMaintenance": {"contextWaitSeconds": 0, "curationOutputTokens": 3000, "curationMaxEdits": 9}
@@ -114,7 +116,9 @@ class LocalServiceConfigTest {
         assertEquals(Map.of(RequestRole.EXECUTOR, 32_768, RequestRole.VERIFIER, 6000,
                 RequestRole.DELIVERY, 32_768), settings.execution().maxOutputTokens());
         assertEquals(32_768, settings.execution().summaryOutputTokens());
-        assertEquals(4000, settings.execution().toolResultExcerptChars());
+        assertEquals(200_000, settings.execution().inputWindowTokens());
+        assertEquals(ServiceModel.TOKEN_LIMITS.contextWindowTokens() / 100,
+                settings.execution().toolResultExcerptChars());
         assertEquals(0, settings.execution().retainedCompleteTurns());
         assertEquals(0, settings.execution().outputReservePercent());
         assertEquals(0, settings.execution().estimationMarginPercent());
