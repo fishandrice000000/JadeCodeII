@@ -56,6 +56,8 @@ python3 eval/benchmark.py run \
 
 单段批次名称默认放在本地 `eval/results/`。每次试跑有独立目录，`manifest.json` 保存实际配置和版本，`trace.sqlite` 保存执行事实，`result.json` 保存逐轮统计，`patch.diff`、`grader.log` 和 `service.log` 提供交付及诊断证据。SWE-bench 还保留该题的判分输入和官方报告。额度耗尽照常归档。若服务启动前失败，仍会留下清单、日志和错误。续接样本将前序证据是否发布单独记录为观察结果。
 
+补丁导出或判分出错时，`result.json` 的 `retainedWorkDirectory` 指向本次试次的临时目录，供离线检查和复判。
+
 ```sh
 python3 eval/benchmark.py collect path/to/trace.sqlite
 python3 eval/benchmark.py summarize eval/results/tuning-baseline

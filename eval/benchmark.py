@@ -381,13 +381,14 @@ def run_trial(args, case, batch):
                 interrupted = interrupted or isinstance(failure, KeyboardInterrupt)
                 record_error(result, "grader", failure)
                 result["graderStatus"] = "ERROR"
-        if not cleanup_failed:
+        # 判分失败时保留原 Workspace，供修复环境后重新导出补丁和判分。
+        if not cleanup_failed and result["graderStatus"] != "ERROR":
             try:
                 shutil.rmtree(scratch)
             except OSError as failure:
                 record_error(result, "cleanup", failure)
                 cleanup_failed = True
-        if cleanup_failed:
+        if cleanup_failed or result["graderStatus"] == "ERROR":
             result["retainedWorkDirectory"] = str(scratch)
         if result["trace"] is not None:
             # SQLite 是终态来源，覆盖超时或 HTTP 返回前已提交的状态。
