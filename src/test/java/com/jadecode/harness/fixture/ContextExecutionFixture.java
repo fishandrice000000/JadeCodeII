@@ -51,7 +51,7 @@ public final class ContextExecutionFixture implements AutoCloseable {
 
     /** 压缩摘要模型的固定请求参数。 */
     public static final ModelInput.Options SUMMARY_OPTIONS = new ModelInput.Options("scripted", "scripted-model",
-            Optional.empty(), 64);
+            Optional.empty(), 64, Optional.empty());
 
     /** 压缩摘要使用的固定系统指令。 */
     public static final String SUMMARY_INSTRUCTIONS = "压缩下列会话历史。";

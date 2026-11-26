@@ -385,6 +385,6 @@ class TaskToolsTest {
      * @return 模型配置
      */
     private static ModelInput.Options options() {
-        return new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64);
+        return new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64, Optional.empty());
     }
 }

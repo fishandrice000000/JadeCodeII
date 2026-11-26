@@ -6,6 +6,7 @@ import java.net.URI;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 
 /** 约定 JadeCode II 本地 Java 服务的启动、接线范围和停止边界。 */
 public interface LocalService extends AutoCloseable {
@@ -106,11 +107,24 @@ public interface LocalService extends AutoCloseable {
     }
 
     /**
-     * 使用选定供应商提供的 DeepSeek V4.1 Flash，服务从对应运行配置读取认证凭据。
+     * 使用选定供应商提供的 DeepSeek V4.1 Flash。
      *
      * @param provider 本次服务选择的模型供应商
+     * @param reasoningEffort 所有真实模型请求使用的思考档位，缺省时采用供应商默认行为
+     * @param apiKey 本机服务配置中的凭据，缺省时读取对应供应商的环境变量
      */
-    record DeepSeekModel(Provider provider) implements ModelSource {
+    record DeepSeekModel(Provider provider, Optional<String> reasoningEffort, Optional<String> apiKey)
+            implements ModelSource {
+
+        /**
+         * 提供可用于日志的模型来源说明。
+         *
+         * @return 供应商和思考档位
+         */
+        @Override
+        public String toString() {
+            return "DeepSeekModel[provider=" + provider + ", reasoningEffort=" + reasoningEffort + "]";
+        }
     }
 
     /** 表示首版可选的真实模型供应商。 */

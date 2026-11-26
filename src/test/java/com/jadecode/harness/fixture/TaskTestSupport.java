@@ -20,11 +20,13 @@ public final class TaskTestSupport {
 
     /** 测试默认提炼配置。 */
     public static final ExtractionSettings EXTRACTION = new ExtractionSettings(2, 60000, 4000, 200, 20,
-            "提炼 Task 记忆。", new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 512));
+            "提炼 Task 记忆。",
+            new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 512, Optional.empty()));
 
     /** 测试默认整理配置。 */
     public static final CurationSettings CURATION = new CurationSettings(12, 3, 100_000, 0, 0, 0,
-            "整理 Task 记忆。", new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 512));
+            "整理 Task 记忆。",
+            new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 512, Optional.empty()));
 
     /** 测试默认维护配置。 */
     public static final TaskMaintenanceSettings DEFAULT_SETTINGS = new TaskMaintenanceSettings(Duration.ZERO,

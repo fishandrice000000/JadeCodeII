@@ -27,9 +27,10 @@ from pathlib import Path
 import benchmark_metrics as metrics
 
 
-ROOT = Path(__file__).resolve().parents[1]
+EVAL = Path(__file__).resolve().parent
+ROOT = EVAL.parent
 CLASSPATH_FILE = ROOT / "target/benchmark-classpath.txt"
-DEFAULT_RESULTS = ROOT / "docs/parameters-tune/results"
+DEFAULT_RESULTS = EVAL / "results"
 TERMINAL = {"COMPLETED", "ABORTED"}
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -125,8 +126,8 @@ def abort_run(process, address, run_id):
     await_run(process, address, run_id, 15)
 
 
-def run_sessions(case, workspace, process, address, progress, seconds):
-    for prompt in case["prompts"]:
+def run_sessions(case, workspace, database, process, address, progress, seconds, observation_seconds):
+    for index, prompt in enumerate(case["prompts"], start=1):
         task = {"existingTaskId": progress["taskId"]} if progress["taskId"] else {
             "newTask": {"goal": case["goal"], "constraints": case.get("constraints", [])}
         }
@@ -142,16 +143,25 @@ def run_sessions(case, workspace, process, address, progress, seconds):
         progress["runs"][-1].update(terminal)
         if terminal["status"] == "ABORTED":
             break
+        if index == case.get("publishAfterSession"):
+            observation = observe_publication(database, progress["runs"][-1:], observation_seconds)
+            progress["publicationGate"] = {"afterSession": index, **observation}
+            if observation["status"] != "COVERED":
+                raise RuntimeError("未观察到续接前必须发布的 Task 证据")
 
 
 def observe_task(database, progress, seconds):
     """在最后一个 Session 后检查前序 Session 的目标证据是否已发布。"""
     if len(progress["runs"]) < 2:
         return None
+    return observe_publication(database, progress["runs"][:-1], seconds)
+
+
+def observe_publication(database, runs, seconds):
+    """在独立时限内等待已完成 Session 的证据被发布版本覆盖。"""
     started = time.monotonic()
-    previous = progress["runs"][:-1]
     with closing(metrics.open_trace(database)) as db:
-        targets = [(run["sessionId"], metrics.evidence_end(db, run["runId"])) for run in previous]
+        targets = [(run["sessionId"], metrics.evidence_end(db, run["runId"])) for run in runs]
         while True:
             coverage = [{"sessionId": session, "targetEvidence": cutoff,
                          **metrics.task_coverage(db, session, cutoff)}
@@ -227,7 +237,7 @@ def grade(case, archive, scratch, seconds):
             "--timeout", str(max(1, int(seconds))),
         ]
         completed = run_grader(command, archive, log, env, seconds + 120)
-        report = archive / "logs/evaluation" / archive.name / "jadecodeii" / grader["instanceId"] / "report.json"
+        report = archive / "logs/run_evaluation" / archive.name / "jadecodeii" / grader["instanceId"] / "report.json"
         if completed != 0 or not report.is_file():
             return "ERROR"
         detail = read_json(report)[grader["instanceId"]]
@@ -316,12 +326,12 @@ def run_trial(args, case, batch):
         baseline = start_workspace(case["repository"], case["baseCommit"], workspace)
         with log.open("ab") as output:
             process = subprocess.Popen(
-                java("com.jadecode.acceptance.BenchmarkServiceMain", args.service, service_config,
+                java(EVAL / "java/BenchmarkServiceMain.java", args.service, service_config,
                      case["repository"], workspace, case.get("image", ""), str(args.allow_real_model).lower()),
                 cwd=ROOT, stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
         address = service_address(process, log, args.startup_timeout)
         stage = "run"
-        run_sessions(case, workspace, process, address, result, args.run_timeout)
+        run_sessions(case, workspace, database, process, address, result, args.run_timeout, args.observe)
         stage = "observe"
         result["taskObservation"] = observe_task(database, result, args.observe)
     except (Exception, KeyboardInterrupt) as error:
@@ -469,7 +479,16 @@ def read_case(path):
         dataset = resolve_path(path, grader["datasetFile"])
         grader["datasetFile"] = str(dataset)
         content = dataset.read_bytes()
-        grader["datasetSha256"] = hashlib.sha256(content).hexdigest()
+        actual_digest = hashlib.sha256(content).hexdigest()
+        if grader.get("datasetSha256", actual_digest) != actual_digest:
+            raise ValueError("SWE-bench 数据与题目配置的摘要不符")
+        grader["datasetSha256"] = actual_digest
+        if "python" in grader:
+            # 保留 venv 可执行文件自身的路径，避免解析符号链接后绕过虚拟环境。
+            python = Path(os.path.abspath(path.parent / grader["python"]))
+            if not python.is_file():
+                raise ValueError(f"找不到 SWE-bench 的 Python: {python}")
+            grader["python"] = str(python)
         instance = swebench_instance(content, grader["instanceId"])
         case["baseCommit"] = instance["base_commit"]
         case["prompts"] = [instance["problem_statement"] + "\n\n完成修改后提交正式验收。"]
@@ -486,6 +505,10 @@ def read_case(path):
         raise ValueError("prompts 必须为非空的消息数组")
     if not isinstance(case["goal"], str) or not case["goal"].strip():
         raise ValueError("goal 必须为非空字符串")
+    if "publishAfterSession" in case:
+        after = case["publishAfterSession"]
+        if type(after) is not int or not 1 <= after < len(prompts):
+            raise ValueError("publishAfterSession 必须指向最终 Session 之前的一个 Session")
     case["baseCommit"] = git(case["repository"], "rev-parse", "--verify", "--end-of-options",
                              case["baseCommit"] + "^{commit}").decode().strip()
     return case

@@ -168,6 +168,8 @@ class AnthropicModelAdapterTest {
         assertEquals(Optional.of("jadecodeii/0.1.0"), firstGo.header("User-Agent"));
         assertEquals(Optional.of("jadecodeii"), firstGo.header("x-opencode-client"));
         assertEquals("deepseek-v4.1-flash", firstGo.bodyJson().path("model").asText());
+        assertEquals("adaptive", firstGo.bodyJson().path("thinking").path("type").asText());
+        assertEquals("high", firstGo.bodyJson().path("output_config").path("effort").asText());
         // 重试沿用原会话请求头
         stub.enqueue(new StubResponse(200, "text/event-stream", textOnlyScript("已收到。")));
         adapter.complete(goRequest, 2, update -> {
@@ -291,7 +293,8 @@ class AnthropicModelAdapterTest {
      * @return 可直接发送的模型请求
      */
     private ModelRequest executorRequest(String provider, String model, Optional<String> providerSessionId) {
-        ModelInput.Options options = new ModelInput.Options(provider, model, providerSessionId, 64);
+        ModelInput.Options options = new ModelInput.Options(provider, model, providerSessionId, 64,
+                Optional.of("high"));
         Message assistant = scenario.modelProgress().reply().orElseThrow().message();
         Message toolResults = new Message(Message.Role.USER,
                 List.of(new ToolResultContent("provider-write", "文件已创建。")), Optional.empty());

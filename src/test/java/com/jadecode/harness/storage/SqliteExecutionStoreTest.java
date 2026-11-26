@@ -134,7 +134,8 @@ class SqliteExecutionStoreTest {
     @Test
     void persistsModelSourceAndNamespaceAcrossRestart() {
         Path file = folder.resolve("store.db");
-        ModelInput.Options route = new ModelInput.Options("opencode-go", "deepseek-v4.1-flash", Optional.empty(), 64);
+        ModelInput.Options route = new ModelInput.Options("opencode-go", "deepseek-v4.1-flash", Optional.empty(), 64,
+                Optional.empty());
         var outputLimits = Map.of(RequestRole.EXECUTOR, 64, RequestRole.VERIFIER, 96, RequestRole.DELIVERY, 128);
         String databaseId;
         String runId;

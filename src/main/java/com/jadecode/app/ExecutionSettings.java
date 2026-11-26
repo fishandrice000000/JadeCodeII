@@ -99,7 +99,8 @@ public record ExecutionSettings(int executorReplyLimit, int verifierReplyMinimum
      * @return 一份可由启动配置覆盖的运行参数
      */
     public static ExecutionSettings defaults() {
-        return new ExecutionSettings(40, 10, 0.5, 3, 1_000_000, 5, 3, 90, OptionalInt.empty(),
+        return new ExecutionSettings(40, 10, 0.5, 3, ServiceModel.TOKEN_LIMITS.contextWindowTokens(), 5, 3, 90,
+                OptionalInt.empty(),
                 Duration.ofSeconds(120), 3600,
                 Duration.ofSeconds(5), List.of(Duration.ofSeconds(5), Duration.ofSeconds(10),
                         Duration.ofSeconds(20), Duration.ofSeconds(40), Duration.ofSeconds(80)),

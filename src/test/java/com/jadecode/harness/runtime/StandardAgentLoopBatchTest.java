@@ -592,7 +592,8 @@ class StandardAgentLoopBatchTest {
      * @return 含供应商路由与系统指令的输入
      */
     private static ModelInput fixtureInput() {
-        return new ModelInput(new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
+        return new ModelInput(
+                new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64, Optional.empty()),
                 "在当前 Workspace 内处理用户请求。", List.of(), List.of());
     }
 
@@ -690,7 +691,8 @@ class StandardAgentLoopBatchTest {
             StandardCodingTools tools = new StandardCodingTools(3600);
             settings = new AgentRuntimeSettings(8, 2,
                     new ExecutionModelOptions(
-                            new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
+                            new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64,
+                                    Optional.empty()),
                             "test-database", ExecutionModelOptions.uniformOutputLimits(64)),
                     "在当前 Workspace 内处理用户请求。",
                     new com.jadecode.harness.context.ContextAssembler.Limits(100000, 80000, 4000),

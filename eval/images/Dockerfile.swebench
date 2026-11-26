@@ -1,0 +1,8 @@
+ARG SWE_IMAGE
+FROM ${SWE_IMAGE}
+COPY --from=jadecodeii-sandbox:dev /usr/local/bin/jadecode-worker /usr/local/bin/jadecode-worker
+RUN rm -rf /testbed /root/.cache
+ENV PATH=/opt/miniconda3/envs/testbed/bin:$PATH
+ENV PYTHONPATH=/workspace/src:/workspace
+WORKDIR /workspace
+ENTRYPOINT ["/usr/local/bin/jadecode-worker"]

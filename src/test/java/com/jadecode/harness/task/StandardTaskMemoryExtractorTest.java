@@ -313,7 +313,8 @@ class StandardTaskMemoryExtractorTest {
          */
         private TaskMaintenanceSettings.ExtractionSettings settings() {
             return new TaskMaintenanceSettings.ExtractionSettings(1, 100000, 4000, 200, 20,
-                    "提炼 Task 记忆。", new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 512));
+                    "提炼 Task 记忆。",
+                    new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 512, Optional.empty()));
         }
 
         /**
@@ -322,7 +323,8 @@ class StandardTaskMemoryExtractorTest {
          * @return 模型输入
          */
         private static ModelInput input() {
-            return new ModelInput(new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
+            return new ModelInput(
+                    new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64, Optional.empty()),
                     "固定输入", List.of(), List.of());
         }
 

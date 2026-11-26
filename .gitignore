@@ -12,6 +12,8 @@ __pycache__/
 # 本地运行数据、SQLite 文件和日志
 /data/
 /tmp/
+/eval/local/
+/eval/results/
 *.db
 *.db-journal
 *.db-wal

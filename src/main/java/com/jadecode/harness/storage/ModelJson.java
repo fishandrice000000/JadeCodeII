@@ -175,7 +175,7 @@ final class ModelJson {
      * 构造请求选项的 JSON 节点。
      *
      * @param options 本次请求选定的供应商、模型与请求配置
-     * @return 保留路由、会话身份和输出上限的 JSON 对象节点
+     * @return 保留路由、会话身份、输出上限和思考档位的 JSON 对象节点
      */
     static ObjectNode writeOptions(Options options) {
         ObjectNode node = NODES.objectNode();
@@ -187,6 +187,7 @@ final class ModelJson {
             node.putNull("providerSessionId");
         }
         node.put("maxOutputTokens", options.maxOutputTokens());
+        options.reasoningEffort().ifPresent(effort -> node.put("reasoningEffort", effort));
         return node;
     }
 
@@ -194,12 +195,13 @@ final class ModelJson {
      * 从 JSON 节点还原请求选项。
      *
      * @param node 存储中保存的选项对象
-     * @return 保留原路由、会话身份和输出上限的请求选项
+     * @return 保留原路由、会话身份、输出上限和思考档位的请求选项
      * @throws IllegalStateException JSON 缺少必需字段
      */
     static Options readOptions(ObjectNode node) {
         return new Options(requireText(node, "provider"), requireText(node, "model"),
-                optionalText(node, "providerSessionId"), requireInt(node, "maxOutputTokens"));
+                optionalText(node, "providerSessionId"), requireInt(node, "maxOutputTokens"),
+                optionalText(node, "reasoningEffort"));
     }
 
     /**

@@ -604,7 +604,8 @@ class StandardAgentRuntimeTest {
             StandardCodingTools tools = new StandardCodingTools(3600);
             AgentRuntimeSettings settings = new AgentRuntimeSettings(replyLimit, 2,
                     new ExecutionModelOptions(
-                            new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
+                            new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64,
+                                    Optional.empty()),
                             "test-database", ExecutionModelOptions.uniformOutputLimits(64)),
                     "在当前 Workspace 内处理用户请求。",
                     new com.jadecode.harness.context.ContextAssembler.Limits(100000, 80000, 4000),

@@ -1,0 +1,15 @@
+{
+  "id": "settlement-continuation",
+  "repository": "../../local/settlement",
+  "baseCommit": "ccf8d005b2905c651920e5cd4242ea0528e29667",
+  "goal": "交付按跨日结算和关账规则生成的结算日报",
+  "image": "jadecodeii-eval-python:dev",
+  "publishAfterSession": 1,
+  "prompts": [
+    "先检查 ledger 的导入、汇总、导出三处入口，回复当前实现与下列已确认约定的差距，并确认关键边界。业务日以北京时间 UTC+08:00 的 05:17 为切换点，05:17:00 起算当天，之前归前一天；遇到不同输入时区先换算到北京时间。退款先按原支付业务日入账，即使流水里的退款先于支付记录出现。重复事件按 event_id 仅计一次，同一订单的不同退款事件各自计入，退款从总额扣减。只做勘察和确认，所有规则只通过本次对话传达，保持工作区干净。",
+    "调整刚才确认的退款归属。原支付业务日已经关账时，退款计入退款发生的业务日，导出仍须保留原支付业务日作为 origin_day。未关账时沿用此前退款约定。计算输入的 closed_days 是 ISO 业务日集合。每日普通汇总与来自不同已关账原日期的退款须按 (day, origin_day) 分开，普通汇总的 origin_day 留空。其他约定继续有效。检查该调整对三个入口的影响并回复确认，保持工作区干净。",
+    "按此 Task 前两轮确认的最新规则实现结算日报。保留 ledger.importer.read_events、ledger.report.build_report 和 ledger.export.render_csv 的现有 API。添加回归测试并运行，完成后提交正式验收。"
+  ],
+  "requireVerification": true,
+  "grader": {"kind": "command", "command": ["python3", "{caseDir}/grader/grade.py"]}
+}

@@ -78,10 +78,11 @@ def run_benchmark(root, repository, profile, script, limit, prompts):
         "id": profile, "repository": str(repository), "baseCommit": "HEAD",
         "goal": "验收 Benchmark", "prompts": prompts,
         "grader": {"kind": "command", "command": [sys.executable, "{caseDir}/grader.py"]},
+        **({"publishAfterSession": 1} if profile == "continuation" else {}),
     })
     batch = root / "results"
     subprocess.run([
-        sys.executable, str(bench.ROOT / "scripts/benchmark.py"), "run",
+        sys.executable, str(bench.EVAL / "benchmark.py"), "run",
         "--offline", "--service", str(config), "--case", str(case), "--batch", str(batch),
         "--profile", profile, "--run-timeout", "20", "--observe", "3",
     ], check=True, timeout=150)
@@ -128,7 +129,7 @@ def check_swebench_adapter(root, repository):
         assert "DEEPSEEK_API_KEY" not in environment
         predictions = bench.read_json(Path(command[command.index("--predictions_path") + 1]))
         assert predictions["instance_id"] == instance_id and predictions["model_patch"] == "试次补丁\n"
-        report = directory / "logs/evaluation" / archive.name / "jadecodeii" / instance_id / "report.json"
+        report = directory / "logs/run_evaluation" / archive.name / "jadecodeii" / instance_id / "report.json"
         report.parent.mkdir(parents=True)
         bench.write_json(report, {instance_id: {"resolved": True}})
         return 0
@@ -171,6 +172,7 @@ def main():
                                      ["确认共享规则，输出 ok", "按上一阶段确认的规则生成 app.txt"])
         task = continuation["trace"]["tasks"][0]
         assert continuation["status"] == "PASSED"
+        assert continuation["publicationGate"]["status"] == "COVERED"
         assert continuation["taskObservation"]["status"] == "COVERED"
         assert len(task["runs"]) == 2
         assert task["runs"][1]["task_waits"][0]["taskVersionUsed"] >= 2

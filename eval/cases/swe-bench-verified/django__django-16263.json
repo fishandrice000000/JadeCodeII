@@ -1,0 +1,17 @@
+{
+  "id": "django__django-16263",
+  "repository": "../../local/django",
+  "goal": "从 Django count 查询移除未使用的 annotations",
+  "constraints": [
+    "根据起始代码和题面独立修复，使用 Workspace 内的源码、测试和预装依赖。"
+  ],
+  "image": "jadecodeii-benchmark-django-16263:local",
+  "grader": {
+    "kind": "swebench",
+    "datasetFile": "../../local/verified.json",
+    "datasetRevision": "c104f840cc67f8b6eec6f759ebc8b2693d585d4a",
+    "instanceId": "django__django-16263",
+    "python": "../../local/swebench-venv/bin/python",
+    "datasetSha256": "36840e85c381ee725122392fd1c54418c8d39946cf90f5b9923bbf55394bd008"
+  }
+}

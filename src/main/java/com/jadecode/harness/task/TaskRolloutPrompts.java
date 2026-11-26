@@ -77,7 +77,7 @@ final class TaskRolloutPrompts {
                 Optional.of(SessionMessage.Source.HARNESS));
         ModelInput.Options options = new ModelInput.Options(settings.modelOptions().provider(),
                 settings.modelOptions().model(), Optional.of("task-" + context.base().taskId()),
-                settings.modelOptions().maxOutputTokens());
+                settings.modelOptions().maxOutputTokens(), settings.modelOptions().reasoningEffort());
         ModelInput input = new ModelInput(options, instructions(settings), List.of(message),
                 List.of(RECORD_DEFINITION));
         return new Prompt(input, evidence.stream().sorted().toList());

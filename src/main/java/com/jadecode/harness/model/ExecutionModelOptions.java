@@ -104,6 +104,7 @@ public record ExecutionModelOptions(ModelInput.Options base, String databaseId,
         Optional<String> providerSessionId = base.provider().equals("opencode-go")
                 ? Optional.of("jadecodeii-" + databaseId + "-" + conversation)
                 : base.providerSessionId();
-        return new ModelInput.Options(base.provider(), base.model(), providerSessionId, maxOutputTokens.get(role));
+        return new ModelInput.Options(base.provider(), base.model(), providerSessionId, maxOutputTokens.get(role),
+                base.reasoningEffort());
     }
 }

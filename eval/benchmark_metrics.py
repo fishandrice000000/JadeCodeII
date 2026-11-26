@@ -175,7 +175,8 @@ def collect(path):
                 UNION ALL SELECT input_snapshot FROM curator_turns
             )
             SELECT DISTINCT json_extract(input_snapshot, '$.options.provider') AS provider,
-                            json_extract(input_snapshot, '$.options.model') AS model
+                            json_extract(input_snapshot, '$.options.model') AS model,
+                            json_extract(input_snapshot, '$.options.reasoningEffort') AS reasoning_effort
             FROM inputs ORDER BY provider, model
         """)
         return {"schemaVersion": db.execute("PRAGMA user_version").fetchone()[0],

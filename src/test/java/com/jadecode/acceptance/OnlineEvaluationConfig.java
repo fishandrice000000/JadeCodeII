@@ -121,7 +121,7 @@ final class OnlineEvaluationConfig {
         }
         Provider provider = deepSeek.provider();
         String credentialName = ServiceModel.credentialName(provider);
-        String credential = environment.apply(credentialName);
+        String credential = deepSeek.apiKey().orElseGet(() -> environment.apply(credentialName));
         if (credential == null || credential.isBlank()) {
             throw new IllegalStateException("缺少模型凭据环境变量: " + credentialName
                     + "（Provider: " + ServiceModel.displayName(provider) + "）");

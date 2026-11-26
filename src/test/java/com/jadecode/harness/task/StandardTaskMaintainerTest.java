@@ -734,7 +734,7 @@ class StandardTaskMaintainerTest {
      * @return 模型配置
      */
     private static ModelInput.Options options() {
-        return new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 512);
+        return new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 512, Optional.empty());
     }
 
     /** 测试数据库与存储。 */

@@ -91,7 +91,7 @@ class StandardMemoryCuratorTest {
             return reply(readCall("read-1", "note:note-1"));
         };
         CurationSettings settings = new CurationSettings(2, 3, 100_000, 0, 0, 0, "整理 Task 记忆。",
-                new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 512));
+                new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 512, Optional.empty()));
         CurationSubmission submission = curate(adapter, settings).orElseThrow();
 
         assertEquals(List.of("note:note-1"), submission.reviewedMaterials());
@@ -266,7 +266,7 @@ class StandardMemoryCuratorTest {
      */
     private static CurationSettings settings() {
         return new CurationSettings(12, 3, 100_000, 0, 0, 0, "整理 Task 记忆。",
-                new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 512));
+                new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 512, Optional.empty()));
     }
 
     /**

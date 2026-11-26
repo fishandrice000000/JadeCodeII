@@ -213,7 +213,7 @@ class LocalServiceAcceptanceTest {
                     + "/messages", message.toString(), 202));
             JsonNode run = awaitTerminal(HTTP, address, accepted.get("runId").asText());
             assertEquals("ABORTED", run.path("status").asText());
-            assertTrue(run.path("reason").asText().contains("窗口 10000 tokens"), run.toString());
+            assertTrue(run.path("reason").asText().contains("窗口 10485 tokens"), run.toString());
         }
     }
 

@@ -27,6 +27,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
 
@@ -86,7 +87,7 @@ public final class LocalServiceConfig {
     }
 
     /**
-     * 把服务启动设置写成可再次读取的 JSON 文件。
+     * 写出可归档的服务设置。API 凭据由启动时读取的本机配置或环境提供。
      *
      * @param file 目标配置文件
      * @param settings 待保存的服务设置
@@ -142,6 +143,7 @@ public final class LocalServiceConfig {
         model.put("provider", deepSeek.provider() == Provider.DEEPSEEK_OFFICIAL
                 ? "deepseek-official"
                 : "opencode-go");
+        deepSeek.reasoningEffort().ifPresent(effort -> model.put("reasoningEffort", effort));
         return model;
     }
 
@@ -223,7 +225,7 @@ public final class LocalServiceConfig {
     }
 
     /**
-     * 解析模型来源。
+     * 解析模型来源，并验证 DeepSeek 可选的思考档位。
      *
      * @param node 模型来源节点
      * @param base 配置文件所在目录
@@ -233,12 +235,21 @@ public final class LocalServiceConfig {
         if (node == null || !node.isObject()) {
             throw new IllegalArgumentException("服务配置缺少 model 对象");
         }
-        requireAllowed(node, Set.of("type", "scriptFile", "provider"), "model");
         String type = requireText(node, "type", "model").toLowerCase(Locale.ROOT);
         return switch (type) {
-            case "scripted", "script" -> new ScriptedModel(
-                    resolve(base, requireText(node, "scriptFile", "model")));
-            case "deepseek" -> new DeepSeekModel(parseProvider(requireText(node, "provider", "model")));
+            case "scripted", "script" -> {
+                requireAllowed(node, Set.of("type", "scriptFile"), "model");
+                yield new ScriptedModel(resolve(base, requireText(node, "scriptFile", "model")));
+            }
+            case "deepseek" -> {
+                requireAllowed(node, Set.of("type", "provider", "reasoningEffort", "apiKey"), "model");
+                String effort = optionalText(node, "reasoningEffort", null);
+                if (effort != null && !Set.of("low", "high", "max").contains(effort)) {
+                    throw new IllegalArgumentException("model.reasoningEffort 必须为 low、high 或 max");
+                }
+                yield new DeepSeekModel(parseProvider(requireText(node, "provider", "model")),
+                        Optional.ofNullable(effort), Optional.ofNullable(optionalText(node, "apiKey", null)));
+            }
             default -> throw new IllegalArgumentException("未知的模型来源类型: " + type);
         };
     }

@@ -824,7 +824,8 @@ class AgentRuntimeReviewRegressionTest {
      * @return 含供应商路由与系统指令的输入
      */
     private static ModelInput fixtureInput() {
-        return new ModelInput(new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
+        return new ModelInput(
+                new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64, Optional.empty()),
                 "在当前 Workspace 内处理用户请求。", List.of(), List.of());
     }
 
@@ -1009,7 +1010,8 @@ class AgentRuntimeReviewRegressionTest {
             StandardCodingTools tools = new StandardCodingTools(3600);
             settings = new AgentRuntimeSettings(replyLimit, 2,
                     new ExecutionModelOptions(
-                            new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
+                            new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64,
+                                    Optional.empty()),
                             "test-database", ExecutionModelOptions.uniformOutputLimits(64)),
                     "在当前 Workspace 内处理用户请求。", new Limits(100000, 80000, 4000), new Limits(100000, 80000, 4000),
                     100_000, "test-image", Map.of(), Duration.ofSeconds(30), 10, 0.5, "独立 Verifier。",

@@ -1,4 +1,4 @@
-package com.jadecode.acceptance;
+package com.jadecode.eval;
 
 import com.jadecode.app.LocalService.DeepSeekModel;
 import com.jadecode.app.LocalService.Settings;
@@ -42,6 +42,6 @@ public final class BenchmarkServiceMain {
         Settings trial = new Settings(config.resolveSibling("state"), 0, template.modelSource(), template.execution(),
                 template.taskMaintenance(), image, Map.of(workspace, environment));
         LocalServiceConfig.write(config, trial);
-        LocalServiceMain.main(new String[] { config.toString() });
+        LocalServiceMain.run(trial);
     }
 }

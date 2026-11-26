@@ -218,7 +218,7 @@ public final class StandardContextCompactor implements ContextCompactor {
                 Optional.of(SessionMessage.Source.HARNESS));
         ModelInput.Options role = roleOptions.forRole(execution.sessionId(), execution.verificationId());
         ModelInput.Options options = new ModelInput.Options(role.provider(), role.model(), role.providerSessionId(),
-                summaryOutputTokens);
+                summaryOutputTokens, role.reasoningEffort());
         return new ModelInput(options, instructions, List.of(message), List.of());
     }
 

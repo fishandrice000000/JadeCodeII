@@ -18,12 +18,12 @@ import java.util.Optional;
 /**
  * 根据服务设置创建一个模型适配器和对应的新请求路由。
  * 脚本来源读取 JSON 文件并以内容摘要作为来源身份；真实来源只接受 DeepSeek 官方或 OpenCode Go，
- * 认证凭据从环境变量读取，不写入数据库或日志。
+ * 认证凭据来自本机服务配置或环境变量。
  */
 public final class ServiceModel {
 
     /** DeepSeek V4.1 Flash 在当前接入路线使用的总窗口与共同输出上限，脚本测试沿用相同预算基线。 */
-    static final ModelTokenLimits TOKEN_LIMITS = new ModelTokenLimits(1_000_000, 384_000);
+    static final ModelTokenLimits TOKEN_LIMITS = new ModelTokenLimits(1_048_576, 393_216);
 
     /** DeepSeek 官方 Anthropic 兼容接口地址。 */
     private static final String DEEPSEEK_BASE_URL = "https://api.deepseek.com/anthropic";
@@ -63,7 +63,7 @@ public final class ServiceModel {
     }
 
     /**
-     * 按服务设置创建模型来源。真实来源从环境变量读取所选 Provider 的凭据。
+     * 按服务设置创建模型来源。真实来源优先使用本机配置中的凭据，其次读取供应商环境变量。
      *
      * @param source 服务选择的模型来源
      * @param maxOutputTokens Executor 的单请求输出 token 上限
@@ -76,7 +76,7 @@ public final class ServiceModel {
         if (source instanceof ScriptedModel scripted) {
             ScriptedModelScript script = ScriptedModelScript.load(scripted.scriptFile());
             ModelInput.Options options = new ModelInput.Options("scripted", "scripted-model", Optional.empty(),
-                    maxOutputTokens);
+                    maxOutputTokens, Optional.empty());
             return new ServiceModel(SCRIPT_SOURCE_PREFIX + script.digest(), script, options);
         }
         DeepSeekModel deepSeek = (DeepSeekModel) source;
@@ -85,15 +85,15 @@ public final class ServiceModel {
         String modelId = modelId(provider);
         String baseUrl = provider == Provider.DEEPSEEK_OFFICIAL ? DEEPSEEK_BASE_URL : OPENCODE_GO_BASE_URL;
         String keyName = credentialName(provider);
-        String apiKey = System.getenv(keyName);
+        String apiKey = deepSeek.apiKey().orElseGet(() -> System.getenv(keyName));
         if (apiKey == null || apiKey.isBlank()) {
-            throw new IllegalArgumentException("缺少模型凭据环境变量: " + keyName);
+            throw new IllegalArgumentException("缺少模型凭据: 配置 model.apiKey 或环境变量 " + keyName);
         }
         Auth auth = provider == Provider.DEEPSEEK_OFFICIAL ? Auth.API_KEY : Auth.OPENCODE_GO;
         AnthropicModelAdapter adapter = new AnthropicModelAdapter(
                 List.of(new Endpoint(providerId, baseUrl, apiKey, auth)));
         ModelInput.Options options = new ModelInput.Options(providerId, modelId, Optional.empty(),
-                maxOutputTokens);
+                maxOutputTokens, deepSeek.reasoningEffort());
         return new ServiceModel("deepseek:" + providerId + ":" + modelId, adapter, options);
     }
 

@@ -165,7 +165,8 @@ final class VerificationFixture implements AutoCloseable {
         Map<AgentRole, ToolCatalog> catalogs = Map.of(AgentRole.EXECUTOR, executorCatalog, AgentRole.VERIFIER,
                 TestCatalogs.verifier(verifierTools));
         this.settings = new AgentRuntimeSettings(20, 2,
-                new ExecutionModelOptions(new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 512),
+                new ExecutionModelOptions(
+                        new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 512, Optional.empty()),
                         "test-database", ExecutionModelOptions.uniformOutputLimits(512)),
                 "在当前 Workspace 内处理用户请求。交付时调用 submit_verification。", limits, limits,
                 100_000, "test-image",

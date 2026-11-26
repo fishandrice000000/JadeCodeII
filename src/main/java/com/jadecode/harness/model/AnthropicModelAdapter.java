@@ -10,8 +10,10 @@ import com.anthropic.helpers.MessageAccumulator;
 import com.anthropic.models.messages.ContentBlockParam;
 import com.anthropic.models.messages.MessageCreateParams;
 import com.anthropic.models.messages.MessageParam;
+import com.anthropic.models.messages.OutputConfig;
 import com.anthropic.models.messages.RawMessageStreamEvent;
 import com.anthropic.models.messages.ThinkingBlockParam;
+import com.anthropic.models.messages.ThinkingConfigAdaptive;
 import com.anthropic.models.messages.Tool;
 import com.anthropic.models.messages.ToolResultBlockParam;
 import com.anthropic.models.messages.ToolUnion;
@@ -217,7 +219,7 @@ public final class AnthropicModelAdapter implements ModelAdapter {
     }
 
     /**
-     * 将固定输入转换为协议请求参数。
+     * 将固定输入转换为协议请求参数。指定思考档位时开启思考并提交该档位。
      *
      * @param endpoint 本次使用的供应商端点
      * @param input 已固定的完整模型输入
@@ -229,6 +231,10 @@ public final class AnthropicModelAdapter implements ModelAdapter {
                 .model(options.model())
                 .maxTokens(options.maxOutputTokens())
                 .messages(toMessageParams(input.messages()));
+        options.reasoningEffort().ifPresent(effort -> {
+            builder.thinking(ThinkingConfigAdaptive.builder().build());
+            builder.outputConfig(OutputConfig.builder().effort(OutputConfig.Effort.of(effort)).build());
+        });
         if (endpoint.auth() == Auth.OPENCODE_GO) {
             builder.putAdditionalHeader("x-opencode-session", options.providerSessionId().orElseThrow());
         }

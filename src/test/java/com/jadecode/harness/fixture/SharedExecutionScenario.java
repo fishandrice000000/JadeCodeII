@@ -85,7 +85,8 @@ public record SharedExecutionScenario(SessionRun active, SessionRun queued, Sess
         SessionMessage queuedMessage = new SessionMessage("message-b1", queuedSession.id(), queuedRun.id(),
                 1, SessionMessage.Source.USER, "接着查看 notes.txt。", Optional.of("request-b1"), Optional.empty());
 
-        ModelInput.Options options = new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64);
+        ModelInput.Options options = new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64,
+                Optional.empty());
         ModelInput input = new ModelInput(options, "在当前 Workspace 内处理用户请求。",
                 List.of(new Message(Message.Role.USER, List.of(new TextBlock(firstMessage.body())),
                         Optional.of(firstMessage.source()))),

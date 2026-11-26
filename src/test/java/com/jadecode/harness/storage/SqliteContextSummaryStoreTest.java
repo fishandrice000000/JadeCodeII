@@ -213,7 +213,8 @@ class SqliteContextSummaryStoreTest {
      * @return 可用于保存请求的最小输入
      */
     private static ModelInput emptyInput() {
-        return new ModelInput(new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64), "固定输入",
+        return new ModelInput(
+                new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64, Optional.empty()), "固定输入",
                 List.of(), List.of());
     }
 

@@ -333,7 +333,8 @@ class StandardAgentLoopToolTimeoutTest {
                     : Map.of(workspace, preapprovedCommands);
             settings = new AgentRuntimeSettings(8, 2,
                     new ExecutionModelOptions(
-                            new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
+                            new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64,
+                                    Optional.empty()),
                             "test-database", ExecutionModelOptions.uniformOutputLimits(64)),
                     "在当前 Workspace 内处理用户请求。", new Limits(100000, 80000, 4000), new Limits(100000, 80000, 4000),
                     100_000, "test-image", Map.of(), DEFAULT_TIMEOUT, 10, 0.5, "独立 Verifier。",

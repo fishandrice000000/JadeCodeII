@@ -79,7 +79,8 @@ public final class StandardMemoryCurator implements MemoryCurator {
         String taskId = context.base().taskId();
         ModelInput.Options options = new ModelInput.Options(budget.modelOptions().provider(),
                 budget.modelOptions().model(),
-                Optional.of("task-curation-" + taskId + "-" + runId), budget.modelOptions().maxOutputTokens());
+                Optional.of("task-curation-" + taskId + "-" + runId), budget.modelOptions().maxOutputTokens(),
+                budget.modelOptions().reasoningEffort());
         int toolCalls = checkpoint.toolCalls();
         long nextTurn = lastTurn.map(progress -> progress.request().turnNumber()).orElse(1L);
         for (long turn = nextTurn; turn <= budget.turnLimit(); turn++) {

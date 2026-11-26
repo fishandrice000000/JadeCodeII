@@ -105,7 +105,8 @@ class SqliteDatabaseTest {
         Path databaseFile = folder.resolve("store.db");
         Path workspace = folder.resolve("workspace");
         Files.createDirectories(workspace);
-        ModelInput input = new ModelInput(new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
+        ModelInput input = new ModelInput(
+                new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64, Optional.empty()),
                 "固定输入", List.of(), List.of());
         String sessionId;
         String runId;

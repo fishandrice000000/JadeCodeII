@@ -33,28 +33,32 @@ public record ModelInput(Options options, String systemInstructions, List<Messag
     }
 
     /**
-     * 固定本次模型请求选用的路由和输出限制。认证凭据由对应供应商的运行配置提供。
+     * 固定本次模型请求选用的路由、输出限制和思考档位。认证凭据由对应供应商的运行配置提供。
      *
      * @param provider 选定的模型供应商标识
      * @param model 该供应商请求使用的模型 ID
      * @param providerSessionId 续接时使用的供应商会话标识，按供应商要求填写
      * @param maxOutputTokens 该次请求使用的输出 token 上限
+     * @param reasoningEffort 明确请求的思考档位，缺省时采用供应商默认行为
      */
-    public record Options(String provider, String model, Optional<String> providerSessionId, int maxOutputTokens) {
+    public record Options(String provider, String model, Optional<String> providerSessionId, int maxOutputTokens,
+            Optional<String> reasoningEffort) {
 
         /**
-         * 保存请求路由、会话身份和输出上限。
+         * 保存请求路由、会话身份、输出上限和思考档位。
          *
          * @param provider 选定的模型供应商标识
          * @param model 该供应商请求使用的模型 ID
          * @param providerSessionId 续接时使用的供应商会话标识，按供应商要求填写
          * @param maxOutputTokens 该次请求使用的输出 token 上限
+         * @param reasoningEffort 明确请求的思考档位，缺省时采用供应商默认行为
          * @throws IllegalArgumentException 输出 token 上限小于一
          */
         public Options {
             Objects.requireNonNull(provider, "provider");
             Objects.requireNonNull(model, "model");
             Objects.requireNonNull(providerSessionId, "providerSessionId");
+            Objects.requireNonNull(reasoningEffort, "reasoningEffort");
             if (maxOutputTokens < 1) {
                 throw new IllegalArgumentException("Output limit must be positive");
             }

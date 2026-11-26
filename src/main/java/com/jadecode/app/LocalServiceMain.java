@@ -29,8 +29,17 @@ public final class LocalServiceMain {
      * @throws Exception 配置无法读取或服务启动失败
      */
     public static void main(String[] args) throws Exception {
-        Path config = configPath(args);
-        LocalService.Settings settings = LocalServiceConfig.load(config);
+        run(LocalServiceConfig.load(configPath(args)));
+    }
+
+    /**
+     * 启动正式服务，公布回环地址并等待进程收到终止信号。
+     *
+     * @param settings 已解析的服务配置和本机凭据
+     * @throws IOException 服务启动失败
+     * @throws InterruptedException 等待进程结束时被中断
+     */
+    public static void run(LocalService.Settings settings) throws IOException, InterruptedException {
         StandardLocalService service = new StandardLocalService();
         CountDownLatch stopped = new CountDownLatch(1);
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {

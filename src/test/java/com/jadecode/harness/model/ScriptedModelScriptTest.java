@@ -122,7 +122,8 @@ class ScriptedModelScriptTest {
      * @return 模型请求
      */
     private static ModelRequest request(String id) {
-        ModelInput input = new ModelInput(new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
+        ModelInput input = new ModelInput(
+                new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64, Optional.empty()),
                 "", List.of(), List.of());
         long turn = 1;
         int marker = id.lastIndexOf("-t");

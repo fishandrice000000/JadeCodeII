@@ -443,9 +443,9 @@ public final class StandardLocalService implements LocalService {
     private static TaskMaintenanceSettings taskSettings(ModelInput.Options base, ExecutionSettings execution,
             TaskMaintenanceConfig maintenance) {
         ModelInput.Options extractionOptions = new ModelInput.Options(base.provider(), base.model(),
-                Optional.empty(), maintenance.extractionOutputTokens());
+                Optional.empty(), maintenance.extractionOutputTokens(), base.reasoningEffort());
         ModelInput.Options curationOptions = new ModelInput.Options(base.provider(), base.model(),
-                Optional.empty(), maintenance.curationOutputTokens());
+                Optional.empty(), maintenance.curationOutputTokens(), base.reasoningEffort());
         int extractionWindow = inputWindow(execution,
                 maintenance.extractionInputWindowTokens().orElse(execution.inputWindowTokens()),
                 maintenance.extractionOutputTokens());

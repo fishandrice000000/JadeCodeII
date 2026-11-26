@@ -3,6 +3,7 @@ package com.jadecode.app;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.jadecode.app.LocalService.DeepSeekModel;
 import com.jadecode.app.LocalService.Provider;
@@ -67,7 +68,8 @@ class LocalServiceConfigTest {
         Files.writeString(config, """
                 {
                   "stateDirectory": "state",
-                  "model": {"type": "deepseek", "provider": "opencode-go"}
+                  "model": {"type": "deepseek", "provider": "opencode-go",
+                            "reasoningEffort": "high", "apiKey": "test-local-secret"}
                 }
                 """, StandardCharsets.UTF_8);
         Settings loaded = LocalServiceConfig.load(config);
@@ -77,6 +79,15 @@ class LocalServiceConfigTest {
         assertEquals(60, loaded.taskMaintenance().contextWaitSeconds());
         DeepSeekModel model = (DeepSeekModel) loaded.modelSource();
         assertEquals(Provider.OPENCODE_GO, model.provider());
+        assertEquals("high", model.reasoningEffort().orElseThrow());
+        assertEquals("test-local-secret", model.apiKey().orElseThrow());
+        assertFalse(model.toString().contains("test-local-secret"));
+        Path archive = folder.resolve("expanded.json");
+        LocalServiceConfig.write(archive, loaded);
+        assertFalse(Files.readString(archive).contains("test-local-secret"));
+        DeepSeekModel archived = (DeepSeekModel) LocalServiceConfig.load(archive).modelSource();
+        assertEquals("high", archived.reasoningEffort().orElseThrow());
+        assertTrue(archived.apiKey().isEmpty());
         assertEquals(LocalServiceConfig.DEFAULT_SANDBOX_IMAGE, loaded.defaultSandboxImage());
         assertEquals(Map.of(), loaded.workspaces());
     }
@@ -159,22 +170,22 @@ class LocalServiceConfigTest {
     }
 
     /**
-     * 缺省比例保持原有窗口。配置的比例参与预算，预留向上取整，压缩门限向下取整。
+     * 使用精确模型窗口和配置的比例计算预算，预留向上取整，压缩门限向下取整。
      */
     @Test
     void derivesInputBudgetFromRequestedOutput() {
         ModelTokenLimits limits = ServiceModel.TOKEN_LIMITS;
         ExecutionSettings defaults = ExecutionSettings.defaults();
-        assertEquals(900_000, limits.compactionThreshold(defaults.compactionThresholdPercent()));
-        assertEquals(920_000, limits.inputWindow(1_000_000, 32_768,
+        assertEquals(943_718, limits.compactionThreshold(defaults.compactionThresholdPercent()));
+        assertEquals(964_689, limits.inputWindow(1_048_576, 32_768,
                 defaults.outputReservePercent(), defaults.estimationMarginPercent()));
-        assertEquals(890_000, limits.inputWindow(1_000_000, 80_000, 5, 3));
+        assertEquals(937_118, limits.inputWindow(1_048_576, 80_000, 5, 3));
         assertEquals(100_000, limits.inputWindow(100_000, 80_000, 5, 3));
-        assertEquals(967_232, limits.inputWindow(1_000_000, 32_768, 0, 0));
+        assertEquals(1_015_808, limits.inputWindow(1_048_576, 32_768, 0, 0));
         assertEquals(860_001, new ModelTokenLimits(1_000_003, 384_000).inputWindow(1_000_003, 32_768, 10, 4));
         assertEquals(750_002, new ModelTokenLimits(1_000_003, 384_000).compactionThreshold(75));
-        assertThrows(IllegalArgumentException.class, () -> limits.inputWindow(1_000_000, 384_001, 5, 3));
-        assertThrows(IllegalArgumentException.class, () -> limits.inputWindow(1_000_000, 32_768, 0, 99));
+        assertThrows(IllegalArgumentException.class, () -> limits.inputWindow(1_048_576, 393_217, 5, 3));
+        assertThrows(IllegalArgumentException.class, () -> limits.inputWindow(1_048_576, 32_768, 0, 99));
     }
 
     /**

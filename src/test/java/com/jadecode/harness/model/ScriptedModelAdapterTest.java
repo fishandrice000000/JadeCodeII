@@ -103,7 +103,8 @@ class ScriptedModelAdapterTest {
      * @return 不含消息与工具的固定输入
      */
     private static ModelInput minimalInput() {
-        return new ModelInput(new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64),
+        return new ModelInput(
+                new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64, Optional.empty()),
                 "处理用户请求。", List.of(), List.of());
     }
 
