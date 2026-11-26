@@ -96,14 +96,19 @@ def work_duration(db, run):
 
 def read_runs(db, task_id):
     runs = rows(db, """
-        SELECT e.* FROM executor_runs e JOIN sessions s ON s.id = e.session_id
+        SELECT e.*, t.created_at AS first_request_at
+        FROM executor_runs e JOIN sessions s ON s.id = e.session_id
+        LEFT JOIN executor_turns t ON t.executor_run_id = e.id AND t.turn_no = 1
         WHERE s.task_id = ? ORDER BY e.accepted_order
     """, task_id)
+    previous = None
     for run in runs:
         run.update(
             queued_ms=duration(run["accepted_at"], run["started_at"]),
             total_ms=duration(run["accepted_at"], run["finished_at"]),
             running_ms=duration(run["started_at"], run["finished_at"]),
+            first_request_ms=duration(run["accepted_at"], run["first_request_at"]),
+            prior_run_gap_ms=duration(previous["finished_at"], run["accepted_at"]) if previous else None,
             work_ms=work_duration(db, run),
             model=model_usage(db, "executor", run["id"]),
             quota_exhausted=run["status"] == "ABORTED" and run["status_reason"] == "回复额度已用尽",
@@ -146,6 +151,7 @@ def read_runs(db, task_id):
             WHERE t.executor_run_id = ? AND c.tool_name IN ('read_task_memory', 'read_tool_result')
             ORDER BY t.turn_no, c.block_index
         """, run["id"])
+        previous = run
     return runs
 
 

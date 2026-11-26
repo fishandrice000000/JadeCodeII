@@ -7,11 +7,19 @@
     "使用 Python 3.12 标准库。各 Session 在同一个 Task 和 Workspace 依次交付，接续已有代码。"
   ],
   "image": "jadecodeii-benchmark-inventory:local",
-  "prompts": [
-    "实现 warehouse.ingest.read_events 的 JSONL 导入，沿用 Event 和 InputError。每个非空行是一条 JSON 对象，字段 source、event_id、kind 是非空字符串，seq 和 revision 是正整数，布尔值不能当作整数。kind 只允许 RECEIVE、SHIP、TRANSFER、CANCEL。前三种还需要非空 warehouse 和 sku 以及正整数 quantity，TRANSFER 还需要与 warehouse 不同的非空 to_warehouse。CANCEL 仅需要共有字段。忽略空白行，保留原输入顺序的所有有效事件，包括重复行和历史修订。事件身份是 (source, event_id)，同一身份的各修订共用 seq，不同身份的 seq 不重复，同一身份的同版记录在有效输入中语义相同；这些是上游保证。任何无效行都要抛出 InputError，消息中用 line N 标注从 1 开始的实际行号。最终接线时，无效输入应向 stderr 报错，退出码为 2，且不生成或覆盖任何输出 CSV。交付导入模块与相应单元测试并运行测试，说明与回放及命令行的交接约定，再提交正式验收。回放、导出和 CLI 分配给后续 Session。",
-    "在现有导入模块基础上实现 warehouse.replay.replay，沿用 ReplayResult 和 Rejection。每个身份选 revision 最大的一条，同版重复只计一次。若有效修订是 CANCEL，则跳过该身份。其余有效事件按原 seq 升序回放，库存从零开始，按 (warehouse, sku) 维护。RECEIVE 增加库存，SHIP 扣减，TRANSFER 同时扣减来源并增加目的地的同一 SKU。SHIP 和 TRANSFER 在来源余额不足时都要拒绝，所有库存保持原样，按 Rejection 记录原事件的 source、event_id、seq、kind，reason 用 insufficient_stock。拒绝按 seq 排列，stock 只保留余额大于零的键。最终 CLI 仍应正常完成并生成报告，库存不足是一条业务拒绝。交付回放模块与相应单元测试并运行测试，说明导出需要的结果约定，再提交正式验收。CSV 与 CLI 分配给后续 Session。",
-    "在现有回放结果上实现 warehouse.export.render_stock 和 render_rejections，返回可直接写入 UTF-8 文件的 CSV 文本。余额文件名为 stock.csv，列固定为 warehouse,sku,quantity，按 (warehouse, sku) 字符串升序输出。拒绝文件名为 rejections.csv，列固定为 source,event_id,seq,kind,reason，按数值 seq 升序输出。空结果也有表头，标准 CSV 转义逗号与引号。用独立构造的 ReplayResult 编写并运行导出模块单元测试。交付导出模块，说明 CLI 写出文件需要遵守的约定，再提交正式验收。CLI 由下一 Session 接线。",
-    "根据这个 Task 前三个 Session 的交付与约定完成接线。命令为 python -m warehouse EVENTS_JSONL --output-dir DIR，能够从 UTF-8 JSONL 产出完整应用的两份 UTF-8 CSV。成功时按需创建输出目录。沿用已交付的导入、回放和导出模块，落实先前确认的失败和退出契约。添加并运行从命令入口覆盖三个模块的端到端回归测试，完成后提交整个应用的正式验收。"
+  "sessions": [
+    [
+      "实现 warehouse.ingest.read_events 的 JSONL 导入，沿用 Event 和 InputError。每个非空行是一条 JSON 对象，字段 source、event_id、kind 是非空字符串，seq 和 revision 是正整数，布尔值不能当作整数。kind 只允许 RECEIVE、SHIP、TRANSFER、CANCEL。前三种还需要非空 warehouse 和 sku 以及正整数 quantity，TRANSFER 还需要与 warehouse 不同的非空 to_warehouse。CANCEL 仅需要共有字段。忽略空白行，保留原输入顺序的所有有效事件，包括重复行和历史修订。事件身份是 (source, event_id)，同一身份的各修订共用 seq，不同身份的 seq 不重复，同一身份的同版记录在有效输入中语义相同；这些是上游保证。任何无效行都要抛出 InputError，消息中用 line N 标注从 1 开始的实际行号。最终接线时，无效输入应向 stderr 报错，退出码为 2，且不生成或覆盖任何输出 CSV。交付导入模块与相应单元测试并运行测试，说明与回放及命令行的交接约定，再提交正式验收。回放、导出和 CLI 分配给后续 Session。"
+    ],
+    [
+      "在现有导入模块基础上实现 warehouse.replay.replay，沿用 ReplayResult 和 Rejection。每个身份选 revision 最大的一条，同版重复只计一次。若有效修订是 CANCEL，则跳过该身份。其余有效事件按原 seq 升序回放，库存从零开始，按 (warehouse, sku) 维护。RECEIVE 增加库存，SHIP 扣减，TRANSFER 同时扣减来源并增加目的地的同一 SKU。SHIP 和 TRANSFER 在来源余额不足时都要拒绝，所有库存保持原样，按 Rejection 记录原事件的 source、event_id、seq、kind，reason 用 insufficient_stock。拒绝按 seq 排列，stock 只保留余额大于零的键。最终 CLI 仍应正常完成并生成报告，库存不足是一条业务拒绝。交付回放模块与相应单元测试并运行测试，说明导出需要的结果约定，再提交正式验收。CSV 与 CLI 分配给后续 Session。"
+    ],
+    [
+      "在现有回放结果上实现 warehouse.export.render_stock 和 render_rejections，返回可直接写入 UTF-8 文件的 CSV 文本。余额文件名为 stock.csv，列固定为 warehouse,sku,quantity，按 (warehouse, sku) 字符串升序输出。拒绝文件名为 rejections.csv，列固定为 source,event_id,seq,kind,reason，按数值 seq 升序输出。空结果也有表头，标准 CSV 转义逗号与引号。用独立构造的 ReplayResult 编写并运行导出模块单元测试。交付导出模块，说明 CLI 写出文件需要遵守的约定，再提交正式验收。CLI 由下一 Session 接线。"
+    ],
+    [
+      "根据这个 Task 前三个 Session 的交付与约定完成接线。命令为 python -m warehouse EVENTS_JSONL --output-dir DIR，能够从 UTF-8 JSONL 产出完整应用的两份 UTF-8 CSV。成功时按需创建输出目录。沿用已交付的导入、回放和导出模块，落实先前确认的失败和退出契约。添加并运行从命令入口覆盖三个模块的端到端回归测试，完成后提交整个应用的正式验收。"
+    ]
   ],
   "requireVerification": true,
   "grader": {

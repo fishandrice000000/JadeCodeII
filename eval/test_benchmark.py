@@ -7,7 +7,7 @@ import sys
 import tempfile
 from contextlib import closing
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import benchmark as bench
 import benchmark_metrics as metrics
@@ -65,7 +65,7 @@ def continuation_script():
     return {"requests": requests, "curator": curator}
 
 
-def run_benchmark(root, repository, profile, script, limit, prompts):
+def run_benchmark(root, repository, profile, script, limit, sessions):
     config = root / f"{profile}-service.json"
     case = root / f"{profile}-case.json"
     model = root / f"{profile}-model.json"
@@ -76,9 +76,10 @@ def run_benchmark(root, repository, profile, script, limit, prompts):
     })
     bench.write_json(case, {
         "id": profile, "repository": str(repository), "baseCommit": "HEAD",
-        "goal": "验收 Benchmark", "prompts": prompts,
+        "goal": "验收 Benchmark", "sessions": sessions,
         "grader": {"kind": "command", "command": [sys.executable, "{caseDir}/grader.py"]},
         **({"publishAfterSession": 1} if profile == "continuation" else {}),
+        **({"gradeAfterRuns": [1]} if profile == "same-session" else {}),
     })
     batch = root / "results"
     subprocess.run([
@@ -101,6 +102,13 @@ def run_benchmark(root, repository, profile, script, limit, prompts):
                 SELECT input_snapshot FROM executor_turns WHERE executor_run_id = 'run-2' AND turn_no = 1
             """).fetchone()[0]
             assert "benchmark-rule-42" in first_input
+        if profile == "same-session":
+            first_input = db.execute("""
+                SELECT input_snapshot FROM executor_turns WHERE executor_run_id = 'run-2' AND turn_no = 1
+            """).fetchone()[0]
+            assert "same-session-user-cue" in first_input
+            assert (folder / "checkpoints/1.diff").is_file()
+            assert (folder / "checkpoints/1.log").is_file()
     return result
 
 
@@ -117,7 +125,8 @@ def check_swebench_adapter(root, repository):
         "grader": {"kind": "swebench", "datasetFile": dataset.name, "instanceId": instance_id},
     })
     case = bench.read_case(case_file)
-    assert case["prompts"][0].startswith("修复公开题目") and "参考补丁" not in case["prompts"][0]
+    prompt = case["sessions"][0][0]
+    assert prompt.startswith("修复公开题目") and "参考补丁" not in prompt
     archive = root / "swebench-adapter"
     archive.mkdir()
     (archive / "patch.diff").write_text("试次补丁\n", encoding="utf-8")
@@ -138,7 +147,17 @@ def check_swebench_adapter(root, repository):
         assert bench.grade(case, archive, root, 10) == "PASSED"
 
 
+def check_poll_retry():
+    process = Mock()
+    process.poll.return_value = None
+    terminal = {"status": "COMPLETED"}
+    with patch.object(bench, "request", side_effect=[TimeoutError("单次读超时"), terminal]) as call:
+        assert bench.await_run(process, "http://127.0.0.1", "run-1", 2) == terminal
+        assert call.call_count == 2
+
+
 def main():
+    check_poll_retry()
     with tempfile.TemporaryDirectory(prefix="jadecodeii-benchmark-smoke-") as temporary:
         root = Path(temporary)
         repository = root / "source"
@@ -150,11 +169,12 @@ def main():
                   "commit", "-qm", "Fixture")
         check_swebench_adapter(root, repository)
         (root / "grader.py").write_text(
-            "from pathlib import Path\n"
+            "import os\nfrom pathlib import Path\n"
             "p = Path('app.txt')\n"
-            "raise SystemExit(0 if p.is_file() and p.read_text() == 'ok' else 1)\n",
+            "expected = 'draft' if os.environ.get('JADECODEII_BENCHMARK_CHECKPOINT') == '1' else 'ok'\n"
+            "raise SystemExit(0 if p.is_file() and p.read_text() == expected else 1)\n",
             encoding="utf-8")
-        success = run_benchmark(root, repository, "repair", {"requests": delivery_script("ok")}, 8, ["提交交付"])
+        success = run_benchmark(root, repository, "repair", {"requests": delivery_script("ok")}, 8, [["提交交付"]])
         run = success["trace"]["tasks"][0]["runs"][0]
         assert success["status"] == "PASSED"
         assert [item["passed"] for item in run["verifications"]] == [0, 1]
@@ -162,14 +182,14 @@ def main():
         assert run["work_ms"] is not None and run["total_ms"] >= run["work_ms"]
         assert any(item["image_identity"].startswith("sha256:") for item in run["sandboxes"])
 
-        exhausted = run_benchmark(root, repository, "cap", {"requests": delivery_script("draft")}, 1, ["提交交付"])
+        exhausted = run_benchmark(root, repository, "cap", {"requests": delivery_script("draft")}, 1, [["提交交付"]])
         run = exhausted["trace"]["tasks"][0]["runs"][0]
         assert exhausted["status"] == "RUN_ABORTED" and exhausted["graderStatus"] == "FAILED"
         assert run["model"]["replies"] == run["reply_limit"] == 1
         assert run["quota_exhausted"]
 
         continuation = run_benchmark(root, repository, "continuation", continuation_script(), 8,
-                                     ["确认共享规则，输出 ok", "按上一阶段确认的规则生成 app.txt"])
+                                     [["确认共享规则，输出 ok"], ["按上一阶段确认的规则生成 app.txt"]])
         task = continuation["trace"]["tasks"][0]
         assert continuation["status"] == "PASSED"
         assert continuation["publicationGate"]["status"] == "COVERED"
@@ -178,6 +198,19 @@ def main():
         assert task["runs"][1]["task_waits"][0]["taskVersionUsed"] >= 2
         assert any(run["publication_status"] == "PUBLISHED" and run["model"]["replies"] == 2
                    for run in task["curations"])
+        script = continuation_script()
+        script["requests"]["mr-run-1-t1"] = tool("write_file", path="app.txt", content="draft")
+        script["requests"]["mr-run-1-t2"] = reply({"type": "text", "text": "初稿完成"})
+        script["requests"]["mr-run-2-t1"] = tool("write_file", path="app.txt", content="ok", expectedContent="draft")
+        same = run_benchmark(root, repository, "same-session", script, 8,
+                             [["请先准备初稿 same-session-user-cue", "直接交付最终版本"]])
+        assert same["status"] == "PASSED"
+        assert same["checkpointGrades"] == {"1": "PASSED"}
+        assert [(run["sessionId"], run["promptNumber"]) for run in same["runs"]] == [
+            ("session-1", 1), ("session-1", 2)]
+        assert len({run["runId"] for run in same["runs"]}) == 2
+        assert all(run["task_waits"][0]["trigger"] == "INITIAL_CONTEXT_LOAD"
+                   for run in same["trace"]["tasks"][0]["runs"])
         with (root / "results/summary.csv").open(encoding="utf-8") as report:
             assert {row["status"] for row in csv.DictReader(report)} == {"PASSED", "RUN_ABORTED"}
 

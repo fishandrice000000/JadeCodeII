@@ -37,6 +37,10 @@ TERMINAL = {"COMPLETED", "ABORTED"}
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
+class RunObservationTimeout(TimeoutError):
+    """Run 尚未结束，且已达到本次试验的观察上限。"""
+
+
 def write_json(path, data):
     # 同一路径可被汇总器读取，替换完成时始终是一份完整的 JSON。
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as temp:
@@ -111,11 +115,19 @@ def await_run(process, address, run_id, seconds):
     while time.monotonic() < deadline:
         if process.poll() is not None:
             raise RuntimeError("服务在 run 终态前退出")
-        result = request(address, "GET", f"/runs/{run_id}")
-        if result["status"] in TERMINAL:
-            return result
+        try:
+            result = request(address, "GET", f"/runs/{run_id}")
+        except (ConnectionError, TimeoutError):
+            # 单次读失败仍继续观察这个 Run。
+            pass
+        except urllib.error.URLError as failure:
+            if not isinstance(failure.reason, (ConnectionError, TimeoutError)):
+                raise
+        else:
+            if result["status"] in TERMINAL:
+                return result
         time.sleep(0.25)
-    raise TimeoutError(f"等待 {run_id} 终态超时")
+    raise RunObservationTimeout(f"等待 {run_id} 终态超时")
 
 
 def abort_run(process, address, run_id):
@@ -128,8 +140,9 @@ def abort_run(process, address, run_id):
     await_run(process, address, run_id, 15)
 
 
-def run_sessions(case, workspace, database, process, address, progress, seconds, observation_seconds):
-    for index, prompt in enumerate(case["prompts"], start=1):
+def run_sessions(case, workspace, database, process, address, progress, seconds, observation_seconds,
+                 on_run=None):
+    for index, prompts in enumerate(case["sessions"], start=1):
         task = {"existingTaskId": progress["taskId"]} if progress["taskId"] else {
             "newTask": {"goal": case["goal"], "constraints": case.get("constraints", [])}
         }
@@ -137,26 +150,35 @@ def run_sessions(case, workspace, database, process, address, progress, seconds,
         session_id = session["sessionId"]
         progress["taskId"] = session["taskId"]
         request(address, "PUT", f"/sessions/{session_id}/mode", {"mode": "YOLO"})
-        accepted = request(address, "POST", f"/sessions/{session_id}/messages",
-                           {"requestId": str(uuid.uuid4()), "body": prompt})
-        run_id = accepted["runId"]
-        progress["runs"].append({"sessionId": session_id, "runId": run_id})
-        terminal = await_run(process, address, run_id, seconds)
-        progress["runs"][-1].update(terminal)
-        if terminal["status"] == "ABORTED":
-            break
+        for prompt_number, prompt in enumerate(prompts, start=1):
+            accepted = request(address, "POST", f"/sessions/{session_id}/messages",
+                               {"requestId": str(uuid.uuid4()), "body": prompt})
+            run_id = accepted["runId"]
+            run = {"sessionId": session_id, "runId": run_id,
+                   "sessionNumber": index, "promptNumber": prompt_number}
+            if any(previous["runId"] == run_id for previous in progress["runs"]):
+                raise RuntimeError("新提示词被合并到了先前的 Run")
+            progress["runs"].append(run)
+            if on_run:
+                on_run()
+            run.update(await_run(process, address, run_id, seconds))
+            if on_run:
+                on_run()
+            if run["status"] == "ABORTED":
+                return
         if index == case.get("publishAfterSession"):
-            observation = observe_publication(database, progress["runs"][-1:], observation_seconds)
+            observation = observe_publication(database, [run], observation_seconds)
             progress["publicationGate"] = {"afterSession": index, **observation}
             if observation["status"] != "COVERED":
                 raise RuntimeError("未观察到续接前必须发布的 Task 证据")
 
 
 def observe_task(database, progress, seconds):
-    """在最后一个 Session 后检查前序 Session 的目标证据是否已发布。"""
+    """在最后一个 Run 后检查每个 Session 中前序 Run 的证据是否已发布。"""
     if len(progress["runs"]) < 2:
         return None
-    return observe_publication(database, progress["runs"][:-1], seconds)
+    latest = {run["sessionId"]: run for run in progress["runs"][:-1]}
+    return observe_publication(database, latest.values(), seconds)
 
 
 def observe_publication(database, runs, seconds):
@@ -212,10 +234,10 @@ def remove_sandbox_registrations(database, log):
                        stdout=output, stderr=subprocess.STDOUT, timeout=90, check=True)
 
 
-def grade(case, archive, scratch, seconds):
-    patch = archive / "patch.diff"
+def grade(case, archive, scratch, seconds, checkpoint=None):
+    patch = archive / "patch.diff" if checkpoint is None else archive / "checkpoints" / f"{checkpoint}.diff"
     grader = case["grader"]
-    log = archive / "grader.log"
+    log = archive / "grader.log" if checkpoint is None else patch.with_suffix(".log")
     env = {key: value for key, value in os.environ.items()
            if key not in {"DEEPSEEK_API_KEY", "OPENCODE_GO_API_KEY", "JADECODEII_CONFIG"}}
     if grader["kind"] == "swebench":
@@ -246,7 +268,8 @@ def grade(case, archive, scratch, seconds):
         if detail.get("infra_failure"):
             return "ERROR"
         return "PASSED" if detail["resolved"] else "FAILED"
-    clean_tree = scratch / "grader-workspace"
+    suffix = "" if checkpoint is None else f"-{checkpoint}"
+    clean_tree = scratch / f"grader-workspace{suffix}"
     prepare_checkout(case["repository"], case["baseCommit"], clean_tree)
     if patch.stat().st_size:
         try:
@@ -255,6 +278,7 @@ def grade(case, archive, scratch, seconds):
             log.write_text("最终补丁无法应用到干净的起始代码。\n", encoding="utf-8")
             return "FAILED"
     env["JADECODEII_BENCHMARK_CASE"] = case["id"]
+    env["JADECODEII_BENCHMARK_CHECKPOINT"] = "final" if checkpoint is None else str(checkpoint)
     completed = run_grader(grader["command"], clean_tree, log, env, seconds)
     return {0: "PASSED", 1: "FAILED"}.get(completed, "ERROR")
 
@@ -281,7 +305,7 @@ def result_status(result, case):
         return "RUN_TIMEOUT"
     if result["trace"] is None or any(error["stage"] in {"prepare", "run"} for error in result["errors"]):
         return "INCOMPLETE"
-    if len(result["runs"]) != len(case["prompts"]) or any(
+    if len(result["runs"]) != run_count(case) or any(
             run.get("status") != "COMPLETED" for run in result["runs"]):
         return "RUN_ABORTED"
     if case.get("requireVerification", False):
@@ -299,8 +323,28 @@ def record_error(result, stage, error):
     result["errors"].append({"stage": stage, "type": type(error).__name__, "message": str(error)})
 
 
-def run_trial(args, case, batch):
-    archive = batch / uuid.uuid4().hex
+def record_run_progress(archive, result, case, workspace, baseline, index):
+    """在下次提示词到来前保存指定交付点的补丁和当前进度。"""
+    runs = result["runs"]
+    latest = runs[-1]
+    if latest.get("status") == "COMPLETED" and len(runs) in case.get("gradeAfterRuns", ()):
+        checkpoint = len(runs)
+        directory = archive / "checkpoints"
+        directory.mkdir(exist_ok=True)
+        patch = directory / f"{checkpoint}.diff"
+        started = time.monotonic()
+        try:
+            save_patch(workspace, baseline, index, patch)
+        except (OSError, subprocess.SubprocessError) as failure:
+            patch.unlink(missing_ok=True)
+            record_error(result, f"checkpoint-{checkpoint}", failure)
+        finally:
+            latest["checkpointCaptureMs"] = round((time.monotonic() - started) * 1000)
+    write_json(archive / "progress.json", {"taskId": result["taskId"], "runs": runs})
+
+
+def run_trial(args, case, batch, *, trial_id=None):
+    archive = batch / (trial_id or uuid.uuid4().hex)
     archive.mkdir(mode=0o700)
     scratch = Path(tempfile.mkdtemp(prefix="jadecodeii-benchmark-"))
     workspace = scratch / "workspace"
@@ -310,7 +354,7 @@ def run_trial(args, case, batch):
     log.touch()
     result = {"trialId": archive.name, "caseId": case["id"], "profile": args.profile,
               "taskId": None, "runs": [], "taskObservation": None, "graderStatus": "NOT_RUN",
-              "trace": None, "errors": []}
+              "trace": None, "errors": [], "checkpointGrades": {}}
     manifest = {"trialId": archive.name, "startedAt": datetime.now(timezone.utc).isoformat(),
                 "case": case, "profile": args.profile, "serviceTemplate": str(args.service),
                 "parallelCases": args.parallel_cases,
@@ -333,14 +377,18 @@ def run_trial(args, case, batch):
                      case["repository"], workspace, case.get("image", ""), str(args.allow_real_model).lower()),
                 cwd=ROOT, stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
         address = service_address(process, log, args.startup_timeout)
+        manifest["effectiveServiceConfig"] = read_json(service_config)
+        write_json(archive / "manifest.json", manifest)
         stage = "run"
-        run_sessions(case, workspace, database, process, address, result, args.run_timeout, args.observe)
+        run_sessions(
+            case, workspace, database, process, address, result, args.run_timeout, args.observe,
+            on_run=lambda: record_run_progress(archive, result, case, workspace, baseline, scratch / "patch.index"))
         stage = "observe"
         result["taskObservation"] = observe_task(database, result, args.observe)
     except (Exception, KeyboardInterrupt) as error:
         interrupted = isinstance(error, KeyboardInterrupt)
         record_error(result, stage, error)
-        result["runTimeout"] = stage == "run" and isinstance(error, TimeoutError)
+        result["runTimeout"] = isinstance(error, RunObservationTimeout)
         if stage == "run" and result["runs"]:
             last = result["runs"][-1]
             if "status" not in last and process.poll() is None:
@@ -384,14 +432,29 @@ def run_trial(args, case, batch):
                 interrupted = interrupted or isinstance(failure, KeyboardInterrupt)
                 record_error(result, "grader", failure)
                 result["graderStatus"] = "ERROR"
+            if not interrupted:
+                for checkpoint in case.get("gradeAfterRuns", ()):
+                    if not (archive / "checkpoints" / f"{checkpoint}.diff").is_file():
+                        continue
+                    try:
+                        result["checkpointGrades"][str(checkpoint)] = grade(
+                            case, archive, scratch, args.grade_timeout, checkpoint)
+                    except (OSError, ValueError, subprocess.SubprocessError) as failure:
+                        record_error(result, f"grader-{checkpoint}", failure)
+                        result["checkpointGrades"][str(checkpoint)] = "ERROR"
+                    except KeyboardInterrupt:
+                        interrupted = True
+                        break
         # 判分失败时保留原 Workspace，供修复环境后重新导出补丁和判分。
-        if not cleanup_failed and result["graderStatus"] != "ERROR":
+        grading_error = ("ERROR" in result["checkpointGrades"].values()
+                         or result["graderStatus"] == "ERROR")
+        if not cleanup_failed and not grading_error:
             try:
                 shutil.rmtree(scratch)
             except OSError as failure:
                 record_error(result, "cleanup", failure)
                 cleanup_failed = True
-        if cleanup_failed or result["graderStatus"] == "ERROR":
+        if cleanup_failed or grading_error:
             result["retainedWorkDirectory"] = str(scratch)
         if result["trace"] is not None:
             # SQLite 是终态来源，覆盖超时或 HTTP 返回前已提交的状态。
@@ -420,6 +483,8 @@ def summary_row(result):
     return {
         "trial_id": result["trialId"], "case_id": result["caseId"], "profile": result["profile"],
         "status": result["status"], "grader_status": result["graderStatus"],
+        "runs": len(runs), "completed_runs": sum(run["status"] == "COMPLETED" for run in runs),
+        "task_elapsed_ms": metrics.duration(runs[0]["accepted_at"], last["finished_at"]) if runs else None,
         "final_run_id": last.get("id"), "final_run_reason": last.get("status_reason"),
         "final_run_elapsed_ms": last.get("total_ms"), "final_executor_work_ms": last.get("work_ms"),
         "executor_replies": sum(run["model"]["replies"] for run in runs),
@@ -475,6 +540,10 @@ def swebench_instance(dataset, instance_id):
     return instance
 
 
+def run_count(case):
+    return sum(map(len, case["sessions"]))
+
+
 def read_case(path):
     case = read_json(path)
     case["repository"] = str(resolve_path(path, case["repository"]))
@@ -495,7 +564,7 @@ def read_case(path):
             grader["python"] = str(python)
         instance = swebench_instance(content, grader["instanceId"])
         case["baseCommit"] = instance["base_commit"]
-        case["prompts"] = [instance["problem_statement"] + "\n\n完成修改后提交正式验收。"]
+        case["sessions"] = [[instance["problem_statement"] + "\n\n完成修改后提交正式验收。"]]
         case["requireVerification"] = True
     elif grader["kind"] == "command":
         command = grader["command"]
@@ -504,14 +573,23 @@ def read_case(path):
         grader["command"] = [arg.replace("{caseDir}", str(path.parent)) for arg in command]
     else:
         raise ValueError("grader.kind 必须为 command 或 swebench")
-    prompts = case["prompts"]
-    if not isinstance(prompts, list) or not prompts or not all(isinstance(p, str) and p.strip() for p in prompts):
-        raise ValueError("prompts 必须为非空的消息数组")
+    sessions = case["sessions"]
+    if not isinstance(sessions, list) or not sessions or any(
+            not isinstance(prompts, list) or not prompts
+            or any(not isinstance(prompt, str) or not prompt.strip() for prompt in prompts)
+            for prompts in sessions):
+        raise ValueError("sessions 必须为非空的 Session 数组，每段包含非空的消息数组")
+    checkpoints = case.get("gradeAfterRuns", [])
+    if (not isinstance(checkpoints, list)
+            or any(type(run) is not int or not 1 <= run < run_count(case) for run in checkpoints)
+            or checkpoints != sorted(set(checkpoints))
+            or (checkpoints and grader["kind"] != "command")):
+        raise ValueError("gradeAfterRuns 必须按升序列出不同的中间 Run 序号，使用命令判分")
     if not isinstance(case["goal"], str) or not case["goal"].strip():
         raise ValueError("goal 必须为非空字符串")
     if "publishAfterSession" in case:
         after = case["publishAfterSession"]
-        if type(after) is not int or not 1 <= after < len(prompts):
+        if type(after) is not int or not 1 <= after < len(sessions):
             raise ValueError("publishAfterSession 必须指向最终 Session 之前的一个 Session")
     case["baseCommit"] = git(case["repository"], "rev-parse", "--verify", "--end-of-options",
                              case["baseCommit"] + "^{commit}").decode().strip()
@@ -544,6 +622,17 @@ def run_trials(args, cases, batch):
                 if remaining > 1:
                     ready.append((case, remaining - 1))
     return statuses
+
+
+def build_service(offline):
+    subprocess.run(["mvn", *(["-o"] if offline else []), "-q", "-DskipTests", "test-compile",
+                    "dependency:build-classpath", "-Dmdep.outputFile=target/benchmark-classpath.txt"],
+                   cwd=ROOT, check=True)
+
+
+def trial_has_errors(result):
+    return (bool(result["errors"]) or result["graderStatus"] == "ERROR"
+            or "ERROR" in result.get("checkpointGrades", {}).values())
 
 
 def main():
@@ -585,14 +674,12 @@ def main():
     batch = args.batch if args.batch.is_absolute() or len(args.batch.parts) > 1 else DEFAULT_RESULTS / args.batch
     batch = batch.resolve()
     batch.mkdir(mode=0o700, parents=True, exist_ok=True)
-    subprocess.run(["mvn", *(["-o"] if args.offline else []), "-q", "-DskipTests", "test-compile",
-                    "dependency:build-classpath", "-Dmdep.outputFile=target/benchmark-classpath.txt"],
-                   cwd=ROOT, check=True)
+    build_service(args.offline)
     try:
         statuses = run_trials(args, cases, batch)
     finally:
         summarize(batch)
-    return 2 if any(item["errors"] or item["graderStatus"] == "ERROR" for item in statuses) else 0
+    return 2 if any(map(trial_has_errors, statuses)) else 0
 
 
 if __name__ == "__main__":

@@ -1,0 +1,23 @@
+{
+  "id": "config-layering",
+  "repository": "../../../local/context-wait/config",
+  "baseCommit": "341d0660e72f010473e88b516262b43b567856db",
+  "image": "jadecodeii-context-wait:local",
+  "goal": "迭代交付一个本地配置合并 CLI，并保持既有调用方式可用。",
+  "constraints": [
+    "使用 Python 3.12 标准库。所有读写均限于本地测试输入和 Workspace。",
+    "代码交付需运行相关测试。每次只落实当前消息的要求，后续消息会继续追加需求。"
+  ],
+  "sessions": [
+    [
+      "接手 config_tool.py，实现配置合并的第一版。命令 python -m config_tool resolve --base BASE --overlay OVERLAY --profile dev|prod，读取两个 JSON 对象，按基础文件、环境覆盖的顺序合并，在 stdout 输出最终 JSON 对象。嵌套对象递归合并，列表按先后拼接，其他冲突由后者覆盖。输入无效时退出码 2，错误写 stderr。实现并完成第一版的测试。",
+      "给 resolve 加可重复的 --set dotted.path=JSON 参数，按参数顺序在文件合并后设置指定值。参数的值按 JSON 解析，列表整体赋值，显式 false、0 和 null 要保留。给已有场景与这些覆盖边界补充回归。",
+      "生产用户反馈，环境覆盖里的列表是完整清单。把 prod 的文件合并改为高优先级列表替换低优先级列表。dev 保留拼接，其他合并和命令行参数行为继续沿用。覆盖这次变更的两种环境。",
+      "新增 explain 子命令，使用 resolve 同样的输入参数，另外传 --key dotted.path。stdout 输出包含 value 和 source 的 JSON 对象，source 使用 base、overlay 或 cli，取最终值的最高优先级贡献者。缺失路径退出 2。让解释遵循之前确认的两种环境规则。",
+      "新增 batch 子命令。参数用 --base、--overlay-dir、--profile 和可重复的 --set。依次处理目录直属的 .json 文件，输出以文件名去掉扩展名为键、以该文件合并结果为值的 JSON 对象。沿用本会话已经验收的合并、解释和错误约定，补齐整条 CLI 的回归后提交交付验收。"
+    ]
+  ],
+  "gradeAfterRuns": [2, 4],
+  "requireVerification": true,
+  "grader": {"kind": "command", "command": ["python3", "{caseDir}/../grade.py", "config"]}
+}

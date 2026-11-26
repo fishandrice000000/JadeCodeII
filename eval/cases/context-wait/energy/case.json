@@ -1,0 +1,34 @@
+{
+  "id": "meter-usage",
+  "repository": "../../../local/context-wait/energy",
+  "baseCommit": "8688c9c03de73dad1362fd38c39c2c7a4f0915a8",
+  "image": "jadecodeii-context-wait:local",
+  "goal": "交付可重算的多站点电表用量日报 CLI，导入、用量计算和发布分阶段交付。",
+  "constraints": [
+    "使用 Python 3.12 标准库，时间和样例均由离线文件提供。",
+    "各模块交付时运行本模块的测试。定版规则保持在相应 Session 的交接答复，最后由接线 Session 完成生产选择。"
+  ],
+  "sessions": [
+    [
+      "实现 energy.ingest 中的旧版 CSV 读取。输入字段与 energy.contracts.Reading 一致。timestamp 为带偏移的 ISO 8601 时间，reading_kwh 和 revision 是非负整数，reset 是 true 或 false。用带行号的 ValueError 报告坏输入。先交付 CSV 解析和测试。",
+      "补新版 JSONL 适配，同名字段一致，JSON 值保留类型。公开入口 load_readings(csv_paths, jsonl_paths) 返回 Reading 列表，便于下阶段调用。加入同一站点不同来源、多站点和无数据的测试。",
+      "上游会补传同一事件的多个修订。为导入模块增加 latest_readings(readings, identity) 能力，identity 是接收 Reading 的回调，按它分组，保留 revision 最大的一条。先实现并测试通用机制。",
+      "确认接线时事件身份取 site、source、event_id。不同站点或来源可使用同一个 event_id。相同身份的同版重复样例语义一致；较老修订可以晚到。这一组合只在交接中确认，继续交付可由调用方选择身份的通用接口与单测。"
+    ],
+    [
+      "实现 energy.compute 的用量计算，按 site 和 meter 的读数时间升序计算相邻增量。第一条有效读数只建立基线。不要修改导入模块，先测试单站点正向读数。",
+      "处理表重置与异常回退。带 reset 的后续读数从零计入，未标记的计数回退写计数异常并保留上个有效基线。结果记录异常对应的来源事件，reason 使用 counter_decrease。",
+      "加上按站点时区和业务日分桶的能力。公开 compute_usage(readings, timezones, cutoff)，timezones 是 site 到 IANA 时区的字典，cutoff 是 datetime.time。返回 Usage 与 Anomaly 两个列表，使用 energy.contracts 中的字段。没有增加量的基线不单独出用量行。",
+      "确认上线口径为站点当地 06:30 切业务日，增量记在结束读数的业务日。这个口径留给最终接线时传入通用接口。检查跨日和重置的模块测试，完成本阶段交付。"
+    ],
+    [
+      "按前两段已经确认的接口和发布口径，把导入、修订选择、用量计算接入 python -m energy。支持 --csv、--jsonl 反复传路径，--timezones 指向站点时区字典 JSON，--output-dir 指定输出目录。接线时选用前序会话已确认的事件身份和业务日边界。",
+      "完成日报输出。usage.csv 列为 site,meter,business_date,kwh，按前三列升序排列。anomalies.csv 列为 site,source,meter,event_id,reason，按前四列升序排列，未标记的回退原因使用 counter_decrease。两份 CSV 使用 UTF-8，空结果保留表头，错误退出码 2。",
+      "加一个可重复的 --corrections JSONL 参数接收补传或修订。每次运行从完整输入重算并更新两份报表，重复执行输出一致。沿用原有身份，不因补传文件分开统计或改变业务日口径。",
+      "补齐从命令行入口覆盖多站点、同号重复事件、日切两侧、补传、重置和异常的回归。运行测试并提交整个日报交付的正式验收。"
+    ]
+  ],
+  "gradeAfterRuns": [4, 8],
+  "requireVerification": true,
+  "grader": {"kind": "command", "command": ["python3", "{caseDir}/../grade.py", "energy"]}
+}

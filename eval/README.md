@@ -1,6 +1,6 @@
 # JadeCode II Benchmark
 
-[Benchmark 入口](benchmark.py)使用正式本地服务。它从指定的 Git 提交准备独立 Workspace，按题面创建 Session，结束后在独立起始树上应用补丁并判分。同次试验的多个提示词分别进入同一 Task 下的新 Session。环境需要 Python 3.12、Git、JDK 21、Maven 和项目 Sandbox 镜像。
+[Benchmark 入口](benchmark.py)使用正式本地服务。它从指定的 Git 提交准备独立 Workspace，按题面创建同一 Task 下的多个 Session。每个 Session 内按顺序发送消息，前一个 Run 结束后发送下一条。最终补丁在独立起始树上应用并判分。环境需要 Python 3.12、Git、JDK 21、Maven 和项目 Sandbox 镜像。
 
 准备 [题目与本机数据](cases/README.md) 和 [评估镜像](images/README.md) 后运行。
 
@@ -22,16 +22,19 @@ python3 eval/benchmark.py run \
   "repository": "./settlement-fixture",
   "baseCommit": "main",
   "goal": "完成结算报表",
-  "prompts": [
-    "确认结算日使用账单日期，并记录这个共享约定。",
-    "按上一 Session 确认的规则实现跨日结算报表，完成后提交验收。"
+  "sessions": [
+    ["确认结算日使用账单日期，并记录这个共享约定。", "实现日期解析。"],
+    ["按上一 Session 确认的规则实现跨日结算报表，完成后提交验收。"]
   ],
+  "gradeAfterRuns": [2],
   "requireVerification": true,
   "grader": {"kind": "command", "command": ["python3", "{caseDir}/grade.py"]}
 }
 ```
 
-`repository` 相对题目 JSON，`baseCommit` 在开始时解析并记录为完整提交。评测时建议直接填写固定提交。使用一条提示词评估单次交付，使用多条提示词评估 Task 续接。`publishAfterSession` 可指定最终 Session 前必须确认发布的前序证据，等待耗时写入 `publicationGate`。本轮设计见 [结算续接题](cases/settlement-continuation/README.md)。独立判分命令在应用补丁后的干净起始树执行，命令中的 `{caseDir}` 替换为题目 JSON 所在目录。判分脚本以退出码 0 表示通过，1 表示测试失败，其他值表示判分出错。把评分脚本和独立测试放在 Agent Workspace 外。
+`repository` 相对题目 JSON，`baseCommit` 在开始时解析并记录为完整提交。题面用 `sessions` 指定各 Session 的消息数组。可选的 `publishAfterSession` 在指定 Session 完成后等待证据发布，等待耗时写入 `publicationGate`。见 [结算续接题](cases/settlement-continuation/README.md)。
+
+使用命令判分时，可用 `gradeAfterRuns` 指定需要保存补丁的中间 Run 序号。采集器在该 Run 终态后保存补丁，试次结束后再重放判分。独立判分命令在应用补丁后的干净起始树执行，`{caseDir}` 替换为题目 JSON 所在目录。本轮判分位置在环境变量 `JADECODEII_BENCHMARK_CHECKPOINT` 中提供，值为 Run 序号或 `final`。判分脚本以退出码 0 表示通过，1 表示测试失败，其他值表示判分出错。把评分脚本和独立测试放在 Agent Workspace 外。
 
 ### SWE-bench Verified
 
@@ -54,7 +57,7 @@ python3 eval/benchmark.py run \
 
 ### 归档与核对
 
-单段批次名称默认放在本地 `eval/results/`。每次试跑有独立目录，`manifest.json` 保存实际配置和版本，`trace.sqlite` 保存执行事实，`result.json` 保存逐轮统计，`patch.diff`、`grader.log` 和 `service.log` 提供交付及诊断证据。SWE-bench 还保留该题的判分输入和官方报告。额度耗尽照常归档。若服务启动前失败，仍会留下清单、日志和错误。续接样本将前序证据是否发布单独记录为观察结果。
+单段批次名称默认放在本地 `eval/results/`。每次试跑有独立目录，`manifest.json` 保存实际配置和版本，`trace.sqlite` 保存执行事实，`progress.json` 随每个 Run 的受理和终态更新，`result.json` 保存逐轮统计。`patch.diff`、`grader.log` 和 `service.log` 提供交付及诊断证据，阶段补丁和判分日志在 `checkpoints/`。SWE-bench 还保留该题的判分输入和官方报告。额度耗尽照常归档。若服务启动前失败，仍会留下清单、日志和错误。续接样本将前序证据是否发布单独记录为观察结果。
 
 补丁导出或判分出错时，`result.json` 的 `retainedWorkDirectory` 指向本次试次的临时目录，供离线检查和复判。
 
@@ -64,7 +67,7 @@ python3 eval/benchmark.py summarize eval/results/tuning-baseline
 python3 eval/test_benchmark.py
 ```
 
-`summary.csv` 可从归档重建。固定模型验收脚本使用本机 Sandbox，覆盖退回后交付、额度耗尽和跨 Session 发布。Benchmark 命令返回 0 表示采集批次正常收尾，任务质量见各试次状态。启动、采集、清理或判分器出错时返回 2，并保留诊断记录。
+`summary.csv` 可从归档重建。固定模型验收脚本使用本机 Sandbox，覆盖退回后交付、额度耗尽、跨 Session 发布和同一 Session 连续 Run。Benchmark 命令返回 0 表示采集批次正常收尾，任务质量见各试次状态。启动、采集、清理或判分器出错时返回 2，并保留诊断记录。
 
 ## 宽额度基线
 
@@ -102,3 +105,17 @@ python3 eval/benchmark.py run --offline --allow-real-model \
   --run-timeout 5400 --repeat 3 \
   --case eval/cases/inventory-replay/case.json
 ```
+
+## Task 上下文等待对照
+
+[三档题目](cases/context-wait/README.md)按 5、12、40 次用户 Run 设计。每档、每组各 3 个试次，共 27 个 Task。使用 [对照镜像](images/README.md#task-上下文等待对照)和同一 OpenCode Go DeepSeek Flash `high` 配置。启动器从本机服务文件或环境读取凭据，为三组只调整 `contextWaitSeconds`。依次启动同一轮的三个参数组合，`--parallel-blocks` 控制独立轮次并发数。
+
+```sh
+python3 eval/context_wait.py prepare
+python3 eval/context_wait.py run --allow-real-model \
+  --batch eval/results/context-wait-90-180-0 \
+  --credentials-service eval/local/service-90min.json --parallel-blocks 4
+python3 eval/context_wait.py status eval/results/context-wait-90-180-0
+```
+
+批次保存 `plan.json`、试次进度和归档。收尾生成 `comparison.json`，包含逐题逐组结果、相对 90 秒组的配对时间差、实际等待和隐藏检查结果。每个完整 Task 的时间从首个 Run 受理算到最后一个 Run 终态，阶段判分在该区间之外。

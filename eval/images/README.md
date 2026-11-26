@@ -32,3 +32,11 @@ bash eval/images/build-90min.sh
 脚本按固定 digest 拉取三个官方镜像，给 SWE-bench 4.1.0 所需的本地镜像名打标签，并构建三个 SWE Worker 镜像和一个库存题 Worker 镜像。SWE 官方判分使用原始镜像，Agent 和 Verifier 使用对应的 Worker 镜像。
 
 scikit-learn 的 Cython 扩展保存在官方镜像的源码目录。构建时核对该目录与固定起始提交的文件内容一致，只导出编译后的 `.so` 文件。沙箱通过 [Worker 启动脚本](worker-entrypoint.sh)将这些 Git 忽略的扩展补入独立 Workspace。Python 从 Workspace 导入可编辑的源码。
+
+## Task 上下文等待对照
+
+三个离线场景和独立判分共用 [Python Worker 镜像定义](Dockerfile.python)。准备基础评测镜像后，从根目录构建对照批次的镜像标签。
+
+```sh
+docker build --network none -f eval/images/Dockerfile.python -t jadecodeii-context-wait:local .
+```
