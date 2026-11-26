@@ -1,9 +1,24 @@
 ARG SWE_IMAGE
 FROM ${SWE_IMAGE}
+ARG SKLEARN_BASE
 COPY --from=jadecodeii-sandbox:dev /usr/local/bin/jadecode-worker /usr/local/bin/jadecode-worker.bin
-RUN if [ -f /testbed/src/_pytest/_version.py ]; then \
+RUN set -eu; \
+    if [ -f /testbed/src/_pytest/_version.py ]; then \
         install -D -m 0644 /testbed/src/_pytest/_version.py /opt/jadecodeii-benchmark/pytest-version.py; \
-    fi && rm -rf /testbed /root/.cache
+    fi; \
+    if [ -n "${SKLEARN_BASE:-}" ]; then \
+        cd /testbed; \
+        git ls-tree -r HEAD -- sklearn | cut -d ' ' -f2- > /tmp/sklearn-image-tree; \
+        git ls-tree -r "$SKLEARN_BASE" -- sklearn | cut -d ' ' -f2- > /tmp/sklearn-base-tree; \
+        cmp /tmp/sklearn-base-tree /tmp/sklearn-image-tree; \
+        git diff --exit-code HEAD -- sklearn; \
+        test -n "$(find sklearn/__check_build -type f -name '*.so' -print -quit)"; \
+        mkdir -p /opt/jadecodeii-benchmark; \
+        find sklearn -type f -name '*.so' -print0 \
+            | tar -cf /opt/jadecodeii-benchmark/sklearn-extensions.tar --null -T -; \
+        rm /tmp/sklearn-image-tree /tmp/sklearn-base-tree; \
+    fi; \
+    rm -rf /testbed /root/.cache
 COPY eval/images/worker-entrypoint.sh /usr/local/bin/jadecode-worker
 ENV PATH=/opt/miniconda3/envs/testbed/bin:$PATH
 ENV PYTHONPATH=/workspace/src:/workspace

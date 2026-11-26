@@ -1,0 +1,17 @@
+{
+  "id": "sympy__sympy-17630",
+  "repository": "../../local/sympy",
+  "goal": "修复含零矩阵的块矩阵连续相乘时的异常",
+  "constraints": [
+    "根据起始代码和题面独立修复，使用 Workspace 内的源码、测试和预装依赖。"
+  ],
+  "image": "jadecodeii-benchmark-sympy-17630:local",
+  "grader": {
+    "kind": "swebench",
+    "datasetFile": "../../local/verified-90min.json",
+    "datasetRevision": "c104f840cc67f8b6eec6f759ebc8b2693d585d4a",
+    "instanceId": "sympy__sympy-17630",
+    "python": "../../local/swebench-venv/bin/python",
+    "datasetSha256": "da12cb894685f968f1bc2df0ff094c6c99d0669765dda1a64196fcf929827e46"
+  }
+}

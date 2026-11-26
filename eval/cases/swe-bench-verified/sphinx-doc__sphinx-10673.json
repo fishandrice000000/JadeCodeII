@@ -1,0 +1,17 @@
+{
+  "id": "sphinx-doc__sphinx-10673",
+  "repository": "../../local/sphinx",
+  "goal": "让 Sphinx 的 toctree 支持引用生成页",
+  "constraints": [
+    "根据起始代码和题面独立修复，使用 Workspace 内的源码、测试和预装依赖。"
+  ],
+  "image": "jadecodeii-benchmark-sphinx-10673:local",
+  "grader": {
+    "kind": "swebench",
+    "datasetFile": "../../local/verified-90min.json",
+    "datasetRevision": "c104f840cc67f8b6eec6f759ebc8b2693d585d4a",
+    "instanceId": "sphinx-doc__sphinx-10673",
+    "python": "../../local/swebench-venv/bin/python",
+    "datasetSha256": "da12cb894685f968f1bc2df0ff094c6c99d0669765dda1a64196fcf929827e46"
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "id": "scikit-learn__scikit-learn-13142",
+  "repository": "../../local/scikit-learn",
+  "goal": "修复混合模型在多次初始化时 fit_predict 和 predict 的结果差异",
+  "constraints": [
+    "根据起始代码和题面独立修复，使用 Workspace 内的源码、测试和预装依赖。"
+  ],
+  "image": "jadecodeii-benchmark-scikit-learn-13142:local",
+  "grader": {
+    "kind": "swebench",
+    "datasetFile": "../../local/verified-90min.json",
+    "datasetRevision": "c104f840cc67f8b6eec6f759ebc8b2693d585d4a",
+    "instanceId": "scikit-learn__scikit-learn-13142",
+    "python": "../../local/swebench-venv/bin/python",
+    "datasetSha256": "da12cb894685f968f1bc2df0ff094c6c99d0669765dda1a64196fcf929827e46"
+  }
+}

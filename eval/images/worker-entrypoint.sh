@@ -7,4 +7,9 @@ if [ -f "$version" ] && [ -w /workspace/src/_pytest ] && [ ! -e "$destination" ]
     cp "$version" "$destination"
 fi
 
+extensions=/opt/jadecodeii-benchmark/sklearn-extensions.tar
+if [ -f "$extensions" ] && [ -d /workspace/sklearn ]; then
+    tar -xf "$extensions" --skip-old-files --no-same-owner -C /workspace
+fi
+
 exec /usr/local/bin/jadecode-worker.bin "$@"

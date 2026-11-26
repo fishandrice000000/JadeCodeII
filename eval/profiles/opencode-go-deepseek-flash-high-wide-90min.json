@@ -1,0 +1,18 @@
+{
+  "stateDirectory": "../local/state-90min",
+  "port": 0,
+  "model": {
+    "type": "deepseek",
+    "provider": "opencode-go",
+    "reasoningEffort": "high"
+  },
+  "execution": {
+    "executorReplyLimit": 360,
+    "verifierReplyRatio": 0.5
+  },
+  "taskMaintenance": {
+    "curationTurnLimit": 36,
+    "contextWaitSeconds": 180
+  },
+  "defaultSandboxImage": "jadecodeii-eval-python:dev"
+}

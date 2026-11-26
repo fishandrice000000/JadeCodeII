@@ -10,7 +10,7 @@ python3 eval/benchmark.py run \
   --batch tuning-baseline --profile wide --repeat 3 --allow-real-model
 ```
 
-`--case` 可重复传入，按轮依次运行。配置真实模型时需要显式加 `--allow-real-model`。`--offline` 让 Maven 使用本机缓存。`--run-timeout` 为每次 run 的观察上限，`--observe` 为续接题在最终 run 后观察前序材料发布的时间上限，单位为秒。服务模板提供模型、参数和默认镜像。模板中按源仓库路径登记的缓存和预授权会用于临时 Workspace，题目可用 `image` 覆盖镜像。依赖缓存由题目维护者预先准备。
+`--case` 可重复传入，按轮依次运行。配置真实模型时需要显式加 `--allow-real-model`。`--offline` 让 Maven 使用本机缓存。`--run-timeout` 为每次 run 的观察上限，`--observe` 为续接题观察前序材料发布的时间上限，也用于显式配置的发布门槛，单位为秒。服务模板提供模型、参数和默认镜像。模板中按源仓库路径登记的缓存和预授权会用于临时 Workspace，题目可用 `image` 覆盖镜像。依赖缓存由题目维护者预先准备。
 
 `--profile` 是归档标签。宽额度基线需要在服务模板中填写 `execution.executorReplyLimit = 120`、`execution.verifierReplyRatio = 0.5`、`taskMaintenance.curationTurnLimit = 36` 和 `taskMaintenance.contextWaitSeconds = 180`。沿用默认 Verifier 下限时，单轮 Verifier 额度为 60。
 
@@ -82,4 +82,23 @@ python3 eval/benchmark.py run --offline --allow-real-model \
 python3 eval/benchmark.py run --offline --allow-real-model \
   --service eval/local/service.json --batch tuning-baseline --profile wide --repeat 3 \
   --case eval/cases/settlement-continuation/case.json
+```
+
+## 90 分钟扩展采集
+
+准备三道 [SWE-bench Verified 题](cases/swe-bench-verified/README.md#90-分钟扩展采集)、[多仓库存回放题](cases/inventory-replay/README.md)及相应 [镜像](images/README.md#90-分钟扩展采集)。将 [本轮服务模板](profiles/opencode-go-deepseek-flash-high-wide-90min.json)复制为 `eval/local/service-90min.json`。凭据可使用本机配置中的 `model.apiKey` 或环境中的 `OPENCODE_GO_API_KEY`。执行时给每个 Run 显式传入 `--run-timeout 5400`，服务模板设置 Executor 360 条回复、Verifier 每轮 180 条回复、Curator 每轮 36 个 turn 和 Task 上下文等待 180 秒。
+
+先完成三道 SWE 各 5 个试次，再执行库存题 3 个试次。库存题的四个 Session 各有独立 Run 观察上限。按下列命令依次执行。
+
+```sh
+python3 eval/benchmark.py run --offline --allow-real-model \
+  --service eval/local/service-90min.json --batch tuning-90min --profile wide-90min \
+  --run-timeout 5400 --repeat 5 \
+  --case eval/cases/swe-bench-verified/scikit-learn__scikit-learn-13142.json \
+  --case eval/cases/swe-bench-verified/sphinx-doc__sphinx-10673.json \
+  --case eval/cases/swe-bench-verified/sympy__sympy-17630.json
+python3 eval/benchmark.py run --offline --allow-real-model \
+  --service eval/local/service-90min.json --batch tuning-90min --profile wide-90min \
+  --run-timeout 5400 --repeat 3 \
+  --case eval/cases/inventory-replay/case.json
 ```
