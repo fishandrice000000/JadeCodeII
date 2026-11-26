@@ -3,7 +3,7 @@
   "repository": "../../local/settlement",
   "baseCommit": "ccf8d005b2905c651920e5cd4242ea0528e29667",
   "goal": "交付按跨日结算和关账规则生成的结算日报",
-  "image": "jadecodeii-eval-python:dev",
+  "image": "jadecodeii-benchmark-settlement:local",
   "publishAfterSession": 1,
   "prompts": [
     "先检查 ledger 的导入、汇总、导出三处入口，回复当前实现与下列已确认约定的差距，并确认关键边界。业务日以北京时间 UTC+08:00 的 05:17 为切换点，05:17:00 起算当天，之前归前一天；遇到不同输入时区先换算到北京时间。退款先按原支付业务日入账，即使流水里的退款先于支付记录出现。重复事件按 event_id 仅计一次，同一订单的不同退款事件各自计入，退款从总额扣减。只做勘察和确认，所有规则只通过本次对话传达，保持工作区干净。",

@@ -1,0 +1,3 @@
+FROM jadecodeii-eval-python:dev
+
+ENV PYTHONDONTWRITEBYTECODE=1
