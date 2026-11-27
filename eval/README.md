@@ -12,7 +12,7 @@ python3 eval/benchmark.py run \
   --batch tuning-baseline --profile wide --repeat 3 --allow-real-model
 ```
 
-`--case` 可重复传入，默认按轮依次运行。`--parallel-cases` 指定同时运行的不同题目数，同题试次依次执行，并发批次中每个题目 ID 传入一次。配置真实模型时需要显式加 `--allow-real-model`。`--offline` 让 Maven 使用本机缓存。`--run-timeout` 为每次 run 的观察上限，`--observe` 为续接题观察前序材料发布的时间上限，也用于显式配置的发布门槛，单位为秒。服务模板提供模型、参数和默认镜像。模板中按源仓库路径登记的缓存和预授权会用于临时 Workspace，题目可用 `image` 覆盖镜像。依赖缓存由题目维护者预先准备。
+`--case` 可重复传入，默认按轮依次运行。`--parallel-cases` 指定同时运行的不同题目数，同题试次依次执行，并发批次中每个题目 ID 传入一次。配置真实模型时需要显式加 `--allow-real-model`。`--offline` 让 Maven 使用本机缓存。`--run-timeout` 为单个 Run 的观察上限，默认 1,800 秒。`--wait-for-terminal` 持续观察服务的终态，单个 Run 满 30 分钟时采集一次诊断。`--observe` 为续接题观察前序材料发布的时间上限，也用于显式配置的发布门槛，单位为秒。服务模板提供模型、参数和默认镜像。模板中按源仓库路径登记的缓存和预授权会用于临时 Workspace，题目可用 `image` 覆盖镜像。依赖缓存由题目维护者预先准备。
 
 `--profile` 是归档标签。宽额度基线使用 `execution.executorReplyLimit = 120`、`execution.verifierReplyLimit = 60`、`taskMaintenance.curationTurnLimit = 36` 和 `taskMaintenance.contextWaitSeconds = 180`。 [服务模板](profiles/opencode-go-deepseek-flash-high-wide.json)
 
@@ -62,6 +62,8 @@ python3 eval/benchmark.py run \
 ### 归档与核对
 
 单段批次名称默认放在本地 `eval/results/`。每次试跑有独立目录，`manifest.json` 保存实际配置和版本，`trace.sqlite` 保存执行事实，`progress.json` 随每个 Run 的受理和终态更新，`result.json` 保存逐轮统计。`patch.diff`、`grader.log` 和 `service.log` 提供交付及诊断证据，阶段补丁和判分日志在 `checkpoints/`。SWE-bench 还保留该题的判分输入和官方报告。额度耗尽照常归档。若服务启动前失败，仍会留下清单、日志和错误。续接样本将前序证据是否发布单独记录为观察结果。
+
+发送消息前在 `progress.json` 保存请求键和正文摘要，收到回执后补记原 Session、消息和 Run ID。消息回执丢失时重发同一键和正文。Session 创建回执丢失时从独立试次数据库确认归属。长程模式每 60 秒及 Session 边界采集资源、已报告 token 和最近持久化活动，保存在 `resources.jsonl` 并更新实时进度。
 
 补丁导出或判分出错时，`result.json` 的 `retainedWorkDirectory` 指向本次试次的临时目录，供离线检查和复判。
 

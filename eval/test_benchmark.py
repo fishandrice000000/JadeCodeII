@@ -165,6 +165,40 @@ def check_poll_retry():
         assert call.call_count == 2
 
 
+def check_long_notice():
+    elapsed = 0.0
+    archive_writes = []
+    run = {"runId": "run-1", "acceptedAtMs": 1_000}
+    result = {"trialId": "check-long-notice", "runs": [run]}
+    saved = bench.observation.TrialObservation(None, None, result, lambda: archive_writes.append(elapsed))
+    process = Mock(pid=42, returncode=None)
+    process.poll.return_value = None
+
+    def advance(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+
+    def sample(event, process, reachable):
+        saved.next_sample = elapsed + 60
+        return {"atMs": 1_000 + round(elapsed * 1000), "errors": [],
+                "run": {"status": "RUNNING", "activity": "TOOL_IN_FLIGHT", "lastProgressAtMs": 1_000}}
+
+    def respond(address, method, path):
+        assert method == "GET" and path == "/runs/run-1"
+        return {"runId": "run-1", "status": "RUNNING" if elapsed < 1_920 else "COMPLETED"}
+
+    with (patch.object(bench.time, "monotonic", side_effect=lambda: elapsed),
+          patch.object(bench.time, "sleep", side_effect=advance),
+          patch.object(bench.observation, "now_ms", return_value=1_000),
+          patch.object(saved, "sample", side_effect=sample), patch.object(bench, "request", side_effect=respond)):
+        saved.accepted(run)
+        terminal = bench.await_run(process, "http://127.0.0.1", "run-1", None, on_poll=saved.poll)
+    assert terminal == {"runId": "run-1", "status": "COMPLETED"}
+    notice, = result["runNotices"]
+    assert notice["runId"] == "run-1" and notice["afterSeconds"] == 1_800
+    assert notice["activity"]["lastProgressAtMs"] == 1_000 and archive_writes == [1_800]
+
+
 def check_usage_formula():
     attempt = {"provider": "opencode-go", "attempt_no": 1, "status": "OK", "adopted": False,
                "input_tokens": 20, "cache_read_tokens": 80, "cache_write_tokens": 0, "output_tokens": None}
@@ -191,6 +225,7 @@ def check_usage_formula():
 
 def main():
     check_poll_retry()
+    check_long_notice()
     check_usage_formula()
     with tempfile.TemporaryDirectory(prefix="jadecodeii-benchmark-smoke-") as temporary:
         root = Path(temporary)

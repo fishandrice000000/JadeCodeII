@@ -5,6 +5,7 @@ import argparse
 import csv
 import fcntl
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -27,6 +28,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import benchmark_metrics as metrics
+import benchmark_observation as observation
 
 
 EVAL = Path(__file__).resolve().parent
@@ -39,6 +41,14 @@ HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 class RunObservationTimeout(TimeoutError):
     """Run 尚未结束，且已达到本次试验的观察上限。"""
+
+
+class ServiceExited(RuntimeError):
+    """服务进程在当前操作结束前退出。"""
+
+
+class ReceiptUnconfirmed(RuntimeError):
+    """请求结果无法确认，继续发送可能改变本试次的 Session 或 Run 数。"""
 
 
 def write_json(path, data):
@@ -120,22 +130,29 @@ def service_address(process, log, seconds):
     raise TimeoutError("等待 JadeCode II 启动超时")
 
 
-def await_run(process, address, run_id, seconds):
-    deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
+def transient_http(failure):
+    if isinstance(failure, urllib.error.HTTPError):
+        return failure.code in {500, 502, 503, 504}
+    if isinstance(failure, urllib.error.URLError):
+        failure = failure.reason
+    return isinstance(failure, (ConnectionError, TimeoutError, http.client.IncompleteRead, json.JSONDecodeError))
+
+
+def await_run(process, address, run_id, seconds, *, on_poll=None):
+    deadline = None if seconds is None else time.monotonic() + seconds
+    while deadline is None or time.monotonic() < deadline:
         if process.poll() is not None:
-            raise RuntimeError("服务在 run 终态前退出")
+            raise ServiceExited(f"服务 PID {process.pid} 在 Run {run_id} 终态前退出，退出码 {process.returncode}")
+        result = None
         try:
             result = request(address, "GET", f"/runs/{run_id}")
-        except (ConnectionError, TimeoutError):
-            # 单次读失败仍继续观察这个 Run。
-            pass
-        except urllib.error.URLError as failure:
-            if not isinstance(failure.reason, (ConnectionError, TimeoutError)):
+        except (OSError, http.client.HTTPException, ValueError) as failure:
+            if not transient_http(failure):
                 raise
-        else:
-            if result["status"] in TERMINAL:
-                return result
+        if on_poll is not None:
+            on_poll(process, result)
+        if result and result["status"] in TERMINAL:
+            return result
         time.sleep(0.25)
     raise RunObservationTimeout(f"等待 {run_id} 终态超时")
 
@@ -150,36 +167,124 @@ def abort_run(process, address, run_id):
     await_run(process, address, run_id, 15)
 
 
+def workspace_sessions(database, workspace):
+    with closing(metrics.open_trace(database)) as db:
+        return metrics.rows(db, "SELECT id AS sessionId, task_id AS taskId FROM sessions WHERE workspace_path = ?",
+                            str(workspace))
+
+
+def create_session(address, workspace, task, database, stored, persist):
+    before = {row["sessionId"] for row in workspace_sessions(database, workspace)}
+    stored["existingSessionIds"] = sorted(before)
+    persist()
+    try:
+        return request(address, "POST", "/sessions", {"workspace": str(workspace), **task})
+    except (OSError, http.client.HTTPException, ValueError) as failure:
+        if not transient_http(failure):
+            raise
+        stored["responseError"] = str(failure)
+        persist()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            new = [row for row in workspace_sessions(database, workspace) if row["sessionId"] not in before]
+            if len(new) == 1 and ("existingTaskId" not in task or task["existingTaskId"] == new[0]["taskId"]):
+                stored["receiptSource"] = "database"
+                return new[0]
+            if new:
+                break
+            time.sleep(0.25)
+        raise ReceiptUnconfirmed("Session 创建回执丢失，数据库未能唯一确认归属") from failure
+
+
+def stored_message(database, receipt):
+    with closing(metrics.open_trace(database)) as db:
+        rows = metrics.rows(db, """
+            SELECT m.id AS messageId, m.original_executor_run_id AS runId, m.body, r.accepted_at AS acceptedAtMs
+            FROM session_input_messages m JOIN executor_runs r ON r.id = m.original_executor_run_id
+            WHERE m.session_id = ? AND m.client_request_id = ?
+        """, receipt["sessionId"], receipt["requestId"])
+    if rows and hashlib.sha256(rows[0].pop("body").encode()).hexdigest() != receipt["bodySha256"]:
+        raise ReceiptUnconfirmed("已登记的消息正文与发送前保存的摘要不一致")
+    return rows[0] if rows else None
+
+
+def send_message(process, address, database, receipt, body, persist):
+    payload = {"requestId": receipt["requestId"], "body": body}
+    failure = None
+    for attempt in range(1, 4):
+        if process.poll() is not None:
+            break
+        receipt["attempts"] = attempt
+        persist()
+        try:
+            accepted = request(address, "POST", f"/sessions/{receipt['sessionId']}/messages", payload)
+        except (OSError, http.client.HTTPException, ValueError) as error:
+            if not transient_http(error):
+                raise
+            receipt["responseError"] = str(error)
+            failure = error
+            time.sleep(0.25)
+        else:
+            stored = stored_message(database, receipt)
+            if not stored or any(accepted[key] != stored[key] for key in ("messageId", "runId")):
+                raise ReceiptUnconfirmed("HTTP 消息回执与数据库记录不一致")
+            return {**stored, "receiptSource": "http"}
+    if stored := stored_message(database, receipt):
+        return {**stored, "receiptSource": "database"}
+    if process.poll() is not None:
+        raise ServiceExited(f"服务 PID {process.pid} 在消息受理前退出，退出码 {process.returncode}")
+    raise ReceiptUnconfirmed("重复原受理请求后仍无法从回执或数据库确认消息") from failure
+
+
 def run_sessions(case, workspace, database, process, address, progress, seconds, observation_seconds,
-                 on_run=None):
+                 *, persist, on_run, observer=None):
+    progress.update(sessionReceipts=[], messageReceipts=[])
     for index, prompts in enumerate(case["sessions"], start=1):
         task = {"existingTaskId": progress["taskId"]} if progress["taskId"] else {
             "newTask": {"goal": case["goal"], "constraints": case.get("constraints", [])}
         }
-        session = request(address, "POST", "/sessions", {"workspace": str(workspace), **task})
+        session_entry = {"sessionNumber": index, "atMs": observation.now_ms(), "receiptSource": "http",
+                         "workspace": str(workspace), "expectedTaskId": progress["taskId"]}
+        progress["sessionReceipts"].append(session_entry)
+        session = create_session(address, workspace, task, database, session_entry, persist)
         session_id = session["sessionId"]
         progress["taskId"] = session["taskId"]
+        session_entry.update(sessionId=session_id, taskId=progress["taskId"])
+        persist()
         request(address, "PUT", f"/sessions/{session_id}/mode", {"mode": "YOLO"})
+        if observer is not None:
+            observer.sample("SESSION_START", process, True)
         for prompt_number, prompt in enumerate(prompts, start=1):
-            accepted = request(address, "POST", f"/sessions/{session_id}/messages",
-                               {"requestId": str(uuid.uuid4()), "body": prompt})
+            receipt = {"trialId": progress["trialId"], "sessionId": session_id, "sessionNumber": index,
+                       "promptNumber": prompt_number, "runNumber": len(progress["runs"]) + 1,
+                       "requestId": str(uuid.uuid4()), "bodySha256": hashlib.sha256(prompt.encode()).hexdigest(),
+                       "sentAtMs": observation.now_ms(), "attempts": 0}
+            progress["messageReceipts"].append(receipt)
+            persist()
+            accepted = send_message(process, address, database, receipt, prompt, persist)
+            receipt.update(accepted)
             run_id = accepted["runId"]
-            run = {"sessionId": session_id, "runId": run_id,
-                   "sessionNumber": index, "promptNumber": prompt_number}
+            run = {"sessionId": session_id, "runId": run_id, "sessionNumber": index, "promptNumber": prompt_number,
+                   "acceptedAtMs": accepted["acceptedAtMs"], "messageId": accepted["messageId"]}
             if any(previous["runId"] == run_id for previous in progress["runs"]):
                 raise RuntimeError("新提示词被合并到了先前的 Run")
             progress["runs"].append(run)
-            if on_run:
-                on_run()
-            run.update(await_run(process, address, run_id, seconds))
-            if on_run:
-                on_run()
+            on_run()
+            if observer is not None:
+                observer.accepted(run)
+            run.update(await_run(process, address, run_id, seconds, on_poll=observer.poll if observer else None))
+            run["observedTerminalAtMs"] = observation.now_ms()
+            on_run()
             if run["status"] == "ABORTED":
+                if observer is not None:
+                    observer.sample("SESSION_ABORTED", process, True)
                 return
+        if observer is not None:
+            observer.sample("SESSION_END", process, True)
         if index == case.get("publishAfterSession"):
-            observation = observe_publication(database, [run], observation_seconds)
-            progress["publicationGate"] = {"afterSession": index, **observation}
-            if observation["status"] != "COVERED":
+            publication = observe_publication(database, [run], observation_seconds)
+            progress["publicationGate"] = {"afterSession": index, **publication}
+            if publication["status"] != "COVERED":
                 raise RuntimeError("未观察到续接前必须发布的 Task 证据")
 
 
@@ -337,6 +442,12 @@ def record_error(result, stage, error):
     result["errors"].append({"stage": stage, "type": type(error).__name__, "message": str(error)})
 
 
+def save_progress(archive, result):
+    keys = ("trialId", "taskId", "runs", "sessionReceipts", "messageReceipts", "runNotices", "activity",
+            "checkpointPatches", "finalPatch")
+    write_json(archive / "progress.json", {key: result[key] for key in keys if key in result})
+
+
 def record_run_progress(archive, result, case, workspace, baseline, index):
     """在下次提示词到来前保存指定交付点的补丁和当前进度。"""
     runs = result["runs"]
@@ -361,7 +472,7 @@ def record_run_progress(archive, result, case, workspace, baseline, index):
             record_error(result, f"checkpoint-{number}", failure)
         finally:
             latest["checkpointCaptureMs"] = round((time.monotonic() - started) * 1000)
-    write_json(archive / "progress.json", {"taskId": result["taskId"], "runs": runs})
+    save_progress(archive, result)
 
 
 def run_trial(args, case, batch, *, trial_id=None):
@@ -381,6 +492,10 @@ def run_trial(args, case, batch, *, trial_id=None):
                 "parallelCases": args.parallel_cases,
                 "runTimeoutSeconds": args.run_timeout, "observationSeconds": args.observe,
                 "gradeTimeoutSeconds": args.grade_timeout}
+    persist = lambda: save_progress(archive, result)
+    observer = observation.TrialObservation(archive, database, result, persist) if args.run_timeout is None else None
+    timing = result["timingMs"] = {"prepare": None, "grade": None, "cleanup": None}
+    prepare_started = time.monotonic()
     write_json(archive / "manifest.json", manifest)
     process = None
     address = None
@@ -388,6 +503,15 @@ def run_trial(args, case, batch, *, trial_id=None):
     stage = "prepare"
     interrupted = False
     cleanup_failed = False
+    retain_evidence = False
+
+    def sample(event, reachable=None):
+        if observer is not None:
+            try:
+                observer.sample(event, process, reachable)
+            except OSError as failure:
+                record_error(result, "observation", failure)
+
     try:
         manifest["jadecodeCommit"] = git(ROOT, "rev-parse", "HEAD").decode().strip()
         manifest["jadecodeWorktreeDirty"] = bool(git(ROOT, "status", "--porcelain"))
@@ -400,24 +524,32 @@ def run_trial(args, case, batch, *, trial_id=None):
         address = service_address(process, log, args.startup_timeout)
         manifest["effectiveServiceConfig"] = read_json(service_config)
         write_json(archive / "manifest.json", manifest)
+        timing["prepare"] = round((time.monotonic() - prepare_started) * 1000)
+        sample("SERVICE_READY", True)
         stage = "run"
         run_sessions(
             case, workspace, database, process, address, result, args.run_timeout, args.observe,
+            persist=persist, observer=observer,
             on_run=lambda: record_run_progress(archive, result, case, workspace, baseline, scratch / "patch.index"))
         stage = "observe"
         result["taskObservation"] = observe_task(database, result, args.observe)
     except (Exception, KeyboardInterrupt) as error:
         interrupted = isinstance(error, KeyboardInterrupt)
         record_error(result, stage, error)
+        retain_evidence = observer is not None and isinstance(error, (ReceiptUnconfirmed, ServiceExited))
         result["runTimeout"] = isinstance(error, RunObservationTimeout)
         if stage == "run" and result["runs"]:
             last = result["runs"][-1]
-            if "status" not in last and process.poll() is None:
+            if "status" not in last and process.poll() is None and (observer is None or interrupted):
                 try:
                     abort_run(process, address, last["runId"])
                 except (OSError, RuntimeError) as failure:
                     record_error(result, "abort", failure)
     finally:
+        if timing["prepare"] is None:
+            timing["prepare"] = round((time.monotonic() - prepare_started) * 1000)
+        sample("BEFORE_SHUTDOWN", None)
+        cleanup_started = time.monotonic()
         try:
             stop_service(process)
         except (OSError, RuntimeError, subprocess.SubprocessError) as failure:
@@ -444,7 +576,10 @@ def run_trial(args, case, batch, *, trial_id=None):
             except (OSError, sqlite3.Error, subprocess.SubprocessError) as failure:
                 record_error(result, "cleanup", failure)
                 cleanup_failed = True
+        sample("RESOURCES_CLEANED", False)
+        timing["cleanup"] = round((time.monotonic() - cleanup_started) * 1000)
         if baseline and result["runs"]:
+            grade_started = time.monotonic()
             try:
                 patch = archive / "patch.diff"
                 final_only = case.get("gradeFinalOnlyOnCompletion", False)
@@ -476,16 +611,19 @@ def run_trial(args, case, batch, *, trial_id=None):
                     except KeyboardInterrupt:
                         interrupted = True
                         break
+            timing["grade"] = round((time.monotonic() - grade_started) * 1000)
         # 判分失败时保留原 Workspace，供修复环境后重新导出补丁和判分。
         grading_error = ("ERROR" in result["checkpointGrades"].values()
                          or result["graderStatus"] == "ERROR")
-        if not cleanup_failed and not grading_error:
+        if not cleanup_failed and not grading_error and not retain_evidence:
+            scratch_started = time.monotonic()
             try:
                 shutil.rmtree(scratch)
             except OSError as failure:
                 record_error(result, "cleanup", failure)
                 cleanup_failed = True
-        if cleanup_failed or grading_error:
+            timing["cleanup"] += round((time.monotonic() - scratch_started) * 1000)
+        if cleanup_failed or grading_error or retain_evidence:
             result["retainedWorkDirectory"] = str(scratch)
         if result["trace"] is not None:
             # SQLite 是终态来源，覆盖超时或 HTTP 返回前已提交的状态。
@@ -496,6 +634,7 @@ def run_trial(args, case, batch, *, trial_id=None):
         result.setdefault("runTimeout", False)
         result["status"] = result_status(result, case)
         manifest["finishedAt"] = datetime.now(timezone.utc).isoformat()
+        persist()
         write_json(archive / "manifest.json", manifest)
         write_json(archive / "result.json", result)
     print(f"{case['id']} {archive.name} {result['status']} {archive}", flush=True)
@@ -717,7 +856,11 @@ def main():
     run.add_argument("--allow-real-model", action="store_true")
     run.add_argument("--offline", action="store_true", help="构建 Java 入口时使用 Maven 离线模式")
     run.add_argument("--startup-timeout", type=positive_seconds, default=45)
-    run.add_argument("--run-timeout", type=positive_seconds, default=1800)
+    waiting = run.add_mutually_exclusive_group()
+    waiting.add_argument("--run-timeout", type=positive_seconds, help="Run 观察上限，默认 1800 秒")
+    waiting.add_argument("--wait-for-terminal", dest="run_timeout", action="store_const", const=None,
+                         help="持续观察到 Run 终态，30 分钟时采集诊断")
+    run.set_defaults(run_timeout=1800)
     run.add_argument("--grade-timeout", type=positive_seconds, default=1800)
     run.add_argument("--observe", type=positive_seconds, default=180)
     read = commands.add_parser("collect", help="从已有 SQLite 快照重新导出执行指标")
