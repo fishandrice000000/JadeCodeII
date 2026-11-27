@@ -58,6 +58,8 @@ java -cp "target/classes:$(cat target/test-classpath.txt)" com.jadecode.app.Loca
 
 **Task 维护配置**
 
+Executor 在 Run 开始、重新装入上下文和压缩后刷新 Task 记忆。完整快照在生效的 Turn 中放到保留历史之后、本轮待处理消息之前。同一版本仍在有效历史中时按原位置复用，已提交请求的重试直接使用原输入快照。
+
 | `taskMaintenance` 下的键 | 默认值 | 作用 |
 | --- | --- | --- |
 | `contextWaitSeconds` | 60 | Executor 重组上下文时等待 Task 新版本的最长秒数，0 表示立即读取已发布版本，后台仍会维护 |

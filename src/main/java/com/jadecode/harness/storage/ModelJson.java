@@ -172,6 +172,17 @@ final class ModelJson {
     }
 
     /**
+     * 还原从输入快照中按位置提取的单条消息。
+     *
+     * @param json 输入快照中的消息 JSON
+     * @return 保留原角色、来源和内容块的消息
+     * @throws IllegalStateException 消息 JSON 非法或缺少所需字段
+     */
+    static Message readMessage(String json) {
+        return readMessageNode(requireObject(parse(json), "消息"));
+    }
+
+    /**
      * 构造请求选项的 JSON 节点。
      *
      * @param options 本次请求选定的供应商、模型与请求配置

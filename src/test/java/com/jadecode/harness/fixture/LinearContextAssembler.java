@@ -13,6 +13,7 @@ import com.jadecode.harness.storage.HistoryReader;
 import com.jadecode.harness.storage.HistoryReader.Evidence;
 import com.jadecode.harness.storage.HistoryReader.ModelTurn;
 import com.jadecode.harness.storage.HistoryReader.SessionHistory;
+import com.jadecode.harness.task.TaskContextSnapshot;
 import com.jadecode.harness.tool.ToolCall;
 import com.jadecode.harness.tool.ToolResult;
 import java.util.ArrayList;
@@ -27,7 +28,7 @@ import java.util.Optional;
  * 供 Runtime 验收使用的线性上下文组装替身。
  * 按模型请求位置排列会话历史：先放入纳入该请求的用户与 Harness 消息，再放助手回复，
  * 工具结果以供应商调用 ID 配对成独立用户消息，待处理消息按会话顺序追加在末尾。
- * 不做窗口估算与摘要，输入始终报告处于阈值内。Verifier 输入的真实组装随上下文模块交付。
+ * 输入始终报告处于窗口阈值内。Task 快照和 Verifier 输入由实际组装器的测试覆盖。
  */
 public final class LinearContextAssembler implements ContextAssembler {
 
@@ -48,12 +49,13 @@ public final class LinearContextAssembler implements ContextAssembler {
      *
      * @param request 当前角色、模型配置及 Executor 本次可纳入的待处理消息
      * @return 组装后的输入、纳入的消息 ID 和固定为阈值内的窗口状态
+     * @throws UnsupportedOperationException 请求携带 Verifier 归属或 Task 快照
      */
     @Override
     public Assembly assemble(Request request) {
         Objects.requireNonNull(request, "request");
-        if (request.execution().verificationId().isPresent()) {
-            throw new UnsupportedOperationException("Verifier 输入组装随上下文模块交付");
+        if (request.execution().verificationId().isPresent() || request.taskMemory().isPresent()) {
+            throw new UnsupportedOperationException("此替身仅组装基础 Executor 输入");
         }
         SessionHistory committed = history.readHistory(request.execution().sessionId())
                 .orElseThrow(() -> new NoSuchElementException("Session " + request.execution().sessionId()));
@@ -78,10 +80,10 @@ public final class LinearContextAssembler implements ContextAssembler {
             messages.add(new Message(Message.Role.USER, List.of(new TextBlock(pending.body())),
                     Optional.of(pending.source())));
         }
-        ModelInput input = new ModelInput(request.options(), systemInstructions(request),
+        ModelInput input = new ModelInput(request.options(), request.systemInstructions(),
                 List.copyOf(messages), request.tools());
         return new Assembly(input, request.pendingMessages().stream().map(SessionMessage::id).toList(), 0,
-                WindowStatus.WITHIN_THRESHOLD);
+                WindowStatus.WITHIN_THRESHOLD, Optional.empty());
     }
 
     /**
@@ -120,14 +122,13 @@ public final class LinearContextAssembler implements ContextAssembler {
     }
 
     /**
-     * 组装本次请求的系统指令，可选的 Task 记忆置于指令之前。
+     * 返回此组装替身的空 Task 历史。
      *
-     * @param request 当前组装请求
-     * @return 本次输入使用的系统指令
+     * @param sessionId 正在推进的 Session ID
+     * @return 空的自动快照
      */
-    private static String systemInstructions(Request request) {
-        return request.taskMemory()
-                .map(memory -> "Task 记忆:\n" + memory + "\n\n" + request.systemInstructions())
-                .orElseGet(request::systemInstructions);
+    @Override
+    public Optional<TaskContextSnapshot> lastVisibleTaskContext(String sessionId) {
+        return Optional.empty();
     }
 }

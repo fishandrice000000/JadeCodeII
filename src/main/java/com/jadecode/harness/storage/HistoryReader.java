@@ -4,11 +4,13 @@ import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.StoredModelReply;
 import com.jadecode.harness.session.SessionMessage;
 import com.jadecode.harness.session.Run;
+import com.jadecode.harness.task.TaskContextSnapshot;
 import com.jadecode.harness.tool.ToolResult;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.SequencedMap;
 
 /**
  * 读取已提交的 Session History、原始证据及供交互端补读的提交位置。
@@ -37,6 +39,17 @@ public interface HistoryReader {
      * @throws NoSuchElementException 验收不存在
      */
     List<ModelTurn> readVerifierHistory(String verificationId);
+
+    /**
+     * 读取同一 Session 中摘要覆盖边界之后的 Executor 自动注入，按 Turn 位置排列。
+     * 每个快照的消息取自首次注入时保存的输入，含没有完整回复的已提交 Turn。
+     *
+     * @param sessionId 自动注入所属的会话 ID
+     * @param coveredThroughTurnId 排除的摘要覆盖端点，无摘要时为空
+     * @return 按历史顺序由 Executor Turn ID 索引的已提交自动注入
+     */
+    SequencedMap<String, TaskContextSnapshot> readTaskContextInjections(String sessionId,
+            Optional<String> coveredThroughTurnId);
 
     /**
      * 读取同一会话中证据序号大于下界且小于等于上界的原始证据。

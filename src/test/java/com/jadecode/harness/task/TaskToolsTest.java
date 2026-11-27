@@ -225,7 +225,7 @@ class TaskToolsTest {
             List<SessionMessage> pending = executions.readPendingExecutorMessages(runId);
             executions.saveExecutorTurn(new ModelRequest("mr-" + runId + "-t1", runId, Optional.empty(), 1,
                     new ModelInput(options(), "固定输入", List.of(), List.of())),
-                    pending.stream().map(SessionMessage::id).toList(), Optional.empty());
+                    pending.stream().map(SessionMessage::id).toList(), Optional.empty(), Optional.empty());
             ObjectNode arguments = JsonNodeFactory.instance.objectNode().put("topic", "进展").put("text", "第一步完成");
             this.noteCallId = "call-" + runId + "-t1-b0";
             Message reply = new Message(Message.Role.ASSISTANT,

@@ -5,6 +5,7 @@ import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.model.StoredModelReply;
 import com.jadecode.harness.session.Session;
 import com.jadecode.harness.session.SessionMessage;
+import com.jadecode.harness.task.TaskContextSnapshot.Injection;
 import com.jadecode.harness.session.Run;
 import com.jadecode.harness.tool.Sandbox;
 import com.jadecode.harness.tool.ToolAttempt;
@@ -184,12 +185,13 @@ public interface ExecutionStore {
      * @param request 带有输入快照及稳定位置的 Executor 请求，验收 ID 为空
      * @param includedMessageIds 本次纳入的待处理会话消息 ID，按会话消息序号排列
      * @param judgement 本批新用户消息的交付判定，没有新用户消息时为空
+     * @param taskInjection 与输入和消息关联一起提交的自动快照位置，本次未注入时为空
      * @throws NoSuchElementException 请求归属的 run 或指定消息不存在
-     * @throws IllegalArgumentException 请求带有验收 ID，判定形状不合法，或消息不满足纳入条件
+     * @throws IllegalArgumentException 请求带有验收 ID，消息、判定或自动注入的位置和归属不合法
      * @throws IllegalStateException run 未处于进行中、已登记中止意图、请求身份或位置已登记，或指定消息已纳入
      */
     void saveExecutorTurn(ModelRequest request, List<String> includedMessageIds,
-            Optional<DeliveryJudgement> judgement);
+            Optional<DeliveryJudgement> judgement, Optional<Injection> taskInjection);
 
     /**
      * 读取 run 当前累计的交付要求。

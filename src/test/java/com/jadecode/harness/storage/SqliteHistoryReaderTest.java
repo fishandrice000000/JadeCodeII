@@ -254,7 +254,7 @@ class SqliteHistoryReaderTest {
             String runId = first.runId();
             assertEquals(StartResult.STARTED, store.tryStartRun(runId));
             ModelRequest executor = StorageStory.request("executor-request", runId, scenario);
-            store.saveExecutorTurn(executor, List.of(first.messageId()), Optional.empty());
+            store.saveExecutorTurn(executor, List.of(first.messageId()), Optional.empty(), Optional.empty());
             StorageStory.acceptVerification(database, runId, executor.id(), folder.resolve("copy"));
             HistorySnapshot beforeVerification = reader.readSnapshot(session.id()).orElseThrow();
             long lastExecutorEvidence = beforeVerification.timelineEvents().turns().getLast().results()
@@ -316,7 +316,7 @@ class SqliteHistoryReaderTest {
         String runA = first.runId();
         assertEquals(StartResult.STARTED, store.tryStartRun(runA));
         store.saveExecutorTurn(StorageStory.request("model-request-1", runA, scenario),
-                List.of(first.messageId()), Optional.empty());
+                List.of(first.messageId()), Optional.empty(), Optional.empty());
 
         ModelAttemptFixture.saveReply(database, StorageStory.reply("model-reply-1", "model-request-1", scenario),
                 Optional.empty());
@@ -336,7 +336,7 @@ class SqliteHistoryReaderTest {
         store.saveExecutorTurn(
                 new ModelRequest("model-request-2", runA, Optional.empty(), 2,
                         scenario.modelProgress().request().input()),
-                List.of(appended.messageId()), Optional.empty());
+                List.of(appended.messageId()), Optional.empty(), Optional.empty());
 
         Message textOnly = new Message(Message.Role.ASSISTANT, List.of(new TextBlock("写入完成，内容已核对。")),
                 Optional.empty());

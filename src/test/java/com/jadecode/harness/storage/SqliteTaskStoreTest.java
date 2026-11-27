@@ -349,7 +349,7 @@ class SqliteTaskStoreTest {
             String requestId = "mr-" + runId + "-t" + turn;
             ModelInput input = new ModelInput(options(), "固定输入", List.of(), List.of());
             executions.saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), turn, input),
-                    pending.stream().map(SessionMessage::id).toList(), Optional.empty());
+                    pending.stream().map(SessionMessage::id).toList(), Optional.empty(), Optional.empty());
             Message reply = new Message(Message.Role.ASSISTANT,
                     List.of(new TextBlock(prefix + turn + " 轮。")), Optional.empty());
             StoredModelReply stored = new StoredModelReply("reply-" + runId + "-t" + turn, requestId, reply,
@@ -384,7 +384,7 @@ class SqliteTaskStoreTest {
         List<SessionMessage> pending = executions.readPendingExecutorMessages(runId);
         String requestId = "mr-" + runId + "-t1";
         executions.saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), 1, input()),
-                pending.stream().map(SessionMessage::id).toList(), Optional.empty());
+                pending.stream().map(SessionMessage::id).toList(), Optional.empty(), Optional.empty());
         ObjectNode arguments = JsonNodeFactory.instance.objectNode().put("topic", "阻塞").put("text", "等待依赖");
         Message message = new Message(Message.Role.ASSISTANT, List.of(new ToolCallBlock("provider-note",
                 "memory_note", arguments)), Optional.empty());

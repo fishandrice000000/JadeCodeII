@@ -841,7 +841,7 @@ class StandardTaskMaintainerTest {
                 String requestId = "mr-" + runId + "-t" + turn;
                 ModelInput input = new ModelInput(options(), "固定输入", List.of(), List.of());
                 executions.saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), turn,
-                        input), pending.stream().map(SessionMessage::id).toList(), Optional.empty());
+                        input), pending.stream().map(SessionMessage::id).toList(), Optional.empty(), Optional.empty());
                 StoredModelReply reply = new StoredModelReply("reply-" + runId + "-t" + turn, requestId,
                         new Message(Message.Role.ASSISTANT, List.of(new TextBlock(prefix + turn + " 轮。")),
                                 Optional.empty()),
@@ -876,7 +876,7 @@ class StandardTaskMaintainerTest {
             String requestId = "mr-" + runId + "-t1";
             executions.saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), 1,
                     new ModelInput(options(), "固定输入", List.of(), List.of())),
-                    pending.stream().map(SessionMessage::id).toList(), Optional.empty());
+                    pending.stream().map(SessionMessage::id).toList(), Optional.empty(), Optional.empty());
             ObjectNode arguments = JsonNodeFactory.instance.objectNode().put("topic", "重复")
                     .put("text", "重复笔记");
             Message message = new Message(Message.Role.ASSISTANT, List.of(new ToolCallBlock("provider-note",

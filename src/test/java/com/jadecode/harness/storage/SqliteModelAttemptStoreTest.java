@@ -132,7 +132,7 @@ class SqliteModelAttemptStoreTest {
                     () -> attempts.finish(start.attemptId(), timestamp, "HTTP_429", TokenUsage.UNKNOWN));
             var second = new ModelRequest("turn-2", request.runId(), Optional.empty(), 2, request.input());
             var store = db.executionStore();
-            store.saveExecutorTurn(second, List.of(), Optional.empty());
+            store.saveExecutorTurn(second, List.of(), Optional.empty(), Optional.empty());
             var reply = new StoredModelReply("other-reply", second.id(), REPLY.reply(), List.of());
             assertThrows(StorageException.class,
                     () -> store.saveModelReply(reply, start.attemptId(), REPLY.inputTokens()));
@@ -156,7 +156,7 @@ class SqliteModelAttemptStoreTest {
         var options = new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 128, Optional.empty());
         var request = new ModelRequest("turn-1", receipt.runId(), Optional.empty(), 1,
                 new ModelInput(options, "测试", List.of(), List.of()));
-        store.saveExecutorTurn(request, List.of(receipt.messageId()), Optional.empty());
+        store.saveExecutorTurn(request, List.of(receipt.messageId()), Optional.empty(), Optional.empty());
         return request;
     }
 

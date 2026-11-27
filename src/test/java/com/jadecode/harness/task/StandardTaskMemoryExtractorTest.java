@@ -247,7 +247,7 @@ class StandardTaskMemoryExtractorTest {
         private void saveTextTurn(String runId, String requestId, String text) {
             List<SessionMessage> pending = executions.readPendingExecutorMessages(runId);
             executions.saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), 1, input()),
-                    pending.stream().map(SessionMessage::id).toList(), Optional.empty());
+                    pending.stream().map(SessionMessage::id).toList(), Optional.empty(), Optional.empty());
             ModelAttemptFixture.saveReply(database, new StoredModelReply("reply-" + runId + "-t1", requestId,
                     new Message(Message.Role.ASSISTANT, List.of(new TextBlock(text)), Optional.empty()),
                     List.of()), Optional.empty());
@@ -262,7 +262,7 @@ class StandardTaskMemoryExtractorTest {
             List<SessionMessage> pending = executions.readPendingExecutorMessages(runId);
             String requestId = "mr-" + runId + "-t1";
             executions.saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), 1, input()),
-                    pending.stream().map(SessionMessage::id).toList(), Optional.empty());
+                    pending.stream().map(SessionMessage::id).toList(), Optional.empty(), Optional.empty());
             String callId = "call-" + runId + "-t1-b0";
             ToolCallBlock call = new ToolCallBlock("provider-read", TaskToolNames.READ_TASK_MEMORY,
                     JsonNodeFactory.instance.objectNode());

@@ -26,6 +26,7 @@ import com.jadecode.harness.storage.ExecutionStore.ToolProgress;
 import com.jadecode.harness.storage.RunTimelineEvents.TaskContextWait;
 import com.jadecode.harness.storage.RunTimelineEvents.TaskWaitTrigger;
 import com.jadecode.harness.storage.HistoryReader;
+import com.jadecode.harness.task.TaskContextSnapshot;
 import com.jadecode.harness.task.TaskMaintainer;
 import com.jadecode.harness.task.TaskMaintainer.ContextRefresh;
 import com.jadecode.harness.task.TaskMaintainer.WaitOutcome;
@@ -1041,6 +1042,7 @@ public final class StandardAgentLoop implements AgentLoop {
 
     /**
      * 组装并保存下一个模型请求的输入快照和消息关联。
+     * Executor 把最终组装选出的 Task 注入位置与 Turn 一起提交。
      * Executor 在首次纳入新用户消息前执行独立交付判定，并把结论与输入快照一起提交。
      * 输入达到压缩阈值或紧邻批次要求主动压缩时，先执行一轮压缩再重新组装；同一次组装最多触发一轮压缩。
      * 主动请求只检查紧邻的已完成批次，本次请求快照保存后触发范围随之退出。
@@ -1048,6 +1050,7 @@ public final class StandardAgentLoop implements AgentLoop {
      *
      * @param execution 本次推进使用的会话、角色历史、工作目录和回复额度
      * @param verification 当前正式验收资料，Executor 请求为空
+     * @param active 当前执行实例中已选定的 Task 和提醒状态
      * @return 请求已保存时为空值，中止或等待环境停止时为对应的停止原因
      * @throws InterruptedException 压缩、判定、中止或停止环境时线程被中断
      */
@@ -1058,7 +1061,7 @@ public final class StandardAgentLoop implements AgentLoop {
         long nextTurn = latest.map(progress -> progress.request().turnNumber()).orElse(0L) + 1;
         Optional<Reminder> reminder = Optional.empty();
         if (execution.verificationId().isEmpty()) {
-            if (latest.isEmpty() || !active.taskLoaded()) {
+            if (latest.isEmpty() || active.taskMemory().isEmpty()) {
                 // 开始、重启续接和阶段切换后的首个请求装入最新完整快照
                 loadTaskContext(execution, active, nextTurn, latest.isEmpty()
                         ? TaskWaitTrigger.INITIAL_CONTEXT_LOAD
@@ -1102,7 +1105,7 @@ public final class StandardAgentLoop implements AgentLoop {
         if (execution.verificationId().isPresent()) {
             store.saveVerifierTurn(request);
         } else {
-            store.saveExecutorTurn(request, assembly.includedMessageIds(), judgement);
+            store.saveExecutorTurn(request, assembly.includedMessageIds(), judgement, assembly.taskInjection());
         }
         return Optional.empty();
     }
@@ -1113,22 +1116,23 @@ public final class StandardAgentLoop implements AgentLoop {
      * @param execution 本次推进使用的会话、角色历史、工作目录和回复额度
      * @param pending 本次可纳入的待处理消息
      * @param verification 当前正式验收资料，Executor 请求为空
+     * @param taskMemory Runtime 选定的完整 Task 快照，尚未装入或独立验收时为空
      * @return 组装结果与窗口状态
      */
     private Assembly assemble(Execution execution, List<SessionMessage> pending,
-            Optional<VerificationRun> verification, String taskMemory) {
+            Optional<VerificationRun> verification, Optional<TaskContextSnapshot> taskMemory) {
         String instructions = verification.isPresent()
                 ? settings.verifierSystemInstructions()
                 : settings.executorSystemInstructions();
-        Optional<String> memory = taskMemory.isBlank() ? Optional.empty() : Optional.of(taskMemory);
         return assembler.assemble(new ContextAssembler.Request(execution,
                 settings.modelOptions().forRole(execution.sessionId(), execution.verificationId()),
-                instructions, execution.toolCatalog().definitions(), pending, memory,
+                instructions, execution.toolCatalog().definitions(), pending, taskMemory,
                 settings.contextLimits(execution.verificationId()), verification));
     }
 
     /**
-     * 刷新结束后为当前 turn 选定 Task 记忆，并记录阻塞时长与实际采用的版本。
+     * 刷新 Task 记忆并记录实际等待结果和选定版本。未读到快照时先沿用本实例已选的版本，
+     * 再尝试复用已提交摘要之后仍保留的自动快照。两处皆空时由下一个新请求继续尝试刷新。
      *
      * @param execution 当前 Executor 执行描述
      * @param active 当前执行实例状态
@@ -1138,27 +1142,31 @@ public final class StandardAgentLoop implements AgentLoop {
      */
     private void loadTaskContext(Execution execution, ActiveExecution active, long turnNumber, TaskWaitTrigger trigger)
             throws InterruptedException {
+        long started = System.nanoTime();
         ContextRefresh refresh;
         try {
             refresh = taskMaintainer.refreshForContext(execution.sessionId(), taskSettings.contextWait());
         } catch (RuntimeException failure) {
+            long waitedMs = Duration.ofNanos(System.nanoTime() - started).toMillis();
             LOGGER.log(Level.WARNING, "Task 记忆读取失败: " + execution.sessionId(), failure);
-            return;
+            String taskId = store.findSession(execution.sessionId()).orElseThrow().taskId();
+            refresh = new ContextRefresh(taskId, waitedMs, WaitOutcome.FAILED, Optional.empty());
         }
-        if (refresh.snapshot().isPresent()) {
-            TaskSnapshot snapshot = refresh.snapshot().orElseThrow();
-            active.replaceTaskMemory(TaskMemoryText.forContext(snapshot, execution.workspace()),
-                    snapshot.version(), snapshot.contentVersion());
-        } else if (refresh.outcome() != WaitOutcome.FAILED && refresh.outcome() != WaitOutcome.INTERRUPTED) {
-            active.clearTaskMemory();
+        Optional<TaskContextSnapshot> used = Optional.empty();
+        if (refresh.outcome() != WaitOutcome.INTERRUPTED) {
+            if (refresh.snapshot().isPresent()) {
+                active.replaceTaskMemory(TaskContextSnapshot.render(refresh.snapshot().orElseThrow(),
+                        execution.workspace()));
+            } else if (active.taskMemory().isEmpty()) {
+                assembler.lastVisibleTaskContext(execution.sessionId()).ifPresent(active::replaceTaskMemory);
+            }
+            used = active.taskMemory();
         }
-        // 刷新失败时仍可沿用已载入的 Task，记录应对应随后组装的请求
-        boolean usesTask = active.taskLoaded() && refresh.outcome() != WaitOutcome.INTERRUPTED;
         try {
             store.recordTaskContextWait(new TaskContextWait(UUID.randomUUID().toString(), execution.runId(),
                     turnNumber, trigger, refresh.taskId(), taskSettings.contextWait().toMillis(), refresh.waitedMs(),
-                    refresh.outcome(), usesTask ? active.taskVersion() : null,
-                    usesTask ? active.taskContentVersion() : null));
+                    refresh.outcome(), used.map(TaskContextSnapshot::version).orElse(null),
+                    used.map(TaskContextSnapshot::contentVersion).orElse(null)));
         } catch (RuntimeException failure) {
             LOGGER.log(Level.WARNING, "Task 等待记录保存失败: " + execution.runId(), failure);
         }
@@ -1168,10 +1176,10 @@ public final class StandardAgentLoop implements AgentLoop {
     }
 
     /**
-     * 比较最新 Task 的内容版本，返回同一 run 同一内容版本只提示一次的提醒。
+     * 比较最新 Task 的内容版本，对高于该执行实例已选定和已提醒版本的内容生成提醒。
      *
      * @param execution 当前 Executor 执行描述
-     * @param active 当前执行实例状态
+     * @param active 当前执行实例中已选定的快照和已提醒的版本
      * @return 待写入 Session 的提醒，无需提示时为空
      */
     private Optional<Reminder> taskReminder(Execution execution, ActiveExecution active) {
@@ -1181,8 +1189,7 @@ public final class StandardAgentLoop implements AgentLoop {
         try {
             Optional<TaskSnapshot> latest = taskMaintainer.readForSession(execution.sessionId());
             if (latest.isPresent()
-                    && latest.orElseThrow().contentVersion() > active.remindedContentVersion()
-                    && latest.orElseThrow().contentVersion() > active.taskContentVersion()) {
+                    && latest.orElseThrow().contentVersion() > active.remindedContentVersion()) {
                 TaskSnapshot value = latest.orElseThrow();
                 return Optional.of(new Reminder(value.contentVersion(), TaskMemoryText.reminder(value)));
             }
@@ -1408,17 +1415,11 @@ public final class StandardAgentLoop implements AgentLoop {
         /** 当前执行实例的 Sandbox 登记序号，创建时递增。 */
         private int sandboxSequence;
 
-        /** 最近一次完整装入上下文的 Task 记忆正文。 */
-        private String taskMemory = "";
+        /** 本执行实例选定的 Task 快照，允许压缩后复用原消息。 */
+        private Optional<TaskContextSnapshot> taskMemory = Optional.empty();
 
-        /** 最近一次完整装入内容对应的 Task 内容版本。 */
-        private long taskContentVersion;
-
-        /** 当前 run 已提示过的最新 Task 内容版本。 */
+        /** 当前执行已选定或已提醒的最高 Task 内容版本。 */
         private long remindedContentVersion;
-
-        /** 最近一次装入的 Task 快照版本，零表示未装入。 */
-        private long taskVersion;
 
         /**
          * 以指定执行实例身份创建状态。
@@ -1474,69 +1475,28 @@ public final class StandardAgentLoop implements AgentLoop {
         }
 
         /**
-         * 读取最近完整装入的 Task 记忆。
+         * 读取本次执行最后选定的完整 Task 快照。
          *
-         * @return Task 记忆正文，未装入时为空字符串
+         * @return 含版本和原消息的快照，尚未选定时为空
          */
-        private String taskMemory() {
+        private Optional<TaskContextSnapshot> taskMemory() {
             return taskMemory;
         }
 
         /**
-         * 替换完整 Task 记忆并记录对应快照版本和内容版本。
+         * 采用刷新或历史回退选定的完整快照，并记录已知的内容版本。
          *
-         * @param memory 最新 Task 记忆正文
-         * @param version 已装入的快照版本
-         * @param contentVersion 已装入的内容版本
+         * @param snapshot 已选定的 Task 快照和模型可见消息
          */
-        private void replaceTaskMemory(String memory, long version, long contentVersion) {
-            this.taskMemory = memory;
-            this.taskVersion = version;
-            this.taskContentVersion = contentVersion;
-            this.remindedContentVersion = contentVersion;
+        private void replaceTaskMemory(TaskContextSnapshot snapshot) {
+            this.taskMemory = Optional.of(snapshot);
+            this.remindedContentVersion = Math.max(remindedContentVersion, snapshot.contentVersion());
         }
 
         /**
-         * 清除 Task 记忆并回到未装入状态。
-         */
-        private void clearTaskMemory() {
-            this.taskMemory = "";
-            this.taskVersion = 0;
-            this.taskContentVersion = 0;
-            this.remindedContentVersion = 0;
-        }
-
-        /**
-         * 判断是否已完整装入 Task 快照。
+         * 读取当前执行已选定或已提醒的最高 Task 内容版本。
          *
-         * @return 已装入时为 true
-         */
-        private boolean taskLoaded() {
-            return taskVersion > 0;
-        }
-
-        /**
-         * 读取当前使用的 Task 快照版本。
-         *
-         * @return 快照版本，尚未装入时为零
-         */
-        private long taskVersion() {
-            return taskVersion;
-        }
-
-        /**
-         * 读取已装入内容对应的 Task 内容版本。
-         *
-         * @return 已装入内容版本，尚未装入时为零
-         */
-        private long taskContentVersion() {
-            return taskContentVersion;
-        }
-
-        /**
-         * 读取当前 run 已提示过的 Task 内容版本。
-         *
-         * @return 已提示内容版本，尚未提示时为零
+         * @return 已知的内容版本，尚未选定或提醒时为零
          */
         private long remindedContentVersion() {
             return remindedContentVersion;

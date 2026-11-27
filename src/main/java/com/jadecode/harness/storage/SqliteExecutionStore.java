@@ -10,6 +10,8 @@ import com.jadecode.harness.session.SessionMessage;
 import com.jadecode.harness.storage.HistoryReader.Evidence;
 import com.jadecode.harness.storage.SqliteDatabase.MessageRow;
 import com.jadecode.harness.storage.SqliteDatabase.RunRow;
+import com.jadecode.harness.task.TaskContextSnapshot;
+import com.jadecode.harness.task.TaskContextSnapshot.Injection;
 import com.jadecode.harness.tool.Sandbox.Environment;
 import com.jadecode.harness.tool.Sandbox.Registration;
 import com.jadecode.harness.tool.ToolAttempt;
@@ -544,20 +546,23 @@ public final class SqliteExecutionStore implements ExecutionStore {
     }
 
     /**
-     * 保存 Executor 展开后的完整输入、消息纳入关系和 Session 回放记录。
+     * 在同一事务保存 Executor 的完整输入、Task 自动快照位置、消息关联、交付判定和 Session 回放记录。
      *
      * @param request 带有输入快照及稳定位置的 Executor 请求，验收 ID 为空
      * @param includedMessageIds 本次纳入的待处理会话消息 ID，按会话消息序号排列
+     * @param judgement 本批新用户消息的交付判定，无新判定时为空
+     * @param taskInjection 自动快照在本次输入中的位置，没有新增快照时为空
      * @throws NoSuchElementException 请求归属的 run 或指定消息不存在
-     * @throws IllegalArgumentException 请求带有验收 ID，或消息不满足纳入条件、重复出现或顺序不符
+     * @throws IllegalArgumentException 请求带有验收 ID，消息不满足纳入条件，或自动注入的归属、位置或消息形状不合法
      * @throws IllegalStateException run 未处于进行中、已登记中止意图、请求身份或位置已登记，或指定消息已纳入
      */
     @Override
     public void saveExecutorTurn(ModelRequest request, List<String> includedMessageIds,
-            Optional<DeliveryJudgement> judgement) {
+            Optional<DeliveryJudgement> judgement, Optional<Injection> taskInjection) {
         Objects.requireNonNull(request, "request");
         Objects.requireNonNull(includedMessageIds, "includedMessageIds");
         Objects.requireNonNull(judgement, "judgement");
+        Objects.requireNonNull(taskInjection, "taskInjection");
         if (request.verificationId().isPresent()) {
             throw new IllegalArgumentException("Executor 请求的验收 ID 必须为空");
         }
@@ -594,6 +599,11 @@ public final class SqliteExecutionStore implements ExecutionStore {
                 included.add(messageRow);
             }
             insertSessionTurn(jdbc, request);
+            String sessionId = row.run().sessionId();
+            if (taskInjection.isPresent()) {
+                Session session = db.findSession(jdbc, sessionId).orElseThrow();
+                insertTaskContextInjection(jdbc, request, session, included.size(), taskInjection.orElseThrow());
+            }
             if (judgement.isPresent()) {
                 saveDeliveryJudgement(db, jdbc, row, request.id(), judgement.orElseThrow());
             }
@@ -606,7 +616,6 @@ public final class SqliteExecutionStore implements ExecutionStore {
                     update.executeUpdate();
                 }
             }
-            String sessionId = row.run().sessionId();
             long position = db.nextSessionCommitPosition(jdbc, sessionId);
             for (MessageRow messageRow : included) {
                 SessionMessage message = messageRow.message();
@@ -1641,6 +1650,39 @@ public final class SqliteExecutionStore implements ExecutionStore {
             insert.setLong(3, request.turnNumber());
             insert.setString(4, ModelJson.writeInput(request.input()));
             insert.setLong(5, System.currentTimeMillis());
+            insert.executeUpdate();
+        }
+    }
+
+    /**
+     * 核对自动快照的会话归属与输入位置，并在当前事务登记其已发布版本和消息下标。
+     *
+     * @param jdbc 当前 Executor Turn 的写事务连接
+     * @param request 已保存完整输入的 Executor 请求
+     * @param session 该请求所属的会话
+     * @param includedCount 输入末尾纳入的会话消息条数
+     * @param injection 组装器确定的自动快照版本和下标
+     * @throws IllegalArgumentException 快照与 Session 的 Task 不同，或下标未指向待处理消息前的 Harness 文本
+     * @throws SQLException 版本未发布，或定位记录写入失败
+     */
+    private static void insertTaskContextInjection(Connection jdbc, ModelRequest request, Session session,
+            int includedCount, Injection injection) throws SQLException {
+        if (!injection.taskId().equals(session.taskId())) {
+            throw new IllegalArgumentException("自动快照不属于当前 Session 的 Task");
+        }
+        int index = injection.messageIndex();
+        if (index != request.input().messages().size() - includedCount - 1) {
+            throw new IllegalArgumentException("自动快照应位于本次纳入的会话消息之前");
+        }
+        TaskContextSnapshot.requireSnapshotMessage(request.input().messages().get(index));
+        try (PreparedStatement insert = jdbc.prepareStatement("""
+                INSERT INTO executor_turn_task_injections(executor_turn_id, task_id, task_version, message_index)
+                VALUES(?, ?, ?, ?)
+                """)) {
+            insert.setString(1, request.id());
+            insert.setString(2, injection.taskId());
+            insert.setLong(3, injection.version());
+            insert.setInt(4, index);
             insert.executeUpdate();
         }
     }

@@ -214,7 +214,7 @@ class StandardAgentLoopToolTimeoutTest {
         List<SessionMessage> pending = fixture.store.readPendingExecutorMessages(runId);
         fixture.store.saveExecutorTurn(new ModelRequest("mr-" + runId + "-t1", runId, Optional.empty(), 1,
                 new ModelInput(fixture.settings.modelOptions().base(), "固定输入", List.of(), List.of())),
-                pending.stream().map(SessionMessage::id).toList(), Optional.empty());
+                pending.stream().map(SessionMessage::id).toList(), Optional.empty(), Optional.empty());
         String replyId = "reply-" + runId + "-t1";
         ObjectNode arguments = args("{\"command\":\"cat notes.txt\",\"timeoutSeconds\":" + timeoutSeconds + "}");
         ModelAttemptFixture.saveReply(fixture.database, new StoredModelReply(replyId, "mr-" + runId + "-t1",

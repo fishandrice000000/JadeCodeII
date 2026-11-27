@@ -138,7 +138,7 @@ class SqliteContextSummaryStoreTest {
             var pending = fixture.store().readPendingExecutorMessages(runId);
             fixture.store().saveExecutorTurn(new ModelRequest("mr-" + runId + "-t2", runId,
                     Optional.empty(), 2, emptyInput()), pending.stream().map(message -> message.id()).toList(),
-                    Optional.empty());
+                    Optional.empty(), Optional.empty());
             StorageStory.acceptVerification(fixture.database(), runId, "mr-" + runId + "-t2", folder.resolve("copy"));
             fixture.store().saveVerifierTurn(new ModelRequest("vr-1", runId, Optional.of("verification-1"),
                     1, emptyInput()));
@@ -193,7 +193,7 @@ class SqliteContextSummaryStoreTest {
      */
     private static void seedRequest(ContextExecutionFixture fixture, String runId, long turn) {
         fixture.store().saveExecutorTurn(new ModelRequest("mr-" + runId + "-t" + turn, runId,
-                Optional.empty(), turn, emptyInput()), List.of(), Optional.empty());
+                Optional.empty(), turn, emptyInput()), List.of(), Optional.empty(), Optional.empty());
     }
 
     /**

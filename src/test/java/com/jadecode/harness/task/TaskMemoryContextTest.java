@@ -2,10 +2,13 @@ package com.jadecode.harness.task;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.jadecode.harness.context.ContextAssembler;
+import com.jadecode.harness.context.ContextSummaryStore.ContextSummary;
 import com.jadecode.harness.context.HarnessContextTools;
 import com.jadecode.harness.fixture.ContextExecutionFixture;
 import com.jadecode.harness.fixture.TaskTestSupport;
@@ -17,6 +20,7 @@ import com.jadecode.harness.model.ModelAdapter.AttemptResult;
 import com.jadecode.harness.model.ModelAdapter.Failure;
 import com.jadecode.harness.model.ModelAdapter.FailureKind;
 import com.jadecode.harness.model.ModelAdapter.Success;
+import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.model.ScriptedModelAdapter;
 import com.jadecode.harness.model.TokenUsage;
@@ -36,6 +40,7 @@ import com.jadecode.harness.task.TaskStore.MemoryItem;
 import com.jadecode.harness.task.TaskStore.Publication;
 import com.jadecode.harness.task.TaskStore.Scope;
 import com.jadecode.harness.task.TaskStore.TaskSnapshot;
+import com.jadecode.harness.task.TaskStore.TaskDefinition;
 import com.jadecode.harness.tool.ToolResult;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -50,7 +55,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
- * 核对 Task 记忆自动装入、按需读取、内容版本提醒去重和重试快照。
+ * 从真实 Runtime 和 SQLite 核对 Task 注入位置、重放、刷新回退及用量请求边界。
  */
 class TaskMemoryContextTest {
 
@@ -60,6 +65,8 @@ class TaskMemoryContextTest {
 
     /**
      * 自动装入共享和当前 Workspace 记忆，其他 Workspace 通过只读工具读取。
+     *
+     * @throws Exception 测试 Run 推进失败
      */
     @Test
     void contextLoadsSharedAndCurrentWorkspaceWhileToolReadsAll() throws Exception {
@@ -73,15 +80,106 @@ class TaskMemoryContextTest {
                     fixture.database().executionStore()), TaskTestSupport.DEFAULT_SETTINGS);
             StopReason stop = fixture.advance(started.execution());
             assertTrue(stop == StopReason.FINAL_REPLY || stop == StopReason.PHASE_CHANGED);
-            String first = fixture.store().readTurnProgress("mr-" + started.run().id() + "-t1")
-                    .orElseThrow().request().input().systemInstructions();
+            ModelInput firstInput = savedInput(fixture, "mr-run-1-t1");
+            String first = text(firstInput.messages().getFirst());
             assertTrue(first.contains("共享目标"));
             assertTrue(first.contains("共享内容"));
             assertTrue(first.contains("当前内容"));
             assertFalse(first.contains("其他内容"));
+            assertFalse(firstInput.systemInstructions().contains("共享内容"));
+            assertEquals(Optional.of(SessionMessage.Source.HARNESS), firstInput.messages().getFirst().source());
+            assertEquals("开始。", text(firstInput.messages().get(1)));
             ToolResult read = fixture.history().readToolResult("call-" + started.run().id() + "-t1-b0")
                     .orElseThrow();
             assertTrue(read.output().contains("其他内容"), read.output());
+            assertEquals(firstInput.messages(), savedInput(fixture, "mr-run-1-t2").messages().subList(0, 2));
+        }
+    }
+
+    /**
+     * 连续 Run 复用同版自动注入，删除和作用域调整后的新版本追加在新消息之前。
+     * 旧请求消息保持完整前缀，已调用过只读工具不影响自动注入的选择。
+     *
+     * @throws Exception 测试 Run 推进失败
+     */
+    @Test
+    void replaysExactCrossRunPrefixAndOnlyAppendsNewVersions() throws Exception {
+        ScriptedModelAdapter adapter = new ScriptedModelAdapter(Map.of(
+                "mr-run-2-t1", List.of(toolCallReply(TaskToolNames.READ_TASK_MEMORY))), textReply("完成"));
+        try (ContextExecutionFixture fixture = fixture(adapter)) {
+            var first = fixture.startRun("第一个要求", 8);
+            Session session = first.session();
+            SqliteTaskStore store = fixture.database().taskStore();
+            publishMemory(store, session, "原先共享正文", "后续删除正文", "始终仅其他 Workspace");
+            fixture.configureTask(new StoreMaintainer(store, fixture.store()), TaskTestSupport.DEFAULT_SETTINGS);
+            assertEquals(StopReason.FINAL_REPLY, fixture.advance(first.execution()));
+            fixture.complete(first.run().id());
+            ModelInput old = savedInput(fixture, "mr-run-1-t1");
+
+            var same = fixture.startRun("同版要求", 8);
+            assertEquals(StopReason.FINAL_REPLY, fixture.advance(same.execution()));
+            fixture.complete(same.run().id());
+            ModelInput reused = savedInput(fixture, "mr-run-2-t2");
+            assertPrefix(old, reused);
+            assertEquals(List.of("mr-run-1-t1"),
+                    List.copyOf(fixture.history().readTaskContextInjections(session.id(), Optional.empty()).keySet()));
+
+            changeMemoryScope(store, session);
+            var next = fixture.startRun("新版要求", 8);
+            fixture.appendHarnessMessage(next.run().id(), "已受理的提示");
+            fixture.appendUserMessage("随后受理的补充");
+            assertEquals(StopReason.FINAL_REPLY, fixture.advance(next.execution()));
+            ModelInput updated = savedInput(fixture, "mr-run-3-t1");
+            assertPrefix(reused, updated);
+            var injections = fixture.history().readTaskContextInjections(session.id(), Optional.empty());
+            assertEquals(List.of("mr-run-1-t1", "mr-run-3-t1"), List.copyOf(injections.keySet()));
+            assertEquals(old.messages().getFirst(), injections.firstEntry().getValue().message());
+            var fresh = injections.lastEntry().getValue();
+            assertEquals(3, fresh.version());
+            assertEquals(fresh.message(), updated.messages().get(updated.messages().size() - 4));
+            assertEquals(List.of("新版要求", "已受理的提示", "随后受理的补充"),
+                    updated.messages().subList(updated.messages().size() - 3, updated.messages().size()).stream()
+                            .map(TaskMemoryContextTest::text).toList());
+            assertTrue(text(old.messages().getFirst()).contains("原先共享正文"));
+            assertTrue(text(old.messages().getFirst()).contains("后续删除正文"));
+            assertFalse(text(fresh.message()).contains("原先共享正文"));
+            assertFalse(text(fresh.message()).contains("后续删除正文"));
+            assertFalse(text(fresh.message()).contains("始终仅其他 Workspace"));
+            assertFalse(fixture.history().readHistory(session.id()).orElseThrow().messages().stream()
+                    .anyMatch(message -> message.value().body().contains("原先共享正文")));
+        }
+    }
+
+    /**
+     * 仅推进覆盖范围时，普通续轮静默。下次正式装载注入新发布版本，即使已用工具读过该版本。
+     *
+     * @throws Exception 测试 Run 推进失败
+     */
+    @Test
+    void loadsCoverageOnlyVersionAtNextRunDespiteToolRead() throws Exception {
+        ScriptedModelAdapter script = new ScriptedModelAdapter(Map.of(
+                "mr-run-1-t1", List.of(toolCallReply(TaskToolNames.READ_TASK_MEMORY))), textReply("完成"));
+        try (ContextExecutionFixture fixture = fixture(script)) {
+            var first = fixture.startRun("开始", 8);
+            Session session = first.session();
+            SqliteTaskStore store = fixture.database().taskStore();
+            publishMemory(store, session, "正文", "局部", "其他");
+            fixture.configureTask(new StoreMaintainer(store, fixture.store()), TaskTestSupport.DEFAULT_SETTINGS);
+            fixture.useAdapter(new PublishingAdapter(script, List.of(() -> publishCoverageOnly(store, session))));
+            assertEquals(StopReason.FINAL_REPLY, fixture.advance(first.execution()));
+            fixture.complete(first.run().id());
+            assertTrue(fixture.history().readToolResult("call-run-1-t1-b0").orElseThrow().output().contains("版本 3"));
+            assertFalse(fixture.history().readHistory(session.id()).orElseThrow().messages().stream()
+                    .anyMatch(message -> message.value().body().startsWith(TaskToolNames.TASK_REMINDER_PREFIX)));
+            assertEquals(1, fixture.history().readTaskContextInjections(session.id(), Optional.empty()).size());
+
+            var next = fixture.startRun("续接", 8);
+            assertEquals(StopReason.FINAL_REPLY, fixture.advance(next.execution()));
+            var injections = fixture.history().readTaskContextInjections(session.id(), Optional.empty());
+            assertEquals(List.of(2L, 3L), injections.values().stream().map(TaskContextSnapshot::version).toList());
+            assertEquals(List.of(2L, 2L),
+                    injections.values().stream().map(TaskContextSnapshot::contentVersion).toList());
+            assertPrefix(savedInput(fixture, "mr-run-1-t2"), savedInput(fixture, "mr-run-2-t1"));
         }
     }
 
@@ -125,6 +223,8 @@ class TaskMemoryContextTest {
 
     /**
      * 可重试错误重放同一请求时沿用原输入快照，Task 新版本不改变已保存请求。
+     *
+     * @throws Exception 测试 Run 推进失败
      */
     @Test
     void retryKeepsOriginalSnapshotWhenTaskAdvances() throws Exception {
@@ -138,14 +238,15 @@ class TaskMemoryContextTest {
             Map<String, List<AttemptResult>> script = Map.of(
                     "mr-run-1-t1",
                     List.of(new Failure(FailureKind.REQUEST_FAILED, true, "重试", Optional.empty()), textReply("完成")));
-            ModelAdapter publishing = new PublishingAdapter(new ScriptedModelAdapter(script, textReply("默认")),
+            PublishingAdapter publishing = new PublishingAdapter(new ScriptedModelAdapter(script, textReply("默认")),
                     List.of(() -> publishContentChange(store, started.session())));
             fixture.useAdapter(publishing);
             fixture.advance(started.execution());
-            String first = fixture.store().readTurnProgress("mr-" + started.run().id() + "-t1")
-                    .orElseThrow().request().input().systemInstructions();
-            assertTrue(first.contains("版本 2"));
-            assertFalse(first.contains(TaskToolNames.TASK_REMINDER_PREFIX));
+            ModelInput first = savedInput(fixture, "mr-run-1-t1");
+            assertTrue(text(first.messages().getFirst()).contains("版本 2"));
+            assertEquals(List.of(first, first), publishing.requests.stream().map(ModelRequest::input).toList());
+            assertEquals(1,
+                    fixture.history().readTaskContextInjections(started.session().id(), Optional.empty()).size());
         }
     }
 
@@ -156,9 +257,10 @@ class TaskMemoryContextTest {
      */
     @Test
     void waitTraceKeepsThePreviouslyLoadedVersionOnRefreshFailure() throws Exception {
-        ScriptedModelAdapter adapter = new ScriptedModelAdapter(Map.of(
+        ScriptedModelAdapter script = new ScriptedModelAdapter(Map.of(
                 "mr-run-1-t1", List.of(toolCallReply(HarnessContextTools.COMPACT_CONTEXT)),
                 "mr-run-1-t2", List.of(textReply("完成"))), textReply("摘要"));
+        PublishingAdapter adapter = new PublishingAdapter(script, List.of());
         try (ContextExecutionFixture fixture = new ContextExecutionFixture(folder,
                 new ContextAssembler.Limits(200_000, 160_000, 4000), 0,
                 database -> database.contextSummaryStore(), adapter)) {
@@ -197,8 +299,227 @@ class TaskMemoryContextTest {
             assertEquals(17, wait.waitedMs());
             assertEquals(original.version(), wait.taskVersionUsed());
             assertEquals(original.contentVersion(), wait.taskContentVersionUsed());
-            assertTrue(fixture.store().readTurnProgress("mr-run-1-t2").orElseThrow().request()
-                    .input().systemInstructions().contains("原共享内容"));
+            ModelInput compacted = savedInput(fixture, "mr-run-1-t2");
+            assertEquals(savedInput(fixture, "mr-run-1-t1").messages().getFirst(), compacted.messages().get(1));
+            var retained = fixture.history().readTaskContextInjections(session.id(), Optional.of("mr-run-1-t1"));
+            assertEquals(List.of("mr-run-1-t2"), List.copyOf(retained.keySet()));
+            ModelRequest summary = adapter.requests.stream().filter(request -> request.id().startsWith("compact-"))
+                    .findFirst().orElseThrow();
+            assertTrue(text(summary.input().messages().getFirst()).contains("开始。"));
+            assertFalse(text(summary.input().messages().getFirst()).contains("原共享内容"));
+        }
+    }
+
+    /**
+     * 新 Run 的刷新抛出异常时，从有效历史复用原文并记录实际回退版本。
+     *
+     * @throws Exception 测试 Run 推进失败
+     */
+    @Test
+    void fallsBackToVisibleHistoryWhenNewRunRefreshFails() throws Exception {
+        try (ContextExecutionFixture fixture = fixture(new ScriptedModelAdapter(Map.of(), textReply("完成")))) {
+            var first = fixture.startRun("开始", 8);
+            Session session = first.session();
+            SqliteTaskStore store = fixture.database().taskStore();
+            fixture.configureTask(new StoreMaintainer(store, fixture.store()), TaskTestSupport.DEFAULT_SETTINGS);
+            assertEquals(StopReason.FINAL_REPLY, fixture.advance(first.execution()));
+            fixture.complete(first.run().id());
+            ModelInput original = savedInput(fixture, "mr-run-1-t1");
+            publishContentChange(store, session);
+            fixture.configureTask(new StoreMaintainer(store, fixture.store()) {
+
+                /**
+                 * 模拟刷新尚未返回结果便失败。
+                 *
+                 * @param sessionId 需要刷新快照的会话
+                 * @param maxWait 最长等待时间
+                 * @return 调用总是抛出异常
+                 * @throws IllegalStateException 模拟 Task 存储读取失败
+                 */
+                @Override
+                public ContextRefresh refreshForContext(String sessionId, Duration maxWait) {
+                    throw new IllegalStateException("模拟 Task 快照读取失败");
+                }
+            }, TaskTestSupport.DEFAULT_SETTINGS);
+            var next = fixture.startRun("继续", 8);
+            assertEquals(StopReason.FINAL_REPLY, fixture.advance(next.execution()));
+            assertPrefix(original, savedInput(fixture, "mr-run-2-t1"));
+            var injections = fixture.history().readTaskContextInjections(session.id(), Optional.empty());
+            assertEquals(List.of("mr-run-1-t1"), List.copyOf(injections.keySet()));
+            TaskContextWait wait = fixture.history().readSnapshot(session.id()).orElseThrow().timelineEvents()
+                    .taskWaits().stream().filter(entry -> entry.runId().equals(next.run().id())).findFirst()
+                    .orElseThrow();
+            assertEquals(WaitOutcome.FAILED, wait.outcome());
+            assertEquals(1L, wait.taskVersionUsed());
+            assertEquals(1L, wait.taskContentVersionUsed());
+        }
+    }
+
+    /**
+     * 摘要覆盖旧 Turn 后保留较新的自动快照，下一 Run 复用该位置。
+     *
+     * @throws Exception 测试 Run 推进失败
+     */
+    @Test
+    void reusesVersionWhenItsInjectionSurvivesCompaction() throws Exception {
+        try (ContextExecutionFixture fixture = fixture(new ScriptedModelAdapter(Map.of(), textReply("完成")))) {
+            var first = fixture.startRun("开始", 8);
+            Session session = first.session();
+            SqliteTaskStore store = fixture.database().taskStore();
+            fixture.configureTask(new StoreMaintainer(store, fixture.store()), TaskTestSupport.DEFAULT_SETTINGS);
+            assertEquals(StopReason.FINAL_REPLY, fixture.advance(first.execution()));
+            fixture.complete(first.run().id());
+            publishContentChange(store, session);
+
+            var second = fixture.startRun("加载新版", 8);
+            assertEquals(StopReason.FINAL_REPLY, fixture.advance(second.execution()));
+            fixture.complete(second.run().id());
+            var summary = new ContextSummary(session.id(), Optional.empty(), "mr-run-1-t1", "旧历史摘要");
+            assertTrue(fixture.database().contextSummaryStore().publish(summary, Optional.empty()));
+
+            var third = fixture.startRun("重放保留的新版", 8);
+            assertEquals(StopReason.FINAL_REPLY, fixture.advance(third.execution()));
+            var injections = fixture.history().readTaskContextInjections(session.id(), Optional.empty());
+            assertEquals(List.of("mr-run-1-t1", "mr-run-2-t1"), List.copyOf(injections.keySet()));
+            List<Message> messages = savedInput(fixture, "mr-run-3-t1").messages();
+            assertTrue(text(messages.getFirst()).contains("旧历史摘要"));
+            assertEquals(injections.lastEntry().getValue().message(), messages.get(1));
+            assertFalse(messages.contains(injections.firstEntry().getValue().message()));
+        }
+    }
+
+    /**
+     * 在已提交摘要、尚未提交补注入 Turn 的状态重开 SQLite。
+     * 第一次刷新失败时缺少完整快照，下一次新请求重新刷新并注入。
+     *
+     * @throws Exception 测试 Run 推进失败
+     */
+    @Test
+    void retriesTaskLoadAfterRestartWithNoVisibleSnapshot() throws Exception {
+        ScriptedModelAdapter initial = new ScriptedModelAdapter(Map.of(), textReply("第一条回复"));
+        try (ContextExecutionFixture fixture = fixture(initial)) {
+            var run = fixture.startRun("起始请求", 8);
+            String sessionId = run.session().id();
+            fixture.configureTask(new StoreMaintainer(fixture.database().taskStore(), fixture.store()),
+                    TaskTestSupport.DEFAULT_SETTINGS);
+            assertEquals(StopReason.FINAL_REPLY, fixture.advance(run.execution()));
+            fixture.appendUserMessage("补充请求");
+            assertTrue(fixture.database().contextSummaryStore().publish(
+                    new ContextSummary(sessionId, Optional.empty(), "mr-run-1-t1", "已提交摘要"), Optional.empty()));
+            assertTrue(fixture.store().readTurnProgress("mr-run-1-t2").isEmpty());
+            fixture.reopen(new ScriptedModelAdapter(Map.of(
+                    "mr-run-1-t2", List.of(toolCallReply(TaskToolNames.READ_TASK_MEMORY))), textReply("完成")));
+            AtomicInteger refreshes = new AtomicInteger();
+            fixture.configureTask(new StoreMaintainer(fixture.database().taskStore(), fixture.store()) {
+
+                /**
+                 * 重启后的第一次刷新返回失败，后续从重新打开的存储读取快照。
+                 *
+                 * @param id 当前会话 ID
+                 * @param maxWait 最长等待时间
+                 * @return 本次刷新结果
+                 */
+                @Override
+                public ContextRefresh refreshForContext(String id, Duration maxWait) {
+                    if (refreshes.getAndIncrement() == 0) {
+                        return new ContextRefresh(run.session().taskId(), 2, WaitOutcome.FAILED, Optional.empty());
+                    }
+                    return super.refreshForContext(id, maxWait);
+                }
+            }, TaskTestSupport.DEFAULT_SETTINGS);
+            assertEquals(StopReason.FINAL_REPLY, fixture.advance(fixture.execution(run.run().id(), 8)));
+            var saved = fixture.history().readTaskContextInjections(sessionId, Optional.of("mr-run-1-t1"));
+            assertEquals(List.of("mr-run-1-t3"), List.copyOf(saved.keySet()));
+            assertEquals(2, refreshes.get());
+            var waits = fixture.history().readSnapshot(sessionId).orElseThrow().timelineEvents().taskWaits();
+            assertEquals(TaskWaitTrigger.CONTEXT_RELOAD, waits.get(1).trigger());
+            assertEquals(WaitOutcome.FAILED, waits.get(1).outcome());
+            assertNull(waits.get(1).taskVersionUsed());
+            assertEquals(1L, waits.get(2).taskVersionUsed());
+            assertEquals(List.of("上下文摘要:\n已提交摘要", "补充请求"),
+                    savedInput(fixture, "mr-run-1-t2").messages().stream().map(TaskMemoryContextTest::text).toList());
+        }
+    }
+
+    /**
+     * 过大的 Task 快照参与窗口估算，使组装后的请求在提交 Turn 前中止。
+     *
+     * @throws Exception 测试 Run 推进失败
+     */
+    @Test
+    void keepsInjectionUncommittedWhenAssemblyExceedsWindow() throws Exception {
+        try (ContextExecutionFixture fixture = fixture(new ScriptedModelAdapter(Map.of(), textReply("完成")))) {
+            var run = fixture.startRun("开始", 8);
+            Session session = run.session();
+            SqliteTaskStore store = fixture.database().taskStore();
+            store.updateDefinition(session.taskId(), new TaskDefinition("大".repeat(30_000), List.of()));
+            fixture.configureTask(new StoreMaintainer(store, fixture.store()), TaskTestSupport.DEFAULT_SETTINGS);
+            var pending = fixture.store().readPendingExecutorMessages(run.run().id());
+            int beforeTask = fixture.estimate(run.execution(), pending, fixture.limits()).estimatedInputTokens();
+            fixture.applyLimits(new ContextAssembler.Limits(beforeTask + 1000, beforeTask + 500, 4000));
+
+            assertEquals(StopReason.ABORTED, fixture.advance(run.execution()));
+            assertTrue(fixture.store().readTurnProgress("mr-run-1-t1").isEmpty());
+            assertTrue(fixture.history().readTaskContextInjections(session.id(), Optional.empty()).isEmpty());
+            var history = fixture.history().readHistory(session.id()).orElseThrow();
+            assertTrue(history.turns().isEmpty());
+            assertTrue(history.messages().getFirst().value().includedModelRequestId().isEmpty());
+        }
+    }
+
+    /**
+     * 已登记注入的 Turn 即使没有正式回复，也在原位置重放快照和用户要求。
+     *
+     * @throws Exception 测试 Run 推进失败
+     */
+    @Test
+    void replaysCommittedInjectionWhenTurnHasNoReply() throws Exception {
+        var script = new ScriptedModelAdapter(Map.of("mr-run-1-t1", List.of(
+                new Failure(FailureKind.REQUEST_FAILED, false, "调用失败", Optional.empty()))), textReply("完成"));
+        try (ContextExecutionFixture fixture = fixture(script)) {
+            var failed = fixture.startRun("第一次要求", 8);
+            fixture.configureTask(new StoreMaintainer(fixture.database().taskStore(), fixture.store()),
+                    TaskTestSupport.DEFAULT_SETTINGS);
+            assertEquals(StopReason.ABORTED, fixture.advance(failed.execution()));
+            assertTrue(fixture.store().readTurnProgress("mr-run-1-t1").orElseThrow().reply().isEmpty());
+
+            var next = fixture.startRun("新的要求", 8);
+            assertEquals(StopReason.FINAL_REPLY, fixture.advance(next.execution()));
+            assertPrefix(savedInput(fixture, "mr-run-1-t1"), savedInput(fixture, "mr-run-2-t1"));
+            var saved = fixture.history().readTaskContextInjections(failed.session().id(), Optional.empty());
+            assertEquals(List.of("mr-run-1-t1"), List.copyOf(saved.keySet()));
+        }
+    }
+
+    /**
+     * 引用未发布版本时，注入定位写入失败，Executor Turn 和消息纳入关系一起回滚。
+     */
+    @Test
+    void rollsBackTurnWhenInjectionCannotBeSaved() {
+        try (ContextExecutionFixture fixture = fixture(new ScriptedModelAdapter(Map.of(), textReply("完成")))) {
+            var run = fixture.startRun("开始", 8);
+            String taskId = run.session().taskId();
+            var pending = fixture.store().readPendingExecutorMessages(run.run().id());
+            var base = fixture.estimate(run.execution(), pending, fixture.limits()).input();
+            var snapshot = TaskContextSnapshot.render(fixture.database().taskStore().findLatest(taskId).orElseThrow(),
+                    run.session().workspace());
+            List<Message> messages = new ArrayList<>(base.messages());
+            messages.addFirst(snapshot.message());
+            var input = new ModelInput(base.options(), base.systemInstructions(), messages, base.tools());
+            var request = new ModelRequest("mr-run-1-t1", run.run().id(), Optional.empty(), 1, input);
+            List<String> included = pending.stream().map(SessionMessage::id).toList();
+
+            var invalid = new TaskContextSnapshot.Injection(taskId, snapshot.version() + 1, 0);
+            assertThrows(IllegalStateException.class, () -> fixture.store().saveExecutorTurn(request, included,
+                    Optional.empty(), Optional.of(invalid)));
+            assertTrue(fixture.store().readTurnProgress(request.id()).isEmpty());
+            assertEquals(pending, fixture.store().readPendingExecutorMessages(run.run().id()));
+            assertTrue(fixture.history().readTaskContextInjections(run.session().id(), Optional.empty()).isEmpty());
+
+            var valid = new TaskContextSnapshot.Injection(taskId, snapshot.version(), 0);
+            fixture.store().saveExecutorTurn(request, included, Optional.empty(), Optional.of(valid));
+            assertEquals(snapshot, fixture.history().readTaskContextInjections(run.session().id(), Optional.empty())
+                    .get(request.id()));
         }
     }
 
@@ -211,6 +532,56 @@ class TaskMemoryContextTest {
     private ContextExecutionFixture fixture(ModelAdapter adapter) {
         return new ContextExecutionFixture(folder, new ContextAssembler.Limits(200000, 160000, 4000), 2,
                 database -> database.contextSummaryStore(), adapter);
+    }
+
+    /**
+     * 读取正式提交的指定 Turn 输入。
+     *
+     * @param fixture 当前 SQLite 和 Runtime 测试设施
+     * @param requestId 待读取的 Turn ID
+     * @return 该 Turn 保存的完整模型输入
+     */
+    private static ModelInput savedInput(ContextExecutionFixture fixture, String requestId) {
+        return fixture.store().readTurnProgress(requestId).orElseThrow().request().input();
+    }
+
+    /**
+     * 比较同一路由和摘要边界下两次请求的系统指令、配置和消息前缀。
+     *
+     * @param earlier 上一次实际保存的模型输入
+     * @param later 后续 Run 保存的模型输入
+     */
+    private static void assertPrefix(ModelInput earlier, ModelInput later) {
+        assertEquals(earlier.systemInstructions(), later.systemInstructions());
+        assertEquals(earlier.options(), later.options());
+        assertEquals(earlier.tools(), later.tools());
+        assertEquals(earlier.messages(), later.messages().subList(0, earlier.messages().size()));
+    }
+
+    /**
+     * 读取单块文本消息正文。
+     *
+     * @param message 自动快照、用户要求、待处理提示或摘要消息
+     * @return 消息的正文
+     */
+    private static String text(Message message) {
+        return ((TextBlock) message.content().getFirst()).text();
+    }
+
+    /**
+     * 发布一版删除当前条目并将旧共享条目移到另一个 Workspace 的快照。
+     *
+     * @param store 负责发布不可变快照的存储
+     * @param session 原先可见共享条目的会话
+     */
+    private void changeMemoryScope(SqliteTaskStore store, Session session) {
+        TaskSnapshot base = store.findLatest(session.taskId()).orElseThrow();
+        List<MemoryEdit> edits = List.of(
+                MemoryEdit.remove("当前", Scope.of(session.workspace()), "条目已过期", List.of(1L), List.of()),
+                MemoryEdit.remove("共享", Scope.shared(), "改为局部记忆", List.of(1L), List.of()),
+                MemoryEdit.add("共享", Scope.of(folder.resolve("other-workspace")), "原先共享正文", List.of(1L), List.of()));
+        store.publish(new Publication(session.taskId(), base.version(), TaskMemoryEditor.apply(base.memory(), edits),
+                edits, List.of(), List.of(), List.of(), "调整记忆作用域")).orElseThrow();
     }
 
     /**
@@ -374,6 +745,9 @@ class TaskMemoryContextTest {
         /** 已执行的动作数。 */
         private final AtomicInteger index = new AtomicInteger();
 
+        /** 发送到脚本适配器的原请求，用于核对重试与摘要输入。 */
+        private final List<ModelRequest> requests = new ArrayList<>();
+
         /**
          * 创建包装适配器。
          *
@@ -397,6 +771,7 @@ class TaskMemoryContextTest {
         @Override
         public AttemptResult complete(ModelRequest request, int attemptNumber,
                 java.util.function.Consumer<StreamUpdate> onUpdate) throws InterruptedException {
+            requests.add(request);
             AttemptResult result = delegate.complete(request, attemptNumber, onUpdate);
             int next = index.getAndIncrement();
             if (next < actions.size()) {

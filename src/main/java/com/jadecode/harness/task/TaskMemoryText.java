@@ -20,7 +20,7 @@ public final class TaskMemoryText {
     }
 
     /**
-     * 生成 Executor 上下文中的 Task 记忆。
+     * 生成带固定边界标记的 Executor 自动快照正文。
      *
      * @param snapshot 最新已发布快照
      * @param workspace 当前 Session 的 Workspace
@@ -28,7 +28,8 @@ public final class TaskMemoryText {
      */
     public static String forContext(TaskSnapshot snapshot, Path workspace) {
         StringBuilder text = new StringBuilder();
-        text.append("Task ").append(snapshot.taskId()).append(" 版本 ").append(snapshot.version())
+        text.append("【Harness Task 自动快照】\n")
+                .append("Task ").append(snapshot.taskId()).append(" 版本 ").append(snapshot.version())
                 .append("（内容版本 ").append(snapshot.contentVersion()).append("）\n")
                 .append("共享目标:\n").append(snapshot.definition().goal()).append('\n')
                 .append("共享约束:\n");
@@ -50,8 +51,7 @@ public final class TaskMemoryText {
         text.append("其他 Workspace 的记忆不在本次输入中；如需完整内容可调用 ")
                 .append(TaskToolNames.READ_TASK_MEMORY).append("。\n");
         appendCoverage(text, snapshot.coveredHistory());
-        text.append("冲突处理: Task、Context Summary 和近期 History 冲突时，先比较证据对当前交付和 Workspace 的"
-                + "适用范围，再采用最新且直接相关的证据；证据不足时核对现场。\n");
+        text.append("【Harness Task 自动快照结束】");
         return text.toString();
     }
 

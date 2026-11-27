@@ -396,24 +396,21 @@ class StandardContextAssemblerTest {
     }
 
     /**
-     * 上一份输入原样保留在开头时使用实测输入量加新增内容估算，配置变化或摘要替换前缀时重新估算整份输入。
+     * 使用同一个组装器生成首份固定输入，验证前缀保持时使用实测输入加新增内容估算。
+     * 系统指令变化或摘要替换历史时，重新估算整份输入。
      */
     @Test
     void estimatesFromMeasuredUsageWhenPrefixIsPreserved() {
         try (ContextExecutionFixture fixture = fixture(Map.of(), textReply("默认回复"))) {
             StartedRun run = fixture.startRun("读取文件。", 8);
             String runId = run.run().id();
-            String messageId = fixture.store().readPendingExecutorMessages(runId).getFirst().id();
             SessionMessage message = fixture.store().readPendingExecutorMessages(runId).getFirst();
             String requestId = "mr-" + runId + "-t1";
-            ModelInput seededInput = new ModelInput(fixture.settings().modelOptions().base(),
-                    fixture.settings().executorSystemInstructions(),
-                    List.of(new Message(Message.Role.USER, List.of(new TextBlock(message.body())),
-                            Optional.of(SessionMessage.Source.USER))),
-                    fixture.settings().toolCatalog(AgentRole.EXECUTOR).definitions());
+            Limits wide = new Limits(100000, 90000, EXCERPT_CHARS);
+            ModelInput seededInput = assemble(fixture, run.execution(), List.of(message), wide).input();
             fixture.store().saveExecutorTurn(
-                    new ModelRequest(requestId, runId, Optional.empty(), 1, seededInput), List.of(messageId),
-                    Optional.empty());
+                    new ModelRequest(requestId, runId, Optional.empty(), 1, seededInput), List.of(message.id()),
+                    Optional.empty(), Optional.empty());
             String replyId = "reply-" + runId + "-t1";
             Message reply = new Message(Message.Role.ASSISTANT, List.of(new ToolCallBlock("provider-call",
                     "read_file", args("{\"path\":\"notes.txt\"}"))), Optional.empty());
@@ -422,7 +419,6 @@ class StandardContextAssemblerTest {
             fixture.store().saveToolResult(new ToolResult("call-" + runId + "-t1-b0", ToolResult.Status.SUCCESS,
                     "读取完成。", ToolResult.Source.WORKER, Optional.empty()));
 
-            Limits wide = new Limits(100000, 90000, EXCERPT_CHARS);
             Assembly assembly = assemble(fixture, run.execution(), List.of(), wide);
             List<Message> previous = fixture.history().readMeasuredInput(requestId).orElseThrow().input().messages();
             assertEquals(Optional.of(1000), fixture.history().readMeasuredInput(requestId).orElseThrow()
@@ -498,7 +494,7 @@ class StandardContextAssemblerTest {
                 List.of());
         fixture.store().saveExecutorTurn(
                 new ModelRequest("mr-" + runId + "-t1", runId, Optional.empty(), 1, input),
-                pending.stream().map(SessionMessage::id).toList(), Optional.empty());
+                pending.stream().map(SessionMessage::id).toList(), Optional.empty(), Optional.empty());
     }
 
     /**

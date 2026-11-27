@@ -3,6 +3,8 @@ package com.jadecode.harness.context;
 import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.runtime.AgentLoop.Execution;
 import com.jadecode.harness.session.SessionMessage;
+import com.jadecode.harness.task.TaskContextSnapshot;
+import com.jadecode.harness.task.TaskContextSnapshot.Injection;
 import com.jadecode.harness.verifier.VerificationStore.VerificationRun;
 import java.util.List;
 import java.util.Objects;
@@ -12,7 +14,8 @@ import java.util.Optional;
 public interface ContextAssembler {
 
     /**
-     * Executor 组装系统指令、可选的 Task 记忆、最近已提交的摘要、摘要之后的会话 History 及本次纳入的消息。
+     * Executor 组装固定系统指令、最近已提交的摘要和摘要之后的会话 History。
+     * History 按原 Turn 位置重放 Task 自动快照，需要注入新快照时放在本次纳入的消息之前。
      * Verifier 依据验收 ID 读取正式验收记录，组装系统指令、提交时固定的交付目标和需求来源、该次验收的摘要与 History。
      * 消息按实际使用位置组装，保留用户和 Harness 文本各自的来源及助手回复的原始块顺序。
      *
@@ -22,10 +25,18 @@ public interface ContextAssembler {
      * 重启后的新请求沿用同样的组装过程，重试中的请求直接使用原持久化快照。</p>
      *
      * @param request 当前角色、模型配置及 Executor 本次可纳入的待处理消息
-     * @return 待保存的输入、Executor 实际纳入的新消息 ID 和窗口检查结果
-     * @throws IllegalArgumentException Verifier 请求携带待处理会话消息
+     * @return 待保存的输入、Executor 实际纳入的新消息 ID、注入位置和窗口检查结果
+     * @throws IllegalArgumentException Verifier 请求携带待处理会话消息或 Task 快照
      */
     Assembly assemble(Request request);
+
+    /**
+     * 读取 Executor 最近仍按原文保留的自动快照，供刷新失败时回退。
+     *
+     * @param sessionId 当前 Executor 的会话 ID
+     * @return 摘要覆盖端点之后最后一次自动注入，未保留时为空
+     */
+    Optional<TaskContextSnapshot> lastVisibleTaskContext(String sessionId);
 
     /**
      * 指定需要组装的新模型请求。
@@ -35,13 +46,13 @@ public interface ContextAssembler {
      * @param systemInstructions 当前角色使用的指令
      * @param tools 本次请求可使用的工具定义
      * @param pendingMessages Executor 按会话顺序选择的待处理消息，Verifier 使用空列表
-     * @param taskMemory 当前适用的已发布 Task 记忆，独立会话可以为空
+     * @param taskMemory 当前选定的完整 Task 快照，尚未装入或独立验收时为空
      * @param limits 窗口与工具结果片段的配置
      * @param verification 本次独立验收的受理资料，Executor 请求为空
      */
     record Request(Execution execution, ModelInput.Options options, String systemInstructions,
-            List<ModelInput.ToolDefinition> tools, List<SessionMessage> pendingMessages, Optional<String> taskMemory,
-            Limits limits, Optional<VerificationRun> verification) {
+            List<ModelInput.ToolDefinition> tools, List<SessionMessage> pendingMessages,
+            Optional<TaskContextSnapshot> taskMemory, Limits limits, Optional<VerificationRun> verification) {
 
         /**
          * 保存一次上下文组装请求。
@@ -51,7 +62,7 @@ public interface ContextAssembler {
          * @param systemInstructions 当前角色使用的指令
          * @param tools 本次请求可使用的工具定义
          * @param pendingMessages Executor 按会话顺序选择的待处理消息，Verifier 使用空列表
-         * @param taskMemory 当前适用的已发布 Task 记忆，独立会话可以为空
+         * @param taskMemory 当前选定的完整 Task 快照，尚未装入或独立验收时为空
          * @param limits 窗口与工具结果片段的配置
          * @param verification 本次独立验收的受理资料，Executor 请求为空
          */
@@ -84,9 +95,10 @@ public interface ContextAssembler {
      * @param includedMessageIds Executor 已纳入本次输入的待处理 Session 消息 ID，按受理顺序排列，Verifier 使用空列表
      * @param estimatedInputTokens 按所用模型估算的输入 token 数
      * @param windowStatus 输入与配置限制的关系
+     * @param taskInjection 本次新增的自动快照位置，复用历史或未注入时为空
      */
     record Assembly(ModelInput input, List<String> includedMessageIds, int estimatedInputTokens,
-            WindowStatus windowStatus) {
+            WindowStatus windowStatus, Optional<Injection> taskInjection) {
     }
 
     /** 提供 Runtime 判断是否压缩或中止所需的窗口状态。 */

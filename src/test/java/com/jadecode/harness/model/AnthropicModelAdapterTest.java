@@ -26,8 +26,10 @@ import com.jadecode.harness.model.ModelAdapter.StreamUpdate;
 import com.jadecode.harness.model.ModelAdapter.Success;
 import com.jadecode.harness.model.ModelAdapter.TextDelta;
 import com.jadecode.harness.model.ModelAdapter.ToolArgumentsDelta;
+import com.jadecode.harness.session.SessionMessage.Source;
 import java.net.ServerSocket;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import org.junit.jupiter.api.AfterEach;
@@ -229,6 +231,65 @@ class AnthropicModelAdapterTest {
         assertThrows(IllegalArgumentException.class, () -> adapter
                 .complete(executorRequest("unknown-provider", "unknown-model", Optional.empty()), 1, update -> {
                 }));
+    }
+
+    /**
+     * 通过实际发送的协议 JSON 核对 Task 追加保留旧消息的角色和有序内容块。
+     * 新快照可合并进最后一条用户消息，跟在既有工具结果和文本之后。
+     *
+     * @throws Exception 桩服务启动、请求发送或回执读取失败
+     */
+    @Test
+    void appendingTaskSnapshotPreservesPreviouslySentContentBlocks() throws Exception {
+        stub = AnthropicStubServer.start();
+        AnthropicModelAdapter adapter = bothProviders(stub);
+        ModelInput base = executorRequest("opencode-go", "deepseek-v4.1-flash", Optional.of("same-session")).input();
+        String system = "固定 Executor 指令和 Task 快照使用规则。";
+        Message firstTask = new Message(Message.Role.USER,
+                List.of(new TextBlock("【Harness Task 自动快照】\nTask t 版本 1")), Optional.of(Source.HARNESS));
+        List<Message> oldMessages = new ArrayList<>();
+        oldMessages.add(firstTask);
+        oldMessages.addAll(base.messages());
+        List<Message> newMessages = new ArrayList<>(oldMessages);
+        newMessages.add(new Message(Message.Role.USER,
+                List.of(new TextBlock("【Harness Task 自动快照】\nTask t 版本 2")), Optional.of(Source.HARNESS)));
+        newMessages.add(new Message(Message.Role.USER,
+                List.of(new TextBlock("新的用户要求")), Optional.of(Source.USER)));
+
+        ModelRequest earlier = new ModelRequest("old", "run-a", Optional.empty(), 1,
+                new ModelInput(base.options(), system, oldMessages, base.tools()));
+        ModelRequest later = new ModelRequest("new", "run-b", Optional.empty(), 1,
+                new ModelInput(base.options(), system, newMessages, base.tools()));
+        for (ModelRequest request : List.of(earlier, later)) {
+            stub.enqueue(new StubResponse(200, "text/event-stream", textOnlyScript("已收到。")));
+            assertInstanceOf(Success.class, adapter.complete(request, 1, update -> {
+            }));
+        }
+        CapturedRequest oldRequest = stub.awaitRequest();
+        CapturedRequest newRequest = stub.awaitRequest();
+        assertEquals(oldRequest.header("x-opencode-session"), newRequest.header("x-opencode-session"));
+        JsonNode before = oldRequest.bodyJson();
+        JsonNode after = newRequest.bodyJson();
+        for (String field : List.of("system", "tools", "model", "thinking", "output_config", "max_tokens")) {
+            assertEquals(before.get(field), after.get(field));
+        }
+        JsonNode beforeMessages = before.path("messages");
+        JsonNode afterMessages = after.path("messages");
+        assertEquals(3, beforeMessages.size());
+        assertEquals(3, afterMessages.size());
+        assertEquals(beforeMessages.get(0), afterMessages.get(0));
+        assertEquals(beforeMessages.get(1), afterMessages.get(1));
+        assertEquals("thinking", afterMessages.get(1).path("content").get(0).path("type").asText());
+        String toolId = afterMessages.get(1).path("content").get(1).path("id").asText();
+        assertEquals("user", afterMessages.get(2).path("role").asText());
+        JsonNode oldBlocks = beforeMessages.get(2).path("content");
+        JsonNode newBlocks = afterMessages.get(2).path("content");
+        assertEquals(oldBlocks.get(0), newBlocks.get(0));
+        assertEquals(oldBlocks.get(1), newBlocks.get(1));
+        assertEquals(toolId, newBlocks.get(0).path("tool_use_id").asText());
+        assertTrue(newBlocks.get(2).path("text").asText().contains("版本 2"));
+        assertEquals("新的用户要求", newBlocks.get(3).path("text").asText());
+        assertEquals(4, newBlocks.size());
     }
 
     /**

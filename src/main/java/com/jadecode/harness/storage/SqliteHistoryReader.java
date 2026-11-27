@@ -8,12 +8,14 @@ import com.jadecode.harness.storage.RunTimelineEvents.TaskContextWait;
 import com.jadecode.harness.storage.RunTimelineEvents.VerificationRequested;
 import com.jadecode.harness.storage.RunTimelineEvents.VerificationResult;
 import com.jadecode.harness.storage.SqliteDatabase.ReplyRow;
+import com.jadecode.harness.task.TaskContextSnapshot;
 import com.jadecode.harness.tool.ToolResult;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -21,6 +23,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.SequencedMap;
 
 /**
  * 基于 Xerial JDBC 的历史读取器，从已提交的 SQLite 记录组装 Session History、
@@ -102,6 +105,56 @@ public final class SqliteHistoryReader implements HistoryReader {
                         frame.turnNumber(), reply, results));
             }
             return turns;
+        });
+    }
+
+    /**
+     * 按历史顺序读取摘要覆盖端点之后登记的自动快照，只从各输入中提取对应消息。
+     * 内容版本取自注入所关联的不可变 Task 版本。
+     *
+     * @param sessionId 自动注入所属的会话 ID
+     * @param coveredThroughTurnId 排除的摘要覆盖端点，无摘要时为空
+     * @return 以 Executor Turn ID 索引的已提交自动注入
+     * @throws IllegalStateException 定位的快照消息不存在或读取失败
+     */
+    @Override
+    public SequencedMap<String, TaskContextSnapshot> readTaskContextInjections(String sessionId,
+            Optional<String> coveredThroughTurnId) {
+        Objects.requireNonNull(sessionId, "sessionId");
+        Objects.requireNonNull(coveredThroughTurnId, "coveredThroughTurnId");
+        return database.read(db -> {
+            SequencedMap<String, TaskContextSnapshot> injections = new LinkedHashMap<>();
+            try (PreparedStatement find = db.jdbc().prepareStatement("""
+                    SELECT t.id, i.task_id, i.task_version, v.content_version,
+                        json_extract(t.input_snapshot, '$.messages[' || i.message_index || ']') AS message
+                    FROM executor_turn_task_injections i
+                    JOIN executor_turns t ON t.id = i.executor_turn_id
+                    JOIN executor_runs r ON r.id = t.executor_run_id
+                    JOIN task_versions v ON v.task_id = i.task_id AND v.version = i.task_version
+                    WHERE r.session_id = ? AND (? IS NULL OR (r.run_no, t.turn_no) > (
+                        SELECT br.run_no, b.turn_no FROM executor_turns b
+                        JOIN executor_runs br ON br.id = b.executor_run_id
+                        WHERE b.id = ? AND br.session_id = r.session_id
+                    ))
+                    ORDER BY r.run_no, t.turn_no
+                    """)) {
+                find.setString(1, sessionId);
+                find.setString(2, coveredThroughTurnId.orElse(null));
+                find.setString(3, coveredThroughTurnId.orElse(null));
+                try (ResultSet rows = find.executeQuery()) {
+                    while (rows.next()) {
+                        String turnId = rows.getString("id");
+                        String message = rows.getString("message");
+                        if (message == null) {
+                            throw new IllegalStateException("Task 注入定位的消息不存在: " + turnId);
+                        }
+                        injections.put(turnId, new TaskContextSnapshot(rows.getString("task_id"),
+                                rows.getLong("task_version"), rows.getLong("content_version"),
+                                ModelJson.readMessage(message)));
+                    }
+                }
+            }
+            return Collections.unmodifiableSequencedMap(injections);
         });
     }
 

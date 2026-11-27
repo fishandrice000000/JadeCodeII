@@ -162,7 +162,7 @@ class StandardSessionApiTest {
 
             ModelRequest request = new ModelRequest("mr-1", receipt.runId(), Optional.empty(), 1,
                     scenario.modelProgress().request().input());
-            store.saveExecutorTurn(request, List.of(receipt.messageId()), Optional.empty());
+            store.saveExecutorTurn(request, List.of(receipt.messageId()), Optional.empty(), Optional.empty());
             ObjectNode arguments = JsonNodeFactory.instance.objectNode().put("command", "make test");
             Message message = new Message(Message.Role.ASSISTANT,
                     List.of(new ContentBlock.ToolCallBlock("provider-1", "shell", arguments)), Optional.empty());

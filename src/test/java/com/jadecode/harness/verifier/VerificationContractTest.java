@@ -155,7 +155,7 @@ class VerificationContractTest {
                     List.of());
             fixture.store().saveExecutorTurn(new ModelRequest("mr-run-1-t2", first.runId(),
                     Optional.empty(), 2, input), pendingIds,
-                    Optional.of(new DeliveryJudgement(newDeliveryRequired, "测试判定", 1)));
+                    Optional.of(new DeliveryJudgement(newDeliveryRequired, "测试判定", 1)), Optional.empty());
             assertEquals(newDeliveryRequired ? 2 : 1, fixture.store().readDeliveryState(first.runId()).generation());
             assertEquals(expected, fixture.coordinator().checkCompletion(first.runId()));
         } catch (Exception failure) {

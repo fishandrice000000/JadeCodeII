@@ -227,7 +227,7 @@ class SqliteToolAuthorizationStoreTest {
         assertEquals(StartResult.STARTED, store.tryStartRun(runId));
         store.saveExecutorTurn(
                 StorageStory.request("model-request-" + suffix, runId, scenario), List.of(first.messageId()),
-                Optional.empty());
+                Optional.empty(), Optional.empty());
         StoredModelReply fixture = StorageStory.reply("model-reply-" + suffix, "model-request-" + suffix,
                 scenario);
         List<ToolCall> calls = fixture.toolCalls().stream()

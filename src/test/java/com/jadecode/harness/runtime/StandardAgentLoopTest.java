@@ -192,7 +192,7 @@ class StandardAgentLoopTest {
             // 预先保存请求并累计两次尝试，模拟重启前已耗尽
             String requestId = "mr-run-1-t1";
             fixture.store().saveExecutorTurn(new ModelRequest(requestId, started.runId(), Optional.empty(),
-                    1, fixtureInput()), List.of(started.messageId()), Optional.empty());
+                    1, fixtureInput()), List.of(started.messageId()), Optional.empty(), Optional.empty());
             ModelAttemptFixture.start(fixture.database(), requestId);
             ModelAttemptFixture.start(fixture.database(), requestId);
             List<String> attempted = new CopyOnWriteArrayList<>();
@@ -313,7 +313,7 @@ class StandardAgentLoopTest {
             StartedRun started = fixture.startRun("处理文件。", 8);
             String requestId = "mr-run-1-t1";
             fixture.store().saveExecutorTurn(new ModelRequest(requestId, started.runId(), Optional.empty(),
-                    1, fixtureInput()), List.of(started.messageId()), Optional.empty());
+                    1, fixtureInput()), List.of(started.messageId()), Optional.empty(), Optional.empty());
 
             ModelAttemptFixture.saveReply(fixture.database(), new StoredModelReply("reply-run-1-t1", requestId,
                     new Message(Message.Role.ASSISTANT, List.of(new TextBlock("此前完成。")), Optional.empty()),
@@ -389,7 +389,7 @@ class StandardAgentLoopTest {
     private static void settleSingleCallBatch(RuntimeFixture fixture, StartedRun started) {
         String requestId = "mr-" + started.runId() + "-t1";
         fixture.store().saveExecutorTurn(new ModelRequest(requestId, started.runId(), Optional.empty(), 1,
-                fixtureInput()), List.of(started.messageId()), Optional.empty());
+                fixtureInput()), List.of(started.messageId()), Optional.empty(), Optional.empty());
         String replyId = "reply-" + started.runId() + "-t1";
         ObjectNode arguments = JsonNodeFactory.instance.objectNode().put("path", "notes.txt");
         ToolCallBlock block = new ToolCallBlock("provider-read", "read_file", arguments);

@@ -311,7 +311,7 @@ class StandardAgentLoopBatchTest {
             sessionId = session.id();
             assertEquals(StartResult.STARTED, store.tryStartRun(runId));
             store.saveExecutorTurn(new ModelRequest("mr-run-1-t1", runId, Optional.empty(), 1,
-                    fixtureInput()), List.of(receipt.messageId()), Optional.empty());
+                    fixtureInput()), List.of(receipt.messageId()), Optional.empty(), Optional.empty());
             String replyId = "reply-run-1-t1";
             ToolCall write = new ToolCall("call-run-1-t1-b0", replyId, 0);
             ToolCall read = new ToolCall("call-run-1-t1-b1", replyId, 2);

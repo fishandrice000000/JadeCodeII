@@ -54,7 +54,7 @@ class SqliteVerificationStoreTest {
                             started.runId, Optional.empty(), 2,
                             new com.jadecode.harness.model.ModelInput(fixture.settings().modelOptions().base(), "固定输入",
                                     List.of(), List.of())),
-                            List.of(), Optional.empty()));
+                            List.of(), Optional.empty(), Optional.empty()));
             assertThrows(NoSuchElementException.class,
                     () -> fixture.verifications().readHistory("verification-missing"));
         } catch (Exception failure) {

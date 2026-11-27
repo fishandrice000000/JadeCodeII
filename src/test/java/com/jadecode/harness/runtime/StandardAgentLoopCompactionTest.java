@@ -314,7 +314,7 @@ class StandardAgentLoopCompactionTest {
         String requestId = "mr-" + runId + "-t" + turn;
         fixture.store().saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), turn,
                 new ModelInput(fixture.settings().modelOptions().base(), "固定输入", List.of(), List.of())),
-                List.of(messageId), Optional.empty());
+                List.of(messageId), Optional.empty(), Optional.empty());
         ModelAttemptFixture.saveReply(fixture.database(),
                 new StoredModelReply("reply-" + runId + "-t" + turn, requestId,
                         new Message(Message.Role.ASSISTANT, List.of(new TextBlock(replyText)), Optional.empty()),
@@ -335,7 +335,7 @@ class StandardAgentLoopCompactionTest {
         String requestId = "mr-" + runId + "-t" + turn;
         fixture.store().saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), turn,
                 new ModelInput(fixture.settings().modelOptions().base(), "固定输入", List.of(), List.of())),
-                List.of(messageId), Optional.empty());
+                List.of(messageId), Optional.empty(), Optional.empty());
         String replyId = "reply-" + runId + "-t" + turn;
         Message message = new Message(Message.Role.ASSISTANT, List.of(new ToolCallBlock("provider-compact",
                 "compact_context", args("{}"))), Optional.empty());

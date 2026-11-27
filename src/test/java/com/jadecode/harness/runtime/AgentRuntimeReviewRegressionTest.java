@@ -127,7 +127,7 @@ class AgentRuntimeReviewRegressionTest {
             runId = first.runId();
             assertEquals(StartResult.STARTED, store.tryStartRun(runId));
             store.saveExecutorTurn(new ModelRequest("mr-run-1-t1", runId, Optional.empty(), 1,
-                    fixtureInput()), List.of(first.messageId()), Optional.empty());
+                    fixtureInput()), List.of(first.messageId()), Optional.empty(), Optional.empty());
 
             ModelAttemptFixture.saveReply(database,
                     new StoredModelReply("reply-run-1-t1", "mr-run-1-t1", textMessage("第一次答复。"),
@@ -308,7 +308,7 @@ class AgentRuntimeReviewRegressionTest {
             runId = first.runId();
             assertEquals(StartResult.STARTED, store.tryStartRun(runId));
             store.saveExecutorTurn(new ModelRequest("mr-run-1-t1", runId, Optional.empty(), 1,
-                    fixtureInput()), List.of(first.messageId()), Optional.empty());
+                    fixtureInput()), List.of(first.messageId()), Optional.empty(), Optional.empty());
             String replyId = "reply-run-1-t1";
             ToolCall read = new ToolCall("call-run-1-t1-b0", replyId, 0);
             ModelAttemptFixture.saveReply(database,
@@ -351,7 +351,7 @@ class AgentRuntimeReviewRegressionTest {
             runId = first.runId();
             assertEquals(StartResult.STARTED, store.tryStartRun(runId));
             store.saveExecutorTurn(new ModelRequest("mr-run-1-t1", runId, Optional.empty(), 1,
-                    fixtureInput()), List.of(first.messageId()), Optional.empty());
+                    fixtureInput()), List.of(first.messageId()), Optional.empty(), Optional.empty());
             String replyId = "reply-run-1-t1";
             ToolCall read = new ToolCall("call-run-1-t1-b0", replyId, 0);
             ToolCall second = new ToolCall("call-run-1-t1-b1", replyId, 1);
@@ -547,7 +547,7 @@ class AgentRuntimeReviewRegressionTest {
             runId = first.runId();
             assertEquals(StartResult.STARTED, store.tryStartRun(runId));
             store.saveExecutorTurn(new ModelRequest("mr-run-1-t1", runId, Optional.empty(), 1,
-                    fixtureInput()), List.of(first.messageId()), Optional.empty());
+                    fixtureInput()), List.of(first.messageId()), Optional.empty(), Optional.empty());
             ModelAttemptFixture.saveReply(database, new StoredModelReply("reply-run-1-t1", "mr-run-1-t1",
                     textMessageWith(readCall("p-read")),
                     List.of(new ToolCall("call-run-1-t1-b0", "reply-run-1-t1", 0))), Optional.empty());
@@ -586,7 +586,7 @@ class AgentRuntimeReviewRegressionTest {
             runId = first.runId();
             assertEquals(StartResult.STARTED, store.tryStartRun(runId));
             store.saveExecutorTurn(new ModelRequest("mr-run-1-t1", runId, Optional.empty(), 1,
-                    fixtureInput()), List.of(first.messageId()), Optional.empty());
+                    fixtureInput()), List.of(first.messageId()), Optional.empty(), Optional.empty());
             ModelAttemptFixture.saveReply(database, new StoredModelReply("reply-run-1-t1", "mr-run-1-t1",
                     textMessageWith(readCall("p-read")),
                     List.of(new ToolCall("call-run-1-t1-b0", "reply-run-1-t1", 0))), Optional.empty());
@@ -1064,7 +1064,7 @@ class AgentRuntimeReviewRegressionTest {
         private void commitTextReply(String runId, String requestId, String replyId, String text,
                 List<String> includedMessageIds) {
             store.saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), 1, fixtureInput()),
-                    includedMessageIds, Optional.empty());
+                    includedMessageIds, Optional.empty(), Optional.empty());
 
             ModelAttemptFixture.saveReply(database,
                     new StoredModelReply(replyId, requestId, textMessage(text), List.of()),
@@ -1084,7 +1084,7 @@ class AgentRuntimeReviewRegressionTest {
         private void commitSingleCallReply(String runId, String requestId, String replyId, String toolCallId,
                 ToolCallBlock block, List<String> includedMessageIds) {
             store.saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), 1, fixtureInput()),
-                    includedMessageIds, Optional.empty());
+                    includedMessageIds, Optional.empty(), Optional.empty());
             ModelAttemptFixture.saveReply(database, new StoredModelReply(replyId, requestId, textMessageWith(block),
                     List.of(new ToolCall(toolCallId, replyId, 0))), Optional.empty());
         }
@@ -1102,7 +1102,7 @@ class AgentRuntimeReviewRegressionTest {
         private void commitTwoCallReply(String runId, String requestId, String replyId, ToolCallBlock first,
                 ToolCallBlock second, List<String> includedMessageIds) {
             store.saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), 1, fixtureInput()),
-                    includedMessageIds, Optional.empty());
+                    includedMessageIds, Optional.empty(), Optional.empty());
             ModelAttemptFixture.saveReply(
                     database, new StoredModelReply(replyId, requestId, textMessageWith(first, second),
                             List.of(new ToolCall("call-run-1-t1-b0", replyId, 0),

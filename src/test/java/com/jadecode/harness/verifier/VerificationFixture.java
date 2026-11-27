@@ -318,7 +318,7 @@ final class VerificationFixture implements AutoCloseable {
         String requestId = "mr-" + runId + "-t" + turn;
         ModelInput input = new ModelInput(settings.modelOptions().base(), "固定输入", List.of(), List.of());
         store.saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), turn, input),
-                messageIds, Optional.of(new DeliveryJudgement(required, "测试交付要求", 1)));
+                messageIds, Optional.of(new DeliveryJudgement(required, "测试交付要求", 1)), Optional.empty());
         Message message = new Message(Message.Role.ASSISTANT,
                 List.of(new ToolCallBlock("provider-submit", VerificationTools.SUBMIT_VERIFICATION,
                         deliveryArguments(goal))),
@@ -346,7 +346,7 @@ final class VerificationFixture implements AutoCloseable {
         String requestId = "mr-" + runId + "-t" + turn;
         ModelInput input = new ModelInput(settings.modelOptions().base(), "固定输入", List.of(), List.of());
         store.saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), turn, input),
-                messageIds, Optional.empty());
+                messageIds, Optional.empty(), Optional.empty());
         Message message = new Message(Message.Role.ASSISTANT,
                 List.of(new ToolCallBlock("provider-" + callId, toolName, arguments)), Optional.empty());
         String replyId = "reply-" + runId + "-t" + turn;

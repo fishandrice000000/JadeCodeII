@@ -395,7 +395,7 @@ class StandardContextCompactorTest {
         String messageId = fixture.appendUserMessage(body);
         String requestId = "mr-" + runId + "-t" + turn;
         fixture.store().saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), turn,
-                emptyInput()), List.of(messageId), Optional.empty());
+                emptyInput()), List.of(messageId), Optional.empty(), Optional.empty());
         ModelAttemptFixture.saveReply(fixture.database(),
                 new StoredModelReply("reply-" + runId + "-t" + turn, requestId,
                         textMessage("回复 " + turn), List.of()),
@@ -414,7 +414,7 @@ class StandardContextCompactorTest {
         String messageId = fixture.appendUserMessage(body);
         String requestId = "mr-" + runId + "-t" + turn;
         fixture.store().saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), turn,
-                emptyInput()), List.of(messageId), Optional.empty());
+                emptyInput()), List.of(messageId), Optional.empty(), Optional.empty());
         String replyId = "reply-" + runId + "-t" + turn;
         Message message = new Message(Message.Role.ASSISTANT, List.of(new ToolCallBlock("provider-tool",
                 "read_file", JsonNodeFactory.instance.objectNode().put("path", "notes.txt"))), Optional.empty());
@@ -432,7 +432,7 @@ class StandardContextCompactorTest {
         String messageId = fixture.appendUserMessage("先压缩上下文。");
         String requestId = "mr-" + runId + "-t1";
         fixture.store().saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), 1,
-                emptyInput()), List.of(messageId), Optional.empty());
+                emptyInput()), List.of(messageId), Optional.empty(), Optional.empty());
         String replyId = "reply-" + runId + "-t1";
         Message message = new Message(Message.Role.ASSISTANT, List.of(new ToolCallBlock("provider-compact",
                 "compact_context", JsonNodeFactory.instance.objectNode())), Optional.empty());
@@ -452,7 +452,7 @@ class StandardContextCompactorTest {
      */
     private static void seedRequest(ContextExecutionFixture fixture, String runId, long turn) {
         fixture.store().saveExecutorTurn(new ModelRequest("mr-" + runId + "-t" + turn, runId,
-                Optional.empty(), turn, emptyInput()), List.of(), Optional.empty());
+                Optional.empty(), turn, emptyInput()), List.of(), Optional.empty(), Optional.empty());
     }
 
     /**

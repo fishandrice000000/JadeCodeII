@@ -299,6 +299,7 @@ public final class StandardContextCompactor implements ContextCompactor {
     /**
      * 生成参与摘要的历史前缀说明。已纳入该 turn 的用户与 Harness 消息、助手正文和工具调用、
      * 已提交的工具结果以及工具结果缺失时的未确定说明都按顺序写入。
+     * Executor 自动注入的 Task 快照另存于请求输入，压缩材料只读取会话消息、回复和工具结果。
      * 中止 run 中残缺的 turn 额外携带持久化的中止原因。
      *
      * @param turns 参与本次摘要的模型 turn，按历史顺序排列

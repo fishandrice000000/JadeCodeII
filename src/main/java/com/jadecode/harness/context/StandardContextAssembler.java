@@ -1,17 +1,18 @@
 package com.jadecode.harness.context;
 
-import com.jadecode.harness.model.ModelInputTokenEstimator;
-
 import com.jadecode.harness.context.ContextSummaryStore.ContextSummary;
 import com.jadecode.harness.model.ContentBlock.TextBlock;
 import com.jadecode.harness.model.ContentBlock.ToolResultContent;
 import com.jadecode.harness.model.Message;
 import com.jadecode.harness.model.ModelInput;
+import com.jadecode.harness.model.ModelInputTokenEstimator;
 import com.jadecode.harness.session.Run;
 import com.jadecode.harness.session.SessionMessage;
 import com.jadecode.harness.storage.HistoryReader;
 import com.jadecode.harness.storage.HistoryReader.ModelTurn;
 import com.jadecode.harness.storage.HistoryReader.SessionHistory;
+import com.jadecode.harness.task.TaskContextSnapshot;
+import com.jadecode.harness.task.TaskContextSnapshot.Injection;
 import com.jadecode.harness.tool.ToolCall;
 import com.jadecode.harness.tool.ToolResult;
 import com.jadecode.harness.verifier.VerificationStore.VerificationRun;
@@ -25,13 +26,20 @@ import java.util.Optional;
 
 /**
  * 基于已提交 History 和最近已提交 Context Summary 组装模型请求。
- * 消息按首次进入模型请求的位置排列：先放摘要，再放摘要覆盖边界之后各 turn 实际纳入的用户与 Harness 消息，
- * 随后是该 turn 的助手回复和按原调用顺序配对好的工具结果，最后追加本次纳入的待处理消息。
+ * 先放摘要，再按历史位置重放各 Turn 的 Task 自动快照、实际纳入的用户与 Harness 消息、助手回复和配对工具结果。
+ * 本次新注入的 Task 快照位于保留历史之后、本次纳入的待处理消息之前。
  * 摘要覆盖范围内的消息不再重复出现，按 Q130 从中止 run 带入的消息只在实际纳入的位置出现。
  * 工具结果正文过大时提供有限片段和持久 Tool Call ID，完整结果仍可通过 History 读取。
  * 请求的输入按字符估算 token 占用，供 Runtime 触发压缩或中止。
  */
 public final class StandardContextAssembler implements ContextAssembler {
+
+    /** Executor 解释自动快照的固定指令，适用范围和证据规则遵循 Q108。 */
+    private static final String TASK_CONTEXT_INSTRUCTIONS = """
+            【Harness Task 自动快照】内是当前 Workspace 适用的 Task 记忆。最近一次自动快照完整替代同一 Task 的旧快照，
+            缺少的旧条目已退出当前 Task 记忆。旧快照用于理解当时的执行。
+            Task、Context Summary 和近期 History 冲突时，先判断证据对当前交付和 Workspace 的适用范围，
+            再采用最新且直接相关的证据。证据不足时核对现场。共享目标与约束遵循用户明确设定的适用范围。""";
 
     /** 读取已提交会话历史的读取器。 */
     private final HistoryReader history;
@@ -51,11 +59,11 @@ public final class StandardContextAssembler implements ContextAssembler {
     }
 
     /**
-     * 组装 Executor 的下一个模型请求。Verifier 的独立 History 读取随 SPEC 06 接入。
+     * 按角色组装下一个模型请求，Executor 同时重放已提交的自动快照并定位本次新增快照。
      *
      * @param request 当前角色、模型配置及 Executor 本次可纳入的待处理消息
-     * @return 组装后的输入、纳入的消息 ID、估算的输入 token 数和窗口状态
-     * @throws IllegalArgumentException 窗口与片段限制不合法，或 Verifier 请求携带待处理会话消息
+     * @return 组装后的输入、纳入的消息 ID、窗口占用和可选的自动注入位置
+     * @throws IllegalArgumentException 限制取值不合法，Verifier 请求归属不符或携带 Executor 的消息或快照
      * @throws NoSuchElementException 会话或验收不存在，或摘要边界不属于该历史
      */
     @Override
@@ -71,20 +79,23 @@ public final class StandardContextAssembler implements ContextAssembler {
         Optional<ContextSummary> summary;
         Map<String, List<SessionMessage>> includedByRequest;
         Map<String, Run> runsById;
+        Map<String, TaskContextSnapshot> injections;
+        String instructions = request.systemInstructions();
         if (request.verification().isPresent()) {
             VerificationRun verification = request.verification().orElseThrow();
             if (request.execution().verificationId().isEmpty()
                     || !request.execution().verificationId().orElseThrow().equals(verification.id())) {
                 throw new IllegalArgumentException("Verifier 请求与验收执行描述不一致");
             }
-            if (!request.pendingMessages().isEmpty()) {
-                throw new IllegalArgumentException("Verifier 请求不能携带待处理会话消息");
+            if (!request.pendingMessages().isEmpty() || request.taskMemory().isPresent()) {
+                throw new IllegalArgumentException("Verifier 请求不能携带待处理会话消息或 Task 快照");
             }
             messages.add(verificationTask(verification, committed));
             summary = summaries.findLatest(sessionId, Optional.of(verification.id()));
             turns = history.readVerifierHistory(verification.id());
             includedByRequest = Map.of();
             runsById = Map.of();
+            injections = Map.of();
         } else {
             if (request.execution().verificationId().isPresent()) {
                 throw new IllegalArgumentException("Verifier 执行缺少正式验收资料");
@@ -93,22 +104,63 @@ public final class StandardContextAssembler implements ContextAssembler {
             turns = committed.turns();
             includedByRequest = includedMessages(committed);
             runsById = runsById(committed);
+            injections = history.readTaskContextInjections(sessionId,
+                    summary.map(ContextSummary::coveredThroughRequestId));
+            instructions += "\n\n" + TASK_CONTEXT_INSTRUCTIONS;
         }
         summary.ifPresent(value -> messages.add(summaryMessage(value.text())));
         int firstTurn = firstTurnAfter(turns, summary);
+        TaskContextSnapshot lastInjection = null;
         for (int index = firstTurn; index < turns.size(); index++) {
-            appendTurn(messages, turns.get(index), includedByRequest, runsById,
-                    limits.toolResultExcerptChars());
+            ModelTurn turn = turns.get(index);
+            TaskContextSnapshot saved = injections.get(turn.requestId());
+            if (saved != null) {
+                messages.add(saved.message());
+                lastInjection = saved;
+            }
+            appendTurn(messages, turn, includedByRequest, runsById, limits.toolResultExcerptChars());
         }
+        Optional<Injection> taskInjection = appendTaskContext(messages, request.taskMemory(), lastInjection);
         for (SessionMessage pending : request.pendingMessages()) {
             messages.add(new Message(Message.Role.USER, List.of(new TextBlock(pending.body())),
                     Optional.of(pending.source())));
         }
-        ModelInput input = new ModelInput(request.options(), systemInstructions(request), List.copyOf(messages),
-                request.tools());
+        ModelInput input = new ModelInput(request.options(), instructions, List.copyOf(messages), request.tools());
         int estimated = estimate(input, turns);
         return new Assembly(input, request.pendingMessages().stream().map(SessionMessage::id).toList(), estimated,
-                windowStatus(estimated, limits));
+                windowStatus(estimated, limits), taskInjection);
+    }
+
+    /**
+     * 读取当前摘要之后最后一次已提交的自动快照。
+     *
+     * @param sessionId 当前 Executor 的会话 ID
+     * @return 最近仍可按原文重放的自动快照，无该快照时为空
+     */
+    @Override
+    public Optional<TaskContextSnapshot> lastVisibleTaskContext(String sessionId) {
+        Optional<String> boundary = summaries.findLatest(sessionId, Optional.empty())
+                .map(ContextSummary::coveredThroughRequestId);
+        return Optional.ofNullable(history.readTaskContextInjections(sessionId, boundary).lastEntry())
+                .map(Map.Entry::getValue);
+    }
+
+    /**
+     * 在保留历史末尾追加新选定的完整快照，最近自动注入与选定版本一致时沿用原位置。
+     *
+     * @param messages 已放入摘要和保留历史的有序输入消息
+     * @param selected 本次选定的 Task 快照
+     * @param lastInjection 有效历史的最近一次自动注入，没有该快照时为空引用
+     * @return 新增快照在输入中的位置，本次无需注入时为空
+     */
+    private static Optional<Injection> appendTaskContext(List<Message> messages, Optional<TaskContextSnapshot> selected,
+            TaskContextSnapshot lastInjection) {
+        return selected.filter(snapshot -> lastInjection == null || !snapshot.taskId().equals(lastInjection.taskId())
+                || snapshot.version() != lastInjection.version()).map(snapshot -> {
+                    int messageIndex = messages.size();
+                    messages.add(snapshot.message());
+                    return new Injection(snapshot.taskId(), snapshot.version(), messageIndex);
+                });
     }
 
     /**
@@ -362,18 +414,6 @@ public final class StandardContextAssembler implements ContextAssembler {
      */
     private static String callProviderId(ModelTurn turn, ToolCall call) {
         return turn.reply().orElseThrow().value().resolveToolCall(call).providerCallId();
-    }
-
-    /**
-     * 组装本次请求的系统指令，已发布的 Task 记忆置于指令之前。
-     *
-     * @param request 当前组装请求
-     * @return 本次输入使用的系统指令
-     */
-    private static String systemInstructions(Request request) {
-        return request.taskMemory()
-                .map(memory -> "Task 记忆:\n" + memory + "\n\n" + request.systemInstructions())
-                .orElseGet(request::systemInstructions);
     }
 
     /**
