@@ -29,6 +29,32 @@ public interface ModelAdapter {
     AttemptResult complete(ModelRequest request, int attemptNumber, Consumer<StreamUpdate> onUpdate)
             throws InterruptedException;
 
+    /**
+     * 校验并准备发送固定请求。协议适配器在这里检查端点和请求参数，Harness 随后登记发送尝试。
+     * 本地脚本直接在调用时选择与尝试序号对应的响应。
+     *
+     * @param request 固定的请求位置和输入
+     * @return 登记序号后可发送的一次调用
+     */
+    default PreparedCall prepare(ModelRequest request) {
+        return (attempt, onUpdate) -> complete(request, attempt, onUpdate);
+    }
+
+    /** 已完成本地请求准备、等待 Harness 登记后发送的调用。 */
+    @FunctionalInterface
+    interface PreparedCall {
+
+        /**
+         * 发起一次模型调用并组装完整响应。
+         *
+         * @param attemptNumber 已登记的尝试序号
+         * @param onUpdate 按顺序接收展示片段的回调
+         * @return 完整回复或模型调用错误
+         * @throws InterruptedException 调用被中断
+         */
+        AttemptResult send(int attemptNumber, Consumer<StreamUpdate> onUpdate) throws InterruptedException;
+    }
+
     /** 供界面实时展示一次模型尝试收到的增量片段。 */
     sealed interface StreamUpdate permits TextDelta, ToolArgumentsDelta {
     }
@@ -59,33 +85,39 @@ public interface ModelAdapter {
      * 表示适配器已成功组装完整回复。
      *
      * @param reply 包含原始有序内容块的助手回复
-     * @param inputTokens 供应商报告的本次输入 token 总量（含缓存命中的输入），未提供时为空
+     * @param usage 供应商报告的完整响应用量，各字段独立保留缺失值
      * @param stopReason 供应商声明的结束原因，缺省或未提供时为空；截断输出为 {@code max_tokens}
      */
-    record Success(Message reply, Optional<Integer> inputTokens, Optional<String> stopReason)
+    record Success(Message reply, TokenUsage usage, Optional<String> stopReason)
             implements AttemptResult {
 
         /**
          * 保存可以整体提交的完整回复、供应商实测输入量与结束原因。
          *
          * @param reply 包含原始有序内容块的助手回复
-         * @param inputTokens 供应商报告的本次输入 token 总量，未提供时为空
+         * @param usage 供应商报告的用量
          * @param stopReason 供应商声明的结束原因，未提供时为空
-         * @throws IllegalArgumentException 消息角色不是助手，输入 token 数为负，或结束原因为空白
+         * @throws IllegalArgumentException 消息角色不是助手，或结束原因为空白
          */
         public Success {
             Objects.requireNonNull(reply, "reply");
-            Objects.requireNonNull(inputTokens, "inputTokens");
+            Objects.requireNonNull(usage, "usage");
             Objects.requireNonNull(stopReason, "stopReason");
             if (reply.role() != Message.Role.ASSISTANT) {
                 throw new IllegalArgumentException("Model replies require the assistant role");
             }
-            if (inputTokens.isPresent() && inputTokens.orElseThrow() < 0) {
-                throw new IllegalArgumentException("Input token count cannot be negative");
-            }
             if (stopReason.isPresent() && stopReason.orElseThrow().isBlank()) {
                 throw new IllegalArgumentException("Stop reason cannot be blank");
             }
+        }
+
+        /**
+         * 汇总完整回复用于上下文窗口估算的实测输入量。
+         *
+         * @return 普通输入与已报告缓存输入的合计，普通输入缺失时为空
+         */
+        public Optional<Integer> inputTokens() {
+            return usage.totalInputTokens();
         }
 
         /**
@@ -105,8 +137,10 @@ public interface ModelAdapter {
      * @param kind 适配器识别的失败类别
      * @param retryable 根据适配器所识别的错误性质是否允许再次请求
      * @param message 供 Harness 记录和展示的错误信息
+     * @param httpStatus 供应商拒绝请求时的 HTTP 状态码
      */
-    record Failure(FailureKind kind, boolean retryable, String message) implements AttemptResult {
+    record Failure(FailureKind kind, boolean retryable, String message, Optional<Integer> httpStatus)
+            implements AttemptResult {
 
         /**
          * 保存重试分类及错误信息。
@@ -114,10 +148,21 @@ public interface ModelAdapter {
          * @param kind 适配器识别的失败类别
          * @param retryable 根据适配器所识别的错误性质是否允许再次请求
          * @param message 供 Harness 记录和展示的错误信息
+         * @param httpStatus 供应商拒绝请求时的 HTTP 状态码
          */
         public Failure {
             Objects.requireNonNull(kind, "kind");
             Objects.requireNonNull(message, "message");
+            Objects.requireNonNull(httpStatus, "httpStatus");
+        }
+
+        /**
+         * 取得本次失败在审计中的状态。HTTP 拒绝保留具体状态码。
+         *
+         * @return 具体 HTTP 状态或适配器识别的错误类别
+         */
+        public String auditStatus() {
+            return httpStatus.map(status -> "HTTP_" + status).orElseGet(kind::name);
         }
     }
 
@@ -125,6 +170,8 @@ public interface ModelAdapter {
     enum FailureKind {
         /** 请求发送失败，或服务端拒绝请求。 */
         REQUEST_FAILED,
+        /** 等待服务端或接收流时连接超时。 */
+        TIMEOUT,
         /** 接收回复期间发生断连或流读取错误。 */
         STREAM_INTERRUPTED,
         /** 响应结束时仍缺少协议要求的完成标记。 */

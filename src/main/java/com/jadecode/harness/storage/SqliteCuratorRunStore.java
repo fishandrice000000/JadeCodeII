@@ -136,42 +136,19 @@ public final class SqliteCuratorRunStore implements CuratorRunStore {
     }
 
     /**
-     * 在发起模型调用前递增已保存的尝试计数。
-     *
-     * @param request 所属逻辑请求
-     * @return 新的累计次数
-     */
-    @Override
-    public int incrementTurnAttemptCount(ModelRequest request) {
-        return database.write(db -> {
-            try (PreparedStatement update = db.jdbc().prepareStatement(
-                    "UPDATE curator_turns SET attempt_count = attempt_count + 1"
-                            + " WHERE id = ? AND curator_run_id = ? RETURNING attempt_count")) {
-                update.setString(1, request.id());
-                update.setString(2, request.runId());
-                try (ResultSet rows = update.executeQuery()) {
-                    if (!rows.next()) {
-                        throw new SQLException("Curator Turn 不存在 " + request.id());
-                    }
-                    return rows.getInt(1);
-                }
-            }
-        });
-    }
-
-    /**
-     * 在一个事务内提交模型回复、工具调用和对应回放记录。
+     * 在一个事务内提交带来源尝试的模型回复、工具调用和对应回放记录。
      *
      * @param runId 整理轮 ID
      * @param reply 完整回复和调用引用
+     * @param attemptId 该回复来自的同一 Turn 已登记尝试
      * @param inputTokens 供应商报告的输入量
      */
     @Override
-    public void saveModelReply(String runId, StoredModelReply reply, Optional<Integer> inputTokens) {
+    public void saveModelReply(String runId, StoredModelReply reply, String attemptId, Optional<Integer> inputTokens) {
         database.write(db -> {
             Connection jdbc = db.jdbc();
             long turn = turnNumber(jdbc, runId, reply.requestId());
-            long evidence = db.insertReply(jdbc, reply, inputTokens, "curator_turn_id");
+            long evidence = db.insertReply(jdbc, reply, attemptId, inputTokens, "curator_turn_id");
             append(jdbc, runId, "model_turn", reply.requestId(), CommitLogJson.writeReplyTurnView(
                     runId, 1, Optional.empty(), reply.requestId(), turn, new Evidence<>(evidence, reply)));
             return null;

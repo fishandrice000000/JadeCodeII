@@ -8,10 +8,11 @@ import com.jadecode.harness.model.ContentBlock.TextBlock;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
 import com.jadecode.harness.model.ExecutionModelOptions;
 import com.jadecode.harness.model.Message;
-import com.jadecode.harness.model.ModelAdapter;
 import com.jadecode.harness.model.ModelAdapter.AttemptResult;
 import com.jadecode.harness.model.ModelAdapter.Failure;
 import com.jadecode.harness.model.ModelAdapter.Success;
+import com.jadecode.harness.model.ModelAttemptStore.Purpose;
+import com.jadecode.harness.model.ModelCalls;
 import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.runtime.AgentLoop.Execution;
@@ -29,6 +30,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 
 /**
  * 按完整工具批次边界压缩已提交 History，发布新的 Context Summary 与累计覆盖端点。
@@ -56,8 +58,8 @@ public final class StandardContextCompactor implements ContextCompactor {
     /** 读取与发布摘要的存储。 */
     private final ContextSummaryStore summaries;
 
-    /** 生成摘要使用的模型适配器。 */
-    private final ModelAdapter adapter;
+    /** 登记并发送摘要请求的入口。 */
+    private final ModelCalls modelCalls;
 
     /** 为当前角色派生供应商、模型与会话身份的配置。 */
     private final ExecutionModelOptions roleOptions;
@@ -79,7 +81,7 @@ public final class StandardContextCompactor implements ContextCompactor {
      *
      * @param history 读取已提交 History 的读取器
      * @param summaries 读取与发布摘要的存储
-     * @param adapter 生成摘要使用的模型适配器
+     * @param modelCalls 登记并发送摘要请求的入口
      * @param roleOptions 用于派生当前角色请求路由的配置
      * @param summaryOutputTokens 摘要请求独立使用的输出 token 上限
      * @param instructions 摘要请求使用的专用系统指令
@@ -87,12 +89,12 @@ public final class StandardContextCompactor implements ContextCompactor {
      * @param retainedCompleteTurns 保留在摘要之外的最近完整 turn 数，零表示全部压缩
      * @throws IllegalArgumentException 输出上限、保留数或窗口限制不合要求
      */
-    public StandardContextCompactor(HistoryReader history, ContextSummaryStore summaries, ModelAdapter adapter,
+    public StandardContextCompactor(HistoryReader history, ContextSummaryStore summaries, ModelCalls modelCalls,
             ExecutionModelOptions roleOptions, int summaryOutputTokens, String instructions,
             ContextAssembler.Limits limits, int retainedCompleteTurns) {
         this.history = Objects.requireNonNull(history, "history");
         this.summaries = Objects.requireNonNull(summaries, "summaries");
-        this.adapter = Objects.requireNonNull(adapter, "adapter");
+        this.modelCalls = Objects.requireNonNull(modelCalls, "modelCalls");
         this.instructions = Objects.requireNonNull(instructions, "instructions");
         this.limits = Objects.requireNonNull(limits, "limits");
         this.roleOptions = Objects.requireNonNull(roleOptions, "roleOptions");
@@ -241,9 +243,10 @@ public final class StandardContextCompactor implements ContextCompactor {
         String requestId = "compact-" + sessionId + "-" + boundary.requestId();
         ModelRequest request = new ModelRequest(requestId, execution.runId(), execution.verificationId(),
                 boundary.turnNumber(), input);
+        String logicalRequestId = "aux-" + UUID.randomUUID();
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
-            AttemptResult result = adapter.complete(request, attempt, update -> {
-            });
+            AttemptResult result = modelCalls.completeAuxiliary(request, Purpose.COMPACTION, logicalRequestId,
+                    Optional.of(boundary.requestId()), attempt);
             if (result instanceof Success success) {
                 if (success.truncated()) {
                     // 输出被供应商截断，摘要会丢失已在原始 History 中的信息；同一输入重试仍会截断

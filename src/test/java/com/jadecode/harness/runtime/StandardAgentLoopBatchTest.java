@@ -1,5 +1,7 @@
 package com.jadecode.harness.runtime;
 
+import com.jadecode.harness.fixture.ModelAttemptFixture;
+import com.jadecode.harness.model.ModelCalls;
 import com.jadecode.harness.FaultHook;
 import com.jadecode.harness.fixture.TaskTestSupport;
 import com.jadecode.harness.fixture.TaskSessions;
@@ -32,6 +34,7 @@ import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.model.ScriptedModelAdapter;
 import com.jadecode.harness.model.StoredModelReply;
+import com.jadecode.harness.model.TokenUsage;
 import com.jadecode.harness.runtime.AgentLoop.Execution;
 import com.jadecode.harness.runtime.AgentLoop.StopReason;
 import com.jadecode.harness.runtime.ToolAuthorizationStore.Decision;
@@ -312,7 +315,7 @@ class StandardAgentLoopBatchTest {
             String replyId = "reply-run-1-t1";
             ToolCall write = new ToolCall("call-run-1-t1-b0", replyId, 0);
             ToolCall read = new ToolCall("call-run-1-t1-b1", replyId, 2);
-            store.saveModelReply(new StoredModelReply(replyId, "mr-run-1-t1", new Message(
+            ModelAttemptFixture.saveReply(database, new StoredModelReply(replyId, "mr-run-1-t1", new Message(
                     Message.Role.ASSISTANT,
                     List.of(writeCall("provider-write"), new com.jadecode.harness.model.ContentBlock.TextBlock(
                             "写入后读取。"), readCall("provider-read")),
@@ -494,7 +497,7 @@ class StandardAgentLoopBatchTest {
      */
     private static Success replyWithCalls(ToolCallBlock... blocks) {
         return new Success(new Message(Message.Role.ASSISTANT, List.of(blocks), Optional.empty()),
-                Optional.empty(), Optional.empty());
+                TokenUsage.UNKNOWN, Optional.empty());
     }
 
     /**
@@ -506,7 +509,7 @@ class StandardAgentLoopBatchTest {
     private static Success textReply(String text) {
         return new Success(new Message(Message.Role.ASSISTANT,
                 List.of(new com.jadecode.harness.model.ContentBlock.TextBlock(text)), Optional.empty()),
-                Optional.empty(), Optional.empty());
+                TokenUsage.UNKNOWN, Optional.empty());
     }
 
     /**
@@ -702,7 +705,7 @@ class StandardAgentLoopBatchTest {
                     Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(tools.definitions()), AgentRole.VERIFIER,
                             TestCatalogs.verifier(tools.definitions())));
             loop = new StandardAgentLoop(store, database.toolAuthorizationStore(),
-                    new DeliveryDecisionAdapter(adapter),
+                    new ModelCalls(new DeliveryDecisionAdapter(adapter), database.modelAttemptStore()),
                     new LinearContextAssembler(database.historyReader()), unusedCompactor(),
                     new HarnessContextTools(database.historyReader()), sandbox,
                     new CodingToolAuthorizationPolicy(tools, preapproved), tools, tools, stopper, settings,

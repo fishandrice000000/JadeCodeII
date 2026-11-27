@@ -12,6 +12,7 @@ import com.jadecode.harness.model.ModelAdapter.AttemptResult;
 import com.jadecode.harness.model.ModelAdapter.Failure;
 import com.jadecode.harness.model.ModelAdapter.FailureKind;
 import com.jadecode.harness.model.ModelInput;
+import com.jadecode.harness.model.TokenUsage;
 import com.jadecode.harness.session.Run;
 import com.jadecode.harness.session.Session;
 import com.jadecode.harness.storage.ExecutionStore.MessageReceipt;
@@ -71,7 +72,7 @@ class VerificationFlowTest {
     void retryReusesCommittedDeliveryJudgement() {
         Map<String, List<AttemptResult>> script = Map.of(
                 "delivery-run-1-t1", List.of(VerificationFixture.decision(false)),
-                "mr-run-1-t1", List.of(new Failure(FailureKind.REQUEST_FAILED, true, "临时失败"),
+                "mr-run-1-t1", List.of(new Failure(FailureKind.REQUEST_FAILED, true, "临时失败", Optional.empty()),
                         VerificationFixture.text("已完成。")));
         try (VerificationFixture fixture = new VerificationFixture(folder, script)) {
             Session session = fixture.createSession();
@@ -308,7 +309,7 @@ class VerificationFlowTest {
                 "mr-run-1-t1", List.of(new com.jadecode.harness.model.ModelAdapter.Success(
                         new com.jadecode.harness.model.Message(com.jadecode.harness.model.Message.Role.ASSISTANT,
                                 List.of(read, submit), Optional.empty()),
-                        Optional.empty(), Optional.empty())),
+                        TokenUsage.UNKNOWN, Optional.empty())),
                 "mr-run-1-t2", List.of(VerificationFixture.submission("交付 notes.txt")),
                 "vr-" + verificationId + "-t1", List.of(VerificationFixture.report(true)));
         try (VerificationFixture fixture = new VerificationFixture(folder, script)) {
@@ -455,7 +456,7 @@ class VerificationFlowTest {
         Map<String, List<AttemptResult>> script = Map.of(
                 "delivery-run-1-t1", List.of(VerificationFixture.decision(true)),
                 "mr-run-1-t1", List.of(VerificationFixture.submission("交付 notes.txt")),
-                "mr-run-1-t2", List.of(new Failure(FailureKind.REQUEST_FAILED, false, "测试到此结束")),
+                "mr-run-1-t2", List.of(new Failure(FailureKind.REQUEST_FAILED, false, "测试到此结束", Optional.empty())),
                 "vr-verification-call-run-1-t1-b0-t1", List.of(VerificationFixture.toolReply("read_file",
                         VerificationFixture.pathArguments("notes.txt"))));
         try (VerificationFixture fixture = new VerificationFixture(folder, script)) {
@@ -482,7 +483,7 @@ class VerificationFlowTest {
         Map<String, List<AttemptResult>> script = Map.of(
                 "delivery-run-1-t1", List.of(VerificationFixture.decision(true)),
                 "mr-run-1-t1", List.of(VerificationFixture.submission("交付 notes.txt")),
-                "mr-run-1-t2", List.of(new Failure(FailureKind.REQUEST_FAILED, false, "测试到此结束")),
+                "mr-run-1-t2", List.of(new Failure(FailureKind.REQUEST_FAILED, false, "测试到此结束", Optional.empty())),
                 "vr-verification-call-run-1-t1-b0-t1", List.of(VerificationFixture.toolReply("read_file",
                         VerificationFixture.pathArguments("notes.txt"))));
         try (VerificationFixture fixture = new VerificationFixture(folder, script)) {

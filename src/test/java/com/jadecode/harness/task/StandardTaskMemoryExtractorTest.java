@@ -4,6 +4,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.jadecode.harness.fixture.ModelAttemptFixture;
+import com.jadecode.harness.model.ModelCalls;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
@@ -17,6 +19,7 @@ import com.jadecode.harness.model.ModelAdapter.Success;
 import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.model.StoredModelReply;
+import com.jadecode.harness.model.TokenUsage;
 import com.jadecode.harness.session.Session;
 import com.jadecode.harness.session.SessionMessage;
 import com.jadecode.harness.storage.ExecutionStore.MessageReceipt;
@@ -63,10 +66,12 @@ class StandardTaskMemoryExtractorTest {
             RolloutRequest request = fixture.requestA();
             RolloutContext context = fixture.contextA();
             StandardTaskMemoryExtractor extractor = new StandardTaskMemoryExtractor(
-                    adapter(recordItem("状态", "shared", "失败", 2L)), fixture.settings());
+                    new ModelCalls(adapter(recordItem("状态", "shared", "失败", 2L)), fixture.database.modelAttemptStore()),
+                    fixture.settings());
             assertTrue(extractor.summarize(request, context).isEmpty());
             StandardTaskMemoryExtractor valid = new StandardTaskMemoryExtractor(
-                    adapter(recordItem("状态", "shared", "完成", 1L)), fixture.settings());
+                    new ModelCalls(adapter(recordItem("状态", "shared", "完成", 1L)), fixture.database.modelAttemptStore()),
+                    fixture.settings());
             Optional<RolloutSummary> summary = valid.summarize(request, context);
             assertTrue(summary.isPresent());
             assertEquals(List.of(1L), summary.orElseThrow().items().getFirst().evidenceSequences());
@@ -82,13 +87,17 @@ class StandardTaskMemoryExtractorTest {
     void rejectsMissingEvidenceAndInternalToolReceipt() throws Exception {
         try (Fixture fixture = new Fixture(folder)) {
             StandardTaskMemoryExtractor missing = new StandardTaskMemoryExtractor(
-                    adapter(recordItem("状态", "shared", "完成")), fixture.settings());
+                    new ModelCalls(adapter(recordItem("状态", "shared", "完成")), fixture.database.modelAttemptStore()),
+                    fixture.settings());
             assertTrue(missing.summarize(fixture.requestA(), fixture.contextA()).isEmpty());
             try (Fixture internal = new Fixture(folder.resolve("internal"))) {
                 StandardTaskMemoryExtractor filtered = new StandardTaskMemoryExtractor(
-                        adapter(recordItem("状态", "shared", "完成", 3L)), internal.settings());
+                        new ModelCalls(adapter(recordItem("状态", "shared", "完成", 3L)),
+                                internal.database.modelAttemptStore()),
+                        internal.settings());
                 assertTrue(filtered.summarize(internal.internalRequest(), internal.internalContext()).isEmpty());
-                StandardTaskMemoryExtractor empty = new StandardTaskMemoryExtractor(adapter(emptyItems()),
+                StandardTaskMemoryExtractor empty = new StandardTaskMemoryExtractor(
+                        new ModelCalls(adapter(emptyItems()), internal.database.modelAttemptStore()),
                         internal.settings());
                 Optional<RolloutSummary> summary = empty.summarize(internal.internalRequest(),
                         internal.internalContext());
@@ -160,7 +169,7 @@ class StandardTaskMemoryExtractorTest {
      */
     private static ModelAdapter adapter(ToolCallBlock call) {
         return (request, attemptNumber, onUpdate) -> new Success(new Message(Message.Role.ASSISTANT,
-                List.of(call), Optional.empty()), Optional.empty(), Optional.empty());
+                List.of(call), Optional.empty()), TokenUsage.UNKNOWN, Optional.empty());
     }
 
     /** 测试数据库与两个交错的 Session。 */
@@ -239,7 +248,7 @@ class StandardTaskMemoryExtractorTest {
             List<SessionMessage> pending = executions.readPendingExecutorMessages(runId);
             executions.saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), 1, input()),
                     pending.stream().map(SessionMessage::id).toList(), Optional.empty());
-            executions.saveModelReply(new StoredModelReply("reply-" + runId + "-t1", requestId,
+            ModelAttemptFixture.saveReply(database, new StoredModelReply("reply-" + runId + "-t1", requestId,
                     new Message(Message.Role.ASSISTANT, List.of(new TextBlock(text)), Optional.empty()),
                     List.of()), Optional.empty());
         }
@@ -257,7 +266,7 @@ class StandardTaskMemoryExtractorTest {
             String callId = "call-" + runId + "-t1-b0";
             ToolCallBlock call = new ToolCallBlock("provider-read", TaskToolNames.READ_TASK_MEMORY,
                     JsonNodeFactory.instance.objectNode());
-            executions.saveModelReply(new StoredModelReply("reply-" + runId + "-t1", requestId,
+            ModelAttemptFixture.saveReply(database, new StoredModelReply("reply-" + runId + "-t1", requestId,
                     new Message(Message.Role.ASSISTANT, List.of(call), Optional.empty()),
                     List.of(new ToolCall(callId, "reply-" + runId + "-t1", 0))), Optional.empty());
             executions.saveToolResult(new ToolResult(callId, ToolResult.Status.SUCCESS, "内部回执",
@@ -270,8 +279,8 @@ class StandardTaskMemoryExtractorTest {
          * @return rollout 请求
          */
         private RolloutRequest requestA() {
-            return new RolloutRequest("rollout-a", sessionA.taskId(),
-                    new HistoryRange(sessionA.id(), 0, 3), false);
+            return tasks.registerRolloutGroups(sessionA.id(), List.of(new HistoryRange(sessionA.id(), 0, 3)))
+                    .getFirst();
         }
 
         /**
@@ -291,8 +300,8 @@ class StandardTaskMemoryExtractorTest {
          * @return rollout 请求
          */
         private RolloutRequest internalRequest() {
-            return new RolloutRequest("rollout-c", sessionC.taskId(),
-                    new HistoryRange(sessionC.id(), 0, 3), false);
+            return tasks.registerRolloutGroups(sessionC.id(), List.of(new HistoryRange(sessionC.id(), 0, 3)))
+                    .getFirst();
         }
 
         /**

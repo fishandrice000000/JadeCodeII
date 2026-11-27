@@ -50,7 +50,7 @@ import java.util.concurrent.locks.ReentrantLock;
 public final class SqliteDatabase implements AutoCloseable {
 
     /** 当前 SQLite 表结构的版本，用于识别数据库是否属于当前版本。 */
-    private static final int SCHEMA_VERSION = 1;
+    private static final int SCHEMA_VERSION = 2;
 
     /** 将 Executor 和 Verifier 的 Turn 投影到会话历史所用的统一位置。 */
     static final String SESSION_TURNS = """
@@ -283,6 +283,15 @@ public final class SqliteDatabase implements AutoCloseable {
      */
     public SqliteExecutionStore executionStore() {
         return new SqliteExecutionStore(this);
+    }
+
+    /**
+     * 提供模型调用的尝试和用量存储。
+     *
+     * @return 绑定到同一数据库的模型调用审计存储
+     */
+    public SqliteModelAttemptStore modelAttemptStore() {
+        return new SqliteModelAttemptStore(this);
     }
 
     /**
@@ -746,23 +755,27 @@ public final class SqliteDatabase implements AutoCloseable {
      *
      * @param jdbc 写事务连接
      * @param reply 完整回复
+     * @param attemptId 产生该回复且属于同一 Turn 的模型尝试 ID
      * @param inputTokens 供应商报告的输入用量
      * @param turnColumn 对应角色的固定 Turn 外键列
      * @return 回复的证据序号
      * @throws SQLException 回复或工具调用无法保存
      */
-    long insertReply(Connection jdbc, StoredModelReply reply, Optional<Integer> inputTokens, String turnColumn)
+    long insertReply(Connection jdbc, StoredModelReply reply, String attemptId, Optional<Integer> inputTokens,
+            String turnColumn)
             throws SQLException {
         long evidenceSequence = nextCounter(jdbc, "evidence-sequence");
         try (PreparedStatement insert = jdbc.prepareStatement(
                 "INSERT INTO model_replies(id, " + turnColumn
-                        + ", content_blocks, evidence_sequence, input_tokens, committed_at) VALUES(?, ?, ?, ?, ?, ?)")) {
+                        + ", attempt_id, content_blocks, evidence_sequence, input_tokens, committed_at)"
+                        + " VALUES(?, ?, ?, ?, ?, ?, ?)")) {
             insert.setString(1, reply.id());
             insert.setString(2, reply.requestId());
-            insert.setString(3, ModelJson.writeReplyContent(reply.message()));
-            insert.setLong(4, evidenceSequence);
-            insert.setObject(5, inputTokens.orElse(null));
-            insert.setLong(6, System.currentTimeMillis());
+            insert.setString(3, attemptId);
+            insert.setString(4, ModelJson.writeReplyContent(reply.message()));
+            insert.setLong(5, evidenceSequence);
+            insert.setObject(6, inputTokens.orElse(null));
+            insert.setLong(7, System.currentTimeMillis());
             insert.executeUpdate();
         }
         try (PreparedStatement insert = jdbc.prepareStatement(

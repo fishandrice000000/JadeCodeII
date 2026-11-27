@@ -7,10 +7,11 @@ import com.jadecode.harness.model.ContentBlock;
 import com.jadecode.harness.model.ContentBlock.TextBlock;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
 import com.jadecode.harness.model.Message;
-import com.jadecode.harness.model.ModelAdapter;
 import com.jadecode.harness.model.ModelAdapter.AttemptResult;
 import com.jadecode.harness.model.ModelAdapter.Failure;
 import com.jadecode.harness.model.ModelAdapter.Success;
+import com.jadecode.harness.model.ModelAttemptStore.Purpose;
+import com.jadecode.harness.model.ModelCalls;
 import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.ModelInputTokenEstimator;
 import com.jadecode.harness.model.ModelRequest;
@@ -29,6 +30,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 
 /**
  * 在新用户消息首次进入 Executor 请求前，用独立模型请求判断这批消息是否要求交付。
@@ -51,8 +53,8 @@ public final class StandardDeliveryRequirementJudge {
                     + "纯咨询、解释、状态追问不要求交付",
             decisionSchema());
 
-    /** 发送判定请求使用的模型适配器。 */
-    private final ModelAdapter adapter;
+    /** 登记并发送交付判定请求的入口。 */
+    private final ModelCalls modelCalls;
 
     /** 读取已提交会话历史的读取器。 */
     private final HistoryReader history;
@@ -63,13 +65,13 @@ public final class StandardDeliveryRequirementJudge {
     /**
      * 创建交付判定器。
      *
-     * @param adapter 发送判定请求的模型适配器
+     * @param modelCalls 登记并发送交付判定请求的入口
      * @param history 读取会话历史的读取器
      * @param settings 模型配置与尝试上限
      */
-    public StandardDeliveryRequirementJudge(ModelAdapter adapter, HistoryReader history,
+    public StandardDeliveryRequirementJudge(ModelCalls modelCalls, HistoryReader history,
             AgentRuntimeSettings settings) {
-        this.adapter = Objects.requireNonNull(adapter, "adapter");
+        this.modelCalls = Objects.requireNonNull(modelCalls, "modelCalls");
         this.history = Objects.requireNonNull(history, "history");
         this.settings = Objects.requireNonNull(settings, "settings");
     }
@@ -107,11 +109,12 @@ public final class StandardDeliveryRequirementJudge {
                     + estimatedTokens + " tokens，窗口 " + settings.deliveryInputWindowTokens() + " tokens", 0));
         }
         String lastFailure = "响应没有给出有效的结构化结论";
+        String logicalRequestId = "aux-" + UUID.randomUUID();
         int attempts = 0;
         for (int attempt = 1; attempt <= settings.modelRetryLimit(); attempt++) {
             attempts = attempt;
-            AttemptResult result = adapter.complete(request, attempt, update -> {
-            });
+            AttemptResult result = modelCalls.completeAuxiliary(request, Purpose.DELIVERY, logicalRequestId,
+                    Optional.empty(), attempt);
             if (result instanceof Success success) {
                 Optional<DeliveryJudgement> parsed = parse(success, attempts);
                 if (parsed.isPresent()) {

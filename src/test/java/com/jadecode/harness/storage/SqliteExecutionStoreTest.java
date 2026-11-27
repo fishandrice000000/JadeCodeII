@@ -1,5 +1,6 @@
 package com.jadecode.harness.storage;
 
+import com.jadecode.harness.fixture.ModelAttemptFixture;
 import com.jadecode.harness.fixture.TaskSessions;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -194,16 +195,18 @@ class SqliteExecutionStoreTest {
             SqliteExecutionStore store = database.executionStore();
             runId = runningRunWithCommittedRequest(database, store, workspace, requestId);
             StoredModelReply reply = StorageStory.reply(replyId, requestId, scenario);
-            assertThrows(IllegalStateException.class, () -> store.saveModelReply(reply, Optional.empty()));
+            String attemptId = ModelAttemptFixture.start(database, requestId);
+            assertThrows(IllegalStateException.class, () -> store.saveModelReply(reply, attemptId, Optional.empty()));
             // 回滚后回复与调用在当前连接上均不可见
             assertTrue(store.readTurnProgress(requestId).orElseThrow().reply().isEmpty());
             assertEquals(0, store.countCommittedExecutorReplies(runId));
             // 同一批次重试提交成功后整体可读，每个模型请求最多一条完整回复
-            store.saveModelReply(reply, Optional.empty());
+            store.saveModelReply(reply, attemptId, Optional.empty());
             assertEquals(2, store.readToolProgress(replyId).size());
             assertEquals(1, store.countCommittedExecutorReplies(runId));
             StoredModelReply duplicate = StorageStory.reply("model-reply-duplicate", requestId, scenario);
-            assertThrows(IllegalStateException.class, () -> store.saveModelReply(duplicate, Optional.empty()));
+            assertThrows(IllegalStateException.class,
+                    () -> store.saveModelReply(duplicate, attemptId, Optional.empty()));
         }
         try (SqliteDatabase reopened = SqliteDatabase.open(file)) {
             SqliteExecutionStore store = reopened.executionStore();
@@ -237,7 +240,7 @@ class SqliteExecutionStoreTest {
             ToolCall firstCall = new ToolCall("tool-call-1", firstReplyId, 0);
             store.saveExecutorTurn(new ModelRequest("model-request-1", runId, Optional.empty(), 1,
                     scenario.modelProgress().request().input()), List.of(firstMessage.messageId()), Optional.empty());
-            store.saveModelReply(new StoredModelReply(firstReplyId, "model-request-1", singleCall,
+            ModelAttemptFixture.saveReply(database, new StoredModelReply(firstReplyId, "model-request-1", singleCall,
                     List.of(firstCall)), Optional.empty());
             store.saveSandboxRegistration(StorageStory.environment("sandbox-1", runId, workspace));
             store.recordToolAttempt(new ToolAttempt(firstCall.id(), Optional.of("sandbox-1"), 1,
@@ -249,7 +252,7 @@ class SqliteExecutionStoreTest {
             store.saveExecutorTurn(new ModelRequest("model-request-2", runId, Optional.empty(), 2,
                     scenario.modelProgress().request().input()), List.of(), Optional.empty());
             StoredModelReply secondReply = StorageStory.reply(secondReplyId, "model-request-2", scenario);
-            store.saveModelReply(secondReply, Optional.empty());
+            ModelAttemptFixture.saveReply(database, secondReply, Optional.empty());
             store.saveSandboxRegistration(StorageStory.environment("sandbox-2", runId, workspace));
             store.recordToolAttempt(
                     new ToolAttempt(secondReply.toolCalls().getFirst().id(), Optional.of("sandbox-2"), 1,
@@ -308,8 +311,8 @@ class SqliteExecutionStoreTest {
         try (SqliteDatabase database = SqliteDatabase.open(file)) {
             SqliteExecutionStore store = database.executionStore();
             runId = runningRunWithCommittedRequest(database, store, workspace, requestId);
-            store.incrementTurnAttemptCount(requestId);
-            store.saveModelReply(StorageStory.reply(replyId, requestId, scenario), Optional.empty());
+
+            ModelAttemptFixture.saveReply(database, StorageStory.reply(replyId, requestId, scenario), Optional.empty());
             store.saveSandboxRegistration(StorageStory.environment("sandbox-a1", runId, workspace));
             store.recordToolAttempt(
                     new ToolAttempt(scenario.toolProgress().getFirst().call().id(), Optional.of("sandbox-a1"), 1,

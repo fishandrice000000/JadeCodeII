@@ -684,44 +684,6 @@ public final class SqliteExecutionStore implements ExecutionStore {
     }
 
     /**
-     * 在向模型发起一次尝试前递增该逻辑请求的持久尝试次数。
-     *
-     * @param requestId 已保存的模型请求 ID
-     * @return 新的累计尝试次数
-     * @throws NoSuchElementException 模型请求不存在
-     * @throws IllegalStateException run 未处于进行中、已登记中止意图，或该请求已有已提交的完整回复
-     */
-    @Override
-    public int incrementTurnAttemptCount(String requestId) {
-        Objects.requireNonNull(requestId, "requestId");
-        return database.write(db -> {
-            Connection jdbc = db.jdbc();
-            ModelRequest request = db.requireSessionTurn(jdbc, requestId);
-            RunRow row = db.requireRunRow(jdbc, request.runId());
-            requireRunningWithoutAbort(row, "登记模型尝试");
-            if (db.findReply(jdbc, requestId).isPresent()) {
-                throw new IllegalStateException("模型请求已有已提交的完整回复: " + requestId);
-            }
-            int attempts;
-            try (PreparedStatement find = jdbc
-                    .prepareStatement("SELECT attempt_count FROM " + SqliteDatabase.SESSION_TURNS + " WHERE id = ?")) {
-                find.setString(1, requestId);
-                try (ResultSet rows = find.executeQuery()) {
-                    rows.next();
-                    attempts = rows.getInt(1);
-                }
-            }
-            try (PreparedStatement update = jdbc
-                    .prepareStatement("UPDATE " + turnTable(request) + " SET attempt_count = ? WHERE id = ?")) {
-                update.setInt(1, attempts + 1);
-                update.setString(2, requestId);
-                update.executeUpdate();
-            }
-            return attempts + 1;
-        });
-    }
-
-    /**
      * 在独立提交位置保存已结束的 Task 等待。run 归属决定回放的 Session。
      *
      * @param wait 本次等待的实际结果
@@ -878,14 +840,17 @@ public final class SqliteExecutionStore implements ExecutionStore {
     }
 
     /**
-     * 原子保存完整回复及有序工具调用引用。
+     * 原子保存完整回复、来源尝试及有序工具调用引用。
      *
      * @param reply 含有完整有序消息、持久调用 ID 与调用块下标的回复
+     * @param attemptId 该回复来自的同一 Turn 已登记尝试
+     * @param inputTokens 供上下文估算的实测输入总量
      * @throws NoSuchElementException 对应的模型请求不存在
+     * @throws IllegalArgumentException 实测输入量为负
      * @throws IllegalStateException 已有已提交的回复，或回复及调用的持久身份与已保存记录冲突
      */
     @Override
-    public void saveModelReply(StoredModelReply reply, Optional<Integer> inputTokens) {
+    public void saveModelReply(StoredModelReply reply, String attemptId, Optional<Integer> inputTokens) {
         Objects.requireNonNull(reply, "reply");
         Objects.requireNonNull(inputTokens, "inputTokens");
         if (inputTokens.isPresent() && inputTokens.orElseThrow() < 0) {
@@ -912,7 +877,7 @@ public final class SqliteExecutionStore implements ExecutionStore {
                     throw new IllegalStateException("工具调用身份已登记: " + call.id());
                 }
             }
-            long evidenceSequence = db.insertReply(jdbc, reply, inputTokens,
+            long evidenceSequence = db.insertReply(jdbc, reply, attemptId, inputTokens,
                     request.verificationId().isPresent() ? "verifier_turn_id" : "executor_turn_id");
             RunRow row = db.requireRunRow(jdbc, request.runId());
             String sessionId = row.run().sessionId();
@@ -1761,7 +1726,7 @@ public final class SqliteExecutionStore implements ExecutionStore {
      * @param action 被拒绝时写入错误信息的操作名称
      * @throws IllegalStateException run 未处于进行中或已登记中止意图
      */
-    private void requireRunningWithoutAbort(RunRow row, String action) {
+    static void requireRunningWithoutAbort(RunRow row, String action) {
         if (row.run().status() != Run.Status.RUNNING) {
             throw new IllegalStateException("Run 未处于进行中，无法" + action + ": " + row.run().id());
         }

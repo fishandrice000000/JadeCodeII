@@ -152,16 +152,69 @@ CREATE TABLE curator_turns (
     UNIQUE(curator_run_id,turn_no)
 );
 
+CREATE TABLE model_attempts (
+    attempt_id TEXT PRIMARY KEY NOT NULL,
+    request_id TEXT NOT NULL,
+    attempt_no INTEGER NOT NULL CHECK(attempt_no>0),
+    purpose TEXT NOT NULL CHECK(purpose IN ('EXECUTOR','VERIFIER','CURATOR','DELIVERY','ROLLOUT','COMPACTION')),
+    executor_turn_id TEXT REFERENCES executor_turns(id),
+    verifier_turn_id TEXT REFERENCES verifier_turns(id),
+    curator_turn_id TEXT REFERENCES curator_turns(id),
+    executor_run_id TEXT REFERENCES executor_runs(id),
+    candidate_turn_no INTEGER CHECK(candidate_turn_no>0),
+    rollout_request_id TEXT REFERENCES task_rollout_requests(id),
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    UNIQUE(request_id,attempt_no),
+    UNIQUE(attempt_id,purpose,request_id),
+    CHECK((executor_turn_id IS NOT NULL)+(verifier_turn_id IS NOT NULL)+(curator_turn_id IS NOT NULL)=
+        CASE WHEN purpose IN ('EXECUTOR','VERIFIER','CURATOR','COMPACTION') THEN 1 ELSE 0 END),
+    CHECK(CASE purpose
+        WHEN 'EXECUTOR' THEN executor_turn_id IS NOT NULL AND request_id=executor_turn_id
+        WHEN 'VERIFIER' THEN verifier_turn_id IS NOT NULL AND request_id=verifier_turn_id
+        WHEN 'CURATOR' THEN curator_turn_id IS NOT NULL AND request_id=curator_turn_id
+        WHEN 'COMPACTION' THEN curator_turn_id IS NULL
+        ELSE 1 END),
+    CHECK((executor_run_id IS NOT NULL)=(purpose IN ('DELIVERY','COMPACTION'))),
+    CHECK((candidate_turn_no IS NOT NULL)=(purpose='DELIVERY')),
+    CHECK((rollout_request_id IS NOT NULL)=(purpose='ROLLOUT'))
+);
+
+CREATE TABLE model_attempt_usage (
+    attempt_id TEXT PRIMARY KEY NOT NULL REFERENCES model_attempts(attempt_id),
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    input_tokens INTEGER CHECK(input_tokens>=0),
+    cache_read_tokens INTEGER CHECK(cache_read_tokens>=0),
+    cache_write_tokens INTEGER CHECK(cache_write_tokens>=0),
+    output_tokens INTEGER CHECK(output_tokens>=0),
+    finished_at INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK(length(status)>0),
+    CHECK(status='OK' OR (input_tokens IS NULL AND cache_read_tokens IS NULL
+        AND cache_write_tokens IS NULL AND output_tokens IS NULL))
+);
+
 CREATE TABLE model_replies (
     id TEXT PRIMARY KEY NOT NULL,
     executor_turn_id TEXT UNIQUE REFERENCES executor_turns(id),
     verifier_turn_id TEXT UNIQUE REFERENCES verifier_turns(id),
     curator_turn_id TEXT UNIQUE REFERENCES curator_turns(id),
+    attempt_id TEXT NOT NULL UNIQUE,
+    attempt_purpose TEXT GENERATED ALWAYS AS (
+        CASE WHEN executor_turn_id IS NOT NULL THEN 'EXECUTOR'
+             WHEN verifier_turn_id IS NOT NULL THEN 'VERIFIER' ELSE 'CURATOR' END
+    ) VIRTUAL,
+    attempt_request_id TEXT GENERATED ALWAYS AS (
+        coalesce(executor_turn_id,verifier_turn_id,curator_turn_id)
+    ) VIRTUAL,
     content_blocks TEXT NOT NULL,
     evidence_sequence INTEGER NOT NULL UNIQUE,
     input_tokens INTEGER CHECK(input_tokens>=0),
     committed_at INTEGER NOT NULL,
-    CHECK((executor_turn_id IS NOT NULL)+(verifier_turn_id IS NOT NULL)+(curator_turn_id IS NOT NULL)=1)
+    CHECK((executor_turn_id IS NOT NULL)+(verifier_turn_id IS NOT NULL)+(curator_turn_id IS NOT NULL)=1),
+    FOREIGN KEY(attempt_id,attempt_purpose,attempt_request_id)
+        REFERENCES model_attempts(attempt_id,purpose,request_id)
 );
 
 CREATE TABLE agent_tool_calls (

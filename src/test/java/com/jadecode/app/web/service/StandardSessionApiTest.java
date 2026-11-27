@@ -9,6 +9,7 @@ import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.jadecode.app.web.SessionApi.DecisionResult;
 import com.jadecode.app.web.SessionApi.PendingApproval;
+import com.jadecode.harness.fixture.ModelAttemptFixture;
 import com.jadecode.harness.fixture.SharedExecutionScenario;
 import com.jadecode.harness.model.ContentBlock;
 import com.jadecode.harness.model.Message;
@@ -165,7 +166,7 @@ class StandardSessionApiTest {
             ObjectNode arguments = JsonNodeFactory.instance.objectNode().put("command", "make test");
             Message message = new Message(Message.Role.ASSISTANT,
                     List.of(new ContentBlock.ToolCallBlock("provider-1", "shell", arguments)), Optional.empty());
-            store.saveModelReply(new StoredModelReply("reply-1", "mr-1", message,
+            ModelAttemptFixture.saveReply(database, new StoredModelReply("reply-1", "mr-1", message,
                     List.of(new ToolCall("call-1", "reply-1", 0))), Optional.empty());
             ToolAuthorizationStore authorizations = database.toolAuthorizationStore();
             authorizations.requestApproval("call-1", List.of());

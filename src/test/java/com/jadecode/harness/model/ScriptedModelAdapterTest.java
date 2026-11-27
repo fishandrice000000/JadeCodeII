@@ -35,7 +35,7 @@ class ScriptedModelAdapterTest {
     void replaysTheConfiguredReplyWithStableDeltas() {
         Message reply = scenario.modelProgress().reply().orElseThrow().message();
         ScriptedModelAdapter adapter = new ScriptedModelAdapter(
-                Map.of("model-request-a1", List.of(new Success(reply, Optional.empty(), Optional.empty()))),
+                Map.of("model-request-a1", List.of(new Success(reply, TokenUsage.UNKNOWN, Optional.empty()))),
                 defaultReply());
         ModelRequest request = new ModelRequest("model-request-a1", "run-a", Optional.empty(), 1, minimalInput());
         List<StreamUpdate> updates = new ArrayList<>();
@@ -62,11 +62,11 @@ class ScriptedModelAdapterTest {
      */
     @Test
     void selectsFailuresAndReplyByAttemptNumber() {
-        Failure overload = new Failure(FailureKind.REQUEST_FAILED, true, "服务暂时不可用");
-        Failure interrupted = new Failure(FailureKind.STREAM_INTERRUPTED, true, "连接中断");
-        Failure fallback = new Failure(FailureKind.INVALID_RESPONSE, true, "默认错误");
+        Failure overload = new Failure(FailureKind.REQUEST_FAILED, true, "服务暂时不可用", Optional.empty());
+        Failure interrupted = new Failure(FailureKind.STREAM_INTERRUPTED, true, "连接中断", Optional.empty());
+        Failure fallback = new Failure(FailureKind.INVALID_RESPONSE, true, "默认错误", Optional.empty());
         Success recovered = new Success(new Message(Message.Role.ASSISTANT, List.of(new TextBlock("已恢复。")),
-                Optional.empty()), Optional.empty(), Optional.empty());
+                Optional.empty()), TokenUsage.UNKNOWN, Optional.empty());
         ScriptedModelAdapter adapter = new ScriptedModelAdapter(
                 Map.of("model-request-a1", List.of(overload, interrupted, recovered)), fallback);
         ModelRequest request = new ModelRequest("model-request-a1", "run-a", Optional.empty(), 1, minimalInput());
@@ -115,6 +115,6 @@ class ScriptedModelAdapterTest {
      */
     private static Success defaultReply() {
         return new Success(new Message(Message.Role.ASSISTANT, List.of(new TextBlock("默认回复。")), Optional.empty()),
-                Optional.empty(), Optional.empty());
+                TokenUsage.UNKNOWN, Optional.empty());
     }
 }

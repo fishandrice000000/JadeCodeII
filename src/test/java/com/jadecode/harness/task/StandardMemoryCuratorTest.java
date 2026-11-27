@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import com.jadecode.harness.model.ModelCalls;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.jadecode.harness.model.ContentBlock;
@@ -20,6 +21,7 @@ import com.jadecode.harness.model.ModelAdapter.StreamUpdate;
 import com.jadecode.harness.model.ModelAdapter.Success;
 import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.ModelRequest;
+import com.jadecode.harness.model.TokenUsage;
 import com.jadecode.harness.task.MemoryCurator.CurationContext;
 import com.jadecode.harness.task.MemoryCurator.CurationSubmission;
 import com.jadecode.harness.task.TaskMaintenanceSettings.CurationSettings;
@@ -86,7 +88,7 @@ class StandardMemoryCuratorTest {
                 return reply(submitCall("submit-1", "note:note-1"));
             }
             if (attempt < 3) {
-                return new Failure(FailureKind.REQUEST_FAILED, true, "临时失败");
+                return new Failure(FailureKind.REQUEST_FAILED, true, "临时失败", Optional.empty());
             }
             return reply(readCall("read-1", "note:note-1"));
         };
@@ -119,7 +121,8 @@ class StandardMemoryCuratorTest {
                 interruptedRequest.set(request);
                 throw new InterruptedException("模拟服务停止");
             };
-            var curator = new StandardMemoryCurator(model, settings(), database.curatorRunStore());
+            var curator = new StandardMemoryCurator(new ModelCalls(model, database.modelAttemptStore()), settings(),
+                    database.curatorRunStore());
             assertThrows(InterruptedException.class, () -> curator.curate(context()));
         }
         try (SqliteDatabase database = SqliteDatabase.open(file)) {
@@ -130,7 +133,8 @@ class StandardMemoryCuratorTest {
                 assertEquals(2, attempt);
                 return reply(submitCall("submit-1", "note:note-1"));
             };
-            var curator = new StandardMemoryCurator(model, changedSettings, database.curatorRunStore());
+            var curator = new StandardMemoryCurator(new ModelCalls(model, database.modelAttemptStore()),
+                    changedSettings, database.curatorRunStore());
             assertEquals(List.of("note:note-1"), curator.curate(context()).orElseThrow().reviewedMaterials());
             assertEquals(List.of("task-1"), database.taskStore().tasksWithUnfinishedCuration());
             var replay = database.curatorRunStore().readReplayAfter(interruptedRequest.get().runId(), 0);
@@ -153,7 +157,8 @@ class StandardMemoryCuratorTest {
             throws InterruptedException {
         try (SqliteDatabase database = SqliteDatabase.open(folder.resolve("curator.db"))) {
             TaskSessions.create(database, folder.resolve("workspace"));
-            return new StandardMemoryCurator(adapter, settings, database.curatorRunStore()).curate(context());
+            return new StandardMemoryCurator(new ModelCalls(adapter, database.modelAttemptStore()), settings,
+                    database.curatorRunStore()).curate(context());
         }
     }
 
@@ -277,7 +282,7 @@ class StandardMemoryCuratorTest {
      */
     private static Success reply(ToolCallBlock... calls) {
         return new Success(new Message(Message.Role.ASSISTANT, List.of(calls), Optional.empty()),
-                Optional.empty(), Optional.empty());
+                TokenUsage.UNKNOWN, Optional.empty());
     }
 
     /**

@@ -1,5 +1,7 @@
 package com.jadecode.harness.verifier;
 
+import com.jadecode.harness.fixture.ModelAttemptFixture;
+import com.jadecode.harness.model.ModelCalls;
 import com.jadecode.harness.FaultHook;
 import com.jadecode.harness.fixture.TaskTestSupport;
 import com.jadecode.harness.fixture.TaskSessions;
@@ -23,6 +25,7 @@ import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.model.ScriptedModelAdapter;
 import com.jadecode.harness.model.StoredModelReply;
+import com.jadecode.harness.model.TokenUsage;
 import com.jadecode.harness.runtime.AgentRole;
 import com.jadecode.harness.runtime.AgentRuntimeSettings;
 import com.jadecode.harness.runtime.EnvironmentStopper;
@@ -178,12 +181,14 @@ final class VerificationFixture implements AutoCloseable {
         this.adapter = new ScriptedModelAdapter(script, text("已完成。"));
         StandardContextAssembler assembler = new StandardContextAssembler(history, database.contextSummaryStore());
         StandardContextCompactor compactor = new StandardContextCompactor(history, database.contextSummaryStore(),
-                adapter, settings.modelOptions(), 128, "压缩上下文", limits, 2);
+                new ModelCalls(adapter, database.modelAttemptStore()), settings.modelOptions(), 128, "压缩上下文", limits,
+                2);
         this.copyWorkspace = new FileSystemVerificationWorkspace(copyRoot,
                 List.of(databaseFile, Path.of(databaseFile + "-wal"), Path.of(databaseFile + "-shm"),
                         Path.of(databaseFile + "-journal")));
         this.coordinator = new StandardVerificationCoordinator(store, verifications, history, copyWorkspace, settings);
-        this.loop = new StandardAgentLoop(store, database.toolAuthorizationStore(), adapter, assembler, compactor,
+        this.loop = new StandardAgentLoop(store, database.toolAuthorizationStore(),
+                new ModelCalls(adapter, database.modelAttemptStore()), assembler, compactor,
                 harness, sandbox, new CodingToolAuthorizationPolicy(coding, settings.preapprovedShellCommands()),
                 coding, coding, stopper,
                 settings, history, verifications, coordinator, TaskTestSupport.maintainer(),
@@ -321,7 +326,7 @@ final class VerificationFixture implements AutoCloseable {
         String replyId = "reply-" + runId + "-t" + turn;
         StoredModelReply reply = new StoredModelReply(replyId, requestId, message,
                 List.of(new ToolCall(submissionCallId, replyId, 0)));
-        store.saveModelReply(reply, Optional.empty());
+        ModelAttemptFixture.saveReply(database, reply, Optional.empty());
         return replyId;
     }
 
@@ -345,7 +350,7 @@ final class VerificationFixture implements AutoCloseable {
         Message message = new Message(Message.Role.ASSISTANT,
                 List.of(new ToolCallBlock("provider-" + callId, toolName, arguments)), Optional.empty());
         String replyId = "reply-" + runId + "-t" + turn;
-        store.saveModelReply(new StoredModelReply(replyId, requestId, message,
+        ModelAttemptFixture.saveReply(database, new StoredModelReply(replyId, requestId, message,
                 List.of(new ToolCall(callId, replyId, 0))), Optional.empty());
         return replyId;
     }
@@ -381,13 +386,13 @@ final class VerificationFixture implements AutoCloseable {
         String requestId = "vr-" + verificationId + "-t" + turn;
         ModelInput input = new ModelInput(settings.modelOptions().base(), "固定输入", List.of(), List.of());
         store.saveVerifierTurn(new ModelRequest(requestId, runId, Optional.of(verificationId), turn, input));
-        store.incrementTurnAttemptCount(requestId);
+
         Message message = new Message(Message.Role.ASSISTANT,
                 List.of(new ToolCallBlock("provider-" + callId, toolName, arguments)), Optional.empty());
         String replyId = "vreply-" + verificationId + "-t" + turn;
         StoredModelReply reply = new StoredModelReply(replyId, requestId, message,
                 List.of(new ToolCall(callId, replyId, 0)));
-        store.saveModelReply(reply, Optional.empty());
+        ModelAttemptFixture.saveReply(database, reply, Optional.empty());
         return replyId;
     }
 
@@ -403,9 +408,10 @@ final class VerificationFixture implements AutoCloseable {
         String requestId = "vr-" + verificationId + "-t" + turn;
         ModelInput input = new ModelInput(settings.modelOptions().base(), "固定输入", List.of(), List.of());
         store.saveVerifierTurn(new ModelRequest(requestId, runId, Optional.of(verificationId), turn, input));
-        store.incrementTurnAttemptCount(requestId);
-        store.saveModelReply(new StoredModelReply("vreply-" + verificationId + "-t" + turn, requestId,
-                new Message(Message.Role.ASSISTANT, List.of(new TextBlock(text)), Optional.empty()), List.of()),
+
+        ModelAttemptFixture.saveReply(database,
+                new StoredModelReply("vreply-" + verificationId + "-t" + turn, requestId,
+                        new Message(Message.Role.ASSISTANT, List.of(new TextBlock(text)), Optional.empty()), List.of()),
                 Optional.empty());
     }
 
@@ -455,7 +461,7 @@ final class VerificationFixture implements AutoCloseable {
     static Success toolReply(String toolName, ObjectNode arguments) {
         return new Success(new Message(Message.Role.ASSISTANT,
                 List.of(new ToolCallBlock("provider-" + toolName, toolName, arguments)), Optional.empty()),
-                Optional.empty(), Optional.empty());
+                TokenUsage.UNKNOWN, Optional.empty());
     }
 
     static Success decision(boolean required) {
@@ -475,17 +481,17 @@ final class VerificationFixture implements AutoCloseable {
     static Success decisionWithText(ObjectNode arguments, String text) {
         return new Success(new Message(Message.Role.ASSISTANT, List.of(
                 new ToolCallBlock("provider-decision", StandardDeliveryRequirementJudge.DECISION_TOOL, arguments),
-                new TextBlock(text)), Optional.empty()), Optional.empty(), Optional.empty());
+                new TextBlock(text)), Optional.empty()), TokenUsage.UNKNOWN, Optional.empty());
     }
 
     static Success calls(ToolCallBlock... blocks) {
         return new Success(new Message(Message.Role.ASSISTANT, List.of(blocks), Optional.empty()),
-                Optional.empty(), Optional.empty());
+                TokenUsage.UNKNOWN, Optional.empty());
     }
 
     static Success text(String value) {
         return new Success(new Message(Message.Role.ASSISTANT, List.of(new TextBlock(value)), Optional.empty()),
-                Optional.empty(), Optional.empty());
+                TokenUsage.UNKNOWN, Optional.empty());
     }
 
     static Success submission(String goal) {

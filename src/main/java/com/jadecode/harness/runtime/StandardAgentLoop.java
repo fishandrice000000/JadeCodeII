@@ -9,10 +9,11 @@ import com.jadecode.harness.context.ContextCompactor;
 import com.jadecode.harness.context.HarnessContextTools;
 import com.jadecode.harness.model.ContentBlock;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
-import com.jadecode.harness.model.ModelAdapter;
 import com.jadecode.harness.model.ModelAdapter.AttemptResult;
 import com.jadecode.harness.model.ModelAdapter.Failure;
 import com.jadecode.harness.model.ModelAdapter.Success;
+import com.jadecode.harness.model.ModelAttemptStore.Purpose;
+import com.jadecode.harness.model.ModelCalls;
 import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.model.StoredModelReply;
 import com.jadecode.harness.session.Run;
@@ -101,8 +102,8 @@ public final class StandardAgentLoop implements AgentLoop {
     /** 保存授权模式与绑定原 Tool Call 的逐次授权。 */
     private final ToolAuthorizationStore authorizations;
 
-    /** 发送固定输入并交付完整回复或错误的模型适配器。 */
-    private final ModelAdapter adapter;
+    /** 登记并发送 Executor 和 Verifier 模型尝试的入口。 */
+    private final ModelCalls modelCalls;
 
     /** 为新模型请求组装上下文并报告窗口占用。 */
     private final ContextAssembler assembler;
@@ -160,7 +161,7 @@ public final class StandardAgentLoop implements AgentLoop {
      *
      * @param store 提供断点、受理和中止边界的执行存储
      * @param authorizations 保存授权模式与逐次授权
-     * @param adapter 发送固定输入并交付完整回复或错误的模型适配器
+     * @param modelCalls 登记并发送模型尝试的入口
      * @param assembler 为新模型请求组装上下文
      * @param compactor 在请求边界按阈值或主动请求压缩已提交历史
      * @param harnessTools 由 Harness 直接执行的上下文工具
@@ -178,7 +179,7 @@ public final class StandardAgentLoop implements AgentLoop {
      * @param taskSettings Task 等待和提炼配置
      * @param faultHook 同步接收工具执行边界的回调
      */
-    public StandardAgentLoop(ExecutionStore store, ToolAuthorizationStore authorizations, ModelAdapter adapter,
+    public StandardAgentLoop(ExecutionStore store, ToolAuthorizationStore authorizations, ModelCalls modelCalls,
             ContextAssembler assembler, ContextCompactor compactor, HarnessContextTools harnessTools,
             Sandbox sandbox, ToolAuthorizationPolicy policy, ToolRecovery toolRecovery,
             ToolTimeoutPolicy timeoutPolicy, EnvironmentStopper stopper, AgentRuntimeSettings settings,
@@ -187,7 +188,7 @@ public final class StandardAgentLoop implements AgentLoop {
             FaultHook faultHook) {
         this.store = Objects.requireNonNull(store, "store");
         this.authorizations = Objects.requireNonNull(authorizations, "authorizations");
-        this.adapter = Objects.requireNonNull(adapter, "adapter");
+        this.modelCalls = Objects.requireNonNull(modelCalls, "modelCalls");
         this.assembler = Objects.requireNonNull(assembler, "assembler");
         this.compactor = Objects.requireNonNull(compactor, "compactor");
         this.harnessTools = Objects.requireNonNull(harnessTools, "harnessTools");
@@ -203,7 +204,8 @@ public final class StandardAgentLoop implements AgentLoop {
         this.taskTools = Objects.requireNonNull(taskTools, "taskTools");
         this.taskSettings = Objects.requireNonNull(taskSettings, "taskSettings");
         this.faultHook = Objects.requireNonNull(faultHook, "faultHook");
-        this.deliveryJudge = new StandardDeliveryRequirementJudge(adapter, Objects.requireNonNull(history, "history"),
+        this.deliveryJudge = new StandardDeliveryRequirementJudge(modelCalls,
+                Objects.requireNonNull(history, "history"),
                 settings);
     }
 
@@ -1211,7 +1213,8 @@ public final class StandardAgentLoop implements AgentLoop {
 
     /**
      * 沿用原输入驱动一次逻辑请求，直到提交完整回复或中止。
-     * 每次发送前登记持久尝试序号，累计尝试达到上限仍缺少完整回复时记录原因并完成中止。
+     * 每次发送前登记持久尝试序号，完整回复提交时保留其来源尝试。
+     * 累计尝试达到上限仍缺少完整回复时记录原因并完成中止。
      * 适配器交付的展示片段按请求与尝试身份转发给调用方。
      *
      * @param execution 本次推进使用的会话、角色历史、工作目录和回复额度
@@ -1224,6 +1227,7 @@ public final class StandardAgentLoop implements AgentLoop {
             Consumer<ModelUpdate> onUpdate) throws InterruptedException {
         String runId = execution.runId();
         ModelRequest request = current.request();
+        Purpose purpose = execution.verificationId().isPresent() ? Purpose.VERIFIER : Purpose.EXECUTOR;
         int attemptNumber = current.attemptCount();
         while (true) {
             if (abortPending(runId)) {
@@ -1233,13 +1237,14 @@ public final class StandardAgentLoop implements AgentLoop {
                 return new AttemptOutcome(Optional.empty(), Optional.of(abortRun(runId,
                         "模型请求重试耗尽: " + request.id() + " 已尝试 " + attemptNumber + " 次")));
             }
-            attemptNumber = store.incrementTurnAttemptCount(request.id());
-            final int attempt = attemptNumber;
-            AttemptResult result = adapter.complete(request, attempt,
-                    update -> onUpdate.accept(
+            var completed = modelCalls.completeTurn(request, purpose,
+                    (attempt, update) -> onUpdate.accept(
                             new ModelUpdate(runId, execution.verificationId(), request.id(), attempt, update)));
+            attemptNumber = completed.attemptNumber();
+            AttemptResult result = completed.result();
             if (result instanceof Success success) {
-                store.saveModelReply(storedReply(execution, request, success), success.inputTokens());
+                store.saveModelReply(storedReply(execution, request, success), completed.attemptId(),
+                        success.inputTokens());
                 return new AttemptOutcome(store.readTurnProgress(request.id()), Optional.empty());
             }
             Failure failure = (Failure) result;

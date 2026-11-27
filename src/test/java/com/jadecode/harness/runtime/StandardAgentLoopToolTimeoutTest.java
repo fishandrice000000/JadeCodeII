@@ -1,5 +1,7 @@
 package com.jadecode.harness.runtime;
 
+import com.jadecode.harness.fixture.ModelAttemptFixture;
+import com.jadecode.harness.model.ModelCalls;
 import com.jadecode.harness.FaultHook;
 import com.jadecode.harness.fixture.TaskTestSupport;
 import com.jadecode.harness.fixture.TaskSessions;
@@ -31,6 +33,7 @@ import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.model.ScriptedModelAdapter;
 import com.jadecode.harness.model.StoredModelReply;
+import com.jadecode.harness.model.TokenUsage;
 import com.jadecode.harness.runtime.AgentLoop.Execution;
 import com.jadecode.harness.runtime.AgentLoop.StopReason;
 import com.jadecode.harness.runtime.ToolAuthorizationStore.Decision;
@@ -214,7 +217,7 @@ class StandardAgentLoopToolTimeoutTest {
                 pending.stream().map(SessionMessage::id).toList(), Optional.empty());
         String replyId = "reply-" + runId + "-t1";
         ObjectNode arguments = args("{\"command\":\"cat notes.txt\",\"timeoutSeconds\":" + timeoutSeconds + "}");
-        fixture.store.saveModelReply(new StoredModelReply(replyId, "mr-" + runId + "-t1",
+        ModelAttemptFixture.saveReply(fixture.database, new StoredModelReply(replyId, "mr-" + runId + "-t1",
                 new Message(Message.Role.ASSISTANT, List.of(
                         new ToolCallBlock("provider-shell", "shell", arguments)), Optional.empty()),
                 List.of(new ToolCall(callId, replyId, 0))), Optional.empty());
@@ -341,7 +344,8 @@ class StandardAgentLoopToolTimeoutTest {
                     Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(tools.definitions()), AgentRole.VERIFIER,
                             TestCatalogs.verifier(tools.definitions())));
             ScriptedModelAdapter adapter = new ScriptedModelAdapter(script, textReply("默认回复"));
-            loop = new StandardAgentLoop(store, authorizations, new DeliveryDecisionAdapter(adapter),
+            loop = new StandardAgentLoop(store, authorizations,
+                    new ModelCalls(new DeliveryDecisionAdapter(adapter), database.modelAttemptStore()),
                     new LinearContextAssembler(database.historyReader()), unusedCompactor(),
                     new HarnessContextTools(database.historyReader()), sandbox,
                     new CodingToolAuthorizationPolicy(tools, preapproved), tools, tools, stopper, settings,
@@ -416,7 +420,7 @@ class StandardAgentLoopToolTimeoutTest {
      */
     private static Success textReply(String text) {
         return new Success(new Message(Message.Role.ASSISTANT, List.of(new TextBlock(text)), Optional.empty()),
-                Optional.empty(), Optional.empty());
+                TokenUsage.UNKNOWN, Optional.empty());
     }
 
     /**
@@ -427,7 +431,7 @@ class StandardAgentLoopToolTimeoutTest {
      */
     private static Success replyWithCalls(ToolCallBlock... blocks) {
         return new Success(new Message(Message.Role.ASSISTANT, List.of(blocks), Optional.empty()),
-                Optional.empty(), Optional.empty());
+                TokenUsage.UNKNOWN, Optional.empty());
     }
 
     /**

@@ -32,21 +32,14 @@ public interface CuratorRunStore {
     void saveCuratorTurn(ModelRequest request, ReadProgress progress);
 
     /**
-     * 持久登记一次模型尝试。
-     *
-     * @param request 即将发送的固定请求
-     * @return 包含本次登记的累计尝试次数
-     */
-    int incrementTurnAttemptCount(ModelRequest request);
-
-    /**
      * 保存已接受的完整回复和它产生的全部工具调用。
      *
      * @param runId 整理轮 ID
      * @param reply 完整回复
+     * @param attemptId 该回复来自的同一 Turn 已登记尝试
      * @param inputTokens 可用的实测输入量
      */
-    void saveModelReply(String runId, StoredModelReply reply, Optional<Integer> inputTokens);
+    void saveModelReply(String runId, StoredModelReply reply, String attemptId, Optional<Integer> inputTokens);
 
     /**
      * 登记一次进程内工具尝试。

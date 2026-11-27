@@ -1,5 +1,6 @@
 package com.jadecode.harness.context;
 
+import com.jadecode.harness.fixture.ModelAttemptFixture;
 import com.jadecode.harness.model.ModelInputTokenEstimator;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -32,6 +33,7 @@ import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.model.ScriptedModelAdapter;
 import com.jadecode.harness.model.StoredModelReply;
+import com.jadecode.harness.model.TokenUsage;
 import com.jadecode.harness.runtime.AgentLoop.Execution;
 import com.jadecode.harness.runtime.AgentLoop.StopReason;
 import com.jadecode.harness.runtime.AgentRole;
@@ -298,7 +300,7 @@ class StandardContextAssemblerTest {
                     "mr-run-2-t1", List.of(new Success(new Message(Message.Role.ASSISTANT, List.of(
                             readBlock("call-run-1-t1-b1", 200, 4000),
                             readBlock("call-run-1-t1-b1", end, 4000)), Optional.empty()),
-                            Optional.empty(), Optional.empty())),
+                            TokenUsage.UNKNOWN, Optional.empty())),
                     "mr-run-2-t2", List.of(textReply("已读取。"))), textReply("默认回复")));
             StartedRun second = fixture.startRun("续读大结果。", 8);
             assertEquals(StopReason.FINAL_REPLY, fixture.advance(second.execution()));
@@ -415,7 +417,7 @@ class StandardContextAssemblerTest {
             String replyId = "reply-" + runId + "-t1";
             Message reply = new Message(Message.Role.ASSISTANT, List.of(new ToolCallBlock("provider-call",
                     "read_file", args("{\"path\":\"notes.txt\"}"))), Optional.empty());
-            fixture.store().saveModelReply(new StoredModelReply(replyId, requestId, reply,
+            ModelAttemptFixture.saveReply(fixture.database(), new StoredModelReply(replyId, requestId, reply,
                     List.of(new ToolCall("call-" + runId + "-t1-b0", replyId, 0))), Optional.of(1000));
             fixture.store().saveToolResult(new ToolResult("call-" + runId + "-t1-b0", ToolResult.Status.SUCCESS,
                     "读取完成。", ToolResult.Source.WORKER, Optional.empty()));
@@ -478,7 +480,7 @@ class StandardContextAssemblerTest {
     private static void seedReplyWithoutExecuting(ContextExecutionFixture fixture, String runId,
             StoredModelReply reply) {
         seedRequestWithoutReply(fixture, runId);
-        fixture.store().saveModelReply(reply, Optional.empty());
+        ModelAttemptFixture.saveReply(fixture.database(), reply, Optional.empty());
     }
 
     /**
@@ -537,7 +539,7 @@ class StandardContextAssemblerTest {
      */
     private static Success textReply(String text) {
         return new Success(new Message(Message.Role.ASSISTANT, List.of(new TextBlock(text)), Optional.empty()),
-                Optional.empty(), Optional.empty());
+                TokenUsage.UNKNOWN, Optional.empty());
     }
 
     /**
@@ -546,7 +548,7 @@ class StandardContextAssemblerTest {
      * @return 含工具调用块的完整回复
      */
     private static Success toolBatchReply() {
-        return new Success(toolBatchMessage(), Optional.empty(), Optional.empty());
+        return new Success(toolBatchMessage(), TokenUsage.UNKNOWN, Optional.empty());
     }
 
     /**
@@ -589,7 +591,7 @@ class StandardContextAssemblerTest {
                         """)),
                 new ToolCallBlock("provider-read-2", "read_tool_result", args("""
                         {"toolCallId":"call-missing","offset":0,"length":10}
-                        """))), Optional.empty()), Optional.empty(), Optional.empty());
+                        """))), Optional.empty()), TokenUsage.UNKNOWN, Optional.empty());
     }
 
     /**

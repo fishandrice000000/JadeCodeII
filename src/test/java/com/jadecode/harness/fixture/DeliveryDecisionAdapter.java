@@ -5,6 +5,7 @@ import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
 import com.jadecode.harness.model.Message;
 import com.jadecode.harness.model.ModelAdapter;
 import com.jadecode.harness.model.ModelRequest;
+import com.jadecode.harness.model.TokenUsage;
 import com.jadecode.harness.verifier.StandardDeliveryRequirementJudge;
 import java.util.List;
 import java.util.Objects;
@@ -49,6 +50,6 @@ public final class DeliveryDecisionAdapter implements ModelAdapter {
                         .put("requiresDelivery", false)
                         .put("reason", "测试固定为无需交付"));
         Message reply = new Message(Message.Role.ASSISTANT, List.of(decision), Optional.empty());
-        return new Success(reply, Optional.empty(), Optional.empty());
+        return new Success(reply, TokenUsage.UNKNOWN, Optional.empty());
     }
 }

@@ -19,6 +19,7 @@ import com.jadecode.harness.model.ModelAdapter.FailureKind;
 import com.jadecode.harness.model.ModelAdapter.Success;
 import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.model.ScriptedModelAdapter;
+import com.jadecode.harness.model.TokenUsage;
 import com.jadecode.harness.runtime.AgentLoop.StopReason;
 import com.jadecode.harness.session.Session;
 import com.jadecode.harness.session.SessionMessage;
@@ -135,7 +136,8 @@ class TaskMemoryContextTest {
             fixture.configureTask(new StoreMaintainer(store, fixture.database().executionStore()),
                     TaskTestSupport.DEFAULT_SETTINGS);
             Map<String, List<AttemptResult>> script = Map.of(
-                    "mr-run-1-t1", List.of(new Failure(FailureKind.REQUEST_FAILED, true, "重试"), textReply("完成")));
+                    "mr-run-1-t1",
+                    List.of(new Failure(FailureKind.REQUEST_FAILED, true, "重试", Optional.empty()), textReply("完成")));
             ModelAdapter publishing = new PublishingAdapter(new ScriptedModelAdapter(script, textReply("默认")),
                     List.of(() -> publishContentChange(store, started.session())));
             fixture.useAdapter(publishing);
@@ -274,7 +276,7 @@ class TaskMemoryContextTest {
      */
     private static Success textReply(String text) {
         return new Success(new Message(Message.Role.ASSISTANT, List.of(new TextBlock(text)), Optional.empty()),
-                Optional.empty(), Optional.empty());
+                TokenUsage.UNKNOWN, Optional.empty());
     }
 
     /**
@@ -286,7 +288,7 @@ class TaskMemoryContextTest {
     private static Success toolCallReply(String tool) {
         return new Success(new Message(Message.Role.ASSISTANT,
                 List.of(new ToolCallBlock("provider-" + tool, tool, JsonNodeFactory.instance.objectNode())),
-                Optional.empty()), Optional.empty(), Optional.empty());
+                Optional.empty()), TokenUsage.UNKNOWN, Optional.empty());
     }
 
     /** 直接读取 TaskStore 的维护器。 */

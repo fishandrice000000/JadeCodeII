@@ -10,6 +10,7 @@ import com.jadecode.harness.context.StandardContextCompactor;
 import com.jadecode.coding.tool.StandardCodingTools;
 import com.jadecode.harness.model.ExecutionModelOptions;
 import com.jadecode.harness.model.ModelAdapter;
+import com.jadecode.harness.model.ModelCalls;
 import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.runtime.AgentLoop.Execution;
 import com.jadecode.harness.runtime.AgentLoop.StopReason;
@@ -190,7 +191,8 @@ public final class ContextExecutionFixture implements AutoCloseable {
      */
     private void buildRuntime() {
         assembler = new StandardContextAssembler(history, summaries);
-        compactor = new StandardContextCompactor(history, summaries, adapter,
+        compactor = new StandardContextCompactor(history, summaries,
+                new ModelCalls(adapter, database.modelAttemptStore()),
                 new ExecutionModelOptions(SUMMARY_OPTIONS, "test-database",
                         ExecutionModelOptions.uniformOutputLimits(SUMMARY_OPTIONS.maxOutputTokens())),
                 SUMMARY_OUTPUT_TOKENS,
@@ -208,7 +210,8 @@ public final class ContextExecutionFixture implements AutoCloseable {
                 100_000, "test-image", Map.of(), Duration.ofSeconds(30), 10, 0.5,
                 "独立 Verifier。", Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(List.copyOf(tools)),
                         AgentRole.VERIFIER, TestCatalogs.verifier(List.copyOf(tools))));
-        loop = new StandardAgentLoop(store, database.toolAuthorizationStore(), new DeliveryDecisionAdapter(adapter),
+        loop = new StandardAgentLoop(store, database.toolAuthorizationStore(),
+                new ModelCalls(new DeliveryDecisionAdapter(adapter), database.modelAttemptStore()),
                 assembler, compactor,
                 harnessTools, sandbox, (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(),
                 codingTools, codingTools, stopper, settings, database.historyReader(),
@@ -413,6 +416,15 @@ public final class ContextExecutionFixture implements AutoCloseable {
      */
     public SqliteDatabase database() {
         return database;
+    }
+
+    /**
+     * 返回供独立 SQL 验收读取的测试数据库路径。
+     *
+     * @return 当前 SQLite 文件
+     */
+    public Path databaseFile() {
+        return databaseFile;
     }
 
     /**

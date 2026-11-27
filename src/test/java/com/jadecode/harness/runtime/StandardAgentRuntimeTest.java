@@ -1,5 +1,6 @@
 package com.jadecode.harness.runtime;
 
+import com.jadecode.harness.model.ModelCalls;
 import com.jadecode.harness.FaultHook;
 import com.jadecode.harness.fixture.TaskTestSupport;
 import com.jadecode.harness.fixture.TaskSessions;
@@ -32,6 +33,7 @@ import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.model.ScriptedModelAdapter;
 import com.jadecode.harness.model.StoredModelReply;
+import com.jadecode.harness.model.TokenUsage;
 import com.jadecode.harness.runtime.AgentLoop.ModelUpdate;
 import com.jadecode.harness.runtime.ToolAuthorizationStore.Decision;
 import com.jadecode.harness.session.Run;
@@ -347,8 +349,8 @@ class StandardAgentRuntimeTest {
         RecordingMaintainer maintainer = new RecordingMaintainer();
         Map<String, List<AttemptResult>> script = Map.of(
                 "mr-run-1-t1", List.of(replyWithCalls(readCall("provider-read"))),
-                "mr-run-1-t2", List.of(new Failure(FailureKind.REQUEST_FAILED, true, "重试"),
-                        new Failure(FailureKind.REQUEST_FAILED, true, "重试")));
+                "mr-run-1-t2", List.of(new Failure(FailureKind.REQUEST_FAILED, true, "重试", Optional.empty()),
+                        new Failure(FailureKind.REQUEST_FAILED, true, "重试", Optional.empty())));
         try (RuntimeFixture fixture = new RuntimeFixture(script, 8, Runnable::run, maintainer)) {
             Session session = fixture.createSession("workspace");
             String runId = fixture.submit(session.id(), "request-1", "先读取再继续。");
@@ -368,7 +370,7 @@ class StandardAgentRuntimeTest {
      */
     private static Success replyWithCalls(ToolCallBlock... blocks) {
         return new Success(new Message(Message.Role.ASSISTANT, List.of(blocks), Optional.empty()),
-                Optional.empty(), Optional.empty());
+                TokenUsage.UNKNOWN, Optional.empty());
     }
 
     /**
@@ -615,9 +617,9 @@ class StandardAgentRuntimeTest {
                     Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(tools.definitions()), AgentRole.VERIFIER,
                             TestCatalogs.verifier(tools.definitions())));
             StandardAgentLoop loop = new StandardAgentLoop(store, database.toolAuthorizationStore(),
-                    new DeliveryDecisionAdapter(new ScriptedModelAdapter(script, new Success(
+                    new ModelCalls(new DeliveryDecisionAdapter(new ScriptedModelAdapter(script, new Success(
                             new Message(Message.Role.ASSISTANT, List.of(new TextBlock("已完成。")), Optional.empty()),
-                            Optional.empty(), Optional.empty()))),
+                            TokenUsage.UNKNOWN, Optional.empty()))), database.modelAttemptStore()),
                     new LinearContextAssembler(database.historyReader()), unusedCompactor(),
                     new HarnessContextTools(database.historyReader()), sandbox,
                     new CodingToolAuthorizationPolicy(tools, Map.of()), tools, tools, stopper, settings,

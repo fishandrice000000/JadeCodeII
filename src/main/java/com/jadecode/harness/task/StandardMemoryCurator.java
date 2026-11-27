@@ -4,10 +4,11 @@ import com.jadecode.harness.model.ContentBlock.TextBlock;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
 import com.jadecode.harness.model.ContentBlock.ToolResultContent;
 import com.jadecode.harness.model.Message;
-import com.jadecode.harness.model.ModelAdapter;
-import com.jadecode.harness.model.ModelAdapter.AttemptResult;
 import com.jadecode.harness.model.ModelAdapter.Failure;
 import com.jadecode.harness.model.ModelAdapter.Success;
+import com.jadecode.harness.model.ModelAttemptStore.Purpose;
+import com.jadecode.harness.model.ModelCalls;
+import com.jadecode.harness.model.ModelCalls.Completed;
 import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.ModelInputTokenEstimator;
 import com.jadecode.harness.model.ModelRequest;
@@ -30,8 +31,8 @@ public final class StandardMemoryCurator implements MemoryCurator {
     /** 记录整理失败和额度耗尽。 */
     private static final Logger LOGGER = Logger.getLogger(StandardMemoryCurator.class.getName());
 
-    /** 发送整理请求的模型适配器。 */
-    private final ModelAdapter adapter;
+    /** 登记并发送整理请求的入口。 */
+    private final ModelCalls modelCalls;
 
     /** 创建新整理轮时使用的调用额度与指令。 */
     private final CurationSettings settings;
@@ -42,12 +43,12 @@ public final class StandardMemoryCurator implements MemoryCurator {
     /**
      * 创建 Memory Curator。
      *
-     * @param adapter 发送整理请求的模型适配器
+     * @param modelCalls 登记并发送整理请求的入口
      * @param settings 新整理轮配置
      * @param runs 持久化断点和回放记录
      */
-    public StandardMemoryCurator(ModelAdapter adapter, CurationSettings settings, CuratorRunStore runs) {
-        this.adapter = Objects.requireNonNull(adapter, "adapter");
+    public StandardMemoryCurator(ModelCalls modelCalls, CurationSettings settings, CuratorRunStore runs) {
+        this.modelCalls = Objects.requireNonNull(modelCalls, "modelCalls");
         this.settings = Objects.requireNonNull(settings, "settings");
         this.runs = Objects.requireNonNull(runs, "runs");
     }
@@ -104,17 +105,18 @@ public final class StandardMemoryCurator implements MemoryCurator {
             }
             Optional<StoredModelReply> completed = saved.flatMap(ModelProgress::reply);
             if (completed.isEmpty()) {
-                Optional<Success> outcome = driveAttempt(request, budget.attemptLimit(),
+                Optional<Completed> outcome = driveAttempt(request, budget.attemptLimit(),
                         saved.map(ModelProgress::attemptCount).orElse(0));
                 if (outcome.isEmpty()) {
                     return abort(runId, "Memory Curator 模型尝试结束，未取得完整回复: " + request.id());
                 }
-                Success success = outcome.orElseThrow();
+                Completed attempt = outcome.orElseThrow();
+                Success success = (Success) attempt.result();
                 if (success.truncated()) {
                     return abort(runId, "Memory Curator 输出被截断: " + request.id());
                 }
                 StoredModelReply reply = buildReply(request, success.reply());
-                runs.saveModelReply(runId, reply, success.inputTokens());
+                runs.saveModelReply(runId, reply, attempt.attemptId(), success.inputTokens());
                 completed = Optional.of(reply);
             }
             StoredModelReply reply = completed.orElseThrow();
@@ -186,20 +188,20 @@ public final class StandardMemoryCurator implements MemoryCurator {
      * @param request 本次 Turn 的固定请求
      * @param limit 单个请求的尝试上限
      * @param registered 恢复前已经登记的尝试次数
-     * @return 成功回复，失败或超出额度时为空
+     * @return 带来源尝试的成功回复，失败或超出额度时为空
      * @throws InterruptedException 模型调用被中断
      */
-    private Optional<Success> driveAttempt(ModelRequest request, int limit, int registered)
+    private Optional<Completed> driveAttempt(ModelRequest request, int limit, int registered)
             throws InterruptedException {
         int attempts = registered;
         while (attempts < limit) {
-            attempts = runs.incrementTurnAttemptCount(request);
-            AttemptResult result = adapter.complete(request, attempts, update -> {
+            Completed completed = modelCalls.completeTurn(request, Purpose.CURATOR, (attempt, update) -> {
             });
-            if (result instanceof Success success) {
-                return Optional.of(success);
+            attempts = completed.attemptNumber();
+            if (completed.result() instanceof Success) {
+                return Optional.of(completed);
             }
-            Failure failure = (Failure) result;
+            Failure failure = (Failure) completed.result();
             if (!failure.retryable() || attempts == limit) {
                 LOGGER.warning("Memory Curator 模型调用失败: request=" + request.id()
                         + " attempt=" + attempts + " reason=" + failure.message());

@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.jadecode.harness.fixture.ModelAttemptFixture;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -27,6 +28,7 @@ import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.model.ScriptedModelAdapter;
 import com.jadecode.harness.model.StoredModelReply;
+import com.jadecode.harness.model.TokenUsage;
 import com.jadecode.harness.runtime.AgentLoop.Execution;
 import com.jadecode.harness.runtime.AgentLoop.StopReason;
 import com.jadecode.harness.session.Run;
@@ -161,7 +163,7 @@ class StandardAgentLoopCompactionTest {
                 "mr-run-1-t3", List.of(compactionReply()),
                 "compact-session-1-mr-run-1-t1", List.of(new Success(
                         new Message(Message.Role.ASSISTANT, List.of(new TextBlock("半截摘要")), Optional.empty()),
-                        Optional.empty(), Optional.of("max_tokens"))),
+                        TokenUsage.UNKNOWN, Optional.of("max_tokens"))),
                 "mr-run-1-t4", List.of(toolReply()),
                 "mr-run-1-t5", List.of(textReply("继续执行。"))), textReply("默认回复"));
         ModelAdapter counting = new CountingAdapter(script);
@@ -213,7 +215,7 @@ class StandardAgentLoopCompactionTest {
      */
     @Test
     void failedCompactionFallsBackAndAbortsWhenStillOverLimit() throws Exception {
-        Failure retryable = new Failure(FailureKind.REQUEST_FAILED, true, "摘要服务不可用");
+        Failure retryable = new Failure(FailureKind.REQUEST_FAILED, true, "摘要服务不可用", Optional.empty());
         ScriptedModelAdapter script = new ScriptedModelAdapter(Map.of(
                 "mr-run-1-t1", List.of(toolReply("y".repeat(600))),
                 "compact-session-1-mr-run-1-t1", List.of(retryable, retryable)), textReply("默认回复"));
@@ -244,8 +246,8 @@ class StandardAgentLoopCompactionTest {
         ScriptedModelAdapter script = new ScriptedModelAdapter(Map.of(
                 "mr-run-1-t1", List.of(toolReply("y".repeat(600))),
                 "compact-session-1-mr-run-1-t1", List.of(
-                        new Failure(FailureKind.REQUEST_FAILED, true, "摘要服务不可用"),
-                        new Failure(FailureKind.REQUEST_FAILED, true, "摘要服务不可用"))),
+                        new Failure(FailureKind.REQUEST_FAILED, true, "摘要服务不可用", Optional.empty()),
+                        new Failure(FailureKind.REQUEST_FAILED, true, "摘要服务不可用", Optional.empty()))),
                 textReply("默认回复"));
         try (ContextExecutionFixture fixture = fixture(new Limits(1000000, 1000000, 40), 0, script)) {
             StartedRun run = fixture.startRun("读取大结果。", 8);
@@ -313,8 +315,10 @@ class StandardAgentLoopCompactionTest {
         fixture.store().saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), turn,
                 new ModelInput(fixture.settings().modelOptions().base(), "固定输入", List.of(), List.of())),
                 List.of(messageId), Optional.empty());
-        fixture.store().saveModelReply(new StoredModelReply("reply-" + runId + "-t" + turn, requestId,
-                new Message(Message.Role.ASSISTANT, List.of(new TextBlock(replyText)), Optional.empty()), List.of()),
+        ModelAttemptFixture.saveReply(fixture.database(),
+                new StoredModelReply("reply-" + runId + "-t" + turn, requestId,
+                        new Message(Message.Role.ASSISTANT, List.of(new TextBlock(replyText)), Optional.empty()),
+                        List.of()),
                 Optional.empty());
     }
 
@@ -335,7 +339,7 @@ class StandardAgentLoopCompactionTest {
         String replyId = "reply-" + runId + "-t" + turn;
         Message message = new Message(Message.Role.ASSISTANT, List.of(new ToolCallBlock("provider-compact",
                 "compact_context", args("{}"))), Optional.empty());
-        fixture.store().saveModelReply(new StoredModelReply(replyId, requestId, message,
+        ModelAttemptFixture.saveReply(fixture.database(), new StoredModelReply(replyId, requestId, message,
                 List.of(new ToolCall("call-" + runId + "-t" + turn + "-b0", replyId, 0))), Optional.empty());
         fixture.store().saveToolResult(new com.jadecode.harness.tool.ToolResult(
                 "call-" + runId + "-t" + turn + "-b0", com.jadecode.harness.tool.ToolResult.Status.SUCCESS,
@@ -395,7 +399,7 @@ class StandardAgentLoopCompactionTest {
      */
     private static Success textReply(String text) {
         return new Success(new Message(Message.Role.ASSISTANT, List.of(new TextBlock(text)), Optional.empty()),
-                Optional.empty(), Optional.empty());
+                TokenUsage.UNKNOWN, Optional.empty());
     }
 
     /**
@@ -418,7 +422,7 @@ class StandardAgentLoopCompactionTest {
                 new TextBlock(text),
                 new ToolCallBlock("provider-write", "write_file",
                         args("{\"path\":\"notes.txt\",\"content\":\"hello\"}"))),
-                Optional.empty()), Optional.empty(), Optional.empty());
+                Optional.empty()), TokenUsage.UNKNOWN, Optional.empty());
     }
 
     /**
@@ -429,7 +433,7 @@ class StandardAgentLoopCompactionTest {
     private static Success compactionReply() {
         return new Success(new Message(Message.Role.ASSISTANT, List.of(
                 new ToolCallBlock("provider-compact", "compact_context", args("{}"))), Optional.empty()),
-                Optional.empty(), Optional.empty());
+                TokenUsage.UNKNOWN, Optional.empty());
     }
 
     /**
@@ -442,7 +446,7 @@ class StandardAgentLoopCompactionTest {
                 new ToolCallBlock("provider-shell", "shell",
                         args("{\"command\":\"mvn clean verify\"}")),
                 new ToolCallBlock("provider-compact", "compact_context", args("{}"))), Optional.empty()),
-                Optional.empty(), Optional.empty());
+                TokenUsage.UNKNOWN, Optional.empty());
     }
 
     /**

@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.jadecode.harness.fixture.SharedExecutionScenario;
 import com.jadecode.harness.model.AnthropicModelAdapter.Auth;
 import com.jadecode.harness.model.AnthropicModelAdapter.Endpoint;
@@ -72,6 +73,8 @@ class AnthropicModelAdapterTest {
         Success success = assertInstanceOf(Success.class, result);
         // 供应商报告的输入 token 总量与结束原因随完整回复保存
         assertEquals(Optional.of(12), success.inputTokens());
+        assertEquals(new TokenUsage(Optional.of(12L), Optional.empty(), Optional.empty(), Optional.of(42L)),
+                success.usage());
         assertEquals(Optional.of("tool_use"), success.stopReason());
         List<ContentBlock> blocks = success.reply().content();
         assertEquals(3, blocks.size());
@@ -91,6 +94,50 @@ class AnthropicModelAdapterTest {
                 new ToolArgumentsDelta("provider-write", "write_file", "{\"path\":\"notes"),
                 new ToolArgumentsDelta("provider-write", "write_file", ".txt\",\"content\":\"hello\\n\"}")),
                 updates);
+    }
+
+    /**
+     * 多次 usage 是累计值，最后的更新覆盖旧值并保留未重报的明确零。
+     *
+     * @throws Exception 桩服务或完整响应读取失败
+     */
+    @Test
+    void reportsLatestUsageForEachField() throws Exception {
+        stub = AnthropicStubServer.start();
+        String start = messageStart().replace("\"input_tokens\":12",
+                "\"input_tokens\":12,\"cache_read_input_tokens\":20,\"cache_creation_input_tokens\":0");
+        String delta = messageDelta("end_turn").replace("\"output_tokens\":42",
+                "\"output_tokens\":21,\"input_tokens\":14,\"cache_read_input_tokens\":22");
+        stub.enqueue(new StubResponse(200, "text/event-stream", sse(start, textBlockStart(0, "完成。"),
+                blockStop(0), delta, messageDelta("max_tokens"), messageStop())));
+        var request = executorRequest("deepseek-official", "deepseek-flash", Optional.empty());
+        Success response = assertInstanceOf(Success.class, bothProviders(stub).complete(request, 1, update -> {
+        }));
+        assertEquals(new TokenUsage(Optional.of(14L), Optional.of(22L), Optional.of(0L), Optional.of(42L)),
+                response.usage());
+        assertEquals(Optional.of(36), response.inputTokens());
+        assertTrue(response.truncated());
+    }
+
+    /**
+     * 供应商省略整个 usage 对象时，完整响应仍可交付，四项用量保留为空。
+     *
+     * @throws Exception 桩服务或完整响应读取失败
+     */
+    @Test
+    void acceptsCompleteResponseWithoutUsage() throws Exception {
+        stub = AnthropicStubServer.start();
+        JsonMapper mapper = new JsonMapper();
+        ObjectNode start = (ObjectNode) mapper.readTree(messageStart().split("\ndata: ", 2)[1]);
+        ((ObjectNode) start.get("message")).remove("usage");
+        ObjectNode delta = (ObjectNode) mapper.readTree(messageDelta("end_turn").split("\ndata: ", 2)[1]);
+        delta.remove("usage");
+        stub.enqueue(new StubResponse(200, "text/event-stream", sse(dataLine(start), textBlockStart(0, "完成。"),
+                blockStop(0), dataLine(delta), messageStop())));
+        var request = executorRequest("deepseek-official", "deepseek-flash", Optional.empty());
+        Success response = assertInstanceOf(Success.class, bothProviders(stub).complete(request, 1, update -> {
+        }));
+        assertEquals(TokenUsage.UNKNOWN, response.usage());
     }
 
     /**
@@ -229,12 +276,14 @@ class AnthropicModelAdapterTest {
                 .complete(executorRequest("deepseek-official", "deepseek-flash", Optional.empty()), 1, update -> {
                 }));
         assertEquals(FailureKind.REQUEST_FAILED, rejected.kind());
+        assertEquals("HTTP_401", rejected.auditStatus());
         assertTrue(!rejected.retryable());
         stub.enqueue(new StubResponse(429, "application/json", errorBody("rate_limit_error", "too many requests")));
         Failure limited = assertInstanceOf(Failure.class, adapter
                 .complete(executorRequest("deepseek-official", "deepseek-flash", Optional.empty()), 1, update -> {
                 }));
         assertEquals(FailureKind.REQUEST_FAILED, limited.kind());
+        assertEquals("HTTP_429", limited.auditStatus());
         assertTrue(limited.retryable());
     }
 

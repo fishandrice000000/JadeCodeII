@@ -5,10 +5,11 @@ import com.jadecode.harness.model.ModelInputTokenEstimator;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
-import com.jadecode.harness.model.ModelAdapter;
 import com.jadecode.harness.model.ModelAdapter.AttemptResult;
 import com.jadecode.harness.model.ModelAdapter.Failure;
 import com.jadecode.harness.model.ModelAdapter.Success;
+import com.jadecode.harness.model.ModelAttemptStore.Purpose;
+import com.jadecode.harness.model.ModelCalls;
 import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.task.TaskMemoryExtractor.RolloutContext;
@@ -21,6 +22,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.Set;
 import java.util.logging.Logger;
 
@@ -35,8 +37,8 @@ public final class StandardTaskMemoryExtractor implements TaskMemoryExtractor {
     /** 记录输入超窗等提炼失败的日志。 */
     private static final Logger LOGGER = Logger.getLogger(StandardTaskMemoryExtractor.class.getName());
 
-    /** 发送提炼请求的模型适配器。 */
-    private final ModelAdapter adapter;
+    /** 登记并发送 rollout 提炼请求的入口。 */
+    private final ModelCalls modelCalls;
 
     /** 提炼请求与窗口配置。 */
     private final TaskMaintenanceSettings.ExtractionSettings settings;
@@ -44,11 +46,11 @@ public final class StandardTaskMemoryExtractor implements TaskMemoryExtractor {
     /**
      * 创建结构化 Task 记忆提炼器。
      *
-     * @param adapter 发送提炼请求的模型适配器
+     * @param modelCalls 登记并发送提炼请求的入口
      * @param settings 提炼请求与窗口配置
      */
-    public StandardTaskMemoryExtractor(ModelAdapter adapter, TaskMaintenanceSettings.ExtractionSettings settings) {
-        this.adapter = Objects.requireNonNull(adapter, "adapter");
+    public StandardTaskMemoryExtractor(ModelCalls modelCalls, TaskMaintenanceSettings.ExtractionSettings settings) {
+        this.modelCalls = Objects.requireNonNull(modelCalls, "modelCalls");
         this.settings = Objects.requireNonNull(settings, "settings");
     }
 
@@ -75,10 +77,11 @@ public final class StandardTaskMemoryExtractor implements TaskMemoryExtractor {
         }
         ModelRequest modelRequest = new ModelRequest("task-" + request.id(), "task-" + request.taskId(),
                 Optional.empty(), 1, prompt.input());
+        String logicalRequestId = "aux-" + UUID.randomUUID();
         Set<Long> presentedEvidence = new HashSet<>(prompt.evidenceSequences());
         for (int attempt = 1; attempt <= settings.attemptLimit(); attempt++) {
-            AttemptResult result = adapter.complete(modelRequest, attempt, update -> {
-            });
+            AttemptResult result = modelCalls.completeAuxiliary(modelRequest, Purpose.ROLLOUT, logicalRequestId,
+                    Optional.of(request.id()), attempt);
             if (result instanceof Success success) {
                 if (success.truncated()) {
                     // 截断输出会丢失已提供证据，重试同一输入仍不可靠

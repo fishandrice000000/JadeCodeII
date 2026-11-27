@@ -135,7 +135,7 @@ public final class ScriptedModelScript implements ModelAdapter {
             attempts = lookup(request, attemptNumber);
         } catch (IllegalStateException mismatch) {
             // 脚本漏配、歧义和尝试越界属于不可重试的验收配置错误，交回 Runtime 收尾。
-            return new Failure(FailureKind.INVALID_RESPONSE, false, mismatch.getMessage());
+            return new Failure(FailureKind.INVALID_RESPONSE, false, mismatch.getMessage(), Optional.empty());
         }
         AttemptResult result = attempts.get(attemptNumber - 1);
         if (result instanceof Success success) {
@@ -285,7 +285,7 @@ public final class ScriptedModelScript implements ModelAdapter {
     }
 
     /**
-     * 解析成功回复。
+     * 解析成功回复和脚本分别给出的四项用量。
      *
      * @param node reply 节点
      * @param label 错误说明使用的配置位置
@@ -295,7 +295,8 @@ public final class ScriptedModelScript implements ModelAdapter {
         if (!node.isObject()) {
             throw new IllegalArgumentException(label + ".reply 必须是 JSON 对象");
         }
-        requireAllowed(node, Set.of("content", "inputTokens", "stopReason"), label + ".reply");
+        requireAllowed(node, Set.of("content", "inputTokens", "cacheReadTokens", "cacheWriteTokens",
+                "outputTokens", "stopReason"), label + ".reply");
         JsonNode contentNode = node.get("content");
         if (contentNode == null || !contentNode.isArray() || contentNode.isEmpty()) {
             throw new IllegalArgumentException(label + ".reply.content 必须是非空数组");
@@ -306,14 +307,9 @@ public final class ScriptedModelScript implements ModelAdapter {
             content.add(readBlock(item, label + ".reply.content[" + index + "]"));
             index++;
         }
-        Optional<Integer> inputTokens = Optional.empty();
-        JsonNode input = node.get("inputTokens");
-        if (input != null) {
-            if (!input.isIntegralNumber() || !input.canConvertToInt() || input.asInt() < 0) {
-                throw new IllegalArgumentException(label + ".reply.inputTokens 必须是非负整数");
-            }
-            inputTokens = Optional.of(input.asInt());
-        }
+        TokenUsage usage = new TokenUsage(readCount(node, "inputTokens", label),
+                readCount(node, "cacheReadTokens", label), readCount(node, "cacheWriteTokens", label),
+                readCount(node, "outputTokens", label));
         Optional<String> stopReason = Optional.empty();
         JsonNode stop = node.get("stopReason");
         if (stop != null) {
@@ -322,7 +318,27 @@ public final class ScriptedModelScript implements ModelAdapter {
             }
             stopReason = Optional.of(stop.asText());
         }
-        return new Success(new Message(Message.Role.ASSISTANT, content, Optional.empty()), inputTokens, stopReason);
+        return new Success(new Message(Message.Role.ASSISTANT, content, Optional.empty()), usage, stopReason);
+    }
+
+    /**
+     * 读取脚本回复中的一个可省略计数字段。
+     *
+     * @param reply 脚本回复节点
+     * @param name 用量字段名
+     * @param label 错误说明使用的配置位置
+     * @return 脚本提供的计数，字段缺失时为空
+     * @throws IllegalArgumentException 字段不是非负整数
+     */
+    private static Optional<Long> readCount(JsonNode reply, String name, String label) {
+        JsonNode field = reply.get(name);
+        if (field == null) {
+            return Optional.empty();
+        }
+        if (!field.isIntegralNumber() || !field.canConvertToLong() || field.asLong() < 0) {
+            throw new IllegalArgumentException(label + ".reply." + name + " 必须是非负整数");
+        }
+        return Optional.of(field.asLong());
     }
 
     /**
@@ -386,7 +402,8 @@ public final class ScriptedModelScript implements ModelAdapter {
         if (retryable == null || !retryable.isBoolean()) {
             throw new IllegalArgumentException(label + ".error.retryable 必须是布尔值");
         }
-        return new Failure(kind, retryable.asBoolean(), requireText(node, "message", label + ".error"));
+        return new Failure(kind, retryable.asBoolean(), requireText(node, "message", label + ".error"),
+                Optional.empty());
     }
 
     /**

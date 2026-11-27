@@ -223,16 +223,6 @@ public interface ExecutionStore {
     void saveVerifierTurn(ModelRequest request);
 
     /**
-     * 在向模型发起一次尝试前递增该逻辑请求的持久尝试次数。
-     *
-     * @param requestId 已保存的模型请求 ID
-     * @return 新的累计尝试次数
-     * @throws NoSuchElementException 模型请求不存在
-     * @throws IllegalStateException run 未处于进行中、已登记中止意图，或该请求已有已提交的完整回复
-     */
-    int incrementTurnAttemptCount(String requestId);
-
-    /**
      * 读取同一逻辑模型请求的固定输入、尝试次数以及已提交的完整回复。
      *
      * @param requestId 模型请求 ID
@@ -266,12 +256,13 @@ public interface ExecutionStore {
      * Runtime 在提交成功后才启动首条调用。适配器提供实测输入量时，同一事务一并保存。
      *
      * @param reply 含有完整有序消息、持久调用 ID 与调用块下标的回复
+     * @param attemptId 该回复来自的同一 Turn 已登记尝试
      * @param inputTokens 供应商报告的本次输入 token 总量，未提供时为空
      * @throws NoSuchElementException 对应的模型请求不存在
      * @throws IllegalArgumentException 实测输入量为负
      * @throws IllegalStateException 已有已提交的回复，或回复及调用的持久身份与已保存记录冲突
      */
-    void saveModelReply(StoredModelReply reply, Optional<Integer> inputTokens);
+    void saveModelReply(StoredModelReply reply, String attemptId, Optional<Integer> inputTokens);
 
     /**
      * 在同一事务保存 Sandbox 登记及本次使用的环境定义，提交成功后可创建 Sandbox。

@@ -11,6 +11,7 @@ import com.jadecode.harness.context.ContextAssembler;
 import com.jadecode.harness.context.HarnessContextTools;
 import com.jadecode.harness.context.StandardContextAssembler;
 import com.jadecode.harness.context.StandardContextCompactor;
+import com.jadecode.harness.model.ModelCalls;
 import com.jadecode.harness.model.ExecutionModelOptions;
 import com.jadecode.harness.model.ExecutionModelOptions.RequestRole;
 import com.jadecode.harness.model.ModelInput;
@@ -133,7 +134,7 @@ public final class StandardLocalService implements LocalService {
     }
 
     /**
-     * 装配真实 SQLite、模型、Docker、Runtime、Verifier、Task Maintainer 和 HTTP。
+     * 装配真实 SQLite、模型调用审计、Docker、Runtime、Verifier、Task Maintainer 和 HTTP。
      * 模型来源在恢复前绑定到数据库；恢复完成后才开放 HTTP。
      *
      * @param settings 本次服务的本地设置
@@ -173,7 +174,8 @@ public final class StandardLocalService implements LocalService {
             HarnessContextTools contextTools = new HarnessContextTools(database.historyReader());
             TaskMaintenanceSettings taskSettings = taskSettings(model.baseOptions(), execution,
                     settings.taskMaintenance());
-            StandardTaskMaintainer maintainer = taskMaintainer(database, model, taskSettings);
+            ModelCalls modelCalls = new ModelCalls(model.adapter(), database.modelAttemptStore());
+            StandardTaskMaintainer maintainer = taskMaintainer(database, modelCalls, taskSettings);
             TaskTools taskTools = new TaskTools(database.taskStore(), maintainer);
             ToolCatalog executorCatalog = StandardToolCatalogs.executor(coding, contextTools, taskTools);
             ToolCatalog verifierCatalog = StandardToolCatalogs.verifier(coding, contextTools);
@@ -185,7 +187,7 @@ public final class StandardLocalService implements LocalService {
             StandardContextAssembler assembler = new StandardContextAssembler(
                     database.historyReader(), database.contextSummaryStore());
             StandardContextCompactor compactor = new StandardContextCompactor(
-                    database.historyReader(), database.contextSummaryStore(), model.adapter(),
+                    database.historyReader(), database.contextSummaryStore(), modelCalls,
                     wiredSettings.modelOptions(), execution.summaryOutputTokens(), SUMMARY_INSTRUCTIONS,
                     contextLimits(execution, execution.summaryOutputTokens()), execution.retainedCompleteTurns());
             StandardVerificationCoordinator coordinator = new StandardVerificationCoordinator(
@@ -193,7 +195,7 @@ public final class StandardLocalService implements LocalService {
                     new FileSystemVerificationWorkspace(settings.verificationCopies(), databaseExclusions(settings)),
                     wiredSettings);
             StandardAgentLoop loop = new StandardAgentLoop(database.executionStore(),
-                    database.toolAuthorizationStore(), model.adapter(), assembler, compactor, contextTools, sandbox,
+                    database.toolAuthorizationStore(), modelCalls, assembler, compactor, contextTools, sandbox,
                     new CodingToolAuthorizationPolicy(coding, wiredSettings.preapprovedShellCommands()), coding,
                     coding, stopper, wiredSettings, database.historyReader(), database.verificationStore(),
                     coordinator, maintainer, taskTools, taskSettings, faultHook);
@@ -466,16 +468,16 @@ public final class StandardLocalService implements LocalService {
      * 创建 Task 维护器。
      *
      * @param database 数据库
-     * @param model 模型来源
+     * @param modelCalls 登记并发送后台模型调用的入口
      * @param settings Task 配置
      * @return Task 维护器
      */
-    private StandardTaskMaintainer taskMaintainer(SqliteDatabase database, ServiceModel model,
+    private StandardTaskMaintainer taskMaintainer(SqliteDatabase database, ModelCalls modelCalls,
             TaskMaintenanceSettings settings) {
         return new StandardTaskMaintainer(database.taskStore(), database.executionStore(),
                 database.historyReader(), database.verificationStore(),
-                new StandardTaskMemoryExtractor(model.adapter(), settings.extraction()),
-                new StandardMemoryCurator(model.adapter(), settings.curation(), database.curatorRunStore()),
+                new StandardTaskMemoryExtractor(modelCalls, settings.extraction()),
+                new StandardMemoryCurator(modelCalls, settings.curation(), database.curatorRunStore()),
                 settings, maintenanceExecutor);
     }
 

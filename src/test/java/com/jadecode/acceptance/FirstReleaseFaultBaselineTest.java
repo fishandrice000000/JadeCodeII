@@ -67,7 +67,7 @@ class FirstReleaseFaultBaselineTest {
     }
 
     /**
-     * 模型回复与工具引用提交前退出，重启沿用原输入和尝试计数后重新提交。
+     * 模型回复与工具引用提交前退出，保留该次调用的用量。重启后关联最终采用的另一次尝试。
      *
      * @throws Exception 启动、崩溃或恢复失败
      */
@@ -93,6 +93,10 @@ class FirstReleaseFaultBaselineTest {
             assertEquals("RUNNING", runStatus(settings.databaseFile(), runId));
             assertEquals(1, scalarInt(settings.databaseFile(),
                     "SELECT attempt_count FROM executor_turns WHERE id = ?", "mr-run-1-t1"));
+            assertEquals(1, scalarInt(settings.databaseFile(),
+                    "SELECT count(*) FROM model_attempts a JOIN model_attempt_usage u USING(attempt_id)"
+                            + " WHERE a.request_id = ? AND a.attempt_no = 1 AND u.status = 'OK'",
+                    "mr-run-1-t1"));
             assertEquals(0, scalarInt(settings.databaseFile(),
                     "SELECT COUNT(*) FROM model_replies WHERE executor_turn_id = ?", "mr-run-1-t1"));
             assertEquals(0, scalarInt(settings.databaseFile(),
@@ -106,6 +110,14 @@ class FirstReleaseFaultBaselineTest {
                     "SELECT attempt_count FROM executor_turns WHERE id = ?", "mr-run-1-t1"));
             assertEquals(1, scalarInt(settings.databaseFile(),
                     "SELECT COUNT(*) FROM model_replies WHERE executor_turn_id = ?", "mr-run-1-t1"));
+            assertEquals(2, scalarInt(settings.databaseFile(),
+                    "SELECT count(*) FROM model_attempts a JOIN model_attempt_usage u USING(attempt_id)"
+                            + " WHERE a.request_id = ? AND u.status = 'OK'",
+                    "mr-run-1-t1"));
+            assertEquals(2, scalarInt(settings.databaseFile(),
+                    "SELECT a.attempt_no FROM model_replies m JOIN model_attempts a USING(attempt_id)"
+                            + " WHERE m.executor_turn_id = ?",
+                    "mr-run-1-t1"));
             assertEquals(1, attempts(settings.databaseFile(), "call-run-1-t1-b0"));
         }
     }

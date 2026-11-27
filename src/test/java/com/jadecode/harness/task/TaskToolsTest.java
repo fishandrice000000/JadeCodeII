@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.jadecode.harness.fixture.ModelAttemptFixture;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
 import com.jadecode.harness.model.Message;
 import com.jadecode.harness.model.ModelInput;
@@ -230,8 +231,10 @@ class TaskToolsTest {
             Message reply = new Message(Message.Role.ASSISTANT,
                     List.of(new ToolCallBlock("provider-note", TaskToolNames.MEMORY_NOTE, arguments)),
                     Optional.empty());
-            executions.saveModelReply(new StoredModelReply("reply-" + runId + "-t1", "mr-" + runId + "-t1", reply,
-                    List.of(new ToolCall(noteCallId, "reply-" + runId + "-t1", 0))), Optional.empty());
+            ModelAttemptFixture.saveReply(database,
+                    new StoredModelReply("reply-" + runId + "-t1", "mr-" + runId + "-t1", reply,
+                            List.of(new ToolCall(noteCallId, "reply-" + runId + "-t1", 0))),
+                    Optional.empty());
             this.tools = new TaskTools(store, new StoreMaintainer(store, executions));
         }
 

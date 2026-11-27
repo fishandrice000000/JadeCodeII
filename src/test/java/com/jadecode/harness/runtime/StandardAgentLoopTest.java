@@ -1,5 +1,7 @@
 package com.jadecode.harness.runtime;
 
+import com.jadecode.harness.fixture.ModelAttemptFixture;
+import com.jadecode.harness.model.ModelCalls;
 import com.jadecode.harness.FaultHook;
 import com.jadecode.harness.fixture.TaskTestSupport;
 import com.jadecode.harness.fixture.TaskSessions;
@@ -30,6 +32,7 @@ import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.model.ScriptedModelAdapter;
 import com.jadecode.harness.model.StoredModelReply;
+import com.jadecode.harness.model.TokenUsage;
 import com.jadecode.harness.runtime.AgentLoop.Execution;
 import com.jadecode.harness.runtime.AgentLoop.ModelUpdate;
 import com.jadecode.harness.runtime.AgentLoop.StopReason;
@@ -137,7 +140,7 @@ class StandardAgentLoopTest {
     @Test
     void retryableFailuresReuseSnapshotAndAccumulateAttempts() throws Exception {
         try (RuntimeFixture fixture = new RuntimeFixture(script(Map.of("mr-run-1-t1",
-                List.of(new Failure(FailureKind.REQUEST_FAILED, true, "临时故障"), textReply("恢复后完成。"))),
+                List.of(new Failure(FailureKind.REQUEST_FAILED, true, "临时故障", Optional.empty()), textReply("恢复后完成。"))),
                 textReply("默认回复")))) {
             StartedRun started = fixture.startRun("处理文件。", 8);
             List<ModelUpdate> updates = new CopyOnWriteArrayList<>();
@@ -160,7 +163,7 @@ class StandardAgentLoopTest {
         List<ModelRequest> attempted = new CopyOnWriteArrayList<>();
         try (RuntimeFixture fixture = new RuntimeFixture((request, attempt, onUpdate) -> {
             attempted.add(request);
-            return new Failure(FailureKind.STREAM_INTERRUPTED, true, "断流");
+            return new Failure(FailureKind.STREAM_INTERRUPTED, true, "断流", Optional.empty());
         })) {
             StartedRun started = fixture.startRun("处理文件。", 8);
             assertEquals(StopReason.ABORTED, fixture.loop().run(started.execution(), update -> {
@@ -184,21 +187,23 @@ class StandardAgentLoopTest {
     void restartedRequestAbortsWhenAttemptsAlreadyExhausted() throws Exception {
         try (RuntimeFixture fixture = new RuntimeFixture(script(Map.of(),
                 new Success(new Message(Message.Role.ASSISTANT, List.of(new TextBlock("不应到达")), Optional.empty()),
-                        Optional.empty(), Optional.empty())))) {
+                        TokenUsage.UNKNOWN, Optional.empty())))) {
             StartedRun started = fixture.startRun("处理文件。", 8);
             // 预先保存请求并累计两次尝试，模拟重启前已耗尽
             String requestId = "mr-run-1-t1";
             fixture.store().saveExecutorTurn(new ModelRequest(requestId, started.runId(), Optional.empty(),
                     1, fixtureInput()), List.of(started.messageId()), Optional.empty());
-            fixture.store().incrementTurnAttemptCount(requestId);
-            fixture.store().incrementTurnAttemptCount(requestId);
+            ModelAttemptFixture.start(fixture.database(), requestId);
+            ModelAttemptFixture.start(fixture.database(), requestId);
             List<String> attempted = new CopyOnWriteArrayList<>();
             ModelAdapter recording = (request, attempt, onUpdate) -> {
                 attempted.add(request.id());
                 return textReply("不应到达");
             };
             StandardAgentLoop loop = new StandardAgentLoop(fixture.store(),
-                    fixture.database().toolAuthorizationStore(), recording, fixture.assembler(), unusedCompactor(),
+                    fixture.database().toolAuthorizationStore(),
+                    new ModelCalls(recording, fixture.database().modelAttemptStore()), fixture.assembler(),
+                    unusedCompactor(),
                     new HarnessContextTools(fixture.database().historyReader()),
                     unusedSandbox,
                     (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(), fixture.tools(),
@@ -219,7 +224,8 @@ class StandardAgentLoopTest {
     @Test
     void nonRetryableFailureAbortsImmediately() throws Exception {
         try (RuntimeFixture fixture = new RuntimeFixture(script(Map.of("mr-run-1-t1",
-                List.of(new Failure(FailureKind.INVALID_RESPONSE, false, "协议结构错误"))), textReply("默认")))) {
+                List.of(new Failure(FailureKind.INVALID_RESPONSE, false, "协议结构错误", Optional.empty()))),
+                textReply("默认")))) {
             StartedRun started = fixture.startRun("处理文件。", 8);
             assertEquals(StopReason.ABORTED, fixture.loop().run(started.execution(), update -> {
             }));
@@ -308,8 +314,8 @@ class StandardAgentLoopTest {
             String requestId = "mr-run-1-t1";
             fixture.store().saveExecutorTurn(new ModelRequest(requestId, started.runId(), Optional.empty(),
                     1, fixtureInput()), List.of(started.messageId()), Optional.empty());
-            fixture.store().incrementTurnAttemptCount(requestId);
-            fixture.store().saveModelReply(new StoredModelReply("reply-run-1-t1", requestId,
+
+            ModelAttemptFixture.saveReply(fixture.database(), new StoredModelReply("reply-run-1-t1", requestId,
                     new Message(Message.Role.ASSISTANT, List.of(new TextBlock("此前完成。")), Optional.empty()),
                     List.of()), Optional.empty());
             assertEquals(StopReason.FINAL_REPLY, fixture.loop().run(started.execution(), update -> {
@@ -361,7 +367,7 @@ class StandardAgentLoopTest {
      */
     private static Success textReply(String text) {
         return new Success(new Message(Message.Role.ASSISTANT, List.of(new TextBlock(text)), Optional.empty()),
-                Optional.empty(), Optional.empty());
+                TokenUsage.UNKNOWN, Optional.empty());
     }
 
     /**
@@ -388,8 +394,10 @@ class StandardAgentLoopTest {
         ObjectNode arguments = JsonNodeFactory.instance.objectNode().put("path", "notes.txt");
         ToolCallBlock block = new ToolCallBlock("provider-read", "read_file", arguments);
         ToolCall call = new ToolCall("call-" + started.runId() + "-t1-b0", replyId, 0);
-        fixture.store().saveModelReply(new StoredModelReply(replyId, requestId, new Message(Message.Role.ASSISTANT,
-                List.of(block), Optional.empty()), List.of(call)), Optional.empty());
+        ModelAttemptFixture.saveReply(fixture.database(),
+                new StoredModelReply(replyId, requestId, new Message(Message.Role.ASSISTANT,
+                        List.of(block), Optional.empty()), List.of(call)),
+                Optional.empty());
         fixture.store().saveToolResult(new ToolResult(call.id(), ToolResult.Status.SUCCESS, "读取完成。",
                 ToolResult.Source.WORKER, Optional.empty()));
     }
@@ -456,7 +464,8 @@ class StandardAgentLoopTest {
                     wait -> {
                     });
             loop = new StandardAgentLoop(store, database.toolAuthorizationStore(),
-                    new DeliveryDecisionAdapter(adapter), assembler, unusedCompactor(),
+                    new ModelCalls(new DeliveryDecisionAdapter(adapter), database.modelAttemptStore()), assembler,
+                    unusedCompactor(),
                     new HarnessContextTools(database.historyReader()), unusedSandbox,
                     (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(), tools, tools, stopper,
                     settings, database.historyReader(), database.verificationStore(),

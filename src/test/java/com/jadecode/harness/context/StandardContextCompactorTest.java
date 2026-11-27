@@ -1,5 +1,7 @@
 package com.jadecode.harness.context;
 
+import com.jadecode.harness.fixture.ModelAttemptFixture;
+import com.jadecode.harness.model.ModelCalls;
 import com.jadecode.harness.model.ModelInputTokenEstimator;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -27,11 +29,13 @@ import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.model.ScriptedModelAdapter;
 import com.jadecode.harness.model.StoredModelReply;
+import com.jadecode.harness.model.TokenUsage;
 import com.jadecode.harness.runtime.AgentLoop.Execution;
 import com.jadecode.harness.runtime.AgentRole;
 import com.jadecode.harness.storage.SqliteDatabase;
 import com.jadecode.harness.tool.ToolCall;
 import java.nio.file.Path;
+import java.sql.DriverManager;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -202,7 +206,7 @@ class StandardContextCompactorTest {
      */
     @Test
     void retriesGenerationThenKeepsPreviousSummary() throws Exception {
-        Failure retryable = new Failure(FailureKind.REQUEST_FAILED, true, "临时故障");
+        Failure retryable = new Failure(FailureKind.REQUEST_FAILED, true, "临时故障", Optional.empty());
         RecordingAdapter adapter = new RecordingAdapter(List.of(retryable, retryable), null);
         try (ContextExecutionFixture fixture = fixture(LIMITS, 0, adapter)) {
             StartedRun run = fixture.startRun("开始工作。", 8);
@@ -218,9 +222,23 @@ class StandardContextCompactorTest {
             assertEquals(Optional.of(previous), result.summary());
             assertEquals(List.of(1, 2), adapter.attempts());
             assertEquals(Optional.of(previous), fixture.summaries().findLatest(sessionId, Optional.empty()));
+            try (var db = DriverManager.getConnection("jdbc:sqlite:" + fixture.databaseFile().toUri() + "?mode=ro");
+                    var query = db.createStatement();
+                    var usage = query.executeQuery("""
+                            SELECT count(*), count(DISTINCT a.request_id), min(a.attempt_no), max(a.attempt_no)
+                            FROM model_attempts a JOIN model_attempt_usage u USING(attempt_id)
+                            WHERE a.purpose = 'COMPACTION' AND a.executor_turn_id = 'mr-run-1-t3'
+                                AND a.executor_run_id = 'run-1' AND u.status = 'REQUEST_FAILED'
+                            """)) {
+                assertTrue(usage.next());
+                assertEquals(2, usage.getInt(1));
+                assertEquals(1, usage.getInt(2));
+                assertEquals(1, usage.getInt(3));
+                assertEquals(2, usage.getInt(4));
+            }
         }
         RecordingAdapter fatal = new RecordingAdapter(
-                List.of(new Failure(FailureKind.INVALID_RESPONSE, false, "不可重试")), null);
+                List.of(new Failure(FailureKind.INVALID_RESPONSE, false, "不可重试", Optional.empty())), null);
         try (ContextExecutionFixture fixture = fixture(LIMITS, 0, fatal)) {
             StartedRun run = fixture.startRun("开始工作。", 8);
             seedTextTurn(fixture, run.run().id(), 1, "要求 1");
@@ -236,7 +254,7 @@ class StandardContextCompactorTest {
      */
     @Test
     void rejectsTruncatedSummaryWithoutPublishing() throws Exception {
-        Success truncated = new Success(textMessage("半截摘要"), Optional.empty(), Optional.of("max_tokens"));
+        Success truncated = new Success(textMessage("半截摘要"), TokenUsage.UNKNOWN, Optional.of("max_tokens"));
         RecordingAdapter adapter = new RecordingAdapter(List.of(truncated), null);
         try (ContextExecutionFixture fixture = fixture(LIMITS, 0, adapter)) {
             StartedRun run = fixture.startRun("开始工作。", 8);
@@ -327,7 +345,8 @@ class StandardContextCompactorTest {
                     fixture.settings().toolCatalog(AgentRole.EXECUTOR));
             assertThrows(NoSuchElementException.class, () -> compactor.compact(verifier, 1));
             assertThrows(IllegalArgumentException.class,
-                    () -> new StandardContextCompactor(fixture.history(), fixture.summaries(), adapter,
+                    () -> new StandardContextCompactor(fixture.history(), fixture.summaries(),
+                            new ModelCalls(adapter, fixture.database().modelAttemptStore()),
                             fixture.settings().modelOptions(), ContextExecutionFixture.SUMMARY_OUTPUT_TOKENS,
                             "压缩", LIMITS, -1));
         }
@@ -358,7 +377,8 @@ class StandardContextCompactorTest {
      */
     private static StandardContextCompactor compactor(ContextExecutionFixture fixture, ModelAdapter adapter,
             Limits limits, int retainedCompleteTurns) {
-        return new StandardContextCompactor(fixture.history(), fixture.summaries(), adapter,
+        return new StandardContextCompactor(fixture.history(), fixture.summaries(),
+                new ModelCalls(adapter, fixture.database().modelAttemptStore()),
                 fixture.settings().modelOptions(), ContextExecutionFixture.SUMMARY_OUTPUT_TOKENS,
                 ContextExecutionFixture.SUMMARY_INSTRUCTIONS, limits, retainedCompleteTurns);
     }
@@ -376,8 +396,10 @@ class StandardContextCompactorTest {
         String requestId = "mr-" + runId + "-t" + turn;
         fixture.store().saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), turn,
                 emptyInput()), List.of(messageId), Optional.empty());
-        fixture.store().saveModelReply(new StoredModelReply("reply-" + runId + "-t" + turn, requestId,
-                textMessage("回复 " + turn), List.of()), Optional.empty());
+        ModelAttemptFixture.saveReply(fixture.database(),
+                new StoredModelReply("reply-" + runId + "-t" + turn, requestId,
+                        textMessage("回复 " + turn), List.of()),
+                Optional.empty());
     }
 
     /**
@@ -396,7 +418,7 @@ class StandardContextCompactorTest {
         String replyId = "reply-" + runId + "-t" + turn;
         Message message = new Message(Message.Role.ASSISTANT, List.of(new ToolCallBlock("provider-tool",
                 "read_file", JsonNodeFactory.instance.objectNode().put("path", "notes.txt"))), Optional.empty());
-        fixture.store().saveModelReply(new StoredModelReply(replyId, requestId, message,
+        ModelAttemptFixture.saveReply(fixture.database(), new StoredModelReply(replyId, requestId, message,
                 List.of(new ToolCall("call-" + runId + "-t" + turn + "-b0", replyId, 0))), Optional.empty());
     }
 
@@ -414,7 +436,7 @@ class StandardContextCompactorTest {
         String replyId = "reply-" + runId + "-t1";
         Message message = new Message(Message.Role.ASSISTANT, List.of(new ToolCallBlock("provider-compact",
                 "compact_context", JsonNodeFactory.instance.objectNode())), Optional.empty());
-        fixture.store().saveModelReply(new StoredModelReply(replyId, requestId, message,
+        ModelAttemptFixture.saveReply(fixture.database(), new StoredModelReply(replyId, requestId, message,
                 List.of(new ToolCall("call-" + runId + "-t1-b0", replyId, 0))), Optional.empty());
         fixture.store().saveToolResult(new com.jadecode.harness.tool.ToolResult("call-" + runId + "-t1-b0",
                 com.jadecode.harness.tool.ToolResult.Status.SUCCESS, "压缩请求已收到。",
@@ -475,7 +497,7 @@ class StandardContextCompactorTest {
      * @return 可提交的完整回复
      */
     private static Success textReply(String text) {
-        return new Success(textMessage(text), Optional.empty(), Optional.empty());
+        return new Success(textMessage(text), TokenUsage.UNKNOWN, Optional.empty());
     }
 
     /**

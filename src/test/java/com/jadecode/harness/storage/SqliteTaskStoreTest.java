@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.jadecode.harness.fixture.ModelAttemptFixture;
 import com.jadecode.harness.model.ContentBlock.TextBlock;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
 import com.jadecode.harness.model.Message;
@@ -353,7 +354,7 @@ class SqliteTaskStoreTest {
                     List.of(new TextBlock(prefix + turn + " 轮。")), Optional.empty());
             StoredModelReply stored = new StoredModelReply("reply-" + runId + "-t" + turn, requestId, reply,
                     List.of());
-            executions.saveModelReply(stored, Optional.empty());
+            ModelAttemptFixture.saveReply(database, stored, Optional.empty());
             if (turn < turns) {
                 executions.acceptUserMessage(session.id(), "request-" + (turn + 1), "继续第 " + (turn + 1) + " 轮。",
                         32);
@@ -388,7 +389,7 @@ class SqliteTaskStoreTest {
         Message message = new Message(Message.Role.ASSISTANT, List.of(new ToolCallBlock("provider-note",
                 "memory_note", arguments)), Optional.empty());
         String callId = "call-" + runId + "-t1-b0";
-        executions.saveModelReply(new StoredModelReply("reply-" + runId + "-t1", requestId, message,
+        ModelAttemptFixture.saveReply(database, new StoredModelReply("reply-" + runId + "-t1", requestId, message,
                 List.of(new ToolCall(callId, "reply-" + runId + "-t1", 0))), Optional.empty());
         long replySequence = database.read(db -> {
             try (var statement = db.jdbc().prepareStatement(

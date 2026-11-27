@@ -1,5 +1,6 @@
 package com.jadecode.harness.storage;
 
+import com.jadecode.harness.fixture.ModelAttemptFixture;
 import com.jadecode.harness.fixture.TaskSessions;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -262,9 +263,10 @@ class SqliteHistoryReaderTest {
             ModelRequest verifier = new ModelRequest("verifier-request", runId, Optional.of("verification-1"), 1,
                     executor.input());
             store.saveVerifierTurn(verifier);
-            assertEquals(1, store.incrementTurnAttemptCount(verifier.id()));
+            String attemptId = ModelAttemptFixture.start(database, verifier.id());
+            assertEquals(1, store.readTurnProgress(verifier.id()).orElseThrow().attemptCount());
             StoredModelReply reply = StorageStory.reply("verifier-reply", verifier.id(), scenario);
-            store.saveModelReply(reply, Optional.empty());
+            store.saveModelReply(reply, attemptId, Optional.empty());
             store.saveSandboxRegistration(StorageStory.environment("verifier-sandbox", runId, folder.resolve("copy")));
             String firstCallId = reply.toolCalls().getFirst().id();
             store.recordToolAttempt(
@@ -315,8 +317,9 @@ class SqliteHistoryReaderTest {
         assertEquals(StartResult.STARTED, store.tryStartRun(runA));
         store.saveExecutorTurn(StorageStory.request("model-request-1", runA, scenario),
                 List.of(first.messageId()), Optional.empty());
-        store.incrementTurnAttemptCount("model-request-1");
-        store.saveModelReply(StorageStory.reply("model-reply-1", "model-request-1", scenario), Optional.empty());
+
+        ModelAttemptFixture.saveReply(database, StorageStory.reply("model-reply-1", "model-request-1", scenario),
+                Optional.empty());
         store.saveSandboxRegistration(StorageStory.environment("sandbox-1", runA, workspace));
         store.recordToolAttempt(
                 new ToolAttempt("tool-call-a1", Optional.of("sandbox-1"), 1, Instant.parse("2026-01-01T00:00:00Z")));
@@ -334,10 +337,11 @@ class SqliteHistoryReaderTest {
                 new ModelRequest("model-request-2", runA, Optional.empty(), 2,
                         scenario.modelProgress().request().input()),
                 List.of(appended.messageId()), Optional.empty());
-        store.incrementTurnAttemptCount("model-request-2");
+
         Message textOnly = new Message(Message.Role.ASSISTANT, List.of(new TextBlock("写入完成，内容已核对。")),
                 Optional.empty());
-        store.saveModelReply(new StoredModelReply("model-reply-2", "model-request-2", textOnly, List.of()),
+        ModelAttemptFixture.saveReply(database,
+                new StoredModelReply("model-reply-2", "model-request-2", textOnly, List.of()),
                 Optional.empty());
         assertEquals(CompletionResult.COMPLETED, store.tryCompleteRun(runA));
         // 会话 B：同一 Workspace 上受理、启动后中止，消息未纳入任何请求

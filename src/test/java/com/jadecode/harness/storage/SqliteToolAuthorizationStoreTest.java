@@ -1,5 +1,6 @@
 package com.jadecode.harness.storage;
 
+import com.jadecode.harness.fixture.ModelAttemptFixture;
 import com.jadecode.harness.fixture.TaskSessions;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -232,7 +233,8 @@ class SqliteToolAuthorizationStoreTest {
         List<ToolCall> calls = fixture.toolCalls().stream()
                 .map(call -> new ToolCall(call.id() + "-" + suffix, call.modelResponseId(), call.blockIndex()))
                 .toList();
-        store.saveModelReply(new StoredModelReply(fixture.id(), fixture.requestId(), fixture.message(), calls),
+        ModelAttemptFixture.saveReply(database,
+                new StoredModelReply(fixture.id(), fixture.requestId(), fixture.message(), calls),
                 Optional.empty());
         return new RunningBatch(runId, "tool-call-a1-" + suffix, "tool-call-a2-" + suffix);
     }

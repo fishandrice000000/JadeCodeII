@@ -15,6 +15,7 @@ import com.jadecode.harness.model.ModelAdapter.Failure;
 import com.jadecode.harness.model.ModelAdapter.FailureKind;
 import com.jadecode.harness.model.ModelAdapter.Success;
 import com.jadecode.harness.model.ModelRequest;
+import com.jadecode.harness.model.TokenUsage;
 import com.jadecode.harness.session.Run;
 import com.jadecode.harness.storage.SqliteDatabase;
 import java.nio.file.Path;
@@ -83,11 +84,12 @@ class ScriptedFailureStopWaitTest {
                 ToolCallBlock write = new ToolCallBlock("provider-write", "write_file",
                         JsonNodeFactory.instance.objectNode().put("path", "first.txt").put("content", "ok\n"));
                 return new Success(new Message(Message.Role.ASSISTANT, List.of(write), Optional.empty()),
-                        Optional.empty(), Optional.empty());
+                        TokenUsage.UNKNOWN, Optional.empty());
             }
             return new Failure(FailureKind.INVALID_RESPONSE, false,
                     "模型脚本缺少请求: request=" + request.id() + ", turn=" + request.turnNumber()
-                            + ", attempt=" + attemptNumber);
+                            + ", attempt=" + attemptNumber,
+                    Optional.empty());
         }
     }
 }

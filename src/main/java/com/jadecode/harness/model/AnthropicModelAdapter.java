@@ -5,10 +5,12 @@ import com.anthropic.client.okhttp.AnthropicOkHttpClient;
 import com.anthropic.core.JsonMissing;
 import com.anthropic.core.JsonValue;
 import com.anthropic.errors.AnthropicException;
+import com.anthropic.errors.AnthropicInvalidDataException;
 import com.anthropic.errors.AnthropicServiceException;
 import com.anthropic.helpers.MessageAccumulator;
 import com.anthropic.models.messages.ContentBlockParam;
 import com.anthropic.models.messages.MessageCreateParams;
+import com.anthropic.models.messages.MessageDeltaUsage;
 import com.anthropic.models.messages.MessageParam;
 import com.anthropic.models.messages.OutputConfig;
 import com.anthropic.models.messages.RawMessageStreamEvent;
@@ -18,6 +20,7 @@ import com.anthropic.models.messages.Tool;
 import com.anthropic.models.messages.ToolResultBlockParam;
 import com.anthropic.models.messages.ToolUnion;
 import com.anthropic.models.messages.ToolUseBlockParam;
+import com.anthropic.models.messages.Usage;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -35,6 +38,7 @@ import com.jadecode.harness.model.ModelAdapter.StreamUpdate;
 import com.jadecode.harness.model.ModelAdapter.Success;
 import com.jadecode.harness.model.ModelAdapter.TextDelta;
 import com.jadecode.harness.model.ModelAdapter.ToolArgumentsDelta;
+import java.io.InterruptedIOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -106,11 +110,23 @@ public final class AnthropicModelAdapter implements ModelAdapter {
     @Override
     public AttemptResult complete(ModelRequest request, int attemptNumber, Consumer<StreamUpdate> onUpdate)
             throws InterruptedException {
-        Objects.requireNonNull(request, "request");
         Objects.requireNonNull(onUpdate, "onUpdate");
         if (attemptNumber < 1) {
             throw new IllegalArgumentException("Attempt numbering starts at one");
         }
+        return prepare(request).send(attemptNumber, onUpdate);
+    }
+
+    /**
+     * 校验供应商端点和会话头，并按固定输入构造 SDK 请求。
+     *
+     * @param request 由 Harness 固定的请求位置和输入
+     * @return 准备完成、可在尝试登记后发送的请求
+     * @throws IllegalArgumentException 请求缺少所需的端点或会话头，或无法转换为协议参数
+     */
+    @Override
+    public PreparedCall prepare(ModelRequest request) {
+        Objects.requireNonNull(request, "request");
         ModelInput input = request.input();
         ModelInput.Options options = input.options();
         Endpoint endpoint = endpoints.get(options.provider());
@@ -121,12 +137,26 @@ public final class AnthropicModelAdapter implements ModelAdapter {
             throw new IllegalArgumentException("OpenCode Go 请求需要稳定的会话标识: " + request.id());
         }
         MessageCreateParams params = toParams(endpoint, input);
+        return (attempt, onUpdate) -> send(clients.get(endpoint.provider()), params, onUpdate);
+    }
+
+    /**
+     * 发送一次准备好的请求。完整流结束后组装回复与四项用量，异常结束时交付具体失败原因。
+     *
+     * @param client 请求使用的供应商 SDK 客户端
+     * @param params 已校验的协议参数
+     * @param onUpdate 按事件顺序接收展示片段的回调
+     * @return 完整回复及用量，或一次失败
+     * @throws InterruptedException 线程在等待或接收回复时被中断
+     */
+    private static AttemptResult send(AnthropicClient client, MessageCreateParams params,
+            Consumer<StreamUpdate> onUpdate) throws InterruptedException {
         MessageAccumulator accumulator = MessageAccumulator.create();
         Map<Long, ToolBuffer> tools = new HashMap<>();
         Set<Long> openBlocks = new HashSet<>();
         boolean sawEvent = false;
         boolean messageStop = false;
-        try (var response = clients.get(endpoint.provider()).messages().createStreaming(params)) {
+        try (var response = client.messages().createStreaming(params)) {
             var events = response.stream().iterator();
             while (events.hasNext()) {
                 RawMessageStreamEvent event = events.next();
@@ -146,7 +176,8 @@ public final class AnthropicModelAdapter implements ModelAdapter {
                 } else if (event.isContentBlockDelta()) {
                     var update = event.asContentBlockDelta();
                     if (!openBlocks.contains(update.index())) {
-                        return new Failure(FailureKind.INVALID_RESPONSE, true, "模型流对未打开的内容块发送片段");
+                        return new Failure(FailureKind.INVALID_RESPONSE, true, "模型流对未打开的内容块发送片段",
+                                Optional.empty());
                     }
                     var delta = update.delta();
                     if (delta.isInputJson() && tools.containsKey(update.index())) {
@@ -160,7 +191,8 @@ public final class AnthropicModelAdapter implements ModelAdapter {
                 } else if (event.isContentBlockStop()) {
                     long index = event.asContentBlockStop().index();
                     if (!openBlocks.remove(index)) {
-                        return new Failure(FailureKind.INVALID_RESPONSE, true, "模型流对未打开的内容块发送结束");
+                        return new Failure(FailureKind.INVALID_RESPONSE, true, "模型流对未打开的内容块发送结束",
+                                Optional.empty());
                     }
                     ToolBuffer buffer = tools.get(index);
                     if (buffer != null) {
@@ -168,36 +200,90 @@ public final class AnthropicModelAdapter implements ModelAdapter {
                             buffer.resolve(parseArguments(buffer.json().toString()));
                         } catch (IllegalStateException invalid) {
                             return new Failure(FailureKind.INVALID_TOOL_ARGUMENTS, true,
-                                    "工具参数片段未组装成完整的 JSON 对象: " + buffer.toolName());
+                                    "工具参数片段未组装成完整的 JSON 对象: " + buffer.toolName(), Optional.empty());
                         }
                     }
                 } else if (event.isMessageStop()) {
                     if (!openBlocks.isEmpty()) {
-                        return new Failure(FailureKind.INVALID_RESPONSE, true, "模型流结束时仍有未闭合的内容块");
+                        return new Failure(FailureKind.INVALID_RESPONSE, true, "模型流结束时仍有未闭合的内容块",
+                                Optional.empty());
                     }
                     messageStop = true;
                 }
-                accumulator.accumulate(event);
+                accumulator.accumulate(withOptionalUsage(event));
             }
             if (!messageStop) {
-                return new Failure(FailureKind.MISSING_COMPLETION, true, "模型回复缺少结束标记");
+                return new Failure(FailureKind.MISSING_COMPLETION, true, "模型回复缺少结束标记", Optional.empty());
             }
-            return new Success(toInternalMessage(accumulator.message(), tools),
-                    inputTokens(accumulator.message()), stopReason(accumulator.message()));
+            var message = accumulator.message();
+            return new Success(toInternalMessage(message, tools), tokenUsage(message.usage()), stopReason(message));
         } catch (AnthropicServiceException failure) {
             int status = failure.statusCode();
             return new Failure(FailureKind.REQUEST_FAILED, status == 429 || status >= 500,
-                    "模型服务拒绝请求 (HTTP " + status + "): " + failure.getMessage());
+                    "模型服务拒绝请求 (HTTP " + status + "): " + failure.getMessage(), Optional.of(status));
+        } catch (AnthropicInvalidDataException failure) {
+            return new Failure(FailureKind.INVALID_RESPONSE, true, "模型响应结构不完整: " + failure.getMessage(),
+                    Optional.empty());
         } catch (AnthropicException failure) {
             if (Thread.currentThread().isInterrupted()) {
                 throw new InterruptedException("模型请求等待被中断");
             }
+            if (timedOut(failure)) {
+                return new Failure(FailureKind.TIMEOUT, true, "等待或接收模型回复超时", Optional.empty());
+            }
             return new Failure(sawEvent ? FailureKind.STREAM_INTERRUPTED : FailureKind.REQUEST_FAILED, true,
-                    sawEvent ? "接收模型回复期间连接中断" : "模型请求发送失败");
+                    sawEvent ? "接收模型回复期间连接中断" : "模型请求发送失败", Optional.empty());
         } catch (IllegalStateException failure) {
             return new Failure(messageStop ? FailureKind.INVALID_RESPONSE : FailureKind.MISSING_COMPLETION, true,
-                    "模型流未形成完整回复: " + failure.getMessage());
+                    "模型流未形成完整回复: " + failure.getMessage(), Optional.empty());
         }
+    }
+
+    /**
+     * 允许供应商省略整个 usage 对象。SDK 累积器需要用量对象，空对象中的计数都保持缺失。
+     * 已有的累计字段由 SDK 按最新已上报值合并。
+     *
+     * @param event 供应商发出的流事件
+     * @return 可交给 SDK 累积器的事件
+     */
+    private static RawMessageStreamEvent withOptionalUsage(RawMessageStreamEvent event) {
+        if (event.isMessageStart()) {
+            var message = event.asMessageStart().message();
+            if (message._usage().asKnown().isEmpty()) {
+                Usage empty = Usage.builder()
+                        .cacheCreation(JsonMissing.of()).cacheCreationInputTokens(JsonMissing.of())
+                        .cacheReadInputTokens(JsonMissing.of()).inferenceGeo(JsonMissing.of())
+                        .inputTokens(JsonMissing.of()).outputTokens(JsonMissing.of())
+                        .outputTokensDetails(JsonMissing.of()).serverToolUse(JsonMissing.of())
+                        .serviceTier(JsonMissing.of()).build();
+                return RawMessageStreamEvent.ofMessageStart(message.toBuilder().usage(empty).build());
+            }
+        } else if (event.isMessageDelta()) {
+            var delta = event.asMessageDelta();
+            if (delta._usage().asKnown().isEmpty()) {
+                MessageDeltaUsage empty = MessageDeltaUsage.builder()
+                        .inputTokens(JsonMissing.of()).outputTokens(JsonMissing.of())
+                        .cacheCreationInputTokens(JsonMissing.of()).cacheReadInputTokens(JsonMissing.of())
+                        .outputTokensDetails(JsonMissing.of()).serverToolUse(JsonMissing.of()).build();
+                return RawMessageStreamEvent.ofMessageDelta(delta.toBuilder().usage(empty).build());
+            }
+        }
+        return event;
+    }
+
+    /**
+     * 检查 SDK 异常链是否含网络超时。调用方先处理线程中断。
+     *
+     * @param failure SDK 报告的请求异常
+     * @return 底层连接超时异常存在时为真
+     */
+    private static boolean timedOut(AnthropicException failure) {
+        for (Throwable cause = failure.getCause(); cause != null; cause = cause.getCause()) {
+            if (cause instanceof InterruptedIOException) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -422,21 +508,16 @@ public final class AnthropicModelAdapter implements ModelAdapter {
     }
 
     /**
-     * 读取供应商报告的本次输入 token 总量，包含缓存创建和缓存命中的输入。
-     * 用量缺失时返回空值，不因此丢弃已经组装完成的回复。
+     * 读取完整响应里的四个累计用量字段，分别保留明确的零和缺失字段。
      *
-     * @param message 组装完成的 SDK 消息
-     * @return 输入 token 总量，供应商未提供用量时为空
+     * @param usage SDK 已合并的流式用量
+     * @return 四项已报告的非负用量
      */
-    private static Optional<Integer> inputTokens(com.anthropic.models.messages.Message message) {
-        try {
-            var usage = message.usage();
-            long total = usage.inputTokens() + usage.cacheCreationInputTokens().orElse(0L)
-                    + usage.cacheReadInputTokens().orElse(0L);
-            return Optional.of((int) Math.min(Integer.MAX_VALUE, Math.max(0L, total)));
-        } catch (RuntimeException missing) {
-            return Optional.empty();
-        }
+    private static TokenUsage tokenUsage(Usage usage) {
+        return new TokenUsage(usage._inputTokens().asKnown().filter(count -> count >= 0),
+                usage._cacheReadInputTokens().asKnown().filter(count -> count >= 0),
+                usage._cacheCreationInputTokens().asKnown().filter(count -> count >= 0),
+                usage._outputTokens().asKnown().filter(count -> count >= 0));
     }
 
     /**

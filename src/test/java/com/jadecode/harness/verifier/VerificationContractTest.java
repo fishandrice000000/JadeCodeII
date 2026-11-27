@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.jadecode.harness.model.ModelCalls;
 import com.jadecode.harness.context.ContextAssembler;
 import com.jadecode.harness.context.ContextCompactor;
 import com.jadecode.harness.context.StandardContextAssembler;
@@ -14,6 +15,7 @@ import com.jadecode.harness.model.ModelAdapter;
 import com.jadecode.harness.model.ModelAdapter.Success;
 import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.ModelRequest;
+import com.jadecode.harness.model.TokenUsage;
 import com.jadecode.harness.runtime.AgentLoop.Execution;
 import com.jadecode.harness.runtime.AgentRole;
 import com.jadecode.harness.session.Run;
@@ -212,9 +214,11 @@ class VerificationContractTest {
             fixture.seedVerifierText(first.runId(), verification.id(), 2, "验收第二轮");
             ModelAdapter summaryAdapter = (request, attempt, onUpdate) -> new Success(new Message(
                     Message.Role.ASSISTANT, List.of(new TextBlock("验收摘要")), Optional.empty()),
-                    Optional.empty(), Optional.empty());
+                    TokenUsage.UNKNOWN, Optional.empty());
             StandardContextCompactor compactor = new StandardContextCompactor(fixture.history(),
-                    fixture.database().contextSummaryStore(), summaryAdapter, fixture.settings().modelOptions(),
+                    fixture.database().contextSummaryStore(),
+                    new ModelCalls(summaryAdapter, fixture.database().modelAttemptStore()),
+                    fixture.settings().modelOptions(),
                     128, "压缩验收历史", fixture.settings().contextLimits(), 0);
             Execution execution = new Execution(session.id(), first.runId(), Optional.of(verification.id()),
                     verification.copy().directory(), verification.replyLimit(), session.workspace(),

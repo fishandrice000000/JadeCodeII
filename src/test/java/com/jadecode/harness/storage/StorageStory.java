@@ -1,5 +1,6 @@
 package com.jadecode.harness.storage;
 
+import com.jadecode.harness.fixture.ModelAttemptFixture;
 import com.jadecode.harness.fixture.SharedExecutionScenario;
 import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.model.StoredModelReply;
@@ -79,7 +80,7 @@ final class StorageStory {
                 JsonNodeFactory.instance.objectNode());
         var message = new Message(Message.Role.ASSISTANT,
                 List.of(block), Optional.empty());
-        store.saveModelReply(new StoredModelReply(replyId, requestId, message,
+        ModelAttemptFixture.saveReply(database, new StoredModelReply(replyId, requestId, message,
                 List.of(new ToolCall(callId, replyId, 0))), Optional.empty());
         var delivery = new Delivery("交付", List.of("通过"));
         var copy = new Copy("copy", workspace);

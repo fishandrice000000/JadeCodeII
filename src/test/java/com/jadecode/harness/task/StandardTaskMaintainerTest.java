@@ -5,6 +5,8 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.jadecode.harness.fixture.ModelAttemptFixture;
+import com.jadecode.harness.model.ModelCalls;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -17,6 +19,7 @@ import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.model.ScriptedModelAdapter;
 import com.jadecode.harness.model.StoredModelReply;
+import com.jadecode.harness.model.TokenUsage;
 import com.jadecode.harness.session.Session;
 import com.jadecode.harness.session.SessionMessage;
 import com.jadecode.harness.storage.ExecutionStore;
@@ -368,9 +371,10 @@ class StandardTaskMaintainerTest {
             item.putArray("evidenceSequences").add(2);
             ToolCallBlock call = new ToolCallBlock("provider-record", TaskRolloutPrompts.RECORD_TOOL, root);
             Success reply = new Success(new Message(Message.Role.ASSISTANT, List.of(call), Optional.empty()),
-                    Optional.empty(), Optional.empty());
+                    TokenUsage.UNKNOWN, Optional.empty());
             StandardTaskMemoryExtractor extractor = new StandardTaskMemoryExtractor(
-                    new ScriptedModelAdapter(Map.of("task-" + requestId, List.of(reply)), textReply()),
+                    new ModelCalls(new ScriptedModelAdapter(Map.of("task-" + requestId, List.of(reply)), textReply()),
+                            fixture.database.modelAttemptStore()),
                     settings.extraction());
             TaskSnapshot snapshot = fixture.maintainer(settings, extractor, defaultCurator(), Runnable::run)
                     .maintain(seed.session().taskId()).toCompletableFuture().get();
@@ -580,21 +584,22 @@ class StandardTaskMaintainerTest {
             arguments.putArray("reviewedMaterials").add(material);
             arguments.putArray("changes");
             var submit = new ToolCallBlock("submit", TaskCuratorTools.SUBMIT_TASK_MEMORY, arguments);
-            var curator = new StandardMemoryCurator((modelRequest, attempt, updates) -> {
+            var curator = new StandardMemoryCurator(new ModelCalls((modelRequest, attempt, updates) -> {
                 runId.set(modelRequest.runId());
                 var block = modelRequest.turnNumber() == 1 ? read : submit;
                 return new Success(new Message(Message.Role.ASSISTANT, List.of(block), Optional.empty()),
-                        Optional.empty(), Optional.empty());
-            }, fixture.settings(100000).curation(), fixture.database.curatorRunStore());
+                        TokenUsage.UNKNOWN, Optional.empty());
+            }, fixture.database.modelAttemptStore()), fixture.settings(100000).curation(),
+                    fixture.database.curatorRunStore());
             assertTrue(curator.curate(context).isPresent());
             assertEquals(List.of(taskId), fixture.store().tasksWithUnfinishedCuration());
             assertEquals(1, fixture.store().findLatest(taskId).orElseThrow().version());
         }
         try (Fixture reopened = new Fixture(folder, true)) {
             var settings = reopened.settings(100000);
-            var curator = new StandardMemoryCurator((request, attempt, updates) -> {
+            var curator = new StandardMemoryCurator(new ModelCalls((request, attempt, updates) -> {
                 throw new AssertionError("已经接受的提交不再调用模型");
-            }, settings.curation(), reopened.database.curatorRunStore());
+            }, reopened.database.modelAttemptStore()), settings.curation(), reopened.database.curatorRunStore());
             var maintainer = reopened.maintainer(settings, new FakeExtractor(request -> Optional.empty()),
                     curator, Runnable::run);
             maintainer.recoverCuratorRuns();
@@ -624,9 +629,10 @@ class StandardTaskMaintainerTest {
             ToolCallBlock call = new ToolCallBlock("provider-read", TaskCuratorTools.READ_TASK,
                     JsonNodeFactory.instance.objectNode());
             Success readReply = new Success(new Message(Message.Role.ASSISTANT, List.of(call), Optional.empty()),
-                    Optional.empty(), Optional.empty());
+                    TokenUsage.UNKNOWN, Optional.empty());
             StandardMemoryCurator curator = new StandardMemoryCurator(
-                    new ScriptedModelAdapter(Map.of(), readReply), settings.curation(),
+                    new ModelCalls(new ScriptedModelAdapter(Map.of(), readReply), fixture.database.modelAttemptStore()),
+                    settings.curation(),
                     fixture.database.curatorRunStore());
             TaskSnapshot snapshot = fixture.maintainer(settings, extractor, curator, Runnable::run)
                     .maintain(seed.session().taskId()).toCompletableFuture().get();
@@ -725,7 +731,7 @@ class StandardTaskMaintainerTest {
      */
     private static Success textReply() {
         return new Success(new Message(Message.Role.ASSISTANT, List.of(new TextBlock("默认回复")),
-                Optional.empty()), Optional.empty(), Optional.empty());
+                Optional.empty()), TokenUsage.UNKNOWN, Optional.empty());
     }
 
     /**
@@ -840,7 +846,7 @@ class StandardTaskMaintainerTest {
                         new Message(Message.Role.ASSISTANT, List.of(new TextBlock(prefix + turn + " 轮。")),
                                 Optional.empty()),
                         List.of());
-                executions.saveModelReply(reply, Optional.empty());
+                ModelAttemptFixture.saveReply(database, reply, Optional.empty());
                 if (turn < turns) {
                     executions.acceptUserMessage(session.id(), "request-" + (turn + 1),
                             "继续第 " + (turn + 1) + " 轮。", 32);
@@ -876,7 +882,7 @@ class StandardTaskMaintainerTest {
             Message message = new Message(Message.Role.ASSISTANT, List.of(new ToolCallBlock("provider-note",
                     TaskToolNames.MEMORY_NOTE, arguments)), Optional.empty());
             String callId = "call-" + runId + "-t1-b0";
-            executions.saveModelReply(new StoredModelReply("reply-" + runId + "-t1", requestId, message,
+            ModelAttemptFixture.saveReply(database, new StoredModelReply("reply-" + runId + "-t1", requestId, message,
                     List.of(new ToolCall(callId, "reply-" + runId + "-t1", 0))), Optional.empty());
             store.saveMemoryNote(callId, new MemoryItem("重复", Scope.of(workspace), "重复笔记", List.of()));
             executions.tryCompleteRun(runId);

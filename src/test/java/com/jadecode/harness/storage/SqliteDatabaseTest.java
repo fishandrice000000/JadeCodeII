@@ -1,5 +1,6 @@
 package com.jadecode.harness.storage;
 
+import com.jadecode.harness.fixture.ModelAttemptFixture;
 import com.jadecode.harness.fixture.TaskSessions;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -123,7 +124,7 @@ class SqliteDatabaseTest {
                     List.of(message.id()), Optional.empty());
             Message reply = new Message(Message.Role.ASSISTANT, List.of(new ToolCallBlock("provider-read", "read_file",
                     JsonNodeFactory.instance.objectNode().put("path", "notes.txt"))), Optional.empty());
-            store.saveModelReply(new StoredModelReply("reply-run-1-t1", "mr-run-1-t1", reply,
+            ModelAttemptFixture.saveReply(database, new StoredModelReply("reply-run-1-t1", "mr-run-1-t1", reply,
                     List.of(new ToolCall("call-run-1-t1-b0", "reply-run-1-t1", 0))), Optional.empty());
         }
         try (SqliteDatabase reopened = SqliteDatabase.open(databaseFile)) {
