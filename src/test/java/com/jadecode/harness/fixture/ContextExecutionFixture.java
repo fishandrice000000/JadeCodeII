@@ -207,7 +207,7 @@ public final class ContextExecutionFixture implements AutoCloseable {
                 ExecutionModelOptions.uniformOutputLimits(SUMMARY_OPTIONS.maxOutputTokens())),
                 "在当前 Workspace 内处理用户请求。",
                 limits, limits,
-                100_000, "test-image", Map.of(), Duration.ofSeconds(30), 10, 0.5,
+                100_000, "test-image", Map.of(), Duration.ofSeconds(30), 10,
                 "独立 Verifier。", Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(List.copyOf(tools)),
                         AgentRole.VERIFIER, TestCatalogs.verifier(List.copyOf(tools))));
         loop = new StandardAgentLoop(store, database.toolAuthorizationStore(),

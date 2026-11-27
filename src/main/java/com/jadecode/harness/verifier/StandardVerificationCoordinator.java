@@ -116,6 +116,7 @@ public final class StandardVerificationCoordinator implements VerificationCoordi
 
     /**
      * 处理已持久化回复中的提交验收动作。混入普通调用时只保存提示，独占批次时准备副本并原子受理。
+     * 受理时将配置的 Verifier 回复额度保存到本次验收，续接同一次提交时复用原记录。
      *
      * @param submission 原调用位置与提交时的交付目标
      * @return 该提交动作的持久结果，以及正式受理后可运行的验收
@@ -167,7 +168,7 @@ public final class StandardVerificationCoordinator implements VerificationCoordi
         String verificationId = "verification-" + submission.toolCallId();
         VerificationRun verification = new VerificationRun(verificationId, run.id(), submission.toolCallId(),
                 submission.delivery(), requirementMessageIds, copy,
-                settings.verifierReplyLimit(progress.executorReplyLimit()), 0);
+                settings.verifierReplyLimit(), 0);
         ToolResult success = new ToolResult(submission.toolCallId(), ToolResult.Status.SUCCESS,
                 "验收已受理: " + verificationId + "。Verifier 已启动。", ToolResult.Source.HARNESS,
                 Optional.empty());

@@ -340,7 +340,7 @@ class StandardAgentLoopToolTimeoutTest {
                                     Optional.empty()),
                             "test-database", ExecutionModelOptions.uniformOutputLimits(64)),
                     "在当前 Workspace 内处理用户请求。", new Limits(100000, 80000, 4000), new Limits(100000, 80000, 4000),
-                    100_000, "test-image", Map.of(), DEFAULT_TIMEOUT, 10, 0.5, "独立 Verifier。",
+                    100_000, "test-image", Map.of(), DEFAULT_TIMEOUT, 10, "独立 Verifier。",
                     Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(tools.definitions()), AgentRole.VERIFIER,
                             TestCatalogs.verifier(tools.definitions())));
             ScriptedModelAdapter adapter = new ScriptedModelAdapter(script, textReply("默认回复"));

@@ -38,9 +38,8 @@ java -cp "target/classes:$(cat target/test-classpath.txt)" com.jadecode.app.Loca
 
 | `execution` 下的键 | 默认值 | 作用 |
 | --- | --- | --- |
-| `executorReplyLimit` | 40 | 新 run 的 Executor 完整回复数上限 |
-| `verifierReplyMinimum` | 10 | 单次验收的 Verifier 完整回复数下限 |
-| `verifierReplyRatio` | 0.5 | 单次验收按 Executor 额度乘以比例后向下取整，再和 Verifier 下限取较大值。结果与 Executor 额度相同时调整一个单位 |
+| `executorReplyLimit` | 160 | 新 run 的 Executor 完整回复数上限 |
+| `verifierReplyLimit` | 80 | 每次正式验收的 Verifier 完整回复数上限，受理时单独保存 |
 | `modelAttempts` | 3 | 单个逻辑模型请求的尝试次数上限，含首次。Executor、Verifier、交付判定、上下文摘要、Task 提炼和 Curator 共用该上限 |
 | `inputWindowTokens` | 1048576 | 请求配置的输入 token 上限，实际窗口还受模型额度约束 |
 | `outputReservePercent` | 5 | 模型总窗口为输出预留的最低整数百分比，取值 0 至 99 |
@@ -62,7 +61,7 @@ Executor 在 Run 开始、重新装入上下文和压缩后刷新 Task 记忆。
 
 | `taskMaintenance` 下的键 | 默认值 | 作用 |
 | --- | --- | --- |
-| `contextWaitSeconds` | 60 | Executor 重组上下文时等待 Task 新版本的最长秒数，0 表示立即读取已发布版本，后台仍会维护 |
+| `contextWaitSeconds` | 0 | Executor 重组上下文时等待 Task 新版本的最长秒数，0 表示立即读取已发布版本，后台仍会维护 |
 | `extractionInputWindowTokens` | 继承 `execution.inputWindowTokens` | 提炼输入 token 上限，按提炼输出预算计算有效窗口，约束历史分组和请求发送 |
 | `extractionOutputTokens` | 32768 | rollout 提炼请求的输出 token 上限 |
 | `extractionToolResultExcerptChars` | 16000 | 提炼输入中每条工具结果的正文片段字符数 |
@@ -70,7 +69,7 @@ Executor 在 Run 开始、重新装入上下文和压缩后刷新 Task 记忆。
 | `extractionMaxSummaryItems` | 50 | 每份 rollout 摘要最多保留的事实条数 |
 | `curationInputWindowTokens` | 继承 `execution.inputWindowTokens` | Curator 输入 token 上限，显式配置可独立取值，并按其输出预算计算有效窗口 |
 | `curationOutputTokens` | 32768 | Curator 单请求的输出 token 上限 |
-| `curationTurnLimit` | 12 | Curator 每轮可处理的完整模型回复数，单个 turn 的重试沿用 `execution.modelAttempts` |
+| `curationTurnLimit` | 20 | Curator 每轮可处理的完整模型回复数，单个 turn 的重试沿用 `execution.modelAttempts` |
 | `curationToolCallLimit` | 0 | 每轮整理的工具调用数上限，提交调用也计入，0 表示无额外上限 |
 | `curationReadChars` | 0 | 单次成功读取回执的字符上限，含续读提示，0 表示无额外上限 |
 | `curationMaxEdits` | 0 | 单次整理提交的最大记忆改动条数，0 表示无额外上限 |

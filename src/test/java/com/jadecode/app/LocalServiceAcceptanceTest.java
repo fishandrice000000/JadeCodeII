@@ -113,7 +113,7 @@ class LocalServiceAcceptanceTest {
     }
 
     /**
-     * 通过正式服务核对 Executor、Verifier 的独立输出额度，以及能容纳长材料的 Curator 独立输入窗口。
+     * 通过正式服务核对默认零等待、同值回复额度的独立持久化、分角色输出上限，以及 Curator 的独立输入窗口。
      *
      * @throws Exception 启动、HTTP 或轮询失败
      */
@@ -126,9 +126,13 @@ class LocalServiceAcceptanceTest {
                 {
                   "stateDirectory": "verification-state",
                   "model": {"type": "scripted", "scriptFile": "verification-script.json"},
-                  "execution": {"inputWindowTokens": 4000, "maxOutputTokens": {"executor": 6144, "verifier": 4096}},
+                  "execution": {
+                    "executorReplyLimit": 8,
+                    "verifierReplyLimit": 8,
+                    "inputWindowTokens": 4000,
+                    "maxOutputTokens": {"executor": 6144, "verifier": 4096}
+                  },
                   "taskMaintenance": {
-                    "contextWaitSeconds": 0,
                     "extractionInputWindowTokens": 30000,
                     "extractionToolResultExcerptChars": 12000,
                     "extractionExistingTopicBudgetTokens": 5000,
@@ -179,6 +183,9 @@ class LocalServiceAcceptanceTest {
             assertTrue(result.path("passed").asBoolean());
         }
         try (SqliteDatabase database = SqliteDatabase.open(settings.databaseFile())) {
+            assertEquals(8, database.executionStore().findRun("run-1").orElseThrow().executorReplyLimit());
+            assertEquals(8, database.verificationStore().findBySubmission("call-run-1-t2-b0")
+                    .orElseThrow().replyLimit());
             assertEquals(6144, database.executionStore().readTurnProgress("mr-run-1-t1")
                     .orElseThrow().request().input().options().maxOutputTokens());
             assertEquals(4096, database.executionStore().readTurnProgress("vr-verification-call-run-1-t2-b0-t1")

@@ -81,6 +81,6 @@ class AgentRuntimeSettingsTest {
                         "test-database", ExecutionModelOptions.uniformOutputLimits(64)),
                 "执行角色", new ContextAssembler.Limits(1000, 800, 100), new ContextAssembler.Limits(1000, 800, 100),
                 100_000, "test-image", Map.of(),
-                Duration.ofSeconds(30), 10, 0.5, "验收角色", catalogs);
+                Duration.ofSeconds(30), 10, "验收角色", catalogs);
     }
 }

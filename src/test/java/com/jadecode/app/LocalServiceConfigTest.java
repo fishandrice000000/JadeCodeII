@@ -40,7 +40,7 @@ class LocalServiceConfigTest {
         Path workspace = Files.createDirectories(folder.resolve("workspace")).toRealPath();
         Path script = Files.writeString(folder.resolve("script.json"), "{}", StandardCharsets.UTF_8);
         Settings original = new Settings(folder.resolve("state"), 0, new LocalService.ScriptedModel(script),
-                new ExecutionSettings(12, 5, 0.4, 4, 200_000, 10, 4, 75, OptionalInt.of(150_000),
+                new ExecutionSettings(12, 5, 4, 200_000, 10, 4, 75, OptionalInt.of(150_000),
                         Duration.ofSeconds(30), 120,
                         Duration.ofSeconds(3), List.of(Duration.ofSeconds(1), Duration.ofSeconds(2)),
                         Map.of(RequestRole.EXECUTOR, 6144, RequestRole.VERIFIER, 4096, RequestRole.DELIVERY, 3072),
@@ -76,7 +76,10 @@ class LocalServiceConfigTest {
         assertEquals(folder.resolve("nested/state"), loaded.stateDirectory());
         assertEquals(ExecutionSettings.defaults(), loaded.execution());
         assertEquals(TaskMaintenanceConfig.defaults(), loaded.taskMaintenance());
-        assertEquals(60, loaded.taskMaintenance().contextWaitSeconds());
+        assertEquals(160, loaded.execution().executorReplyLimit());
+        assertEquals(80, loaded.execution().verifierReplyLimit());
+        assertEquals(0, loaded.taskMaintenance().contextWaitSeconds());
+        assertEquals(20, loaded.taskMaintenance().curationTurnLimit());
         DeepSeekModel model = (DeepSeekModel) loaded.modelSource();
         assertEquals(Provider.OPENCODE_GO, model.provider());
         assertEquals("high", model.reasoningEffort().orElseThrow());
@@ -124,7 +127,7 @@ class LocalServiceConfigTest {
         assertEquals(0, settings.execution().estimationMarginPercent());
         assertEquals(100, settings.execution().compactionThresholdPercent());
         assertEquals(new TaskMaintenanceConfig(0, OptionalInt.empty(), 32_768, 16_000, 8_000, 50,
-                OptionalInt.empty(), 3000, 12, 0, 0, 9), settings.taskMaintenance());
+                OptionalInt.empty(), 3000, 20, 0, 0, 9), settings.taskMaintenance());
         LocalServiceConfig.write(config, settings);
         String written = Files.readString(config);
         assertFalse(written.contains("extractionInputWindowTokens"));
@@ -132,7 +135,7 @@ class LocalServiceConfigTest {
     }
 
     /**
-     * 拒绝无效的窗口比例、预算和未知的 Task 维护字段。
+     * 拒绝无效的窗口比例、预算和未声明的配置字段。
      *
      * @throws Exception 文件写入失败
      */
@@ -140,6 +143,10 @@ class LocalServiceConfigTest {
     void rejectsInvalidBudgets() throws Exception {
         Path config = folder.resolve("invalid-budget.json");
         for (String fields : List.of(
+                "\"execution\": {\"verifierReplyLimit\": 0}",
+                "\"execution\": {\"verifierReplyLimit\": 1.5}",
+                "\"execution\": {\"verifierReplyMinimum\": 10}",
+                "\"execution\": {\"verifierReplyRatio\": 0.5}",
                 "\"execution\": {\"maxOutputTokens\": 0}",
                 "\"execution\": {\"maxOutputTokens\": {\"executor\": 0}}",
                 "\"execution\": {\"maxOutputTokens\": {\"delivery\": 1.5}}",

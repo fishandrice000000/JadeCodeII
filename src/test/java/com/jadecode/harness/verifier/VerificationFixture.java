@@ -177,7 +177,7 @@ final class VerificationFixture implements AutoCloseable {
                         new WorkspaceExecution("test-image",
                                 List.of(new Sandbox.CacheMount(workspace.resolve("cache"), "/cache")),
                                 preapprovedCommands)),
-                Duration.ofSeconds(30), 10, 0.5, "你是独立 Verifier，只检查副本中的代码、Diff、构建与测试证据。", catalogs);
+                Duration.ofSeconds(30), 10, "你是独立 Verifier，只检查副本中的代码、Diff、构建与测试证据。", catalogs);
         this.adapter = new ScriptedModelAdapter(script, text("已完成。"));
         StandardContextAssembler assembler = new StandardContextAssembler(history, database.contextSummaryStore());
         StandardContextCompactor compactor = new StandardContextCompactor(history, database.contextSummaryStore(),

@@ -399,7 +399,7 @@ public final class StandardLocalService implements LocalService {
                 inputWindow(execution, execution.inputWindowTokens(),
                         execution.maxOutputTokens().get(RequestRole.DELIVERY)),
                 defaultImage, workspaces, execution.toolTimeout(),
-                execution.verifierReplyMinimum(), execution.verifierReplyRatio(), VERIFIER_INSTRUCTIONS,
+                execution.verifierReplyLimit(), VERIFIER_INSTRUCTIONS,
                 catalogs);
     }
 

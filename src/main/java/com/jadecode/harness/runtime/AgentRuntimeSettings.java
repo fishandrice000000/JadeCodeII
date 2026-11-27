@@ -17,7 +17,7 @@ import java.util.Optional;
 /**
  * 保存 Runtime 与执行循环推进一个 run 所需的本地设置。
  * 工具能力由每个角色一份不可变 {@link ToolCatalog} 表达，目录项同时决定模型可见定义和执行路径。
- * 额度、重试上限、模型路由和工具超时按运行配置固定，受理排队时随 run 持久化的额度以这里的默认值为准。
+ * 额度、重试上限、模型路由和工具超时按运行配置固定。受理用户 run 和正式验收时分别保存对应的回复额度。
  * 预授权 Shell 清单按 Workspace 提供完整命令的精确匹配，只用于普通模式下的离线 Shell，
  * 与工具结果丢失后能否自动重试的恢复清单相互独立。
  *
@@ -31,8 +31,7 @@ import java.util.Optional;
  * @param defaultSandboxImage 未登记 Workspace 使用的基础镜像
  * @param workspaces 按原 Workspace 实际路径指定的项目执行配置
  * @param toolTimeout 未显式指定时限时等待单次工具执行回执的时限
- * @param verifierReplyLimitMinimum 单次 Verifier 完整回复额度的配置下限
- * @param verifierReplyRatio 按 Executor 额度计算 Verifier 额度的比例
+ * @param verifierReplyLimit 每次正式验收可提交的 Verifier 完整回复条数上限
  * @param verifierSystemInstructions Verifier 组装输入时使用的系统指令
  * @param toolCatalogs Executor 与 Verifier 的完整工具目录
  */
@@ -40,8 +39,8 @@ public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetry
         ExecutionModelOptions modelOptions, String executorSystemInstructions,
         ContextAssembler.Limits contextLimits, ContextAssembler.Limits verifierContextLimits,
         int deliveryInputWindowTokens, String defaultSandboxImage,
-        Map<Path, WorkspaceExecution> workspaces, Duration toolTimeout, int verifierReplyLimitMinimum,
-        double verifierReplyRatio, String verifierSystemInstructions, Map<AgentRole, ToolCatalog> toolCatalogs) {
+        Map<Path, WorkspaceExecution> workspaces, Duration toolTimeout, int verifierReplyLimit,
+        String verifierSystemInstructions, Map<AgentRole, ToolCatalog> toolCatalogs) {
 
     /**
      * 固定 Runtime 与执行循环使用的本地设置，并校验角色目录与验收动作的归属。
@@ -56,11 +55,10 @@ public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetry
      * @param defaultSandboxImage 未登记 Workspace 使用的基础镜像
      * @param workspaces 按原 Workspace 实际路径指定的项目执行配置
      * @param toolTimeout 未显式指定时限时等待单次工具执行回执的时限
-     * @param verifierReplyLimitMinimum 单次 Verifier 完整回复额度的配置下限
-     * @param verifierReplyRatio 按 Executor 额度计算 Verifier 额度的比例
+     * @param verifierReplyLimit 每次正式验收可提交的 Verifier 完整回复条数上限
      * @param verifierSystemInstructions Verifier 组装输入时使用的系统指令
      * @param toolCatalogs Executor 与 Verifier 的完整工具目录
-     * @throws IllegalArgumentException 额度、比例、尝试次数或时限无效，基础镜像为空白，缺少角色目录，
+     * @throws IllegalArgumentException 额度、尝试次数、交付判定输入窗口或时限非正，基础镜像为空白，缺少角色目录，
      *         Executor 未登记提交动作，Verifier 未登记报告动作，角色目录登记了另一角色的验收动作，
      *         Task 工具未使用 TASK 路径或出现在 Verifier 目录
      */
@@ -77,11 +75,9 @@ public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetry
         }
         workspaces = Map.copyOf(workspaces);
         toolCatalogs = Map.copyOf(toolCatalogs);
-        if (defaultExecutorReplyLimit < 1 || modelRetryLimit < 1 || deliveryInputWindowTokens < 1) {
+        if (defaultExecutorReplyLimit < 1 || verifierReplyLimit < 1 || modelRetryLimit < 1
+                || deliveryInputWindowTokens < 1) {
             throw new IllegalArgumentException("回复额度、模型尝试次数和交付判定输入窗口必须为正数");
-        }
-        if (verifierReplyLimitMinimum < 1 || !Double.isFinite(verifierReplyRatio) || verifierReplyRatio <= 0) {
-            throw new IllegalArgumentException("Verifier 回复额度下限和比例必须为正数");
         }
         if (toolTimeout.isZero() || toolTimeout.isNegative()) {
             throw new IllegalArgumentException("Tool timeout must be positive");
@@ -164,25 +160,5 @@ public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetry
         Map<Path, List<String>> commands = new LinkedHashMap<>();
         workspaces.forEach((workspace, project) -> commands.put(workspace, project.preapprovedShellCommands()));
         return Map.copyOf(commands);
-    }
-
-    /**
-     * 按对应 run 的 Executor 总回复额度计算一次正式验收的 Verifier 额度。
-     * 额度取配置下限与 Executor 额度乘以比例后向下取整的较大值。
-     * 结果与 Executor 额度相同时调整一个单位，保证两个角色使用不同的额度。
-     *
-     * @param executorReplyLimit 该 run 受理时持久化的 Executor 总回复额度
-     * @return 本次 Verifier 的正数完整回复额度，且不等于 Executor 额度
-     * @throws IllegalArgumentException Executor 额度小于一
-     */
-    public int verifierReplyLimit(int executorReplyLimit) {
-        if (executorReplyLimit < 1) {
-            throw new IllegalArgumentException("Executor reply limit must be positive");
-        }
-        int candidate = Math.max(verifierReplyLimitMinimum, (int) (executorReplyLimit * verifierReplyRatio));
-        if (candidate != executorReplyLimit) {
-            return candidate;
-        }
-        return candidate == Integer.MAX_VALUE ? candidate - 1 : candidate + 1;
     }
 }

@@ -156,8 +156,7 @@ public final class LocalServiceConfig {
     private static ObjectNode executionTree(ExecutionSettings execution) {
         ObjectNode node = NODES.objectNode();
         node.put("executorReplyLimit", execution.executorReplyLimit());
-        node.put("verifierReplyMinimum", execution.verifierReplyMinimum());
-        node.put("verifierReplyRatio", execution.verifierReplyRatio());
+        node.put("verifierReplyLimit", execution.verifierReplyLimit());
         node.put("modelAttempts", execution.modelAttempts());
         node.put("inputWindowTokens", execution.inputWindowTokens());
         node.put("outputReservePercent", execution.outputReservePercent());
@@ -283,7 +282,7 @@ public final class LocalServiceConfig {
         if (!node.isObject()) {
             throw new IllegalArgumentException("execution 必须是 JSON 对象");
         }
-        requireAllowed(node, Set.of("executorReplyLimit", "verifierReplyMinimum", "verifierReplyRatio",
+        requireAllowed(node, Set.of("executorReplyLimit", "verifierReplyLimit",
                 "modelAttempts", "inputWindowTokens", "compactionThresholdTokens",
                 "outputReservePercent", "estimationMarginPercent", "compactionThresholdPercent",
                 "toolTimeoutSeconds", "maxShellTimeoutSeconds", "stopAttemptTimeoutSeconds",
@@ -306,8 +305,7 @@ public final class LocalServiceConfig {
         }
         return new ExecutionSettings(
                 optionalInt(node, "executorReplyLimit", defaults.executorReplyLimit()),
-                optionalInt(node, "verifierReplyMinimum", defaults.verifierReplyMinimum()),
-                optionalDouble(node, "verifierReplyRatio", defaults.verifierReplyRatio()),
+                optionalInt(node, "verifierReplyLimit", defaults.verifierReplyLimit()),
                 optionalInt(node, "modelAttempts", defaults.modelAttempts()),
                 optionalInt(node, "inputWindowTokens", defaults.inputWindowTokens()),
                 optionalInt(node, "outputReservePercent", defaults.outputReservePercent()),
@@ -583,25 +581,6 @@ public final class LocalServiceConfig {
             throw new IllegalArgumentException("字段 " + field + " 必须是整数");
         }
         return value.asLong();
-    }
-
-    /**
-     * 读取可选的小数字段。
-     *
-     * @param parent 父对象
-     * @param field 字段名
-     * @param fallback 缺省值
-     * @return 字段小数或缺省值
-     */
-    private static double optionalDouble(JsonNode parent, String field, double fallback) {
-        JsonNode value = parent.get(field);
-        if (value == null || value.isNull()) {
-            return fallback;
-        }
-        if (!value.isNumber()) {
-            throw new IllegalArgumentException("字段 " + field + " 必须是数字");
-        }
-        return value.asDouble();
     }
 
     /**

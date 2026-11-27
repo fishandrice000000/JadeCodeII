@@ -8,7 +8,7 @@
   },
   "execution": {
     "executorReplyLimit": 120,
-    "verifierReplyRatio": 0.5
+    "verifierReplyLimit": 60
   },
   "taskMaintenance": {
     "curationTurnLimit": 36,

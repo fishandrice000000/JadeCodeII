@@ -12,7 +12,7 @@ python3 eval/benchmark.py run \
 
 `--case` 可重复传入，默认按轮依次运行。`--parallel-cases` 指定同时运行的不同题目数，同题试次依次执行，并发批次中每个题目 ID 传入一次。配置真实模型时需要显式加 `--allow-real-model`。`--offline` 让 Maven 使用本机缓存。`--run-timeout` 为每次 run 的观察上限，`--observe` 为续接题观察前序材料发布的时间上限，也用于显式配置的发布门槛，单位为秒。服务模板提供模型、参数和默认镜像。模板中按源仓库路径登记的缓存和预授权会用于临时 Workspace，题目可用 `image` 覆盖镜像。依赖缓存由题目维护者预先准备。
 
-`--profile` 是归档标签。宽额度基线需要在服务模板中填写 `execution.executorReplyLimit = 120`、`execution.verifierReplyRatio = 0.5`、`taskMaintenance.curationTurnLimit = 36` 和 `taskMaintenance.contextWaitSeconds = 180`。沿用默认 Verifier 下限时，单轮 Verifier 额度为 60。
+`--profile` 是归档标签。宽额度基线使用 `execution.executorReplyLimit = 120`、`execution.verifierReplyLimit = 60`、`taskMaintenance.curationTurnLimit = 36` 和 `taskMaintenance.contextWaitSeconds = 180`。 [服务模板](profiles/opencode-go-deepseek-flash-high-wide.json)
 
 ### 自定义题目
 

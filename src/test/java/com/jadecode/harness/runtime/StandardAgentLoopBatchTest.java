@@ -701,7 +701,7 @@ class StandardAgentLoopBatchTest {
                     new com.jadecode.harness.context.ContextAssembler.Limits(100000, 80000, 4000),
                     new com.jadecode.harness.context.ContextAssembler.Limits(100000, 80000, 4000),
                     100_000, "test-image",
-                    Map.of(), Duration.ofSeconds(30), 10, 0.5, "独立 Verifier。",
+                    Map.of(), Duration.ofSeconds(30), 10, "独立 Verifier。",
                     Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(tools.definitions()), AgentRole.VERIFIER,
                             TestCatalogs.verifier(tools.definitions())));
             loop = new StandardAgentLoop(store, database.toolAuthorizationStore(),
