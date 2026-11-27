@@ -125,13 +125,15 @@ public final class SqliteHistoryReader implements HistoryReader {
         return database.read(db -> {
             SequencedMap<String, TaskContextSnapshot> injections = new LinkedHashMap<>();
             try (PreparedStatement find = db.jdbc().prepareStatement("""
-                    SELECT t.id, i.task_id, i.task_version, v.content_version,
-                        json_extract(t.input_snapshot, '$.messages[' || i.message_index || ']') AS message
-                    FROM executor_turn_task_injections i
-                    JOIN executor_turns t ON t.id = i.executor_turn_id
+                    SELECT t.id, v.task_id, v.version AS task_version, v.content_version,
+                        json_extract(t.input_snapshot,
+                            '$.messages[' || json_extract(t.input_snapshot, '$.taskInjectionIndex') || ']') AS message
+                    FROM executor_turns t
                     JOIN executor_runs r ON r.id = t.executor_run_id
-                    JOIN task_versions v ON v.task_id = i.task_id AND v.version = i.task_version
-                    WHERE r.session_id = ? AND (? IS NULL OR (r.run_no, t.turn_no) > (
+                    JOIN task_versions v ON v.task_id = json_extract(message, '$.taskInjection.taskId')
+                        AND v.version = json_extract(message, '$.taskInjection.version')
+                    WHERE json_extract(t.input_snapshot, '$.taskInjectionIndex') IS NOT NULL
+                        AND r.session_id = ? AND (? IS NULL OR (r.run_no, t.turn_no) > (
                         SELECT br.run_no, b.turn_no FROM executor_turns b
                         JOIN executor_runs br ON br.id = b.executor_run_id
                         WHERE b.id = ? AND br.session_id = r.session_id

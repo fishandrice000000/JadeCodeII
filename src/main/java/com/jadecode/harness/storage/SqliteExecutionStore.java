@@ -598,12 +598,12 @@ public final class SqliteExecutionStore implements ExecutionStore {
                 previousNumber = message.number();
                 included.add(messageRow);
             }
-            insertSessionTurn(jdbc, request);
             String sessionId = row.run().sessionId();
             if (taskInjection.isPresent()) {
                 Session session = db.findSession(jdbc, sessionId).orElseThrow();
-                insertTaskContextInjection(jdbc, request, session, included.size(), taskInjection.orElseThrow());
+                validateTaskContextInjection(jdbc, request, session, included.size(), taskInjection.orElseThrow());
             }
+            insertSessionTurn(jdbc, request, taskInjection);
             if (judgement.isPresent()) {
                 saveDeliveryJudgement(db, jdbc, row, request.id(), judgement.orElseThrow());
             }
@@ -682,7 +682,7 @@ public final class SqliteExecutionStore implements ExecutionStore {
         database.write(db -> {
             Connection jdbc = db.jdbc();
             RunRow row = requireWritableSessionTurn(db, jdbc, request);
-            insertSessionTurn(jdbc, request);
+            insertSessionTurn(jdbc, request, Optional.empty());
             String sessionId = row.run().sessionId();
             db.appendSessionReplayEntry(jdbc, sessionId, db.nextSessionCommitPosition(jdbc, sessionId),
                     CommitLogJson.MODEL_TURN_KIND, request.id(),
@@ -1638,9 +1638,11 @@ public final class SqliteExecutionStore implements ExecutionStore {
      *
      * @param jdbc 写事务使用的连接
      * @param request 已校验的请求位置及完整输入
+     * @param injection 本轮新注入的 Task 快照位置，Verifier 或未注入时为空
      * @throws SQLException 请求无法写入
      */
-    private void insertSessionTurn(Connection jdbc, ModelRequest request) throws SQLException {
+    private void insertSessionTurn(Connection jdbc, ModelRequest request, Optional<Injection> injection)
+            throws SQLException {
         String owner = request.verificationId().isPresent() ? "verifier_run_id" : "executor_run_id";
         try (PreparedStatement insert = jdbc.prepareStatement(
                 "INSERT INTO " + turnTable(request) + "(id, " + owner
@@ -1648,24 +1650,25 @@ public final class SqliteExecutionStore implements ExecutionStore {
             insert.setString(1, request.id());
             insert.setString(2, request.verificationId().orElse(request.runId()));
             insert.setLong(3, request.turnNumber());
-            insert.setString(4, ModelJson.writeInput(request.input()));
+            insert.setString(4, ModelJson.writeInput(request.input(), injection));
             insert.setLong(5, System.currentTimeMillis());
             insert.executeUpdate();
         }
     }
 
     /**
-     * 核对自动快照的会话归属与输入位置，并在当前事务登记其已发布版本和消息下标。
+     * 核对自动快照的会话归属、输入位置与发布版本，校验通过后随输入快照写入标记。
      *
      * @param jdbc 当前 Executor Turn 的写事务连接
-     * @param request 已保存完整输入的 Executor 请求
+     * @param request 准备保存完整输入的 Executor 请求
      * @param session 该请求所属的会话
      * @param includedCount 输入末尾纳入的会话消息条数
      * @param injection 组装器确定的自动快照版本和下标
      * @throws IllegalArgumentException 快照与 Session 的 Task 不同，或下标未指向待处理消息前的 Harness 文本
-     * @throws SQLException 版本未发布，或定位记录写入失败
+     * @throws IllegalStateException 快照引用的 Task 版本尚未发布
+     * @throws SQLException 已发布版本查询失败
      */
-    private static void insertTaskContextInjection(Connection jdbc, ModelRequest request, Session session,
+    private static void validateTaskContextInjection(Connection jdbc, ModelRequest request, Session session,
             int includedCount, Injection injection) throws SQLException {
         if (!injection.taskId().equals(session.taskId())) {
             throw new IllegalArgumentException("自动快照不属于当前 Session 的 Task");
@@ -1675,15 +1678,15 @@ public final class SqliteExecutionStore implements ExecutionStore {
             throw new IllegalArgumentException("自动快照应位于本次纳入的会话消息之前");
         }
         TaskContextSnapshot.requireSnapshotMessage(request.input().messages().get(index));
-        try (PreparedStatement insert = jdbc.prepareStatement("""
-                INSERT INTO executor_turn_task_injections(executor_turn_id, task_id, task_version, message_index)
-                VALUES(?, ?, ?, ?)
-                """)) {
-            insert.setString(1, request.id());
-            insert.setString(2, injection.taskId());
-            insert.setLong(3, injection.version());
-            insert.setInt(4, index);
-            insert.executeUpdate();
+        try (PreparedStatement find = jdbc.prepareStatement(
+                "SELECT 1 FROM task_versions WHERE task_id = ? AND version = ?")) {
+            find.setString(1, injection.taskId());
+            find.setLong(2, injection.version());
+            try (ResultSet rows = find.executeQuery()) {
+                if (!rows.next()) {
+                    throw new IllegalStateException("自动快照引用未发布的 Task 版本: " + injection);
+                }
+            }
         }
     }
 

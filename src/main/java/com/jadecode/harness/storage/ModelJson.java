@@ -16,6 +16,7 @@ import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.ModelInput.Options;
 import com.jadecode.harness.model.ModelInput.ToolDefinition;
 import com.jadecode.harness.session.SessionMessage.Source;
+import com.jadecode.harness.task.TaskContextSnapshot.Injection;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -42,9 +43,10 @@ final class ModelJson {
      * 将展开后的完整模型输入序列化为 JSON 文本。
      *
      * @param input 已固定配置、指令、有序消息和工具定义的模型输入
-     * @return 保留全部内容块顺序与对象结构的 JSON 文本
+     * @param injection 本轮首次注入的 Task 快照位置，其他输入为空
+     * @return 保留全部内容块顺序、对象结构和本轮注入标记的 JSON 文本
      */
-    static String writeInput(ModelInput input) {
+    static String writeInput(ModelInput input, Optional<Injection> injection) {
         ObjectNode root = NODES.objectNode();
         root.set("options", writeOptions(input.options()));
         root.put("systemInstructions", input.systemInstructions());
@@ -52,6 +54,14 @@ final class ModelJson {
         for (Message message : input.messages()) {
             messages.add(messageNode(message));
         }
+        injection.ifPresent(value -> {
+            // 下标定位本轮新增的消息，读取有效历史时可跳过没有注入的 Turn。
+            root.put("taskInjectionIndex", value.messageIndex());
+            ObjectNode message = (ObjectNode) messages.get(value.messageIndex());
+            ObjectNode marker = message.putObject("taskInjection");
+            marker.put("taskId", value.taskId());
+            marker.put("version", value.version());
+        });
         ArrayNode tools = root.putArray("tools");
         for (ToolDefinition tool : input.tools()) {
             ObjectNode node = tools.addObject();

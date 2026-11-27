@@ -131,13 +131,8 @@ CREATE TABLE executor_turns (
     UNIQUE(executor_run_id,turn_no)
 );
 
-CREATE TABLE executor_turn_task_injections (
-    executor_turn_id TEXT PRIMARY KEY NOT NULL REFERENCES executor_turns(id),
-    task_id TEXT NOT NULL,
-    task_version INTEGER NOT NULL,
-    message_index INTEGER NOT NULL CHECK(message_index>=0),
-    FOREIGN KEY(task_id,task_version) REFERENCES task_versions(task_id,version)
-);
+CREATE INDEX executor_turns_with_task_injection ON executor_turns(executor_run_id,turn_no)
+    WHERE json_extract(input_snapshot,'$.taskInjectionIndex') IS NOT NULL;
 
 CREATE TABLE verifier_turns (
     id TEXT PRIMARY KEY NOT NULL,

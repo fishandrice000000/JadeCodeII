@@ -123,7 +123,7 @@ public final class SqliteCuratorRunStore implements CuratorRunStore {
                 insert.setString(1, request.id());
                 insert.setString(2, request.runId());
                 insert.setLong(3, request.turnNumber());
-                insert.setString(4, ModelJson.writeInput(request.input()));
+                insert.setString(4, ModelJson.writeInput(request.input(), Optional.empty()));
                 insert.setLong(5, System.currentTimeMillis());
                 insert.executeUpdate();
             }
