@@ -40,3 +40,7 @@ scikit-learn 的 Cython 扩展保存在官方镜像的源码目录。构建时�
 ```sh
 docker build --network none -f eval/images/Dockerfile.python -t jadecodeii-context-wait:local .
 ```
+
+## SlopCodeBench 备份调度长程题
+
+[文件备份镜像](Dockerfile.scb-file-backup)在 Python Worker 镜像上加入固定版本的 PyYAML。Executor、Verifier 和候选 CLI 判分使用同一个镜像 ID，官方 pytest 在评测侧运行。构建命令和准备流程见[题目说明](../cases/scb-file-backup/README.md)。

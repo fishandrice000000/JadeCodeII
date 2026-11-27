@@ -1,0 +1,5 @@
+FROM jadecodeii-eval-python:dev
+
+ENV PYTHONDONTWRITEBYTECODE=1
+RUN python3 -m pip install --no-cache-dir 'PyYAML==6.0.2' \
+    && python3 -c 'import yaml; from zoneinfo import ZoneInfo; ZoneInfo("America/New_York")'

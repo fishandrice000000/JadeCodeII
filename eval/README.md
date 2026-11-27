@@ -4,6 +4,8 @@
 
 准备 [题目与本机数据](cases/README.md) 和 [评估镜像](images/README.md) 后运行。
 
+长程稳定性实测使用 [SlopCodeBench 备份调度题](cases/scb-file-backup/README.md)。
+
 ```sh
 python3 eval/benchmark.py run \
   --service local-service.json --case path/to/case.json \
@@ -35,6 +37,8 @@ python3 eval/benchmark.py run \
 `repository` 相对题目 JSON，`baseCommit` 在开始时解析并记录为完整提交。题面用 `sessions` 指定各 Session 的消息数组。可选的 `publishAfterSession` 在指定 Session 完成后等待证据发布，等待耗时写入 `publicationGate`。见 [结算续接题](cases/settlement-continuation/README.md)。
 
 使用命令判分时，可用 `gradeAfterRuns` 指定需要保存补丁的中间 Run 序号。采集器在该 Run 终态后保存补丁，试次结束后再重放判分。独立判分命令在应用补丁后的干净起始树执行，`{caseDir}` 替换为题目 JSON 所在目录。本轮判分位置在环境变量 `JADECODEII_BENCHMARK_CHECKPOINT` 中提供，值为 Run 序号或 `final`。判分脚本以退出码 0 表示通过，1 表示测试失败，其他值表示判分出错。把评分脚本和独立测试放在 Agent Workspace 外。
+
+设置 `gradeFinalOnlyOnCompletion` 后，只有最终计划 Run 已完成并捕获交付点才执行 `final` 判分。提前收尾时仍归档部分补丁、实际 Run 和已交付的中间阶段。使用结构化判分的题可读取 `JADECODEII_BENCHMARK_GRADE_ARTIFACTS` 和 `JADECODEII_BENCHMARK_PATCH_SHA256` 来保存判分细节和已应用补丁的摘要。
 
 ### SWE-bench Verified
 

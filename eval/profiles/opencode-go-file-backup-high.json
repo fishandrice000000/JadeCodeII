@@ -1,0 +1,8 @@
+{
+  "stateDirectory": "../local/state",
+  "model": {
+    "type": "deepseek",
+    "provider": "opencode-go",
+    "reasoningEffort": "high"
+  }
+}

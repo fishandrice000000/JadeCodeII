@@ -58,15 +58,25 @@ def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def json_digest(data):
+    payload = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(payload).hexdigest()
+
+
+def file_digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
 def git(repo, *args, stdout=subprocess.PIPE, env=None):
     return subprocess.run(["git", "-C", str(repo), *args], env=env, stdout=stdout, check=True,
                           timeout=90).stdout
 
 
-def prepare_checkout(repository, base, destination):
+def prepare_checkout(repository, base, destination, *paths):
     destination.mkdir()
     with tempfile.TemporaryFile() as archive:
-        git(repository, "archive", "--format=tar", base, stdout=archive)
+        git(repository, "archive", "--format=tar", base, *paths, stdout=archive)
         archive.seek(0)
         with tarfile.open(fileobj=archive) as contents:
             contents.extractall(destination, filter="data")
@@ -234,10 +244,12 @@ def remove_sandbox_registrations(database, log):
                        stdout=output, stderr=subprocess.STDOUT, timeout=90, check=True)
 
 
-def grade(case, archive, scratch, seconds, checkpoint=None):
-    patch = archive / "patch.diff" if checkpoint is None else archive / "checkpoints" / f"{checkpoint}.diff"
+def grade(case, archive, scratch, seconds, checkpoint=None, *, patch=None):
+    original = archive / "patch.diff" if checkpoint is None else archive / "checkpoints" / f"{checkpoint}.diff"
+    patch = original if patch is None else patch
     grader = case["grader"]
-    log = archive / "grader.log" if checkpoint is None else patch.with_suffix(".log")
+    log = archive / "grader.log" if checkpoint is None else original.with_suffix(".log")
+    log.parent.mkdir(parents=True, exist_ok=True)
     env = {key: value for key, value in os.environ.items()
            if key not in {"DEEPSEEK_API_KEY", "OPENCODE_GO_API_KEY", "JADECODEII_CONFIG"}}
     if grader["kind"] == "swebench":
@@ -279,6 +291,8 @@ def grade(case, archive, scratch, seconds, checkpoint=None):
             return "FAILED"
     env["JADECODEII_BENCHMARK_CASE"] = case["id"]
     env["JADECODEII_BENCHMARK_CHECKPOINT"] = "final" if checkpoint is None else str(checkpoint)
+    env["JADECODEII_BENCHMARK_GRADE_ARTIFACTS"] = str(log.with_suffix(""))
+    env["JADECODEII_BENCHMARK_PATCH_SHA256"] = file_digest(patch)
     completed = run_grader(grader["command"], clean_tree, log, env, seconds)
     return {0: "PASSED", 1: "FAILED"}.get(completed, "ERROR")
 
@@ -327,17 +341,24 @@ def record_run_progress(archive, result, case, workspace, baseline, index):
     """在下次提示词到来前保存指定交付点的补丁和当前进度。"""
     runs = result["runs"]
     latest = runs[-1]
-    if latest.get("status") == "COMPLETED" and len(runs) in case.get("gradeAfterRuns", ()):
-        checkpoint = len(runs)
-        directory = archive / "checkpoints"
-        directory.mkdir(exist_ok=True)
-        patch = directory / f"{checkpoint}.diff"
+    number = len(runs)
+    final = case.get("gradeFinalOnlyOnCompletion") and number == run_count(case)
+    checkpoint = number in case.get("gradeAfterRuns", ())
+    if latest.get("status") == "COMPLETED" and (checkpoint or final):
+        patch = archive / "patch.diff" if final else archive / "checkpoints" / f"{number}.diff"
+        patch.parent.mkdir(exist_ok=True)
         started = time.monotonic()
         try:
             save_patch(workspace, baseline, index, patch)
+            artifact = {"runNumber": number, "runId": latest["runId"], "complete": True,
+                        "path": str(patch.relative_to(archive)), "sha256": file_digest(patch)}
+            if final:
+                result["finalPatch"] = artifact
+            else:
+                result.setdefault("checkpointPatches", {})[str(number)] = artifact
         except (OSError, subprocess.SubprocessError) as failure:
             patch.unlink(missing_ok=True)
-            record_error(result, f"checkpoint-{checkpoint}", failure)
+            record_error(result, f"checkpoint-{number}", failure)
         finally:
             latest["checkpointCaptureMs"] = round((time.monotonic() - started) * 1000)
     write_json(archive / "progress.json", {"taskId": result["taskId"], "runs": runs})
@@ -425,8 +446,18 @@ def run_trial(args, case, batch, *, trial_id=None):
                 cleanup_failed = True
         if baseline and result["runs"]:
             try:
-                save_patch(workspace, baseline, scratch / "patch.index", archive / "patch.diff")
-                if not interrupted:
+                patch = archive / "patch.diff"
+                final_only = case.get("gradeFinalOnlyOnCompletion", False)
+                if "finalPatch" not in result:
+                    save_patch(workspace, baseline, scratch / "patch.index", patch)
+                    last = result["runs"][-1]
+                    complete = (not final_only and len(result["runs"]) == run_count(case)
+                                and last.get("status") == "COMPLETED")
+                    result["finalPatch"] = {"runNumber": len(result["runs"]), "runId": last["runId"],
+                                            "complete": complete, "path": patch.name, "sha256": file_digest(patch)}
+                if final_only and not result["finalPatch"]["complete"]:
+                    result["graderStatus"] = "NOT_REACHED"
+                elif not interrupted:
                     result["graderStatus"] = grade(case, archive, scratch, args.grade_timeout)
             except (OSError, ValueError, KeyError, subprocess.SubprocessError, KeyboardInterrupt) as failure:
                 interrupted = interrupted or isinstance(failure, KeyboardInterrupt)
@@ -606,7 +637,32 @@ def read_case(path):
             raise ValueError("publishAfterSession 必须指向最终 Session 之前的一个 Session")
     case["baseCommit"] = git(case["repository"], "rev-parse", "--verify", "--end-of-options",
                              case["baseCommit"] + "^{commit}").decode().strip()
+    if provenance := case.get("provenance"):
+        if (case["baseCommit"] != provenance["starterCommit"] or case["image"] != provenance["executionImageId"]
+                or json_digest(sessions) != provenance["promptsSha256"]):
+            raise ValueError("起始提交、执行镜像或题面与准备清单不一致")
     return case
+
+
+def regrade(case, trial, output, checkpoint, seconds):
+    original_case = read_json(trial / "manifest.json")["case"]
+    if not case.get("provenance") or any(case[key] != original_case.get(key) for key in ("id", "provenance")):
+        raise ValueError("复判需要与原试次相同的固定输入")
+    result = read_json(trial / "result.json")
+    number = None if checkpoint == "final" else int(checkpoint)
+    info = (result.get("finalPatch") if number is None
+            else result.get("checkpointPatches", {}).get(checkpoint))
+    if not info or not info["complete"]:
+        raise ValueError(f"阶段 {checkpoint} 未交付")
+    patch = trial / ("patch.diff" if number is None else f"checkpoints/{number}.diff")
+    if file_digest(patch) != info["sha256"]:
+        raise ValueError(f"阶段 {checkpoint} 的补丁摘要不符")
+    output.mkdir(mode=0o700, parents=True)
+    with tempfile.TemporaryDirectory(prefix="jadecodeii-regrade-") as directory:
+        status = grade(case, output, Path(directory), seconds, number, patch=patch)
+    write_json(output / "regrade.json", {"trialId": trial.name, "checkpoint": checkpoint,
+                                        "patchSha256": info["sha256"], "status": status})
+    return status
 
 
 def positive_seconds(value):
@@ -668,6 +724,12 @@ def main():
     read.add_argument("trace", type=Path)
     merge = commands.add_parser("summarize", help="从所有试次重新生成 summary.csv 和 token-usage.json")
     merge.add_argument("batch", type=Path)
+    replay = commands.add_parser("regrade", help="在固定输入下独立复判已交付的阶段补丁")
+    replay.add_argument("--case", type=Path, required=True)
+    replay.add_argument("--trial", type=Path, required=True)
+    replay.add_argument("--checkpoint", required=True)
+    replay.add_argument("--output", type=Path, required=True)
+    replay.add_argument("--grade-timeout", type=positive_seconds, default=1800)
     args = parser.parse_args()
     if args.action == "collect":
         print(json.dumps(metrics.collect(args.trace.resolve()), ensure_ascii=False, indent=2))
@@ -675,6 +737,14 @@ def main():
     if args.action == "summarize":
         summarize(args.batch)
         return 0
+    if args.action == "regrade":
+        case = read_case(args.case.resolve(strict=True))
+        if args.checkpoint not in {"final", *map(str, case.get("gradeAfterRuns", ()))}:
+            parser.error("--checkpoint 必须是中间交付 Run 序号或 final")
+        status = regrade(case, args.trial.resolve(strict=True), args.output.resolve(),
+                         args.checkpoint, args.grade_timeout)
+        print(status)
+        return {"PASSED": 0, "FAILED": 1, "ERROR": 2}[status]
     if args.repeat < 1:
         parser.error("--repeat 必须大于零")
     if args.parallel_cases < 1:

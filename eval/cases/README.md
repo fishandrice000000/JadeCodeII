@@ -4,3 +4,4 @@
 - [结算日报续接](settlement-continuation/README.md)在同一个 Task 下评估三次 Session 的规则续接与交付。
 - [多仓库存回放](inventory-replay/README.md)在同一个 Task 下交付三个模块，再接线并验收完整应用。
 - [Task 上下文等待对照题](context-wait/README.md)使用配置、日报和备份场景比较 90 秒、180 秒与零等待。
+- [SlopCodeBench 备份调度长程题](scb-file-backup/README.md)使用一个 Task、四个 Session 和四次官方判分。
