@@ -35,6 +35,7 @@ import com.jadecode.harness.runtime.AgentLoop.Execution;
 import com.jadecode.harness.runtime.AgentRole;
 import com.jadecode.harness.storage.SqliteDatabase;
 import com.jadecode.harness.tool.ToolCall;
+import com.jadecode.harness.tool.ToolResult;
 import java.nio.file.Path;
 import java.sql.DriverManager;
 import java.util.ArrayList;
@@ -114,10 +115,78 @@ class StandardContextCompactorTest {
             assertTrue(body.contains("要求 3"));
             assertTrue(body.contains("回复 3"));
             assertTrue(body.contains("要求 4"));
+            assertTrue(body.indexOf("要求 4") < body.indexOf("<previous-summary>"));
+            assertTrue(body.indexOf("</previous-summary>") < body.indexOf("增量更新"));
+            assertTrue(body.contains("## 关键上下文"));
             assertFalse(body.contains("回复 2"));
             assertFalse(body.contains("回复 5"));
             // 发布结果与存储一致
             assertEquals(Optional.of(committed), fixture.summaries().findLatest(sessionId, Optional.empty()));
+        }
+    }
+
+    /** 从持久回执累计文件路径，保留段和未成功的调用留在原历史中。 */
+    @Test
+    void accumulatesFilesFromTheCoveredPrefixOnly() throws Exception {
+        RecordingAdapter first = new RecordingAdapter(List.of(textReply("探针已经检查 A。")), null);
+        try (ContextExecutionFixture fixture = fixture(LIMITS, 1, first)) {
+            StartedRun run = fixture.startRun("检查，然后更新文件。", 12);
+            String runId = run.run().id();
+            seedFileOperation(fixture, runId, 1, "read_file", "A.java", ToolResult.Status.SUCCESS);
+            seedFileOperation(fixture, runId, 2, "write_file", "A.java", ToolResult.Status.SUCCESS);
+            Result initial = compactor(fixture, first, LIMITS, 1).compact(run.execution(), 3);
+            assertEquals(Status.COMMITTED, initial.status());
+            assertEquals(List.of(1), first.attempts());
+            assertEquals(new SummaryAppendix(List.of("A.java"), List.of()), initial.summary().orElseThrow().appendix());
+            ModelInput input = first.requests().getFirst().input();
+            assertTrue(input.systemInstructions().contains("接手当前编码任务的 Executor"));
+            String prompt = textOf(input.messages().getFirst());
+            assertFalse(prompt.contains("<previous-summary>"));
+            assertTrue(prompt.indexOf("</history>") < prompt.indexOf("首次生成"));
+            assertTrue(List.of("目标", "约束与偏好", "进展", "关键决策", "下一步", "关键上下文").stream()
+                    .allMatch(heading -> prompt.contains("## " + heading)));
+
+            seedFileOperation(fixture, runId, 3, "write_file", "B.java", ToolResult.Status.FAILURE);
+            seedFileOperation(fixture, runId, 4, "shell", "shell-only.txt", ToolResult.Status.SUCCESS);
+            seedFileOperation(fixture, runId, 5, "read_file", "C.java", ToolResult.Status.SUCCESS);
+            RecordingAdapter next = new RecordingAdapter(List.of(textReply("已更新 A。命令示例：`ls`。")), null);
+            Result incremental = compactor(fixture, next, LIMITS, 1).compact(run.execution(), 3);
+            assertEquals(Status.COMMITTED, incremental.status());
+            ContextSummary summary = incremental.summary().orElseThrow();
+            assertEquals("mr-run-1-t4", summary.coveredThroughRequestId());
+            assertEquals(new SummaryAppendix(List.of(), List.of("A.java")), summary.appendix());
+            String update = textOf(next.requests().getFirst().input().messages().getFirst());
+            assertTrue(update.contains("探针已经检查 A。"));
+            assertFalse(update.contains("<read-files>"));
+            assertFalse(update.contains("C.java"));
+        }
+    }
+
+    /** 空白回复复用同一请求，含真实工具块的回复立即结束，即使同时包含可读正文。 */
+    @Test
+    void retriesBlankReplyAndRejectsMixedToolReply() throws Exception {
+        RecordingAdapter adapter = new RecordingAdapter(List.of(textReply("  \n"), textReply("完整交接正文。")), null);
+        try (ContextExecutionFixture fixture = fixture(LIMITS, 0, adapter)) {
+            StartedRun run = fixture.startRun("开始工作。", 8);
+            String runId = run.run().id();
+            seedTextTurn(fixture, runId, 1, "要求 1");
+            Result first = compactor(fixture, adapter, LIMITS, 0).compact(run.execution(), 3);
+            assertEquals(Status.COMMITTED, first.status());
+            assertEquals(List.of(1, 2), adapter.attempts());
+            assertEquals(adapter.requests().getFirst(), adapter.requests().getLast());
+            seedTextTurn(fixture, runId, 2, "要求 2");
+
+            Success mixed = new Success(new Message(Message.Role.ASSISTANT, List.of(new TextBlock("看起来是摘要。"),
+                    new ToolCallBlock("provider-call", "read_file",
+                            JsonNodeFactory.instance.objectNode().put("path", "notes.txt"))),
+                    Optional.empty()),
+                    TokenUsage.UNKNOWN, Optional.empty());
+            RecordingAdapter mixedAdapter = new RecordingAdapter(List.of(mixed), null);
+            Result rejected = compactor(fixture, mixedAdapter, LIMITS, 0).compact(run.execution(), 3);
+            assertEquals(Status.FAILED, rejected.status());
+            assertEquals(List.of(1), mixedAdapter.attempts());
+            assertEquals(first.summary(), rejected.summary());
+            assertEquals(first.summary(), fixture.summaries().findLatest(fixture.session().id(), Optional.empty()));
         }
     }
 
@@ -307,7 +376,7 @@ class StandardContextCompactorTest {
                     new ContextSummary(sessionId, Optional.empty(), "mr-run-1-t1", "S1", SummaryAppendix.EMPTY),
                     Optional.empty()));
             ContextSummary competing = new ContextSummary(sessionId, Optional.empty(), "mr-run-1-t3", "S3",
-                    SummaryAppendix.EMPTY);
+                    new SummaryAppendix(List.of("winner.txt"), List.of()));
             adapter.beforeReturn(ignored -> assertTrue(fixture.summaries().publish(competing,
                     Optional.of("mr-run-1-t1"))));
 
@@ -440,6 +509,37 @@ class StandardContextCompactorTest {
                 "read_file", JsonNodeFactory.instance.objectNode().put("path", "notes.txt"))), Optional.empty());
         ModelAttemptFixture.saveReply(fixture.database(), new StoredModelReply(replyId, requestId, message,
                 List.of(new ToolCall("call-" + runId + "-t" + turn + "-b0", replyId, 0))), Optional.empty());
+    }
+
+    /**
+     * 写入一次带持久调用 ID、原参数和最终回执的工具轮次。Shell 只在命令和回执里带路径。
+     *
+     * @param fixture 测试设施
+     * @param runId 目标 Run ID
+     * @param turn 轮次序号
+     * @param tool 工具名
+     * @param path 本轮操作的路径
+     * @param status 最终回执状态
+     */
+    private static void seedFileOperation(ContextExecutionFixture fixture, String runId, long turn, String tool,
+            String path, ToolResult.Status status) {
+        seedRequest(fixture, runId, turn);
+        String requestId = "mr-" + runId + "-t" + turn;
+        String replyId = "reply-" + requestId;
+        String callId = "call-" + requestId;
+        var arguments = JsonNodeFactory.instance.objectNode();
+        switch (tool) {
+            case "shell" -> arguments.put("command", "cat " + path);
+            case "write_file" -> arguments.put("path", path).put("content", "updated");
+            default -> arguments.put("path", path);
+        }
+        Message reply = new Message(Message.Role.ASSISTANT,
+                List.of(new TextBlock("操作文件"), new ToolCallBlock("provider-" + turn, tool, arguments)),
+                Optional.empty());
+        ModelAttemptFixture.saveReply(fixture.database(), new StoredModelReply(replyId, requestId, reply,
+                List.of(new ToolCall(callId, replyId, 1))), Optional.empty());
+        fixture.store().saveToolResult(new ToolResult(callId, status, "工具观察 " + path,
+                ToolResult.Source.HARNESS, Optional.empty()));
     }
 
     /**

@@ -78,10 +78,12 @@ class StandardAgentLoopCompactionTest {
             var summary = fixture.summaries().findLatest(fixture.session().id(), Optional.empty()).orElseThrow();
             assertEquals("S1: 已写入配置。", summary.body());
             assertEquals("mr-run-1-t1", summary.coveredThroughRequestId());
+            assertEquals(List.of("notes.txt"), summary.appendix().writtenFiles());
             // 新的请求快照以摘要开头，被覆盖的消息与工具结果不再出现
             ModelInput input = latestInput(fixture, run.run().id());
             assertEquals(1, input.messages().size());
-            assertEquals("上下文摘要:\nS1: 已写入配置。", textOf(input.messages().getFirst()));
+            assertEquals("上下文摘要:\nS1: 已写入配置。\n\n<modified-files>\nnotes.txt\n</modified-files>",
+                    textOf(input.messages().getFirst()));
             assertTrue(input.messages().getFirst().source().isPresent());
             assertEquals(2, fixture.store().countCommittedExecutorReplies(run.run().id()));
             // 同一次组装最多触发一轮压缩
@@ -293,7 +295,8 @@ class StandardAgentLoopCompactionTest {
             assertEquals(StopReason.FINAL_REPLY, fixture.advance(fixture.execution(run.run().id(), 8)));
 
             ModelInput resumedInput = latestInput(fixture, run.run().id());
-            assertEquals(List.of("上下文摘要:\nS1: 已完成写入。", "追加要求 A", "第一段完成。", "追加要求 B"),
+            assertEquals(List.of("上下文摘要:\nS1: 已完成写入。\n\n<modified-files>\nnotes.txt\n</modified-files>",
+                    "追加要求 A", "第一段完成。", "追加要求 B"),
                     resumedInput.messages().stream().map(StandardAgentLoopCompactionTest::textOf).toList());
             assertTrue(fixture.summaries().findLatest(fixture.session().id(), Optional.empty()).isPresent());
         }

@@ -58,12 +58,12 @@ class SqliteContextSummaryStoreTest {
             assertTrue(store.findLatest(sessionId, Optional.empty()).isEmpty());
             // 首次发布以空基线为条件
             ContextSummary first = new ContextSummary(sessionId, Optional.empty(), "mr-" + runId + "-t1", "S1",
-                    SummaryAppendix.EMPTY);
+                    new SummaryAppendix(List.of("notes.txt"), List.of()));
             assertTrue(store.publish(first, Optional.empty()));
             assertEquals(Optional.of(first), store.findLatest(sessionId, Optional.empty()));
             // 增量发布以上一份端点为条件，读取到新的累计覆盖
             ContextSummary second = new ContextSummary(sessionId, Optional.empty(), "mr-" + runId + "-t2", "S2",
-                    SummaryAppendix.EMPTY);
+                    new SummaryAppendix(List.of("README.md"), List.of("notes.txt")));
             assertTrue(store.publish(second, Optional.of("mr-" + runId + "-t1")));
             assertEquals(Optional.of(second), store.findLatest(sessionId, Optional.empty()));
             // 基线已被推进时丢弃候选，读取仍返回最新已提交摘要
@@ -157,14 +157,18 @@ class SqliteContextSummaryStoreTest {
             ContextSummaryStore store = fixture.database().contextSummaryStore();
             // 验收作用域独立发布，不影响 Executor 摘要
             ContextSummary verification = new ContextSummary(sessionId, Optional.of("verification-1"), "vr-1",
-                    "验收摘要", SummaryAppendix.EMPTY);
+                    "验收摘要", new SummaryAppendix(List.of("验收.md"), List.of()));
             assertTrue(store.publish(verification, Optional.empty()));
             assertEquals(Optional.of(verification), store.findLatest(sessionId, Optional.of("verification-1")));
             assertTrue(store.findLatest(sessionId, Optional.empty()).isEmpty());
             // Executor 摘要的端点也可以位于允许发布的位置
-            assertTrue(store.publish(new ContextSummary(sessionId, Optional.empty(), "mr-" + runId + "-t1",
-                    "会话摘要", SummaryAppendix.EMPTY), Optional.empty()));
-            assertEquals("会话摘要", store.findLatest(sessionId, Optional.empty()).orElseThrow().body());
+            ContextSummary executor = new ContextSummary(sessionId, Optional.empty(), "mr-" + runId + "-t1",
+                    "会话摘要", new SummaryAppendix(List.of(), List.of("notes.txt")));
+            assertTrue(store.publish(executor, Optional.empty()));
+            fixture.reopen(new ScriptedModelAdapter(Map.of(), textReply("默认回复")));
+            ContextSummaryStore reopened = fixture.database().contextSummaryStore();
+            assertEquals(Optional.of(executor), reopened.findLatest(sessionId, Optional.empty()));
+            assertEquals(Optional.of(verification), reopened.findLatest(sessionId, Optional.of("verification-1")));
         }
     }
 

@@ -11,13 +11,13 @@ SUMMARY_PREFIX = "上下文摘要:\n"
 
 
 def install_capture(path):
-    # 摘要表每个作用域只保留最新正文。两种写入都在发布的同一事务记录历史。
+    # 摘要表每个作用域只保留最新版本。两种写入都在发布的同一事务记录历史。
     publications = """
         INSERT INTO benchmark_compaction_publications(session_id, verifier_run_id, covered_through_turn_id,
-                                                       summary_text, published_at, generation_id)
+                                                       summary_text, appendix_json, published_at, generation_id)
         VALUES (NEW.session_id, NEW.verifier_run_id,
                 coalesce(NEW.covered_through_executor_turn_id, NEW.covered_through_verifier_turn_id),
-                NEW.summary_text, CAST(unixepoch('subsec') * 1000 AS INTEGER), (
+                NEW.summary_text, NEW.appendix_json, CAST(unixepoch('subsec') * 1000 AS INTEGER), (
             SELECT request_id FROM model_attempts WHERE purpose = 'COMPACTION' AND attempt_no = 1
               AND (executor_turn_id = NEW.covered_through_executor_turn_id
                    OR verifier_turn_id = NEW.covered_through_verifier_turn_id)
@@ -37,6 +37,7 @@ def install_capture(path):
                 verifier_run_id TEXT,
                 covered_through_turn_id TEXT NOT NULL,
                 summary_text TEXT NOT NULL,
+                appendix_json TEXT NOT NULL,
                 published_at INTEGER NOT NULL,
                 generation_id TEXT
             );
@@ -118,9 +119,19 @@ def count_turns(turns):
             "repliedTurns": sum(turn["replyId"] is not None for turn in turns)}
 
 
+def render_summary(body, appendix):
+    """按正式请求中的顺序渲染正文与非空文件清单。"""
+    sections = [body]
+    for key, tag in (("readFiles", "read-files"), ("writtenFiles", "modified-files")):
+        if appendix[key]:
+            paths = "\n".join(appendix[key])
+            sections.append(f"<{tag}>\n{paths}\n</{tag}>")
+    return SUMMARY_PREFIX + "\n\n".join(sections)
+
+
 def scope_report(db, role, run_id, session_id):
     turns = read_turns(db, role, run_id)
-    # 候选正文只用于匹配发布记录，普通请求的题面和工具输出仍留在原始 Trace。
+    # 候选消息只用于匹配发布记录，普通请求的题面和工具输出仍留在原始 Trace。
     summary_texts = {}
     for turn in turns:
         message = json.loads(turn.pop("summaryCandidate") or "null")
@@ -129,25 +140,28 @@ def scope_report(db, role, run_id, session_id):
             if len(content) == 1 and content[0]["type"] == "text":
                 text = content[0]["text"]
                 if text.startswith(SUMMARY_PREFIX):
-                    summary_texts[turn["requestId"]] = text.removeprefix(SUMMARY_PREFIX)
+                    summary_texts[turn["requestId"]] = text
     turn_numbers = {turn["requestId"]: turn["turnNumber"] for turn in turns}
     generations = read_generations(db, role, run_id)
     owner_column = "session_id" if role == "executor" else "verifier_run_id"
     publications = metrics.rows(db, f"""
         SELECT publication_no AS publicationNumber, covered_through_turn_id AS coveredThroughTurnId,
-               published_at AS publishedAtMs, summary_text AS text, generation_id AS generationId
+               published_at AS publishedAtMs, summary_text AS text, appendix_json AS appendixJson,
+               generation_id AS generationId
         FROM benchmark_compaction_publications WHERE {owner_column} = ? ORDER BY publication_no
     """, session_id if role == "executor" else run_id)
     for publication in publications:
         generation = generations[publication["generationId"]]
-        publication.update(coveredThroughTurnNumber=turn_numbers[publication["coveredThroughTurnId"]],
+        publication.update(appendix=json.loads(publication.pop("appendixJson")),
+                           coveredThroughTurnNumber=turn_numbers[publication["coveredThroughTurnId"]],
                            afterTurnNumber=turn_numbers[generation["precedingTurnId"]],
                            trigger=generation["trigger"])
     for index, publication in enumerate(publications):
-        # 相邻摘要正文可能相同。用发布时的 Turn 区间将真实使用归到对应端点。
+        # 相邻摘要消息可能相同。用发布时的 Turn 区间将真实使用归到对应端点。
         bound = publications[index + 1]["afterTurnNumber"] if index + 1 < len(publications) else turns[-1]["turnNumber"]
+        expected = render_summary(publication["text"], publication["appendix"])
         uses = [turn for turn in turns if publication["afterTurnNumber"] < turn["turnNumber"] <= bound
-                and summary_texts.get(turn["requestId"]) == publication["text"]]
+                and summary_texts.get(turn["requestId"]) == expected]
         publication.update(
             firstPreparedRequest=next(iter(uses), None),
             firstRequest=next((turn for turn in uses if turn["firstAttemptId"] is not None), None),

@@ -273,19 +273,32 @@ public final class StandardContextAssembler implements ContextAssembler {
     }
 
     /**
-     * 把已发布摘要放在该角色正式请求中的历史前缀位置。当前可渲染带空文件清单的正文。
+     * 把已发布的正文和文件清单合并成一条正式请求消息。读取清单在写入清单之前，空组省略。
      *
      * @param summary 同一事务提交的正文、文件清单与端点
      * @return 保留 Harness 来源的摘要消息
-     * @throws UnsupportedOperationException 文件清单非空，尚未接入清单渲染
      */
     private static Message summaryMessage(ContextSummary summary) {
-        // TODO(SPEC 10)：将非空文件清单追加到正文后，作为同一条消息保存到请求快照。
-        if (!summary.appendix().equals(SummaryAppendix.EMPTY)) {
-            throw new UnsupportedOperationException("尚未接入摘要文件清单渲染");
-        }
-        return new Message(Message.Role.USER, List.of(new TextBlock("上下文摘要:\n" + summary.body())),
+        SummaryAppendix appendix = summary.appendix();
+        StringBuilder text = new StringBuilder("上下文摘要:\n").append(summary.body());
+        appendFileList(text, "read-files", appendix.readFiles());
+        appendFileList(text, "modified-files", appendix.writtenFiles());
+        return new Message(Message.Role.USER, List.of(new TextBlock(text.toString())),
                 Optional.of(SessionMessage.Source.HARNESS));
+    }
+
+    /**
+     * 将非空文件清单追加到正文之后，每行呈现一个路径。
+     *
+     * @param text 用来组装摘要的文本
+     * @param tag 标记读取或写入清单的标签名
+     * @param paths 已排序的路径列表
+     */
+    private static void appendFileList(StringBuilder text, String tag, List<String> paths) {
+        if (!paths.isEmpty()) {
+            text.append("\n\n<").append(tag).append(">\n").append(String.join("\n", paths))
+                    .append("\n</").append(tag).append('>');
+        }
     }
 
     /**

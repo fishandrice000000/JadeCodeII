@@ -318,6 +318,7 @@ CREATE TABLE context_compaction_summaries (
     covered_through_executor_turn_id TEXT REFERENCES executor_turns(id),
     covered_through_verifier_turn_id TEXT,
     summary_text TEXT NOT NULL,
+    appendix_json TEXT NOT NULL,
     FOREIGN KEY(covered_through_verifier_turn_id,verifier_run_id) REFERENCES verifier_turns(id,verifier_run_id),
     CHECK((session_id IS NOT NULL AND covered_through_executor_turn_id IS NOT NULL AND verifier_run_id IS NULL AND covered_through_verifier_turn_id IS NULL) OR (session_id IS NULL AND covered_through_executor_turn_id IS NULL AND verifier_run_id IS NOT NULL AND covered_through_verifier_turn_id IS NOT NULL))
 );

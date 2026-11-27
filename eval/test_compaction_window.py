@@ -75,7 +75,9 @@ def setup_trace(path):
 def synthetic_compactions(path):
     with closing(sqlite3.connect(path)) as db, db:
         db.execute("PRAGMA foreign_keys = ON")
-        summary = message(compaction.SUMMARY_PREFIX + "保留 SQL 断言")
+        first_appendix = '{"readFiles":["src/A.py"],"writtenFiles":[]}'
+        second_appendix = '{"readFiles":[],"writtenFiles":["src/A.py"]}'
+        summary = message("上下文摘要:\n保留 SQL 断言\n\n<read-files>\nsrc/A.py\n</read-files>")
         # 一份相同字面的用户输入、一次主动压缩、一次自动压缩，以及发布后未发出的请求。
         one = turn(db, "run", 1, 26, messages=[message(compaction.SUMMARY_PREFIX + "保留 SQL 断言", "USER")])
         turn(db, "run", 2, 70)
@@ -83,19 +85,24 @@ def synthetic_compactions(path):
         tool_result(db, "request-compact", three, "compact_context", "SUCCESS", 31)
         attempt(db, "g1-a1", "g1", "COMPACTION", executor_turn=one, run_id="run", status="MISSING_COMPLETION")
         attempt(db, "g1-a2", "g1", "COMPACTION", executor_turn=one, run_id="run", number=2)
-        db.execute("INSERT INTO context_compaction_summaries(session_id, covered_through_executor_turn_id, summary_text)"
-                   " VALUES ('session', ?, '保留 SQL 断言')", (one,))
+        db.execute("""
+            INSERT INTO context_compaction_summaries(
+                session_id, covered_through_executor_turn_id, summary_text, appendix_json)
+            VALUES ('session', ?, '保留 SQL 断言', ?)
+        """, (one, first_appendix))
         turn(db, "run", 4, 41, messages=[summary])
         five = turn(db, "run", 5, 60, messages=[summary])
         tool_result(db, "failed-request-compact", five, "compact_context", "FAILURE", 51)
         attempt(db, "g2-a1", "g2", "COMPACTION", executor_turn=three, run_id="run")
         db.execute("""
-            INSERT INTO context_compaction_summaries(session_id, covered_through_executor_turn_id, summary_text)
-            VALUES ('session', ?, '保留 SQL 断言') ON CONFLICT(session_id) DO UPDATE SET
+            INSERT INTO context_compaction_summaries(
+                session_id, covered_through_executor_turn_id, summary_text, appendix_json)
+            VALUES ('session', ?, '保留 SQL 断言', ?) ON CONFLICT(session_id) DO UPDATE SET
             covered_through_executor_turn_id = excluded.covered_through_executor_turn_id,
-            summary_text = excluded.summary_text
-        """, (three,))
-        turn(db, "run", 6, None, messages=[summary], started=False)
+            summary_text = excluded.summary_text, appendix_json = excluded.appendix_json
+        """, (three, second_appendix))
+        turn(db, "run", 6, None, messages=[
+            message("上下文摘要:\n保留 SQL 断言\n\n<modified-files>\nsrc/A.py\n</modified-files>")], started=False)
         tool_result(db, "submit", "run-t4", "submit_verification", "SUCCESS", 41)
         db.execute("""
             INSERT INTO verifier_runs(id, session_id, executor_run_id, submission_tool_call_id, delivery_goal,
@@ -109,8 +116,11 @@ def synthetic_compactions(path):
         turn(db, "verifier", 3, 95, role="verifier")
         attempt(db, "vfail-a1", "vfail", "COMPACTION", verifier_turn=v1, run_id="run", status="MISSING_COMPLETION")
         attempt(db, "vok-a1", "vok", "COMPACTION", verifier_turn=v1, run_id="run")
-        db.execute("INSERT INTO context_compaction_summaries("
-                   "verifier_run_id, covered_through_verifier_turn_id, summary_text) VALUES ('verifier', ?, '验收摘要')", (v1,))
+        db.execute("""
+            INSERT INTO context_compaction_summaries(
+                verifier_run_id, covered_through_verifier_turn_id, summary_text, appendix_json)
+            VALUES ('verifier', ?, '验收摘要', '{"readFiles":[],"writtenFiles":[]}')
+        """, (v1,))
         turn(db, "verifier", 4, 58, role="verifier",
              messages=[message("验收题面"), message(compaction.SUMMARY_PREFIX + "验收摘要")])
         db.execute("INSERT INTO verifier_reports VALUES ('verifier', 1, 'passed', '[]', 300, 400)")
@@ -137,6 +147,8 @@ class CompactionWindowTest(unittest.TestCase):
         self.assertEqual(executor["afterFirstRequest"], {"turns": 2, "attemptedTurns": 1, "repliedTurns": 1})
         first, second = executor["publications"]
         self.assertEqual(first["text"], second["text"])
+        self.assertEqual(first["appendix"], {"readFiles": ["src/A.py"], "writtenFiles": []})
+        self.assertEqual(second["appendix"], {"readFiles": [], "writtenFiles": ["src/A.py"]})
         self.assertEqual([first["coveredThroughTurnId"], second["coveredThroughTurnId"]], ["run-t1", "run-t3"])
         self.assertEqual(second["firstPreparedRequest"]["requestId"], "run-t6")
         self.assertIsNone(second["firstRequest"])
@@ -148,6 +160,20 @@ class CompactionWindowTest(unittest.TestCase):
         self.assertEqual(verifier["firstRequest"]["requestId"], "verifier-t4")
         self.assertEqual(verifier["afterFirstRequest"], {"turns": 0, "attemptedTurns": 0, "repliedTurns": 0})
         self.assertIn("COMPACTION", {row["purpose"] for row in detail["tokenUsage"]["byProviderModelPurpose"]})
+
+    def test_same_body_with_stale_file_list_does_not_count_as_use(self):
+        trace = self.root / "trace.sqlite"
+        setup_trace(trace)
+        synthetic_compactions(trace)
+        with closing(sqlite3.connect(trace)) as db, db:
+            db.execute("""
+                UPDATE executor_turns SET input_snapshot = (
+                    SELECT input_snapshot FROM executor_turns WHERE id = 'run-t5')
+                WHERE id = 'run-t6'
+            """)
+        _, second = compaction.collect(trace)["executor"]["publications"]
+        self.assertIsNone(second["firstPreparedRequest"])
+        self.assertIsNone(second["firstRequest"])
 
     def test_report_keeps_unfinished_and_unstarted_trials_and_official_counts(self):
         plan = {"caseId": experiment.CASE_ID, "trials": [

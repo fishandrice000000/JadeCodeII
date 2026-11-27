@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.jadecode.harness.model.ModelCalls;
 import com.jadecode.harness.context.ContextAssembler;
 import com.jadecode.harness.context.ContextCompactor;
+import com.jadecode.harness.context.ContextSummaryStore.SummaryAppendix;
 import com.jadecode.harness.context.StandardContextAssembler;
 import com.jadecode.harness.context.StandardContextCompactor;
 import com.jadecode.harness.model.ContentBlock.TextBlock;
@@ -193,10 +194,15 @@ class VerificationContractTest {
     }
 
     /**
-     * Verifier 的压缩使用独立摘要作用域，覆盖自己的完整 turn，不影响 Executor 摘要。
+     * Verifier 从独立历史生成摘要，重启后正式请求仍在冻结题面之后使用已提交的文件清单。
+     *
+     * @throws InterruptedException 启动恢复时测试线程被中断
      */
     @Test
-    void verifierCompactionUsesIndependentSummaryScope() {
+    void verifierCompactionUsesIndependentSummaryScope() throws InterruptedException {
+        String runId;
+        String verificationId;
+        Path verificationCopy;
         try (VerificationFixture fixture = new VerificationFixture(folder, Map.of())) {
             Session session = fixture.createSession();
             MessageReceipt first = (MessageReceipt) fixture.store()
@@ -210,11 +216,22 @@ class VerificationContractTest {
                     first.runId(), "reply-run-1-t1", "call-run-1-t1-b0",
                     new VerificationStore.Delivery("交付 notes.txt", List.of("测试通过"))))
                     .verification().orElseThrow();
-            fixture.seedVerifierText(first.runId(), verification.id(), 1, "验收第一轮");
-            fixture.seedVerifierText(first.runId(), verification.id(), 2, "验收第二轮");
-            ModelAdapter summaryAdapter = (request, attempt, onUpdate) -> new Success(new Message(
-                    Message.Role.ASSISTANT, List.of(new TextBlock("验收摘要")), Optional.empty()),
-                    TokenUsage.UNKNOWN, Optional.empty());
+            runId = first.runId();
+            verificationId = verification.id();
+            verificationCopy = verification.copy().directory();
+            fixture.seedVerifierTool(runId, verificationId, 1, "verifier-read", "read_file",
+                    VerificationFixture.pathArguments("notes.txt"));
+            fixture.store().saveToolResult(new ToolResult("verifier-read", ToolResult.Status.SUCCESS, "读到 hello",
+                    ToolResult.Source.HARNESS, Optional.empty()));
+            fixture.seedVerifierText(runId, verificationId, 2, "验收第二轮");
+            ModelAdapter summaryAdapter = (request, attempt, onUpdate) -> {
+                assertTrue(request.input().systemInstructions().contains("接手本次独立验收的 Verifier"));
+                assertTrue(request.input().tools().isEmpty());
+                assertTrue(textOf(request.input()).contains("哪些验收条件已核对"));
+                return new Success(new Message(
+                        Message.Role.ASSISTANT, List.of(new TextBlock("验收摘要")), Optional.empty()),
+                        TokenUsage.UNKNOWN, Optional.empty());
+            };
             StandardContextCompactor compactor = new StandardContextCompactor(fixture.history(),
                     fixture.database().contextSummaryStore(),
                     new ModelCalls(summaryAdapter, fixture.database().modelAttemptStore()),
@@ -228,22 +245,29 @@ class VerificationContractTest {
             var summary = fixture.database().contextSummaryStore()
                     .findLatest(session.id(), Optional.of(verification.id())).orElseThrow();
             assertEquals("验收摘要", summary.body());
+            assertEquals(new SummaryAppendix(List.of("notes.txt"), List.of()), summary.appendix());
             assertEquals("vr-" + verification.id() + "-t2", summary.coveredThroughRequestId());
             assertTrue(fixture.database().contextSummaryStore()
                     .findLatest(session.id(), Optional.empty()).isEmpty());
 
-            StandardContextAssembler assembler = new StandardContextAssembler(fixture.history(),
-                    fixture.database().contextSummaryStore());
-            ContextAssembler.Assembly assembly = assembler.assemble(new ContextAssembler.Request(execution,
-                    fixture.settings().modelOptions().base(), fixture.settings().verifierSystemInstructions(),
-                    fixture.settings().toolCatalog(AgentRole.VERIFIER).definitions(), List.of(), Optional.empty(),
-                    fixture.settings().contextLimits(), Optional.of(verification)));
-            String text = textOf(assembly.input());
-            assertTrue(text.contains("上下文摘要:\n验收摘要"));
-            assertFalse(text.contains("验收第一轮"));
-            assertFalse(text.contains("验收第二轮"));
         } catch (Exception failure) {
             throw new AssertionError(failure);
+        }
+        String nextTurn = "vr-" + verificationId + "-t3";
+        try (VerificationFixture recovered = new VerificationFixture(folder,
+                Map.of(nextTurn, List.of(VerificationFixture.report(true))))) {
+            recovered.runtime().recoverAfterRestart();
+            recovered.awaitStatus(runId, Run.Status.COMPLETED);
+            recovered.awaitMissing(verificationCopy);
+            var progress = recovered.store().readTurnProgress(nextTurn).orElseThrow();
+            assertTrue(progress.reply().isPresent());
+            List<Message> messages = progress.request().input().messages();
+            assertEquals(2, messages.size());
+            assertTrue(((TextBlock) messages.getFirst().content().getFirst()).text().contains("测试通过"));
+            assertEquals(Message.Role.USER, messages.get(1).role());
+            assertEquals(Optional.of(SessionMessage.Source.HARNESS), messages.get(1).source());
+            assertEquals("上下文摘要:\n验收摘要\n\n<read-files>\nnotes.txt\n</read-files>",
+                    ((TextBlock) messages.get(1).content().getFirst()).text());
         }
     }
 
