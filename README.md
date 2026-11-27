@@ -103,7 +103,7 @@ scripts/evaluate-real-model.sh local-service.json
 
 ## Benchmark
 
-[评估目录](eval/README.md)提供运行入口、题目、模型配置与批次归档说明。
+[评估目录](eval/README.md)提供运行入口、题目、模型配置、Token 用量审计与批次归档说明。
 
 ## Web 工作台
 

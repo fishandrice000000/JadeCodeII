@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+from collections import defaultdict
 from contextlib import closing
 
 
@@ -76,6 +77,111 @@ def model_usage(db, role, run_id):
         FROM {role}_turns t LEFT JOIN model_replies m ON m.{role}_turn_id = t.id
         WHERE t.{role}_run_id = ?
     """, run_id)[0]
+
+
+TOKEN_FIELDS = ("input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens")
+TOKEN_USAGE_COUNTS = (
+    "attempts", "retries", "ok_attempts", "failed_attempts", "missing_snapshots",
+    "adopted_replies_missing_usage", "ok_missing_input_attempts", "cache_eligible_attempts",
+    "cache_eligible_read_tokens", "cache_eligible_input_tokens",
+)
+
+
+def token_usage_totals(records):
+    """合并用量小计，保留无已知值的列，并从合格 token 重算命中率。"""
+    records = list(records)
+    totals = {key: sum(item[key] for item in records) for key in TOKEN_USAGE_COUNTS}
+    for field in TOKEN_FIELDS:
+        reported = sum(item["reported_attempts"][field] for item in records)
+        totals.setdefault("reported_attempts", {})[field] = reported
+        totals[field] = sum(item[field] or 0 for item in records) if reported else None
+    read = totals["cache_eligible_read_tokens"]
+    total_input = totals["cache_eligible_input_tokens"]
+    totals["cache_eligible_miss_tokens"] = total_input - read
+    totals["cache_hit_rate"] = read / total_input if total_input else None
+    return totals
+
+
+def token_usage_groups(records, dimensions):
+    groups = defaultdict(list)
+    for record in records:
+        groups[tuple(record[key] for key in dimensions)].append(record["totals"])
+    return [
+        {**dict(zip(dimensions, key)), "totals": token_usage_totals(totals)}
+        for key, totals in sorted(groups.items())
+    ]
+
+
+def attempt_token_usage(attempt):
+    completed = attempt["status"] == "OK"
+    write = attempt["cache_write_tokens"]
+    # DeepSeek 官方 Messages API 规定 Cache Write 恒为零。Go 走独立网关，沿用其实际字段。
+    if write is None and attempt["provider"] == "deepseek":
+        write = 0
+    read = attempt["cache_read_tokens"]
+    ordinary = attempt["input_tokens"]
+    eligible = completed and ordinary is not None and read is not None and write is not None
+    missing_snapshot = attempt["status"] is None
+    return {
+        "attempts": 1,
+        "retries": int(attempt["attempt_no"] > 1),
+        "ok_attempts": int(completed),
+        "failed_attempts": int(not missing_snapshot and not completed),
+        "missing_snapshots": int(missing_snapshot),
+        "adopted_replies_missing_usage": int(missing_snapshot and attempt["adopted"]),
+        "ok_missing_input_attempts": int(completed and not eligible),
+        "cache_eligible_attempts": int(eligible),
+        "cache_eligible_read_tokens": read if eligible else 0,
+        "cache_eligible_input_tokens": ordinary + read + write if eligible else 0,
+        "reported_attempts": {field: int(attempt[field] is not None) for field in TOKEN_FIELDS},
+        **{field: attempt[field] for field in TOKEN_FIELDS},
+    }
+
+
+def read_token_usage(db):
+    attempts = rows(db, """
+        WITH registered_executor_turns AS (
+            SELECT t.id,
+                   row_number() OVER (PARTITION BY r.session_id ORDER BY r.run_no, t.turn_no) AS session_position,
+                   row_number() OVER (PARTITION BY r.id ORDER BY t.turn_no) AS run_position
+            FROM executor_turns t JOIN executor_runs r ON t.executor_run_id = r.id
+            JOIN model_attempts first ON first.request_id = t.id
+                 AND first.purpose = 'EXECUTOR' AND first.attempt_no = 1
+        )
+        SELECT a.provider, a.model, a.purpose, a.attempt_no, u.status,
+               u.input_tokens, u.cache_read_tokens, u.cache_write_tokens, u.output_tokens,
+               m.attempt_id IS NOT NULL AS adopted,
+               CASE WHEN t.session_position = 1 THEN 'SESSION_FIRST'
+                    WHEN t.run_position = 1 THEN 'RUN_FIRST'
+                    WHEN t.id IS NOT NULL THEN 'RUN_CONTINUATION' END AS boundary
+        FROM model_attempts a LEFT JOIN model_attempt_usage u ON u.attempt_id = a.attempt_id
+        LEFT JOIN model_replies m ON m.attempt_id = a.attempt_id
+        LEFT JOIN registered_executor_turns t ON a.purpose = 'EXECUTOR' AND t.id = a.executor_turn_id
+    """)
+    for attempt in attempts:
+        attempt["kind"] = "RETRY" if attempt["attempt_no"] > 1 else "FIRST"
+        attempt["totals"] = attempt_token_usage(attempt)
+    return {
+        "total": token_usage_totals(attempt["totals"] for attempt in attempts),
+        "byProviderModelPurpose": token_usage_groups(attempts, ("provider", "model", "purpose")),
+        "byAttemptKind": token_usage_groups(attempts, ("kind",)),
+        "executorBoundaries": token_usage_groups(
+            (attempt for attempt in attempts if attempt["boundary"] is not None), ("boundary",)),
+    }
+
+
+def batch_token_usage(reports):
+    """汇总各试次的加法项。各组的命中率均从对应的合格 token 复算。"""
+    return {
+        "total": token_usage_totals(report["total"] for report in reports),
+        "byProviderModelPurpose": token_usage_groups(
+            (group for report in reports for group in report["byProviderModelPurpose"]),
+            ("provider", "model", "purpose")),
+        "byAttemptKind": token_usage_groups(
+            (group for report in reports for group in report["byAttemptKind"]), ("kind",)),
+        "executorBoundaries": token_usage_groups(
+            (group for report in reports for group in report["executorBoundaries"]), ("boundary",)),
+    }
 
 
 def work_duration(db, run):
@@ -186,4 +292,4 @@ def collect(path):
             FROM inputs ORDER BY provider, model
         """)
         return {"schemaVersion": db.execute("PRAGMA user_version").fetchone()[0],
-                "modelRoutes": routes, "tasks": tasks}
+                "modelRoutes": routes, "tasks": tasks, "tokenUsage": read_token_usage(db)}

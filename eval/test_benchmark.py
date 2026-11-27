@@ -14,7 +14,8 @@ import benchmark_metrics as metrics
 
 
 def reply(*content):
-    return [{"reply": {"content": content, "inputTokens": 12, "stopReason": "end_turn"}}]
+    return [{"reply": {"content": content, "inputTokens": 12, "cacheReadTokens": 8, "cacheWriteTokens": 0,
+                       "outputTokens": 4, "stopReason": "end_turn"}}]
 
 
 def tool(name, **arguments):
@@ -97,6 +98,14 @@ def run_benchmark(root, repository, profile, script, limit, sessions):
     assert result["trace"] == metrics.collect(folder / "trace.sqlite")
     with closing(metrics.open_trace(folder / "trace.sqlite")) as db:
         assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert db.execute("PRAGMA foreign_key_check").fetchone() is None
+        usage = result["trace"]["tokenUsage"]["total"]
+        assert usage["attempts"] == db.execute("SELECT count(*) FROM model_attempts").fetchone()[0]
+        assert usage["cache_eligible_read_tokens"] == db.execute(
+            "SELECT sum(cache_read_tokens) FROM model_attempt_usage").fetchone()[0]
+        assert usage["cache_eligible_input_tokens"] == db.execute(
+            "SELECT sum(input_tokens + cache_read_tokens + cache_write_tokens) FROM model_attempt_usage"
+        ).fetchone()[0]
         if profile == "continuation":
             first_input = db.execute("""
                 SELECT input_snapshot FROM executor_turns WHERE executor_run_id = 'run-2' AND turn_no = 1
@@ -156,8 +165,33 @@ def check_poll_retry():
         assert call.call_count == 2
 
 
+def check_usage_formula():
+    attempt = {"provider": "opencode-go", "attempt_no": 1, "status": "OK", "adopted": False,
+               "input_tokens": 20, "cache_read_tokens": 80, "cache_write_tokens": 0, "output_tokens": None}
+    first = metrics.attempt_token_usage(attempt)
+    larger = metrics.attempt_token_usage({**attempt, "input_tokens": 300, "cache_read_tokens": 100,
+                                         "cache_write_tokens": 100})
+    missing_write = metrics.attempt_token_usage({**attempt, "cache_write_tokens": None})
+    adopted_missing = metrics.attempt_token_usage({
+        **attempt, "status": None, "adopted": True, **dict.fromkeys(metrics.TOKEN_FIELDS),
+    })
+    failed = metrics.attempt_token_usage({**attempt, "status": "HTTP_429", **dict.fromkeys(metrics.TOKEN_FIELDS)})
+    report = {"byProviderModelPurpose": [], "byAttemptKind": [], "executorBoundaries": []}
+    reports = [{"total": metrics.token_usage_totals(records), **report}
+               for records in ([first], [larger, missing_write, adopted_missing, failed])]
+    totals = metrics.batch_token_usage(reports)["total"]
+    assert totals["cache_eligible_read_tokens"] == 180 and totals["cache_eligible_input_tokens"] == 600
+    assert totals["cache_hit_rate"] == 0.3 and totals["cache_eligible_attempts"] == 2
+    assert totals["output_tokens"] is None and totals["ok_missing_input_attempts"] == 1
+    assert totals["failed_attempts"] == totals["missing_snapshots"] == totals["adopted_replies_missing_usage"] == 1
+    assert metrics.token_usage_totals([missing_write])["cache_hit_rate"] is None
+    assert metrics.attempt_token_usage({**attempt, "provider": "deepseek", "cache_write_tokens": None}
+                                      )["cache_eligible_attempts"] == 1
+
+
 def main():
     check_poll_retry()
+    check_usage_formula()
     with tempfile.TemporaryDirectory(prefix="jadecodeii-benchmark-smoke-") as temporary:
         root = Path(temporary)
         repository = root / "source"
@@ -181,6 +215,8 @@ def main():
         assert all(item["model"]["replies"] == 1 for item in run["verifications"])
         assert run["work_ms"] is not None and run["total_ms"] >= run["work_ms"]
         assert any(item["image_identity"].startswith("sha256:") for item in run["sandboxes"])
+        purposes = {item["purpose"] for item in success["trace"]["tokenUsage"]["byProviderModelPurpose"]}
+        assert {"DELIVERY", "EXECUTOR", "VERIFIER"} <= purposes
 
         exhausted = run_benchmark(root, repository, "cap", {"requests": delivery_script("draft")}, 1, [["提交交付"]])
         run = exhausted["trace"]["tasks"][0]["runs"][0]
@@ -198,10 +234,15 @@ def main():
         assert task["runs"][1]["task_waits"][0]["taskVersionUsed"] >= 2
         assert any(run["publication_status"] == "PUBLISHED" and run["model"]["replies"] == 2
                    for run in task["curations"])
+        purposes = {item["purpose"] for item in continuation["trace"]["tokenUsage"]["byProviderModelPurpose"]}
+        assert {"ROLLOUT", "CURATOR"} <= purposes
         script = continuation_script()
         script["requests"]["mr-run-1-t1"] = tool("write_file", path="app.txt", content="draft")
         script["requests"]["mr-run-1-t2"] = reply({"type": "text", "text": "初稿完成"})
-        script["requests"]["mr-run-2-t1"] = tool("write_file", path="app.txt", content="ok", expectedContent="draft")
+        retryable = {"error": {"kind": "MISSING_COMPLETION", "retryable": True, "message": "固定断流"}}
+        script["requests"]["mr-run-2-t1"] = [
+            retryable, *tool("write_file", path="app.txt", content="ok", expectedContent="draft"),
+        ]
         same = run_benchmark(root, repository, "same-session", script, 8,
                              [["请先准备初稿 same-session-user-cue", "直接交付最终版本"]])
         assert same["status"] == "PASSED"
@@ -211,6 +252,17 @@ def main():
         assert len({run["runId"] for run in same["runs"]}) == 2
         assert all(run["task_waits"][0]["trigger"] == "INITIAL_CONTEXT_LOAD"
                    for run in same["trace"]["tasks"][0]["runs"])
+        usage = same["trace"]["tokenUsage"]
+        boundaries = {group["boundary"]: group["totals"] for group in usage["executorBoundaries"]}
+        assert boundaries["SESSION_FIRST"]["attempts"] == 1
+        assert boundaries["RUN_FIRST"]["attempts"] == 2 and boundaries["RUN_FIRST"]["retries"] == 1
+        assert boundaries["RUN_CONTINUATION"]["attempts"] == 2
+        executor = next(group["totals"] for group in usage["byProviderModelPurpose"]
+                        if group["purpose"] == "EXECUTOR")
+        assert executor["retries"] == executor["failed_attempts"] == 1
+        batch_usage = bench.read_json(root / "results/token-usage.json")
+        reports = [result["trace"]["tokenUsage"] for result in (success, exhausted, continuation, same)]
+        assert batch_usage == {"trialsWithUsage": 4, "trialsWithoutUsage": 0, **metrics.batch_token_usage(reports)}
         with (root / "results/summary.csv").open(encoding="utf-8") as report:
             assert {row["status"] for row in csv.DictReader(report)} == {"PASSED", "RUN_ABORTED"}
 

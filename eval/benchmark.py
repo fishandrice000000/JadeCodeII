@@ -508,6 +508,8 @@ def summarize(batch):
 
 
 def write_summary(batch):
+    usage_reports = []
+    missing_usage = 0
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=batch, delete=False) as output:
         temporary = Path(output.name)
         try:
@@ -518,8 +520,15 @@ def write_summary(batch):
             for manifest_file in sorted(batch.glob("*/manifest.json")):
                 result_file = manifest_file.with_name("result.json")
                 if result_file.is_file():
-                    writer.writerow(summary_row(read_json(result_file)))
+                    result = read_json(result_file)
+                    writer.writerow(summary_row(result))
+                    usage = (result["trace"] or {}).get("tokenUsage")
+                    if usage is None:
+                        missing_usage += 1
+                    else:
+                        usage_reports.append(usage)
                 else:
+                    missing_usage += 1
                     manifest = read_json(manifest_file)
                     writer.writerow({"trial_id": manifest["trialId"], "case_id": manifest["case"]["id"],
                                      "profile": manifest["profile"], "status": "UNFINISHED"})
@@ -527,6 +536,10 @@ def write_summary(batch):
             temporary.replace(batch / "summary.csv")
         finally:
             temporary.unlink(missing_ok=True)
+    write_json(batch / "token-usage.json", {
+        "trialsWithUsage": len(usage_reports), "trialsWithoutUsage": missing_usage,
+        **metrics.batch_token_usage(usage_reports),
+    })
 
 
 def resolve_path(config, value):
@@ -653,7 +666,7 @@ def main():
     run.add_argument("--observe", type=positive_seconds, default=180)
     read = commands.add_parser("collect", help="从已有 SQLite 快照重新导出执行指标")
     read.add_argument("trace", type=Path)
-    merge = commands.add_parser("summarize", help="从批次中所有试次重新生成 summary.csv")
+    merge = commands.add_parser("summarize", help="从所有试次重新生成 summary.csv 和 token-usage.json")
     merge.add_argument("batch", type=Path)
     args = parser.parse_args()
     if args.action == "collect":

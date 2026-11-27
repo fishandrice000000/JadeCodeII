@@ -69,6 +69,12 @@ python3 eval/test_benchmark.py
 
 `summary.csv` 可从归档重建。固定模型验收脚本使用本机 Sandbox，覆盖退回后交付、额度耗尽、跨 Session 发布和同一 Session 连续 Run。Benchmark 命令返回 0 表示采集批次正常收尾，任务质量见各试次状态。启动、采集、清理或判分器出错时返回 2，并保留诊断记录。
 
+试次的 `result.json` 在 `trace.tokenUsage` 中保存模型调用次数、用量和命中率。批次的 `token-usage.json` 按 Provider、模型、用途、首尝试或重试，以及 Executor 的 Session 首次请求、后续 Run 首请求和 Run 内续轮提供汇总。`collect` 从试次的 `trace.sqlite` 复算；`summarize` 从各份 `result.json` 重建批次结果。
+
+SQLite 的 `model_attempts` 保存已登记的调用，`model_attempt_usage` 保存已结束的调用。使用 `model_replies.attempt_id` 可以查到哪次尝试的回复正式提交。四项 token 合计保留已报告的普通输入、缓存读取、缓存写入和输出，并列出各项覆盖次数。结束快照写失败或进程在落库前退出时，报表计为缺快照。HTTP 错误、断流等异常有结束快照，四项用量均为空。
+
+命中率只使用正常结束且三项输入均可确定的调用，按缓存读取合计除以输入合计。合格样本数、分子和分母可直接核对。合计分母为零时，JSON 用 `null` 表示不可计算。[DeepSeek 官方 Messages API](https://api-docs.deepseek.com/zh-cn/guides/anthropic_api/) 的 Cache Write 恒为零，计算时可以按该契约补零。OpenCode Go 使用网关实际返回的字段。
+
 ## 宽额度基线
 
 服务模板使用 [OpenCode Go 宽额度配置](profiles/opencode-go-deepseek-flash-high-wide.json)。
