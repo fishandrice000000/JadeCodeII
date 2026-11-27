@@ -1,0 +1,28 @@
+{
+  "stateDirectory": "../local/compaction-window",
+  "port": 0,
+  "model": {
+    "type": "deepseek",
+    "provider": "opencode-go",
+    "reasoningEffort": "high"
+  },
+  "execution": {
+    "executorReplyLimit": 160,
+    "verifierReplyLimit": 80,
+    "inputWindowTokens": 1048576,
+    "outputReservePercent": 5,
+    "estimationMarginPercent": 3,
+    "compactionThresholdPercent": 90,
+    "maxOutputTokens": {"executor": 32768, "verifier": 32768, "delivery": 32768},
+    "summaryOutputTokens": 32768,
+    "toolResultExcerptChars": 10485,
+    "retainedCompleteTurns": 2
+  },
+  "taskMaintenance": {
+    "contextWaitSeconds": 0,
+    "curationTurnLimit": 20,
+    "extractionOutputTokens": 32768,
+    "curationOutputTokens": 32768
+  },
+  "defaultSandboxImage": "jadecodeii-benchmark-django-16263:local"
+}

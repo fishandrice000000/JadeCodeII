@@ -508,7 +508,7 @@ def reconcile_run_progress(archive, result, case, workspace, baseline, index):
         record_run_progress(archive, result, case, workspace, baseline, index)
 
 
-def run_trial(args, case, batch, *, trial_id=None):
+def run_trial(args, case, batch, *, trial_id=None, prepare_trace=None):
     archive = batch / (trial_id or uuid.uuid4().hex)
     archive.mkdir(mode=0o700)
     scratch = Path(tempfile.mkdtemp(prefix="jadecodeii-benchmark-"))
@@ -592,6 +592,8 @@ def run_trial(args, case, batch, *, trial_id=None):
         start_generation()
         manifest["effectiveServiceConfig"] = read_json(service_config)
         write_json(archive / "manifest.json", manifest)
+        if prepare_trace is not None:
+            prepare_trace(database)
         timing["prepare"] = round((time.monotonic() - prepare_started) * 1000)
         sample("SERVICE_READY", True)
         stage = "run"

@@ -411,7 +411,7 @@ public final class StandardLocalService implements LocalService {
      * @return 当前请求类别的上下文组装限制
      * @throws IllegalArgumentException 输出上限超出模型能力或无法为输入保留空间
      */
-    private static ContextAssembler.Limits contextLimits(ExecutionSettings execution, int outputTokens) {
+    static ContextAssembler.Limits contextLimits(ExecutionSettings execution, int outputTokens) {
         int window = inputWindow(execution, execution.inputWindowTokens(), outputTokens);
         int threshold = execution.compactionThresholdTokens()
                 .orElseGet(() -> ServiceModel.TOKEN_LIMITS.compactionThreshold(execution.compactionThresholdPercent()));
@@ -427,7 +427,7 @@ public final class StandardLocalService implements LocalService {
      * @return 当前请求类别可用的输入 token 数
      * @throws IllegalArgumentException 输出超出模型上限或模型窗口不足以容纳输入
      */
-    private static int inputWindow(ExecutionSettings execution, int configuredInputTokens, int outputTokens) {
+    static int inputWindow(ExecutionSettings execution, int configuredInputTokens, int outputTokens) {
         return ServiceModel.TOKEN_LIMITS.inputWindow(configuredInputTokens, outputTokens,
                 execution.outputReservePercent(), execution.estimationMarginPercent());
     }

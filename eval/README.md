@@ -84,6 +84,35 @@ SQLite 的 `model_attempts` 保存已登记的调用，`model_attempt_usage` 保
 
 命中率只使用正常结束且三项输入均可确定的调用，按缓存读取合计除以输入合计。合格样本数、分子和分母可直接核对。合计分母为零时，JSON 用 `null` 表示不可计算。[DeepSeek 官方 Messages API](https://api-docs.deepseek.com/zh-cn/guides/anthropic_api/) 的 Cache Write 恒为零，计算时可以按该契约补零。OpenCode Go 使用网关实际返回的字段。
 
+## Django 摘要对照
+
+复用 [Django Verified](cases/swe-bench-verified/django__django-16263.json) 的固定起始提交、题面和官方判分环境。每个试次有独立的 Workspace、Task 和 Session，只提交一次题面。Executor Run 等到终态，同一 Run 内的正式验收随试次归档。两组使用同一个 Worker 镜像 ID，采用 OpenCode Go DeepSeek V4.1 Flash `high`，沿用 Executor 160 条、Verifier 每轮 80 条和 Curator 每轮 20 个 Turn 的额度，Task 等待为 0 秒。保留最近 2 个完整 Turn，工具结果片段为 10,485 字符。
+
+| 组 | 逻辑总窗口 | 有效输入上限 | 自动压缩门限 |
+| --- | ---: | ---: | ---: |
+| [A](profiles/compaction-window-1m.json) | 1,048,576 | 964,689 | 943,718 |
+| [B](profiles/compaction-window-128k.json) | 131,072 | 94,371 | 94,371 |
+
+`check` 使用服务的预算计算校验各用途的有效输入、32,768 输出上限和 Executor、Verifier 的压缩门限，并核对题目和官方 3 项目标、100 项回归测试。Task 提炼与整理继承对应组的输入上限。`check` 和本地夹具测试无需模型凭据、服务或容器。
+
+```sh
+python3 eval/compaction_window.py check --offline
+python3 eval/test_compaction_window.py
+```
+
+正式执行时按 A1、B1、B2、A2、A3、B3 顺序运行。在环境中提供 `OPENCODE_GO_API_KEY`，也可传入 `--credentials-service` 指向填写了 `model.apiKey` 的本机服务配置。批次使用新目录，独立判分保留自己的时限。
+
+```sh
+python3 eval/compaction_window.py run --offline --allow-real-model --batch django-compaction
+python3 eval/compaction_window.py report eval/results/django-compaction
+```
+
+`compaction-summary.csv` 每个计划试次一行，包含终态、耗时、各角色实报输入峰值、摘要生成尝试与发布次数、首次含摘要的模型请求、之后的 Executor Turn 数和官方成绩。`comparison.json` 保留按用途 token 用量、组内覆盖和通过数，以及每个试次的详情路径。部分补丁成绩带有交付完整性标记，空补丁、缺报告和未开始的试次均保留记录。
+
+试次的 `compaction.json` 从 `trace.sqlite` 重算，按 Executor 与独立 Verifier 历史保存生成尝试、触发来源、发布正文和覆盖端点。成功的 `compact_context` 回执位于紧邻完整批次时标为主动触发，其余已登记的生成调用标为自动触发。发布、输入快照落库、模型调用登记和完整回复各有证据位置。只要有含已发布摘要的执行请求登记模型调用，即计入摘要参与。发布后取得完整回复或继续发起后续模型请求时，计入摘要续做。无生成调用的压缩检查没有单列统计。
+
+复盘时从覆盖端点和压缩前的 Turn 找到已有 SQL 断言，对照摘要正文、首个实际使用它的请求和之后的改动。检查实现能否裁掉 count 查询中未使用的 annotation，同时保留过滤、其他 annotation 或排序所依赖的引用，最后核对官方报告的失败项。原文、工作树和工具回读能提供相同证据时，可在归因时直接追溯对应记录。
+
 ## 宽额度基线
 
 服务模板使用 [OpenCode Go 宽额度配置](profiles/opencode-go-deepseek-flash-high-wide.json)。
