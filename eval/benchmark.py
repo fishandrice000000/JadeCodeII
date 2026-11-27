@@ -29,6 +29,7 @@ from pathlib import Path
 
 import benchmark_metrics as metrics
 import benchmark_observation as observation
+import benchmark_recovery as recovery
 
 
 EVAL = Path(__file__).resolve().parent
@@ -237,7 +238,7 @@ def send_message(process, address, database, receipt, body, persist):
 
 
 def run_sessions(case, workspace, database, process, address, progress, seconds, observation_seconds,
-                 *, persist, on_run, observer=None):
+                 *, persist, on_run, observer=None, fault=None, restart=None):
     progress.update(sessionReceipts=[], messageReceipts=[])
     for index, prompts in enumerate(case["sessions"], start=1):
         task = {"existingTaskId": progress["taskId"]} if progress["taskId"] else {
@@ -261,6 +262,9 @@ def run_sessions(case, workspace, database, process, address, progress, seconds,
                        "sentAtMs": observation.now_ms(), "attempts": 0}
             progress["messageReceipts"].append(receipt)
             persist()
+            if fault is not None:
+                fault.arm(receipt["runNumber"])
+                persist()
             accepted = send_message(process, address, database, receipt, prompt, persist)
             receipt.update(accepted)
             run_id = accepted["runId"]
@@ -269,12 +273,25 @@ def run_sessions(case, workspace, database, process, address, progress, seconds,
             if any(previous["runId"] == run_id for previous in progress["runs"]):
                 raise RuntimeError("新提示词被合并到了先前的 Run")
             progress["runs"].append(run)
+            if fault is not None:
+                fault.accepted(run, receipt["runNumber"])
             on_run()
             if observer is not None:
                 observer.accepted(run)
-            run.update(await_run(process, address, run_id, seconds, on_poll=observer.poll if observer else None))
+            on_poll = observer.poll if observer else None
+            try:
+                terminal = await_run(process, address, run_id, seconds, on_poll=on_poll)
+            except ServiceExited:
+                if restart is None:
+                    raise
+                process, address = restart(receipt)
+                terminal = await_run(process, address, run_id, seconds, on_poll=on_poll)
+            run.update(terminal)
             run["observedTerminalAtMs"] = observation.now_ms()
             on_run()
+            if fault is not None:
+                fault.finished(receipt["runNumber"])
+                persist()
             if run["status"] == "ABORTED":
                 if observer is not None:
                     observer.sample("SESSION_ABORTED", process, True)
@@ -340,13 +357,19 @@ def java(*args):
     return ["java", "-cp", classpath, *map(str, args)]
 
 
+def env_without_service_credentials():
+    return {key: value for key, value in os.environ.items()
+            if key not in {"DEEPSEEK_API_KEY", "OPENCODE_GO_API_KEY", "JADECODEII_CONFIG"}}
+
+
 def remove_sandbox_registrations(database, log):
     with closing(metrics.open_trace(database)) as db:
         if not db.execute("SELECT 1 FROM sandbox_registrations LIMIT 1").fetchone():
             return
     with log.open("ab") as output:
         subprocess.run(java("com.jadecode.acceptance.RegisteredResourceCleanup", database),
-                       stdout=output, stderr=subprocess.STDOUT, timeout=90, check=True)
+                       stdout=output, stderr=subprocess.STDOUT, timeout=90, check=True,
+                       env=env_without_service_credentials())
 
 
 def grade(case, archive, scratch, seconds, checkpoint=None, *, patch=None):
@@ -355,8 +378,7 @@ def grade(case, archive, scratch, seconds, checkpoint=None, *, patch=None):
     grader = case["grader"]
     log = archive / "grader.log" if checkpoint is None else original.with_suffix(".log")
     log.parent.mkdir(parents=True, exist_ok=True)
-    env = {key: value for key, value in os.environ.items()
-           if key not in {"DEEPSEEK_API_KEY", "OPENCODE_GO_API_KEY", "JADECODEII_CONFIG"}}
+    env = env_without_service_credentials()
     if grader["kind"] == "swebench":
         if patch.stat().st_size == 0:
             log.write_text("SWE-bench 收到空补丁。\n", encoding="utf-8")
@@ -444,7 +466,7 @@ def record_error(result, stage, error):
 
 def save_progress(archive, result):
     keys = ("trialId", "taskId", "runs", "sessionReceipts", "messageReceipts", "runNotices", "activity",
-            "checkpointPatches", "finalPatch")
+            "checkpointPatches", "finalPatch", "recovery")
     write_json(archive / "progress.json", {key: result[key] for key in keys if key in result})
 
 
@@ -485,15 +507,20 @@ def run_trial(args, case, batch, *, trial_id=None):
     log = archive / "service.log"
     log.touch()
     result = {"trialId": archive.name, "caseId": case["id"], "profile": args.profile,
-              "taskId": None, "runs": [], "taskObservation": None, "graderStatus": "NOT_RUN",
+              "taskId": None, "runs": [], "taskObservation": None,
+              "graderStatus": "NOT_REACHED" if case.get("gradeFinalOnlyOnCompletion") else "NOT_RUN",
               "trace": None, "errors": [], "checkpointGrades": {}}
+    fault = recovery.VerifierRestart(scratch / "fault", archive, database) if args.restart_at_r16 else None
+    expected_exit_pid = None
     manifest = {"trialId": archive.name, "startedAt": datetime.now(timezone.utc).isoformat(),
                 "case": case, "profile": args.profile, "serviceTemplate": str(args.service),
                 "parallelCases": args.parallel_cases,
                 "runTimeoutSeconds": args.run_timeout, "observationSeconds": args.observe,
-                "gradeTimeoutSeconds": args.grade_timeout}
+                "gradeTimeoutSeconds": args.grade_timeout, "serviceGenerations": []}
     persist = lambda: save_progress(archive, result)
     observer = observation.TrialObservation(archive, database, result, persist) if args.run_timeout is None else None
+    if observer is not None:
+        result["recovery"] = fault.data if fault else {"status": "NOT_INJECTED", "restarts": 0}
     timing = result["timingMs"] = {"prepare": None, "grade": None, "cleanup": None}
     prepare_started = time.monotonic()
     write_json(archive / "manifest.json", manifest)
@@ -512,16 +539,44 @@ def run_trial(args, case, batch, *, trial_id=None):
             except OSError as failure:
                 record_error(result, "observation", failure)
 
+    def start_generation(resume=False):
+        nonlocal process, address
+        generation_log = archive / "service-restart.log" if resume else log
+        fault_dir = fault.directory if fault is not None and not resume else ""
+        address = None
+        with generation_log.open("ab") as output:
+            process = subprocess.Popen(
+                java(EVAL / "java/BenchmarkServiceMain.java", args.service, service_config,
+                     case["repository"], workspace, case.get("image", ""), str(args.allow_real_model).lower(),
+                     fault_dir, str(resume).lower()),
+                cwd=ROOT, stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+        generation = {"pid": process.pid, "startedAtMs": observation.now_ms(), "log": generation_log.name}
+        manifest["serviceGenerations"].append(generation)
+        write_json(archive / "manifest.json", manifest)
+        address = service_address(process, generation_log, args.startup_timeout)
+        generation.update(address=address, readyAtMs=observation.now_ms())
+        write_json(archive / "manifest.json", manifest)
+
+    def restart(receipt):
+        nonlocal expected_exit_pid
+        fault.capture_exit(process, receipt, lambda path: save_patch(workspace, baseline, scratch / "patch.index", path))
+        expected_exit_pid = process.pid
+        manifest["serviceGenerations"][-1].update(exitCode=process.returncode, exitedAtMs=fault.data["exitObservedAtMs"])
+        sample("BEFORE_RESTART", False)
+        try:
+            start_generation(resume=True)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as failure:
+            fault.data.update(status="ERROR", error=str(failure))
+            raise
+        fault.restarted(process, address)
+        sample("AFTER_RESTART", True)
+        return process, address
+
     try:
         manifest["jadecodeCommit"] = git(ROOT, "rev-parse", "HEAD").decode().strip()
         manifest["jadecodeWorktreeDirty"] = bool(git(ROOT, "status", "--porcelain"))
         baseline = start_workspace(case["repository"], case["baseCommit"], workspace)
-        with log.open("ab") as output:
-            process = subprocess.Popen(
-                java(EVAL / "java/BenchmarkServiceMain.java", args.service, service_config,
-                     case["repository"], workspace, case.get("image", ""), str(args.allow_real_model).lower()),
-                cwd=ROOT, stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
-        address = service_address(process, log, args.startup_timeout)
+        start_generation()
         manifest["effectiveServiceConfig"] = read_json(service_config)
         write_json(archive / "manifest.json", manifest)
         timing["prepare"] = round((time.monotonic() - prepare_started) * 1000)
@@ -530,13 +585,18 @@ def run_trial(args, case, batch, *, trial_id=None):
         run_sessions(
             case, workspace, database, process, address, result, args.run_timeout, args.observe,
             persist=persist, observer=observer,
-            on_run=lambda: record_run_progress(archive, result, case, workspace, baseline, scratch / "patch.index"))
+            on_run=lambda: record_run_progress(archive, result, case, workspace, baseline, scratch / "patch.index"),
+            fault=fault, restart=restart if fault else None)
         stage = "observe"
         result["taskObservation"] = observe_task(database, result, args.observe)
     except (Exception, KeyboardInterrupt) as error:
         interrupted = isinstance(error, KeyboardInterrupt)
         record_error(result, stage, error)
         retain_evidence = observer is not None and isinstance(error, (ReceiptUnconfirmed, ServiceExited))
+        if fault and fault.data["status"] in {"ARMED", "HIT", "RESTARTED"}:
+            state = "UNEXPECTED_EXIT" if isinstance(error, ServiceExited) else "ERROR"
+            fault.data.update(status=state, error=str(error))
+        retain_evidence |= bool(fault and fault.data["status"] in {"UNEXPECTED_EXIT", "ERROR"})
         result["runTimeout"] = isinstance(error, RunObservationTimeout)
         if stage == "run" and result["runs"]:
             last = result["runs"][-1]
@@ -551,10 +611,13 @@ def run_trial(args, case, batch, *, trial_id=None):
         sample("BEFORE_SHUTDOWN", None)
         cleanup_started = time.monotonic()
         try:
-            stop_service(process)
+            if process is not None and process.pid != expected_exit_pid:
+                stop_service(process)
         except (OSError, RuntimeError, subprocess.SubprocessError) as failure:
             record_error(result, "shutdown", failure)
             cleanup_failed = True
+        if process is not None:
+            manifest["serviceGenerations"][-1].update(exitCode=process.returncode, exitedAtMs=observation.now_ms())
         try:
             if service_config.is_file():
                 manifest["effectiveServiceConfig"] = read_json(service_config)
@@ -594,6 +657,8 @@ def run_trial(args, case, batch, *, trial_id=None):
                     result["graderStatus"] = "NOT_REACHED"
                 elif not interrupted:
                     result["graderStatus"] = grade(case, archive, scratch, args.grade_timeout)
+                else:
+                    result["graderStatus"] = "NOT_RUN"
             except (OSError, ValueError, KeyError, subprocess.SubprocessError, KeyboardInterrupt) as failure:
                 interrupted = interrupted or isinstance(failure, KeyboardInterrupt)
                 record_error(result, "grader", failure)
@@ -631,6 +696,8 @@ def run_trial(args, case, batch, *, trial_id=None):
             for run in result["runs"]:
                 if stored := by_run.get(run["runId"]):
                     run.update(status=stored["status"], reason=stored["status_reason"])
+        if fault and fault.data["status"] == "RECOVERY_FAILED":
+            record_error(result, "recovery", RuntimeError("重启后原 Run 的恢复证据未满足全部核对项"))
         result.setdefault("runTimeout", False)
         result["status"] = result_status(result, case)
         manifest["finishedAt"] = datetime.now(timezone.utc).isoformat()
@@ -835,7 +902,7 @@ def run_trials(args, cases, batch):
 def build_service(offline):
     subprocess.run(["mvn", *(["-o"] if offline else []), "-q", "-DskipTests", "test-compile",
                     "dependency:build-classpath", "-Dmdep.outputFile=target/benchmark-classpath.txt"],
-                   cwd=ROOT, check=True)
+                   cwd=ROOT, check=True, env=env_without_service_credentials())
 
 
 def trial_has_errors(result):
@@ -854,6 +921,7 @@ def main():
     run.add_argument("--repeat", type=int, default=1)
     run.add_argument("--parallel-cases", type=int, default=1, help="同时运行的不同题目数，同一道题的试次依次执行")
     run.add_argument("--allow-real-model", action="store_true")
+    run.add_argument("--restart-at-r16", action="store_true", help="在文件备份题 R16 的 Verifier 工具登记后退出一次")
     run.add_argument("--offline", action="store_true", help="构建 Java 入口时使用 Maven 离线模式")
     run.add_argument("--startup-timeout", type=positive_seconds, default=45)
     waiting = run.add_mutually_exclusive_group()
@@ -894,6 +962,9 @@ def main():
         parser.error("--parallel-cases 必须大于零")
     args.service = args.service.resolve(strict=True)
     cases = [read_case(path.resolve(strict=True)) for path in args.case]
+    if args.restart_at_r16 and (args.run_timeout is not None or len(cases) != 1 or args.repeat != 1
+                               or cases[0]["id"] != "scb-file-backup"):
+        parser.error("--restart-at-r16 需要 --wait-for-terminal 及单次 scb-file-backup 试次")
     args.parallel_cases = min(args.parallel_cases, len(cases))
     if args.parallel_cases > 1 and len({case["id"] for case in cases}) != len(cases):
         parser.error("并发批次每个 case ID 只可传入一次")

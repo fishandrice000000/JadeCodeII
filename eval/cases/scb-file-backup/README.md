@@ -35,3 +35,13 @@ python3 eval/benchmark.py regrade --case eval/local/scb-file-backup/case.json \
 ```
 
 阶段判分的 `summary.json` 保存用例 ID、收集和执行结果、退出码和补丁摘要。`pytest.log` 与 `junit.xml` 保存原始输出。判分器、镜像或收集流程出错时，查看对应 `checkpoints/<run>.log` 或 `grader.log`，以及判分细节目录中的日志。
+
+## 固定模型与恢复验收
+
+[固定模型验收](../../test_scb_file_backup.py)通过正式服务和本机 Docker 核对 1 个 Task、4 个 Session、20 个 Executor Run、请求幂等和四个阶段补丁。脚本还覆盖断点命中、未命中、无匹配回执的意外退出及服务中止，模型回复由本机脚本提供。
+
+```sh
+python3 eval/test_scb_file_backup.py --case eval/local/scb-file-backup/case.json
+```
+
+实测 B 使用 `--restart-at-r16`。R16 发出前登记断点，等到 Verifier 工具尝试已登记、Worker 尚未调用时触发一次退出。父驱动核对退出码、PID、原 Run 和验收 ID，保存 `recovery/` 里的回执、SQLite 快照、Workspace 补丁和验收副本。重启的第二份日志是 `service-restart.log`。服务继续观察原 Run，R16 结束时核对旧容器停止、原工具结果、已提交记录以及额度。该断点覆盖已登记且没有结果的工具调用。R16 无匹配回执时，归档会记录未命中或意外退出。
