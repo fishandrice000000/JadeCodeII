@@ -3,6 +3,7 @@ package com.jadecode.harness.context;
 import com.jadecode.harness.model.ModelInputTokenEstimator;
 
 import com.jadecode.harness.context.ContextSummaryStore.ContextSummary;
+import com.jadecode.harness.context.ContextSummaryStore.SummaryAppendix;
 import com.jadecode.harness.model.ContentBlock;
 import com.jadecode.harness.model.ContentBlock.TextBlock;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
@@ -114,10 +115,9 @@ public final class StandardContextCompactor implements ContextCompactor {
 
     /**
      * 选择可压缩的完整历史前缀并生成摘要。压缩请求按窗口限制选择能放下的完整 turn 前缀，
-     * 各次尝试复用同一份输入；生成成功后与累计覆盖端点一起发布。Verifier 的独立
-     * History 压缩随 SPEC 06 接入。
+     * 各次尝试复用同一份输入。生成成功后与累计文件清单和覆盖端点一起发布。
      *
-     * @param execution 需要压缩的 Executor 会话历史
+     * @param execution 需要压缩的 Executor 会话历史或本次 Verifier 独立验收历史
      * @param maxAttempts 本轮摘要生成允许的总尝试次数
      * @return 已提交、无需修改或生成失败的结果及当前最新已提交摘要
      * @throws IllegalArgumentException 允许的尝试次数小于一
@@ -153,13 +153,14 @@ public final class StandardContextCompactor implements ContextCompactor {
         }
         for (int index = boundaries.size() - 1; index >= 0; index--) {
             int end = boundaries.get(index);
-            String transcript = transcript(turns.subList(base + 1, end + 1), includedByRequest, runsById);
+            List<ModelTurn> coveredTurns = turns.subList(base + 1, end + 1);
+            String transcript = transcript(coveredTurns, includedByRequest, runsById);
             ModelInput input = summaryInput(execution, latest, transcript);
             if (ModelInputTokenEstimator.estimateInput(input) > limits.inputWindowTokens()) {
                 // 当前前缀放不进摘要请求窗口，改选更短的完整 turn 前缀
                 continue;
             }
-            return generate(execution, latest, turns.get(end), input, maxAttempts);
+            return generate(execution, latest, coveredTurns, input, maxAttempts);
         }
         return new Result(Status.UNCHANGED, latest);
     }
@@ -214,7 +215,7 @@ public final class StandardContextCompactor implements ContextCompactor {
      * @return 空工具列表的摘要模型输入
      */
     private ModelInput summaryInput(Execution execution, Optional<ContextSummary> latest, String transcript) {
-        String body = PREVIOUS_SUMMARY_HEADING + latest.map(ContextSummary::text).orElse(NO_SUMMARY)
+        String body = PREVIOUS_SUMMARY_HEADING + latest.map(ContextSummary::body).orElse(NO_SUMMARY)
                 + NEW_HISTORY_HEADING + transcript;
         Message message = new Message(Message.Role.USER, List.of(new TextBlock(body)),
                 Optional.of(SessionMessage.Source.HARNESS));
@@ -231,14 +232,15 @@ public final class StandardContextCompactor implements ContextCompactor {
      *
      * @param execution 本次压缩使用的执行描述
      * @param latest 生成摘要时使用的上一份摘要
-     * @param boundary 本次候选覆盖端点所在的模型 turn
+     * @param coveredTurns 生成本次固定输入所用的新增历史，末项为完整批次的覆盖端点
      * @param input 固定的摘要请求输入
      * @param maxAttempts 本次允许的总尝试次数
      * @return 本次压缩结果
      * @throws InterruptedException 生成摘要期间执行线程被中断
      */
-    private Result generate(Execution execution, Optional<ContextSummary> latest, ModelTurn boundary,
+    private Result generate(Execution execution, Optional<ContextSummary> latest, List<ModelTurn> coveredTurns,
             ModelInput input, int maxAttempts) throws InterruptedException {
+        ModelTurn boundary = coveredTurns.getLast();
         String sessionId = execution.sessionId();
         String requestId = "compact-" + sessionId + "-" + boundary.requestId();
         ModelRequest request = new ModelRequest(requestId, execution.runId(), execution.verificationId(),
@@ -257,8 +259,9 @@ public final class StandardContextCompactor implements ContextCompactor {
                     // 空白摘要不可用，按一次失败的生成处理
                     continue;
                 }
+                SummaryAppendix previous = latest.map(ContextSummary::appendix).orElse(SummaryAppendix.EMPTY);
                 ContextSummary candidate = new ContextSummary(sessionId, execution.verificationId(),
-                        boundary.requestId(), text);
+                        boundary.requestId(), text, collectFiles(previous, coveredTurns));
                 try {
                     if (summaries.publish(candidate, latest.map(ContextSummary::coveredThroughRequestId))) {
                         return new Result(Status.COMMITTED,
@@ -275,6 +278,18 @@ public final class StandardContextCompactor implements ContextCompactor {
             }
         }
         return new Result(Status.FAILED, summaries.findLatest(sessionId, execution.verificationId()));
+    }
+
+    /**
+     * 提供累计文件清单的接入点。当前沿用上一份清单。
+     *
+     * @param previous 本作用域上一份已发布的清单，首次生成时为空清单
+     * @param coveredTurns 与本次摘要正文共用的新增历史，从旧端点之后到本次完整批次末尾
+     * @return 本次候选摘要携带的文件清单
+     */
+    private static SummaryAppendix collectFiles(SummaryAppendix previous, List<ModelTurn> coveredTurns) {
+        // TODO(SPEC 10)：从 coveredTurns 的成功读写回执累计路径。
+        return previous;
     }
 
     /**

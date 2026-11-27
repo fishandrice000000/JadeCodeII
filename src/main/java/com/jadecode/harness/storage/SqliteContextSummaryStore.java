@@ -34,7 +34,7 @@ public final class SqliteContextSummaryStore implements ContextSummaryStore {
     }
 
     /**
-     * 读取指定会话与作用域最近已提交的摘要。
+     * 读取指定会话与作用域最近已提交的摘要。当前表只保存正文与端点，读出的记录携带空文件清单。
      *
      * @param sessionId 原 Session ID
      * @param verificationId 独立验收 ID，读取 Executor 的 Session History 摘要时为空
@@ -57,7 +57,7 @@ public final class SqliteContextSummaryStore implements ContextSummaryStore {
                         return Optional.empty();
                     }
                     return Optional.of(new ContextSummary(sessionId, verificationId,
-                            rows.getString("endpoint"), rows.getString("summary_text")));
+                            rows.getString("endpoint"), rows.getString("summary_text"), SummaryAppendix.EMPTY));
                 }
             }
         });
@@ -73,12 +73,13 @@ public final class SqliteContextSummaryStore implements ContextSummaryStore {
      * @return 已原子发布时为 true，基线已被其他摘要推进时为 false
      * @throws IllegalArgumentException 摘要为空、覆盖端点不属于该历史、位置未推进，或工具批次结果尚未齐备
      * @throws java.util.NoSuchElementException 会话不存在
+     * @throws UnsupportedOperationException 待写入的文件清单非空，当前摘要表尚未保存文件清单
      */
     @Override
     public boolean publish(ContextSummary summary, Optional<String> expectedPreviousRequestId) {
         Objects.requireNonNull(summary, "summary");
         Objects.requireNonNull(expectedPreviousRequestId, "expectedPreviousRequestId");
-        if (summary.text().isBlank()) {
+        if (summary.body().isBlank()) {
             throw new IllegalArgumentException("摘要正文不能为空白");
         }
         String scope = scopeOf(summary.verificationId());
@@ -101,6 +102,10 @@ public final class SqliteContextSummaryStore implements ContextSummaryStore {
                         "摘要覆盖端点未推进: " + summary.coveredThroughRequestId());
             }
             requireCompleteBatch(jdbc, summary.coveredThroughRequestId());
+            // TODO(SPEC 10)：同一条写入语句保存清单与正文后，开放非空清单的发布。
+            if (!summary.appendix().equals(SummaryAppendix.EMPTY)) {
+                throw new UnsupportedOperationException("当前摘要表尚未保存文件清单");
+            }
             boolean verifier = summary.verificationId().isPresent();
             String owner = verifier ? "verifier_run_id" : "session_id";
             String endpoint = verifier ? "covered_through_verifier_turn_id" : "covered_through_executor_turn_id";
@@ -110,7 +115,7 @@ public final class SqliteContextSummaryStore implements ContextSummaryStore {
                             + endpoint + " = excluded." + endpoint + ", summary_text = excluded.summary_text")) {
                 upsert.setString(1, summary.verificationId().orElse(summary.sessionId()));
                 upsert.setString(2, summary.coveredThroughRequestId());
-                upsert.setString(3, summary.text());
+                upsert.setString(3, summary.body());
                 upsert.executeUpdate();
             }
             return true;

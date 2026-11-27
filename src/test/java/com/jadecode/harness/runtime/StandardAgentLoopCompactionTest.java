@@ -76,7 +76,7 @@ class StandardAgentLoopCompactionTest {
             assertEquals(StopReason.FINAL_REPLY, fixture.advance(run.execution()));
             // 摘要与累计覆盖端点在同一事务提交，覆盖首个完整 turn
             var summary = fixture.summaries().findLatest(fixture.session().id(), Optional.empty()).orElseThrow();
-            assertEquals("S1: 已写入配置。", summary.text());
+            assertEquals("S1: 已写入配置。", summary.body());
             assertEquals("mr-run-1-t1", summary.coveredThroughRequestId());
             // 新的请求快照以摘要开头，被覆盖的消息与工具结果不再出现
             ModelInput input = latestInput(fixture, run.run().id());
@@ -143,7 +143,7 @@ class StandardAgentLoopCompactionTest {
             assertEquals(StopReason.FINAL_REPLY, fixture.advance(run.execution()));
             var summary = fixture.summaries().findLatest(fixture.session().id(), Optional.empty()).orElseThrow();
             assertEquals("mr-run-1-t1", summary.coveredThroughRequestId());
-            assertEquals("S1: 已整理早期要求。", summary.text());
+            assertEquals("S1: 已整理早期要求。", summary.body());
             // t4 的组装触发一次压缩，t5 的组装不再触发
             assertEquals(1, ((CountingAdapter) counting).compactionRequests().size());
             assertFalse(fixture.harnessTools().compactionRequested(run.execution()));

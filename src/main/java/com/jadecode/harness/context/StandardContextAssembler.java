@@ -1,6 +1,7 @@
 package com.jadecode.harness.context;
 
 import com.jadecode.harness.context.ContextSummaryStore.ContextSummary;
+import com.jadecode.harness.context.ContextSummaryStore.SummaryAppendix;
 import com.jadecode.harness.model.ContentBlock.TextBlock;
 import com.jadecode.harness.model.ContentBlock.ToolResultContent;
 import com.jadecode.harness.model.Message;
@@ -108,7 +109,7 @@ public final class StandardContextAssembler implements ContextAssembler {
                     summary.map(ContextSummary::coveredThroughRequestId));
             instructions += "\n\n" + TASK_CONTEXT_INSTRUCTIONS;
         }
-        summary.ifPresent(value -> messages.add(summaryMessage(value.text())));
+        summary.ifPresent(value -> messages.add(summaryMessage(value)));
         int firstTurn = firstTurnAfter(turns, summary);
         TaskContextSnapshot lastInjection = null;
         for (int index = firstTurn; index < turns.size(); index++) {
@@ -272,13 +273,18 @@ public final class StandardContextAssembler implements ContextAssembler {
     }
 
     /**
-     * 生成摘要对应的 Harness 输入消息。
+     * 把已发布摘要放在该角色正式请求中的历史前缀位置。当前可渲染带空文件清单的正文。
      *
-     * @param summary 已提交的摘要正文
+     * @param summary 同一事务提交的正文、文件清单与端点
      * @return 保留 Harness 来源的摘要消息
+     * @throws UnsupportedOperationException 文件清单非空，尚未接入清单渲染
      */
-    private static Message summaryMessage(String summary) {
-        return new Message(Message.Role.USER, List.of(new TextBlock("上下文摘要:\n" + summary)),
+    private static Message summaryMessage(ContextSummary summary) {
+        // TODO(SPEC 10)：将非空文件清单追加到正文后，作为同一条消息保存到请求快照。
+        if (!summary.appendix().equals(SummaryAppendix.EMPTY)) {
+            throw new UnsupportedOperationException("尚未接入摘要文件清单渲染");
+        }
+        return new Message(Message.Role.USER, List.of(new TextBlock("上下文摘要:\n" + summary.body())),
                 Optional.of(SessionMessage.Source.HARNESS));
     }
 

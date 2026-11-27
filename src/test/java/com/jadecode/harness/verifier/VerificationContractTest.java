@@ -227,7 +227,7 @@ class VerificationContractTest {
             assertEquals(ContextCompactor.Status.COMMITTED, result.status());
             var summary = fixture.database().contextSummaryStore()
                     .findLatest(session.id(), Optional.of(verification.id())).orElseThrow();
-            assertEquals("验收摘要", summary.text());
+            assertEquals("验收摘要", summary.body());
             assertEquals("vr-" + verification.id() + "-t2", summary.coveredThroughRequestId());
             assertTrue(fixture.database().contextSummaryStore()
                     .findLatest(session.id(), Optional.empty()).isEmpty());

@@ -11,6 +11,7 @@ import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.jadecode.harness.context.ContextAssembler.Limits;
 import com.jadecode.harness.context.ContextSummaryStore;
 import com.jadecode.harness.context.ContextSummaryStore.ContextSummary;
+import com.jadecode.harness.context.ContextSummaryStore.SummaryAppendix;
 import com.jadecode.harness.fixture.ContextExecutionFixture;
 import com.jadecode.harness.model.ContentBlock.TextBlock;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
@@ -56,15 +57,18 @@ class SqliteContextSummaryStoreTest {
             ContextSummaryStore store = fixture.database().contextSummaryStore();
             assertTrue(store.findLatest(sessionId, Optional.empty()).isEmpty());
             // 首次发布以空基线为条件
-            ContextSummary first = new ContextSummary(sessionId, Optional.empty(), "mr-" + runId + "-t1", "S1");
+            ContextSummary first = new ContextSummary(sessionId, Optional.empty(), "mr-" + runId + "-t1", "S1",
+                    SummaryAppendix.EMPTY);
             assertTrue(store.publish(first, Optional.empty()));
             assertEquals(Optional.of(first), store.findLatest(sessionId, Optional.empty()));
             // 增量发布以上一份端点为条件，读取到新的累计覆盖
-            ContextSummary second = new ContextSummary(sessionId, Optional.empty(), "mr-" + runId + "-t2", "S2");
+            ContextSummary second = new ContextSummary(sessionId, Optional.empty(), "mr-" + runId + "-t2", "S2",
+                    SummaryAppendix.EMPTY);
             assertTrue(store.publish(second, Optional.of("mr-" + runId + "-t1")));
             assertEquals(Optional.of(second), store.findLatest(sessionId, Optional.empty()));
             // 基线已被推进时丢弃候选，读取仍返回最新已提交摘要
-            ContextSummary stale = new ContextSummary(sessionId, Optional.empty(), "mr-" + runId + "-t2", "S3");
+            ContextSummary stale = new ContextSummary(sessionId, Optional.empty(), "mr-" + runId + "-t2", "S3",
+                    SummaryAppendix.EMPTY);
             assertFalse(store.publish(stale, Optional.empty()));
             assertEquals(Optional.of(second), store.findLatest(sessionId, Optional.empty()));
             // 重启后仍使用同一份摘要与覆盖端点
@@ -88,7 +92,8 @@ class SqliteContextSummaryStoreTest {
             ContextSummaryStore store = fixture.database().contextSummaryStore();
             // 不在该会话历史中的端点
             assertThrows(IllegalArgumentException.class, () -> store.publish(
-                    new ContextSummary(sessionId, Optional.empty(), "mr-missing-t1", "S"), Optional.empty()));
+                    new ContextSummary(sessionId, Optional.empty(), "mr-missing-t1", "S", SummaryAppendix.EMPTY),
+                    Optional.empty()));
             // 端点属于其他会话
             Session other = TaskSessions.create(fixture.database(), folder.resolve("other-workspace"));
             MessageReceipt receipt = (MessageReceipt) fixture.store().acceptUserMessage(other.id(), "other-1",
@@ -96,31 +101,34 @@ class SqliteContextSummaryStoreTest {
             assertTrue(fixture.store().tryStartRun(receipt.runId()) == ExecutionStore.StartResult.STARTED);
             seedTextTurn(fixture, receipt.runId(), 1);
             assertThrows(IllegalArgumentException.class, () -> store.publish(new ContextSummary(sessionId,
-                    Optional.empty(), "mr-" + receipt.runId() + "-t1", "S"), Optional.empty()));
+                    Optional.empty(), "mr-" + receipt.runId() + "-t1", "S", SummaryAppendix.EMPTY), Optional.empty()));
             // 位置必须严格推进
-            assertTrue(store.publish(new ContextSummary(sessionId, Optional.empty(), "mr-" + runId + "-t2", "S2"),
+            assertTrue(store.publish(
+                    new ContextSummary(sessionId, Optional.empty(), "mr-" + runId + "-t2", "S2", SummaryAppendix.EMPTY),
                     Optional.empty()));
             assertThrows(IllegalArgumentException.class, () -> store.publish(
-                    new ContextSummary(sessionId, Optional.empty(), "mr-" + runId + "-t2", "S2"), Optional.of("mr-"
+                    new ContextSummary(sessionId, Optional.empty(), "mr-" + runId + "-t2", "S2", SummaryAppendix.EMPTY),
+                    Optional.of("mr-"
                             + runId + "-t2")));
             assertThrows(IllegalArgumentException.class, () -> store.publish(
-                    new ContextSummary(sessionId, Optional.empty(), "mr-" + runId + "-t1", "S1"),
+                    new ContextSummary(sessionId, Optional.empty(), "mr-" + runId + "-t1", "S1", SummaryAppendix.EMPTY),
                     Optional.of("mr-" + runId + "-t2")));
             // 尚无完整回复或仍有调用缺少结果的端点不能作为覆盖边界
             seedRequest(fixture, runId, 3);
             assertThrows(IllegalArgumentException.class, () -> store.publish(
-                    new ContextSummary(sessionId, Optional.empty(), "mr-" + runId + "-t3", "S3"),
+                    new ContextSummary(sessionId, Optional.empty(), "mr-" + runId + "-t3", "S3", SummaryAppendix.EMPTY),
                     Optional.of("mr-" + runId + "-t2")));
             seedToolReply(fixture, runId, 3);
             assertThrows(IllegalArgumentException.class, () -> store.publish(
-                    new ContextSummary(sessionId, Optional.empty(), "mr-" + runId + "-t3", "S3"),
+                    new ContextSummary(sessionId, Optional.empty(), "mr-" + runId + "-t3", "S3", SummaryAppendix.EMPTY),
                     Optional.of("mr-" + runId + "-t2")));
             // 空白摘要与未知会话
             assertThrows(IllegalArgumentException.class, () -> store.publish(
-                    new ContextSummary(sessionId, Optional.empty(), "mr-" + runId + "-t2", " "),
+                    new ContextSummary(sessionId, Optional.empty(), "mr-" + runId + "-t2", " ", SummaryAppendix.EMPTY),
                     Optional.of("mr-" + runId + "-t2")));
             assertThrows(NoSuchElementException.class, () -> store.publish(
-                    new ContextSummary("session-missing", Optional.empty(), "mr-" + runId + "-t2", "S"),
+                    new ContextSummary("session-missing", Optional.empty(), "mr-" + runId + "-t2", "S",
+                            SummaryAppendix.EMPTY),
                     Optional.empty()));
         }
     }
@@ -149,14 +157,14 @@ class SqliteContextSummaryStoreTest {
             ContextSummaryStore store = fixture.database().contextSummaryStore();
             // 验收作用域独立发布，不影响 Executor 摘要
             ContextSummary verification = new ContextSummary(sessionId, Optional.of("verification-1"), "vr-1",
-                    "验收摘要");
+                    "验收摘要", SummaryAppendix.EMPTY);
             assertTrue(store.publish(verification, Optional.empty()));
             assertEquals(Optional.of(verification), store.findLatest(sessionId, Optional.of("verification-1")));
             assertTrue(store.findLatest(sessionId, Optional.empty()).isEmpty());
             // Executor 摘要的端点也可以位于允许发布的位置
             assertTrue(store.publish(new ContextSummary(sessionId, Optional.empty(), "mr-" + runId + "-t1",
-                    "会话摘要"), Optional.empty()));
-            assertEquals("会话摘要", store.findLatest(sessionId, Optional.empty()).orElseThrow().text());
+                    "会话摘要", SummaryAppendix.EMPTY), Optional.empty()));
+            assertEquals("会话摘要", store.findLatest(sessionId, Optional.empty()).orElseThrow().body());
         }
     }
 

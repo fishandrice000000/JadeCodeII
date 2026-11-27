@@ -14,6 +14,7 @@ import com.jadecode.harness.context.ContextAssembler.Limits;
 import com.jadecode.harness.context.ContextCompactor.Result;
 import com.jadecode.harness.context.ContextCompactor.Status;
 import com.jadecode.harness.context.ContextSummaryStore.ContextSummary;
+import com.jadecode.harness.context.ContextSummaryStore.SummaryAppendix;
 import com.jadecode.harness.fixture.ContextExecutionFixture;
 import com.jadecode.harness.fixture.ContextExecutionFixture.StartedRun;
 import com.jadecode.harness.model.ContentBlock.TextBlock;
@@ -62,6 +63,21 @@ class StandardContextCompactorTest {
     /** 同一测试方法内依次打开的设施使用不同子目录，避免复用同一数据库文件。 */
     private int fixtureSequence;
 
+    /** 核对清单的路径去重、排序、写入优先及构造后的不可变性。 */
+    @Test
+    void appendixKeepsImmutableOrderedFileGroups() {
+        var reads = new ArrayList<>(List.of("z", "w", "a", "z"));
+        var writes = new ArrayList<>(List.of("x", "w", "x"));
+        SummaryAppendix appendix = new SummaryAppendix(reads, writes);
+        reads.clear();
+        writes.clear();
+
+        assertEquals(List.of("a", "z"), appendix.readFiles());
+        assertEquals(List.of("w", "x"), appendix.writtenFiles());
+        assertThrows(UnsupportedOperationException.class, () -> appendix.readFiles().clear());
+        assertThrows(UnsupportedOperationException.class, () -> appendix.writtenFiles().clear());
+    }
+
     /**
      * 核对以上一份摘要和新增完整前缀生成新摘要，覆盖端点与预期基线一致。
      */
@@ -75,14 +91,14 @@ class StandardContextCompactorTest {
             }
             String sessionId = fixture.session().id();
             assertTrue(fixture.summaries().publish(
-                    new ContextSummary(sessionId, Optional.empty(), "mr-run-1-t2", "S2: 前两轮摘要。"),
+                    new ContextSummary(sessionId, Optional.empty(), "mr-run-1-t2", "S2: 前两轮摘要。", SummaryAppendix.EMPTY),
                     Optional.empty()));
             StandardContextCompactor compactor = compactor(fixture, adapter, LIMITS, 2);
 
             Result result = compactor.compact(run.execution(), 3);
             assertEquals(Status.COMMITTED, result.status());
             ContextSummary committed = result.summary().orElseThrow();
-            assertEquals("S4: 累计摘要。", committed.text());
+            assertEquals("S4: 累计摘要。", committed.body());
             assertEquals("mr-run-1-t4", committed.coveredThroughRequestId());
             // 摘要输入固定为旧摘要与新增的完整 turn 前缀，保留最近两个完整 turn
             ModelRequest request = adapter.requests().getFirst();
@@ -214,7 +230,8 @@ class StandardContextCompactorTest {
                 seedTextTurn(fixture, run.run().id(), turn, "要求 " + turn);
             }
             String sessionId = fixture.session().id();
-            ContextSummary previous = new ContextSummary(sessionId, Optional.empty(), "mr-run-1-t1", "S1");
+            ContextSummary previous = new ContextSummary(sessionId, Optional.empty(), "mr-run-1-t1", "S1",
+                    SummaryAppendix.EMPTY);
             assertTrue(fixture.summaries().publish(previous, Optional.empty()));
 
             Result result = compactor(fixture, adapter, LIMITS, 0).compact(run.execution(), 2);
@@ -262,7 +279,8 @@ class StandardContextCompactorTest {
                 seedTextTurn(fixture, run.run().id(), turn, "要求 " + turn);
             }
             String sessionId = fixture.session().id();
-            ContextSummary previous = new ContextSummary(sessionId, Optional.empty(), "mr-run-1-t1", "S1");
+            ContextSummary previous = new ContextSummary(sessionId, Optional.empty(), "mr-run-1-t1", "S1",
+                    SummaryAppendix.EMPTY);
             assertTrue(fixture.summaries().publish(previous, Optional.empty()));
 
             Result result = compactor(fixture, adapter, LIMITS, 0).compact(run.execution(), 3);
@@ -286,8 +304,10 @@ class StandardContextCompactorTest {
             }
             String sessionId = fixture.session().id();
             assertTrue(fixture.summaries().publish(
-                    new ContextSummary(sessionId, Optional.empty(), "mr-run-1-t1", "S1"), Optional.empty()));
-            ContextSummary competing = new ContextSummary(sessionId, Optional.empty(), "mr-run-1-t3", "S3");
+                    new ContextSummary(sessionId, Optional.empty(), "mr-run-1-t1", "S1", SummaryAppendix.EMPTY),
+                    Optional.empty()));
+            ContextSummary competing = new ContextSummary(sessionId, Optional.empty(), "mr-run-1-t3", "S3",
+                    SummaryAppendix.EMPTY);
             adapter.beforeReturn(ignored -> assertTrue(fixture.summaries().publish(competing,
                     Optional.of("mr-run-1-t1"))));
 
@@ -320,7 +340,7 @@ class StandardContextCompactorTest {
             assertTrue(fixture.harnessTools().compactionRequested(run.execution()));
             // 摘要是否覆盖该 turn 不参与判断
             assertTrue(fixture.summaries().publish(new ContextSummary(fixture.session().id(), Optional.empty(),
-                    "mr-run-1-t1", "S"), Optional.empty()));
+                    "mr-run-1-t1", "S", SummaryAppendix.EMPTY), Optional.empty()));
             assertTrue(fixture.harnessTools().compactionRequested(run.execution()));
             // 下一份模型请求保存后，紧邻批次不再是压缩请求所在的 turn
             seedRequest(fixture, runId, 2);

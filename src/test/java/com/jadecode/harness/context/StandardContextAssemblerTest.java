@@ -17,6 +17,7 @@ import com.jadecode.harness.context.ContextAssembler.Limits;
 import com.jadecode.harness.context.ContextAssembler.Request;
 import com.jadecode.harness.context.ContextAssembler.WindowStatus;
 import com.jadecode.harness.context.ContextSummaryStore.ContextSummary;
+import com.jadecode.harness.context.ContextSummaryStore.SummaryAppendix;
 import com.jadecode.harness.fixture.ContextExecutionFixture;
 import com.jadecode.harness.fixture.ContextExecutionFixture.StartedRun;
 import com.jadecode.harness.fixture.InMemoryContextSummaryStore;
@@ -119,7 +120,8 @@ class StandardContextAssemblerTest {
             fixture.complete(second.run().id());
             String sessionId = fixture.session().id();
             assertTrue(fixture.summaries().publish(
-                    new ContextSummary(sessionId, Optional.empty(), "mr-run-1-t1", "S1: 已创建 notes.txt。"),
+                    new ContextSummary(sessionId, Optional.empty(), "mr-run-1-t1", "S1: 已创建 notes.txt。",
+                            SummaryAppendix.EMPTY),
                     Optional.empty()));
             StartedRun third = fixture.startRun("再补充一行。", 8);
             assertEquals(StopReason.FINAL_REPLY, fixture.advance(third.execution()));
@@ -435,7 +437,7 @@ class StandardContextAssemblerTest {
             assertEquals(ModelInputTokenEstimator.estimateInput(changed.input()), changed.estimatedInputTokens());
             // 摘要替换历史前缀后同样重新估算整份输入
             assertTrue(fixture.summaries().publish(new ContextSummary(fixture.session().id(), Optional.empty(),
-                    requestId, "S"), Optional.empty()));
+                    requestId, "S", SummaryAppendix.EMPTY), Optional.empty()));
             Assembly compacted = assemble(fixture, run.execution(), List.of(), wide);
             assertEquals(ModelInputTokenEstimator.estimateInput(compacted.input()), compacted.estimatedInputTokens());
         }

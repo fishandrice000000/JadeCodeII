@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.jadecode.harness.context.ContextAssembler;
 import com.jadecode.harness.context.ContextSummaryStore.ContextSummary;
+import com.jadecode.harness.context.ContextSummaryStore.SummaryAppendix;
 import com.jadecode.harness.context.HarnessContextTools;
 import com.jadecode.harness.fixture.ContextExecutionFixture;
 import com.jadecode.harness.fixture.TaskTestSupport;
@@ -374,7 +375,8 @@ class TaskMemoryContextTest {
             var second = fixture.startRun("加载新版", 8);
             assertEquals(StopReason.FINAL_REPLY, fixture.advance(second.execution()));
             fixture.complete(second.run().id());
-            var summary = new ContextSummary(session.id(), Optional.empty(), "mr-run-1-t1", "旧历史摘要");
+            var summary = new ContextSummary(session.id(), Optional.empty(), "mr-run-1-t1", "旧历史摘要",
+                    SummaryAppendix.EMPTY);
             assertTrue(fixture.database().contextSummaryStore().publish(summary, Optional.empty()));
 
             var third = fixture.startRun("重放保留的新版", 8);
@@ -405,7 +407,8 @@ class TaskMemoryContextTest {
             assertEquals(StopReason.FINAL_REPLY, fixture.advance(run.execution()));
             fixture.appendUserMessage("补充请求");
             assertTrue(fixture.database().contextSummaryStore().publish(
-                    new ContextSummary(sessionId, Optional.empty(), "mr-run-1-t1", "已提交摘要"), Optional.empty()));
+                    new ContextSummary(sessionId, Optional.empty(), "mr-run-1-t1", "已提交摘要", SummaryAppendix.EMPTY),
+                    Optional.empty()));
             assertTrue(fixture.store().readTurnProgress("mr-run-1-t2").isEmpty());
             fixture.reopen(new ScriptedModelAdapter(Map.of(
                     "mr-run-1-t2", List.of(toolCallReply(TaskToolNames.READ_TASK_MEMORY))), textReply("完成")));
