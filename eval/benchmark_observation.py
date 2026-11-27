@@ -1,6 +1,7 @@
 """低频采集长程试次的进度、用量与资源，保留 Run 诊断证据。"""
 
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -17,6 +18,12 @@ RUN_NOTICE_SECONDS = 1800
 
 def now_ms():
     return time.time_ns() // 1_000_000
+
+
+def local_environment():
+    """评测用的子进程不使用模型凭据。"""
+    return {key: value for key, value in os.environ.items()
+            if key not in {"DEEPSEEK_API_KEY", "OPENCODE_GO_API_KEY", "JADECODEII_CONFIG"}}
 
 
 def read_activity(db, run_id):
@@ -102,7 +109,7 @@ def container_states(names):
     if not names:
         return {}
     result = subprocess.run(["docker", "ps", "-a", "--format", "{{.Names}}\t{{.State}}"], check=True,
-                            capture_output=True, text=True, timeout=10)
+                            capture_output=True, text=True, timeout=10, env=local_environment())
     running = dict(line.split("\t", 1) for line in result.stdout.splitlines())
     return {name: running.get(name, "absent") for name in sorted(names)}
 
@@ -128,12 +135,20 @@ class TrialObservation:
     def accepted(self, run):
         self.active_run = run["runId"]
         self.notice_at = time.monotonic() + max(0, RUN_NOTICE_SECONDS - (now_ms() - run["acceptedAtMs"]) / 1000)
+        current = self.result.setdefault("activity", {})
+        current.update(runId=self.active_run, startedAtMs=run["acceptedAtMs"], status="ACCEPTED", phase=None,
+                       lastProgressAtMs=run["acceptedAtMs"], elapsedMs=max(0, now_ms() - run["acceptedAtMs"]))
 
     def poll(self, process, latest):
         if self.active_run is None:
             return
         clock = time.monotonic()
         reached = self.active_run not in self.notified and clock >= self.notice_at
+        current = self.result["activity"]
+        if latest and (current["status"], current["phase"]) != (latest["status"], latest.get("phase")):
+            current.update(status=latest["status"], phase=latest.get("phase"),
+                           elapsedMs=max(0, now_ms() - current["startedAtMs"]))
+            self.save_progress()
         if latest and latest["status"] in {"COMPLETED", "ABORTED"}:
             self.active_run = None
             return
@@ -189,9 +204,14 @@ class TrialObservation:
             output.write(json.dumps(result, ensure_ascii=False) + "\n")
         self.next_sample = time.monotonic() + SAMPLE_INTERVAL
         current = self.result["runs"][-1] if self.result["runs"] else {}
+        sessions = self.result.get("sessionReceipts", ())
         accepted = current.get("acceptedAtMs")
-        self.result["activity"] = {"sample": result, "sessionNumber": current.get("sessionNumber"),
-                                   "runId": self.active_run, "startedAtMs": accepted,
-                                   "elapsedMs": max(0, at - accepted) if self.active_run and accepted else None}
+        activity = self.result.setdefault("activity", {})
+        activity.update(sample=result, sessionNumber=sessions[-1]["sessionNumber"] if sessions else None,
+                        runId=self.active_run, elapsedMs=max(0, at - accepted) if self.active_run and accepted else None)
+        if run := result.get("run"):
+            activity.update(status=run["status"], phase=run["phase"], lastProgressAtMs=run["lastProgressAtMs"])
+        elif event == "SESSION_START":
+            activity.update(status=event, phase=None, startedAtMs=None, lastProgressAtMs=None)
         self.save_progress()
         return result

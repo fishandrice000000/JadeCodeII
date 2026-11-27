@@ -70,10 +70,13 @@ python3 eval/benchmark.py run \
 ```sh
 python3 eval/benchmark.py collect path/to/trace.sqlite
 python3 eval/benchmark.py summarize eval/results/tuning-baseline
+python3 eval/benchmark.py report path/to/long-trial
 python3 eval/test_benchmark.py
 ```
 
 `summary.csv` 可从归档重建。固定模型验收脚本使用本机 Sandbox，覆盖退回后交付、额度耗尽、跨 Session 发布和同一 Session 连续 Run。Benchmark 命令返回 0 表示采集批次正常收尾，任务质量见各试次状态。启动、采集、清理或判分器出错时返回 2，并保留诊断记录。
+
+长程模式额外保存 `long-report.md` 和 `long-report.json`，可用 `report` 从同一试次的归档重算。备份调度题的报告包含原始规则、Task 版本正文、相关模型输入和对应官测的证据。[题目与报告说明](cases/scb-file-backup/README.md#试次报告)
 
 试次的 `result.json` 在 `trace.tokenUsage` 中保存模型调用次数、用量和命中率。批次的 `token-usage.json` 按 Provider、模型、用途、首尝试或重试，以及 Executor 的 Session 首次请求、后续 Run 首请求和 Run 内续轮提供汇总。`collect` 从试次的 `trace.sqlite` 复算；`summarize` 从各份 `result.json` 重建批次结果。
 

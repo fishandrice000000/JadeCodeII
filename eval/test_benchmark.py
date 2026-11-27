@@ -170,7 +170,8 @@ def check_long_notice():
     archive_writes = []
     run = {"runId": "run-1", "acceptedAtMs": 1_000}
     result = {"trialId": "check-long-notice", "runs": [run]}
-    saved = bench.observation.TrialObservation(None, None, result, lambda: archive_writes.append(elapsed))
+    saved = bench.observation.TrialObservation(None, None, result,
+                                               lambda: archive_writes.append((elapsed, len(result["runNotices"]))))
     process = Mock(pid=42, returncode=None)
     process.poll.return_value = None
 
@@ -196,7 +197,18 @@ def check_long_notice():
     assert terminal == {"runId": "run-1", "status": "COMPLETED"}
     notice, = result["runNotices"]
     assert notice["runId"] == "run-1" and notice["afterSeconds"] == 1_800
-    assert notice["activity"]["lastProgressAtMs"] == 1_000 and archive_writes == [1_800]
+    assert notice["activity"]["lastProgressAtMs"] == 1_000 and (1_800, 1) in archive_writes
+
+
+def check_lost_terminal_receipt():
+    for status in ("COMPLETED", "ABORTED", "RUNNING"):
+        result = {"runs": [{"runId": "run-5"}], "trace": {"tasks": [{"runs": [
+            {"id": "run-5", "status": status, "status_reason": None},
+        ]}]}}
+        with patch.object(bench, "record_run_progress") as capture:
+            bench.reconcile_run_progress(None, result, None, None, "base", None)
+        assert result["runs"][0]["status"] == status
+        assert capture.call_count == int(status == "COMPLETED")
 
 
 def check_usage_formula():
@@ -226,6 +238,7 @@ def check_usage_formula():
 def main():
     check_poll_retry()
     check_long_notice()
+    check_lost_terminal_receipt()
     check_usage_formula()
     with tempfile.TemporaryDirectory(prefix="jadecodeii-benchmark-smoke-") as temporary:
         root = Path(temporary)

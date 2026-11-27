@@ -34,6 +34,8 @@ python3 eval/benchmark.py regrade --case eval/local/scb-file-backup/case.json \
   --trial "$trial" --checkpoint 11 --output "$regrade_output"
 ```
 
+手头只有补丁时，可用 `--patch "$patch"` 指定补丁文件，并提供对应阶段和同一份准备清单。
+
 阶段判分的 `summary.json` 保存用例 ID、收集和执行结果、退出码和补丁摘要。`pytest.log` 与 `junit.xml` 保存原始输出。判分器、镜像或收集流程出错时，查看对应 `checkpoints/<run>.log` 或 `grader.log`，以及判分细节目录中的日志。
 
 ## 固定模型与恢复验收
@@ -45,3 +47,25 @@ python3 eval/test_scb_file_backup.py --case eval/local/scb-file-backup/case.json
 ```
 
 实测 B 使用 `--restart-at-r16`。R16 发出前登记断点，等到 Verifier 工具尝试已登记、Worker 尚未调用时触发一次退出。父驱动核对退出码、PID、原 Run 和验收 ID，保存 `recovery/` 里的回执、SQLite 快照、Workspace 补丁和验收副本。重启的第二份日志是 `service-restart.log`。服务继续观察原 Run，R16 结束时核对旧容器停止、原工具结果、已提交记录以及额度。该断点覆盖已登记且没有结果的工具调用。R16 无匹配回执时，归档会记录未命中或意外退出。
+
+## 实测入口
+
+A1、A2 和 B 使用同一份已准备的题目和[服务模板](../../profiles/opencode-go-file-backup-high.json)，各自创建空状态目录和 Workspace。服务从本机配置或 `OPENCODE_GO_API_KEY` 读取凭据，使用 OpenCode Go 的 DeepSeek V4.1 Flash high 档，执行和记忆额度由服务默认配置展开。环境准备、上游对照和固定模型验收完成后，启动 A1。
+
+```sh
+python3 eval/benchmark.py run --offline --allow-real-model --wait-for-terminal \
+  --service eval/profiles/opencode-go-file-backup-high.json \
+  --case eval/local/scb-file-backup/case.json --batch scb-file-backup-stability --profile A1
+```
+
+核对 A1 的归档和用量后，依次以 `--profile A2` 和 `--profile B --restart-at-r16` 使用同一入口。2–4 小时用于预算估算。Run 到 30 分钟时记录一次诊断，服务继续执行到终态。Run 窗口从首条消息受理计至最后一个实际 Run 终态。准备、清理和判分分别计时。
+
+## 试次报告
+
+试次目录包含 `long-report.md` 和 `long-report.json`。报告汇集 Run 进展和 P90、Task 正文及模型输入证据、服务资源、断点恢复和四阶段官测结果。P90 取已完成 Run 的受理至终态时长，按线性插值计算。中止和未终结样本单列。Task 正文的文字命中供复核，模型采用的具体信息来源记为未知。用量按模型和用途统计，订阅模式使用实际 token 与墙钟时长。
+
+```sh
+python3 eval/benchmark.py report "$trial"
+```
+
+离线报告入口从该试次的 SQLite、清单、判分产物和资源采样重算。`result.json` 记录未覆盖的阶段、异常和保留现场的位置。

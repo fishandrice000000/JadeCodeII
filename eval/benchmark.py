@@ -27,6 +27,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
+import benchmark_long_report as long_report
 import benchmark_metrics as metrics
 import benchmark_observation as observation
 import benchmark_recovery as recovery
@@ -80,7 +81,8 @@ def file_digest(path):
 
 
 def git(repo, *args, stdout=subprocess.PIPE, env=None):
-    return subprocess.run(["git", "-C", str(repo), *args], env=env, stdout=stdout, check=True,
+    return subprocess.run(["git", "-C", str(repo), *args], env=observation.local_environment() if env is None else env,
+                          stdout=stdout, check=True,
                           timeout=90).stdout
 
 
@@ -104,7 +106,7 @@ def start_workspace(repository, base, destination):
 
 
 def save_patch(workspace, baseline, index, path):
-    env = {**os.environ, "GIT_INDEX_FILE": str(index)}
+    env = {**observation.local_environment(), "GIT_INDEX_FILE": str(index)}
     git(workspace, "read-tree", baseline, env=env)
     git(workspace, "add", "-A", env=env)
     with path.open("wb") as output:
@@ -275,9 +277,9 @@ def run_sessions(case, workspace, database, process, address, progress, seconds,
             progress["runs"].append(run)
             if fault is not None:
                 fault.accepted(run, receipt["runNumber"])
-            on_run()
             if observer is not None:
                 observer.accepted(run)
+            on_run()
             on_poll = observer.poll if observer else None
             try:
                 terminal = await_run(process, address, run_id, seconds, on_poll=on_poll)
@@ -357,11 +359,6 @@ def java(*args):
     return ["java", "-cp", classpath, *map(str, args)]
 
 
-def env_without_service_credentials():
-    return {key: value for key, value in os.environ.items()
-            if key not in {"DEEPSEEK_API_KEY", "OPENCODE_GO_API_KEY", "JADECODEII_CONFIG"}}
-
-
 def remove_sandbox_registrations(database, log):
     with closing(metrics.open_trace(database)) as db:
         if not db.execute("SELECT 1 FROM sandbox_registrations LIMIT 1").fetchone():
@@ -369,7 +366,7 @@ def remove_sandbox_registrations(database, log):
     with log.open("ab") as output:
         subprocess.run(java("com.jadecode.acceptance.RegisteredResourceCleanup", database),
                        stdout=output, stderr=subprocess.STDOUT, timeout=90, check=True,
-                       env=env_without_service_credentials())
+                       env=observation.local_environment())
 
 
 def grade(case, archive, scratch, seconds, checkpoint=None, *, patch=None):
@@ -378,7 +375,7 @@ def grade(case, archive, scratch, seconds, checkpoint=None, *, patch=None):
     grader = case["grader"]
     log = archive / "grader.log" if checkpoint is None else original.with_suffix(".log")
     log.parent.mkdir(parents=True, exist_ok=True)
-    env = env_without_service_credentials()
+    env = observation.local_environment()
     if grader["kind"] == "swebench":
         if patch.stat().st_size == 0:
             log.write_text("SWE-bench 收到空补丁。\n", encoding="utf-8")
@@ -497,6 +494,20 @@ def record_run_progress(archive, result, case, workspace, baseline, index):
     save_progress(archive, result)
 
 
+def reconcile_run_progress(archive, result, case, workspace, baseline, index):
+    if result["trace"] is None or not result["runs"]:
+        return
+    last = result["runs"][-1]
+    receipt_lost = "status" not in last
+    by_run = {run["id"]: run for task in result["trace"]["tasks"] for run in task["runs"]}
+    for run in result["runs"]:
+        if stored := by_run.get(run["runId"]):
+            run.update(status=stored["status"], reason=stored["status_reason"])
+    if baseline and receipt_lost and last.get("status") == "COMPLETED":
+        # 没有后续消息，当前 Workspace 仍属于 SQLite 已终结的最后一轮交付。
+        record_run_progress(archive, result, case, workspace, baseline, index)
+
+
 def run_trial(args, case, batch, *, trial_id=None):
     archive = batch / (trial_id or uuid.uuid4().hex)
     archive.mkdir(mode=0o700)
@@ -516,7 +527,8 @@ def run_trial(args, case, batch, *, trial_id=None):
                 "case": case, "profile": args.profile, "serviceTemplate": str(args.service),
                 "parallelCases": args.parallel_cases,
                 "runTimeoutSeconds": args.run_timeout, "observationSeconds": args.observe,
-                "gradeTimeoutSeconds": args.grade_timeout, "serviceGenerations": []}
+                "gradeTimeoutSeconds": args.grade_timeout, "restartAtR16": args.restart_at_r16,
+                "serviceGenerations": []}
     persist = lambda: save_progress(archive, result)
     observer = observation.TrialObservation(archive, database, result, persist) if args.run_timeout is None else None
     if observer is not None:
@@ -576,6 +588,7 @@ def run_trial(args, case, batch, *, trial_id=None):
         manifest["jadecodeCommit"] = git(ROOT, "rev-parse", "HEAD").decode().strip()
         manifest["jadecodeWorktreeDirty"] = bool(git(ROOT, "status", "--porcelain"))
         baseline = start_workspace(case["repository"], case["baseCommit"], workspace)
+        manifest["workspaceBaseCommit"] = baseline
         start_generation()
         manifest["effectiveServiceConfig"] = read_json(service_config)
         write_json(archive / "manifest.json", manifest)
@@ -631,6 +644,7 @@ def run_trial(args, case, batch, *, trial_id=None):
             try:
                 metrics.snapshot(database, archive / "trace.sqlite")
                 result["trace"] = metrics.collect(archive / "trace.sqlite")
+                reconcile_run_progress(archive, result, case, workspace, baseline, scratch / "patch.index")
             except (OSError, ValueError, sqlite3.Error) as failure:
                 record_error(result, "trace", failure)
                 cleanup_failed = True
@@ -690,12 +704,7 @@ def run_trial(args, case, batch, *, trial_id=None):
             timing["cleanup"] += round((time.monotonic() - scratch_started) * 1000)
         if cleanup_failed or grading_error or retain_evidence:
             result["retainedWorkDirectory"] = str(scratch)
-        if result["trace"] is not None:
-            # SQLite 是终态来源，覆盖超时或 HTTP 返回前已提交的状态。
-            by_run = {run["id"]: run for task in result["trace"]["tasks"] for run in task["runs"]}
-            for run in result["runs"]:
-                if stored := by_run.get(run["runId"]):
-                    run.update(status=stored["status"], reason=stored["status_reason"])
+        sample("SCRATCH_RETAINED" if scratch.exists() else "SCRATCH_REMOVED", False)
         if fault and fault.data["status"] == "RECOVERY_FAILED":
             record_error(result, "recovery", RuntimeError("重启后原 Run 的恢复证据未满足全部核对项"))
         result.setdefault("runTimeout", False)
@@ -704,6 +713,14 @@ def run_trial(args, case, batch, *, trial_id=None):
         persist()
         write_json(archive / "manifest.json", manifest)
         write_json(archive / "result.json", result)
+        if observer is not None:
+            try:
+                report = long_report.collect(archive)
+                write_json(archive / "long-report.json", report)
+                (archive / "long-report.md").write_text(long_report.render(report), encoding="utf-8")
+            except (OSError, KeyError, TypeError, ValueError, sqlite3.Error) as failure:
+                record_error(result, "report", failure)
+                write_json(archive / "result.json", result)
     print(f"{case['id']} {archive.name} {result['status']} {archive}", flush=True)
     if interrupted:
         raise KeyboardInterrupt
@@ -835,6 +852,8 @@ def read_case(path):
             or checkpoints != sorted(set(checkpoints))
             or (checkpoints and grader["kind"] != "command")):
         raise ValueError("gradeAfterRuns 必须按升序列出不同的中间 Run 序号，使用命令判分")
+    if not isinstance(case.get("gradeFinalOnlyOnCompletion", False), bool):
+        raise ValueError("gradeFinalOnlyOnCompletion 必须是布尔值")
     if not isinstance(case["goal"], str) or not case["goal"].strip():
         raise ValueError("goal 必须为非空字符串")
     if "publishAfterSession" in case:
@@ -861,14 +880,28 @@ def regrade(case, trial, output, checkpoint, seconds):
     if not info or not info["complete"]:
         raise ValueError(f"阶段 {checkpoint} 未交付")
     patch = trial / ("patch.diff" if number is None else f"checkpoints/{number}.diff")
-    if file_digest(patch) != info["sha256"]:
-        raise ValueError(f"阶段 {checkpoint} 的补丁摘要不符")
-    output.mkdir(mode=0o700, parents=True)
+    return regrade_patch(case, patch, output, checkpoint, seconds, trial_id=trial.name, expected_sha=info["sha256"])
+
+
+def regrade_patch(case, patch, output, checkpoint, seconds, *, trial_id=None, expected_sha=None):
+    if not case.get("provenance"):
+        raise ValueError("复判需要带固定输入清单的题目")
+    number = None if checkpoint == "final" else int(checkpoint)
     with tempfile.TemporaryDirectory(prefix="jadecodeii-regrade-") as directory:
-        status = grade(case, output, Path(directory), seconds, number, patch=patch)
-    write_json(output / "regrade.json", {"trialId": trial.name, "checkpoint": checkpoint,
-                                        "patchSha256": info["sha256"], "status": status})
-    return status
+        scratch = Path(directory)
+        pinned = scratch / "input.diff"
+        shutil.copyfile(patch, pinned)
+        digest = file_digest(pinned)
+        if expected_sha is not None and digest != expected_sha:
+            raise ValueError(f"阶段 {checkpoint} 的补丁摘要不符")
+        output.mkdir(mode=0o700, parents=True)
+        result = {"trialId": trial_id, "checkpoint": checkpoint, "patchSha256": digest}
+        try:
+            result["status"] = grade(case, output, scratch, seconds, number, patch=pinned)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            result.update(status="ERROR", error=str(error))
+    write_json(output / "regrade.json", result)
+    return result["status"]
 
 
 def positive_seconds(value):
@@ -902,7 +935,7 @@ def run_trials(args, cases, batch):
 def build_service(offline):
     subprocess.run(["mvn", *(["-o"] if offline else []), "-q", "-DskipTests", "test-compile",
                     "dependency:build-classpath", "-Dmdep.outputFile=target/benchmark-classpath.txt"],
-                   cwd=ROOT, check=True, env=env_without_service_credentials())
+                   cwd=ROOT, check=True, env=observation.local_environment())
 
 
 def trial_has_errors(result):
@@ -935,9 +968,13 @@ def main():
     read.add_argument("trace", type=Path)
     merge = commands.add_parser("summarize", help="从所有试次重新生成 summary.csv 和 token-usage.json")
     merge.add_argument("batch", type=Path)
+    report = commands.add_parser("report", help="从固定的试次归档重算长程报告")
+    report.add_argument("trial", type=Path)
     replay = commands.add_parser("regrade", help="在固定输入下独立复判已交付的阶段补丁")
     replay.add_argument("--case", type=Path, required=True)
-    replay.add_argument("--trial", type=Path, required=True)
+    source = replay.add_mutually_exclusive_group(required=True)
+    source.add_argument("--trial", type=Path, help="从试次归档读取已交付补丁并核对摘要")
+    source.add_argument("--patch", type=Path, help="判分一份指定阶段的补丁")
     replay.add_argument("--checkpoint", required=True)
     replay.add_argument("--output", type=Path, required=True)
     replay.add_argument("--grade-timeout", type=positive_seconds, default=1800)
@@ -948,12 +985,19 @@ def main():
     if args.action == "summarize":
         summarize(args.batch)
         return 0
+    if args.action == "report":
+        print(json.dumps(long_report.collect(args.trial.resolve(strict=True)), ensure_ascii=False, indent=2))
+        return 0
     if args.action == "regrade":
         case = read_case(args.case.resolve(strict=True))
         if args.checkpoint not in {"final", *map(str, case.get("gradeAfterRuns", ()))}:
             parser.error("--checkpoint 必须是中间交付 Run 序号或 final")
-        status = regrade(case, args.trial.resolve(strict=True), args.output.resolve(),
-                         args.checkpoint, args.grade_timeout)
+        if args.trial:
+            status = regrade(case, args.trial.resolve(strict=True), args.output.resolve(),
+                             args.checkpoint, args.grade_timeout)
+        else:
+            status = regrade_patch(case, args.patch.resolve(strict=True), args.output.resolve(),
+                                   args.checkpoint, args.grade_timeout)
         print(status)
         return {"PASSED": 0, "FAILED": 1, "ERROR": 2}[status]
     if args.repeat < 1:

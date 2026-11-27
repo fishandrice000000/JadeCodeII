@@ -80,7 +80,8 @@ def create_starter(problem, starter):
         shutil.copyfile(problem / "files" / name, target)
     bench.git(starter, "init", "-q", "--template=")
     bench.git(starter, "add", "--force", "-A")
-    env = {**os.environ, "GIT_AUTHOR_DATE": "2000-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2000-01-01T00:00:00Z"}
+    env = {**bench.observation.local_environment(), "GIT_AUTHOR_DATE": "2000-01-01T00:00:00Z",
+           "GIT_COMMITTER_DATE": "2000-01-01T00:00:00Z"}
     bench.git(starter, "-c", "user.name=JadeCode II Benchmark", "-c", "user.email=benchmark@jadecode.invalid",
               "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "commit", "-qm",
               "SlopCodeBench file_backup public starting tree", env=env)
@@ -89,13 +90,13 @@ def create_starter(problem, starter):
 
 def resolve_image(image):
     result = subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}}", image], check=True,
-                            capture_output=True, text=True, timeout=15)
+                            capture_output=True, text=True, timeout=15, env=bench.observation.local_environment())
     identity = result.stdout.strip()
     if not re.fullmatch(r"sha256:[a-f0-9]{64}", identity):
         raise ValueError(f"无法解析评测镜像 ID: {image}")
     subprocess.run(["docker", "run", "--rm", "--pull=never", "--network=none", "--entrypoint", "python3",
                     identity, "-c", "import yaml; from zoneinfo import ZoneInfo; ZoneInfo('America/New_York')"],
-                   check=True, timeout=30)
+                   check=True, timeout=30, env=bench.observation.local_environment())
     return identity
 
 

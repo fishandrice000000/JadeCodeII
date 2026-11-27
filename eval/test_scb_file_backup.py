@@ -106,6 +106,17 @@ def assert_trial(archive, result, complete=True):
     assert not any(sample["errors"] for sample in samples), samples
     assert any(sample["event"] == "SERVICE_READY" and sample["httpReachable"] for sample in samples)
     assert all(state != "running" for state in samples[-1]["containers"].values())
+    report = bench.read_json(archive / "long-report.json")
+    assert report == bench.long_report.collect(archive)
+    assert report["usage"] == result["trace"]["tokenUsage"]
+    assert report["recovery"]["status"] == result["recovery"]["status"]
+    assert report["runStability"]["accepted"] == len(result["runs"])
+    assert set(report["quality"]) == {"5", "11", "15", "final"}
+    if complete:
+        assert report["tasks"] == 1 and [session["runCount"] for session in report["sessions"]] == [5, 6, 4, 5]
+        assert report["runStability"]["p90CompletedMs"] is not None
+        assert all(rule["originMessages"] and rule["inputSnapshots"] for rule in report["memory"]["rules"])
+        assert report["memory"]["taskVersions"][0]["version"] == 1
     settings = bench.read_json(archive / "manifest.json")["effectiveServiceConfig"]
     assert settings["execution"]["executorReplyLimit"] == 160 and settings["execution"]["verifierReplyLimit"] == 80
     assert settings["taskMaintenance"]["contextWaitSeconds"] == 0 and settings["taskMaintenance"]["curationTurnLimit"] == 20
