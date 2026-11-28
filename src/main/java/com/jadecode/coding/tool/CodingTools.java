@@ -49,8 +49,8 @@ public interface CodingTools extends ToolRecovery, ToolTimeoutPolicy {
     Optional<String> readFileDigest(Path workingDirectory, String relativePath)
             throws IOException, InterruptedException;
 
-    /** 表示首版 Coding 工具接收的参数。 */
-    sealed interface Arguments permits ReadFile, SearchFiles, WriteFile, Shell {
+    /** 表示 Coding 工具的结构化参数。每次模型请求可使用的工具以实际装配的目录为准。 */
+    sealed interface Arguments permits ReadFile, SearchFiles, Grep, WriteFile, EditFile, Shell {
     }
 
     /**
@@ -68,6 +68,55 @@ public interface CodingTools extends ToolRecovery, ToolTimeoutPolicy {
      * @param path 相对于当前工作目录的搜索范围，空值表示工作目录
      */
     record SearchFiles(String query, Optional<String> path) implements Arguments {
+    }
+
+    /**
+     * 描述 grep 的搜索条件。匹配行附带相对路径和行号，前后文另行标识。
+     * 达到匹配数或回执字符额度时提示缩小范围或用 read_file 查看对应行。
+     * 有效范围内零匹配返回成功，路径或表达式无效时返回参数错误。
+     *
+     * @param pattern 正则表达式，literal 为真时按字面文本匹配
+     * @param path 相对文件或目录，缺省使用工作目录
+     * @param glob 文件过滤模式，缺省包含搜索范围内所有符合读取规则的文件
+     * @param literal 是否按字面文本搜索
+     * @param context 每个匹配前后附带的行数，缺省为零
+     * @param limit 匹配行数上限，缺省为二百
+     */
+    record Grep(String pattern, Optional<String> path, Optional<String> glob, boolean literal, int context,
+            int limit) implements Arguments {
+    }
+
+    /**
+     * 描述一次针对单个普通文件的精确编辑。每段原文在同一编辑前版本中须恰好出现一次，
+     * 各段互不重叠。先检查全部替换，再一次写回；定位失败时返回冲突并保留原文件。
+     *
+     * @param path 当前工作目录内目标普通文件的相对路径
+     * @param edits 按模型声明顺序排列的一组替换，至少有一项
+     */
+    record EditFile(String path, List<Replacement> edits) implements Arguments {
+
+        /**
+         * 固定本次调用声明的替换列表。
+         *
+         * @param path 目标文件相对路径
+         * @param edits 单文件替换列表
+         * @throws IllegalArgumentException 替换列表为空
+         */
+        public EditFile {
+            edits = List.copyOf(edits);
+            if (edits.isEmpty()) {
+                throw new IllegalArgumentException("edit_file 至少需要一项替换");
+            }
+        }
+    }
+
+    /**
+     * 描述针对编辑前原文的一处替换。定位时保留空白和换行，空的新文本表示删除。
+     *
+     * @param oldText 用于唯一定位的非空原文
+     * @param newText 替换后的完整文本
+     */
+    record Replacement(String oldText, String newText) {
     }
 
     /**
