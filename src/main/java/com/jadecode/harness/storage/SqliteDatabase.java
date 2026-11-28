@@ -36,6 +36,7 @@ import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.UUID;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -50,7 +51,7 @@ import java.util.concurrent.locks.ReentrantLock;
 public final class SqliteDatabase implements AutoCloseable {
 
     /** 当前 SQLite 表结构的版本，用于识别数据库是否属于当前版本。 */
-    private static final int SCHEMA_VERSION = 5;
+    private static final int SCHEMA_VERSION = 6;
 
     /** 将 Executor 和 Verifier 的 Turn 投影到会话历史所用的统一位置。 */
     static final String SESSION_TURNS = """
@@ -990,9 +991,11 @@ public final class SqliteDatabase implements AutoCloseable {
      * @throws SQLException 列读取失败
      */
     static ToolResult mapToolResult(ResultSet rows) throws SQLException {
+        int exit = rows.getInt("exit_code");
+        OptionalInt exitCode = rows.wasNull() ? OptionalInt.empty() : OptionalInt.of(exit);
         return new ToolResult(rows.getString("tool_call_id"), enumColumn(rows, "status", ToolResult.Status.class),
                 rows.getString("output"), enumColumn(rows, "source", ToolResult.Source.class),
-                optionalColumn(rows, "evidence"));
+                optionalColumn(rows, "evidence"), exitCode);
     }
 
     /**

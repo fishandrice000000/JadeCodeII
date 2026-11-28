@@ -22,16 +22,18 @@ public interface ToolRecovery {
 
     /**
      * 核对原调用的预期效果。Runtime 确认旧环境和子进程停止后，才发起只读核对。
-     * 结构化单文件写入通过比较目标的实际字节与原调用声明的新内容确认预期效果。
+     * 整文件写入按原调用的新内容核对，局部编辑按写盘前持久提交的摘要核对。
      *
      * @param toolCallId 已有启动记录且缺少最终结果的原调用 ID
      * @param block 根据该调用的持久引用读取的原始调用块，支持效果核对
      * @param workingDirectory 原调用使用的宿主机工作目录，验收时为该次验收副本
+     * @param edit 写盘前持久提交的局部编辑计划，未登记时为空
      * @return 关联原调用、来源为 {@link ToolResult.Source#RECONCILIATION} 且附有证据的结果，证据不足时为空
      * @throws IOException 无法读取核对所需的状态
      * @throws InterruptedException 核对期间执行线程被中断
      */
-    Optional<ToolResult> reconcile(String toolCallId, ToolCallBlock block, Path workingDirectory)
+    Optional<ToolResult> reconcile(String toolCallId, ToolCallBlock block, Path workingDirectory,
+            Optional<FileEditIntentStore.Intent> edit)
             throws IOException, InterruptedException;
 
     /** 描述已登记启动且结果缺失时的恢复策略。 */

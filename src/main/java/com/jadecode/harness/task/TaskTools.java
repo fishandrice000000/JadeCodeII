@@ -9,8 +9,8 @@ import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.runtime.AgentLoop.Execution;
 import com.jadecode.harness.task.TaskStore.MemoryItem;
 import com.jadecode.harness.task.TaskStore.Scope;
-import com.jadecode.harness.task.TaskStore.TaskSnapshot;
 import com.jadecode.harness.tool.ToolCatalog;
+import com.jadecode.harness.tool.ToolContracts;
 import com.jadecode.harness.tool.ToolResult;
 import com.jadecode.harness.tool.ToolRoute;
 import java.util.ArrayList;
@@ -18,11 +18,12 @@ import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 
 /**
  * 由 Harness 直接执行的 Task 工具。
  * {@code memory_note} 保存候选记忆，默认限定到当前 Workspace，也可显式选择共享范围；
- * {@code read_task_memory} 返回最新已发布版本、全部 Workspace 分组内容和覆盖区间。
+ * {@code read_task_memory} 按固定版本返回一页已发布 Task 内容。
  * 工具失败以 {@link ToolResult.Status#FAILURE} 交付，不中断同批其他调用。
  */
 public final class TaskTools {
@@ -36,16 +37,13 @@ public final class TaskTools {
                     "提出一条候选 Task 记忆。默认适用于当前 Workspace；scope=shared 时适用于共享范围。"
                             + "Harness 按原 Tool Call 溯源并去重，候选由 Task Maintainer 合并。",
                     memoryNoteSchema()),
-            new ModelInput.ToolDefinition(TaskToolNames.READ_TASK_MEMORY,
-                    "读取当前 Session 绑定 Task 的最新已发布版本、共享与各 Workspace 的记忆以及覆盖区间。"
-                            + "可选 version 参数用于读取同一 Task 的历史版本。",
-                    readTaskSchema()));
+            ToolContracts.definition(TaskToolNames.READ_TASK_MEMORY));
 
     /** 保存候选笔记和 Task 快照。 */
     private final TaskStore store;
 
-    /** 读取最新已发布版本。 */
-    private final TaskMaintainer maintainer;
+    /** 读取已发布 Task 版本的一页。 */
+    private final TaskMemoryPageReader pageReader;
 
     /**
      * 创建 Task 工具集。
@@ -55,7 +53,7 @@ public final class TaskTools {
      */
     public TaskTools(TaskStore store, TaskMaintainer maintainer) {
         this.store = Objects.requireNonNull(store, "store");
-        this.maintainer = Objects.requireNonNull(maintainer, "maintainer");
+        this.pageReader = new StandardTaskMemoryPageReader(Objects.requireNonNull(maintainer, "maintainer"));
     }
 
     /**
@@ -82,10 +80,11 @@ public final class TaskTools {
      * @param toolCallId 该调用的持久 ID
      * @param block 原始调用块
      * @param execution 当前 Executor 执行描述
+     * @param excerptChars 读取回执的字符额度
      * @return 成功回执或说明失败原因的结果
      * @throws IllegalArgumentException 工具名不属于 Task 工具
      */
-    public ToolResult execute(String toolCallId, ToolCallBlock block, Execution execution) {
+    public ToolResult execute(String toolCallId, ToolCallBlock block, Execution execution, int excerptChars) {
         Objects.requireNonNull(toolCallId, "toolCallId");
         Objects.requireNonNull(block, "block");
         Objects.requireNonNull(execution, "execution");
@@ -96,7 +95,7 @@ public final class TaskTools {
             return saveNote(toolCallId, block, execution);
         }
         if (TaskToolNames.READ_TASK_MEMORY.equals(block.name())) {
-            return read(toolCallId, block, execution);
+            return read(toolCallId, block, execution, excerptChars);
         }
         throw new IllegalArgumentException("未知的 Task 工具: " + block.name());
     }
@@ -141,39 +140,27 @@ public final class TaskTools {
     }
 
     /**
-     * 读取 Task 内容，默认读取最新版，指定 version 时读取历史版本。
+     * 校验模型参数，从 Session 绑定的已发布版本读取一页。
      *
-     * @param toolCallId 当前调用 ID
+     * @param toolCallId 当前调用标识
      * @param block 原始调用块
      * @param execution 当前执行描述
-     * @return 完整 Task 内容或失败说明
+     * @param excerptChars 回执字符额度
+     * @return 本页或错误回执
      */
-    private ToolResult read(String toolCallId, ToolCallBlock block, Execution execution) {
-        Optional<Long> version = optionalVersion(block.arguments().get("version"));
-        TaskSnapshot snapshot;
-        boolean historical = false;
+    private ToolResult read(String toolCallId, ToolCallBlock block, Execution execution, int excerptChars) {
+        ObjectNode arguments = block.arguments();
         try {
-            if (version.isPresent()) {
-                snapshot = maintainer.readForSessionVersion(execution.sessionId(), version.orElseThrow()).orElse(null);
-                if (snapshot == null) {
-                    return failure(toolCallId, "Task 版本不存在: " + version.orElseThrow());
-                }
-                Optional<TaskSnapshot> latest = maintainer.readForSession(execution.sessionId());
-                historical = latest.isEmpty() || latest.orElseThrow().version() != snapshot.version();
-            } else {
-                snapshot = maintainer.readForSession(execution.sessionId()).orElse(null);
-            }
-        } catch (NoSuchElementException missing) {
-            return failure(toolCallId, "Session 不存在: " + missing.getMessage());
-        } catch (IllegalArgumentException invalid) {
-            return failure(toolCallId, "version 参数错误: " + invalid.getMessage());
+            ToolContracts.validate(TaskToolNames.READ_TASK_MEMORY, arguments);
+            OptionalLong version = arguments.has("version") ? OptionalLong.of(arguments.path("version").longValue())
+                    : OptionalLong.empty();
+            String page = pageReader.readPage(execution.sessionId(), execution.workspace(), version,
+                    ToolContracts.optionalText(arguments, "cursor"), excerptChars);
+            return new ToolResult(toolCallId, ToolResult.Status.SUCCESS, page, ToolResult.Source.HARNESS,
+                    Optional.empty());
+        } catch (NoSuchElementException | IllegalArgumentException invalid) {
+            return failure(toolCallId, "read_task_memory: " + invalid.getMessage());
         }
-        if (snapshot == null) {
-            return failure(toolCallId, "当前 Session 没有绑定 Task");
-        }
-        return new ToolResult(toolCallId, ToolResult.Status.SUCCESS,
-                TaskMemoryText.forTool(snapshot, execution.workspace(), historical), ToolResult.Source.HARNESS,
-                Optional.empty());
     }
 
     /**
@@ -226,38 +213,6 @@ public final class TaskTools {
     private static ToolResult failure(String toolCallId, String message) {
         return new ToolResult(toolCallId, ToolResult.Status.FAILURE, message, ToolResult.Source.HARNESS,
                 Optional.empty());
-    }
-
-    /**
-     * 读取可选的版本号。
-     *
-     * @param node 参数节点
-     * @return 版本号，未提供时为空
-     * @throws IllegalArgumentException 版本号不是正整数
-     */
-    private static Optional<Long> optionalVersion(JsonNode node) {
-        if (node == null || node.isNull()) {
-            return Optional.empty();
-        }
-        if (!node.isIntegralNumber() || !node.canConvertToLong() || node.asLong() < 1) {
-            throw new IllegalArgumentException("version 必须是正整数");
-        }
-        return Optional.of(node.asLong());
-    }
-
-    /**
-     * 构造 {@code read_task_memory} 的参数 Schema。
-     *
-     * @return 参数对象 Schema
-     */
-    private static ObjectNode readTaskSchema() {
-        ObjectNode schema = NODES.objectNode();
-        schema.put("type", "object");
-        ObjectNode properties = schema.putObject("properties");
-        properties.putObject("version").put("type", "integer").put("minimum", 1)
-                .put("description", "可选；指定时读取同一 Task 的历史版本");
-        schema.putArray("required");
-        return schema;
     }
 
     /**

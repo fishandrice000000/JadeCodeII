@@ -2,6 +2,7 @@ package com.jadecode.coding.tool;
 
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
 import com.jadecode.harness.model.ModelInput;
+import com.jadecode.harness.tool.LineReadWindow;
 import com.jadecode.harness.tool.ToolRecovery;
 import com.jadecode.harness.tool.ToolTimeoutPolicy;
 import java.io.IOException;
@@ -31,7 +32,7 @@ public interface CodingTools extends ToolRecovery, ToolTimeoutPolicy {
      *
      * @param block 根据持久调用引用从完整模型回复中读取的原始调用块
      * @return 工具对应的参数记录
-     * @throws IllegalArgumentException 工具名未知，参数形状错误，或文件写入提供了相互冲突的前置条件
+     * @throws IllegalArgumentException 工具名未知，参数形状错误，或声明字段不符合工具约束
      */
     Arguments parseArguments(ToolCallBlock block);
 
@@ -50,24 +51,16 @@ public interface CodingTools extends ToolRecovery, ToolTimeoutPolicy {
             throws IOException, InterruptedException;
 
     /** 表示 Coding 工具的结构化参数。每次模型请求可使用的工具以实际装配的目录为准。 */
-    sealed interface Arguments permits ReadFile, SearchFiles, Grep, WriteFile, EditFile, Shell {
+    sealed interface Arguments permits ReadFile, Grep, WriteFile, EditFile, Shell {
     }
 
     /**
-     * {@code read_file} 的参数。Worker 读取指定文件的文本内容。
+     * {@code read_file} 的参数。Worker 返回指定普通文本文件的有界行页。
      *
      * @param path 相对于当前工作目录的文件路径
+     * @param window 本次读取的起始位置和行数
      */
-    record ReadFile(String path) implements Arguments {
-    }
-
-    /**
-     * {@code search_files} 的参数。Worker 在指定范围内查找匹配的文件内容。
-     *
-     * @param query 要搜索的文本
-     * @param path 相对于当前工作目录的搜索范围，空值表示工作目录
-     */
-    record SearchFiles(String query, Optional<String> path) implements Arguments {
+    record ReadFile(String path, LineReadWindow window) implements Arguments {
     }
 
     /**
@@ -120,15 +113,12 @@ public interface CodingTools extends ToolRecovery, ToolTimeoutPolicy {
     }
 
     /**
-     * {@code write_file} 的参数。Worker 检查工作目录内的相对路径、目标及父目录，
-     * 然后根据前置条件创建或覆盖一个普通文件。条件不符时返回冲突，保留原内容。
-     * 参数 JSON 允许通过 {@code expectedContent} 或 {@code expectedSha256} 声明覆盖条件，两者均缺省时请求创建。
+     * 描述一次普通文件创建或整文件覆盖。
      *
      * @param path 工作目录内的相对路径，目标及父目录均须避开符号链接
      * @param content 写入目标文件的新内容，以 UTF-8 编码
-     * @param precondition 目标缺失、旧内容匹配或旧摘要匹配
      */
-    record WriteFile(String path, String content, WritePrecondition precondition) implements Arguments {
+    record WriteFile(String path, String content) implements Arguments {
     }
 
     /**
@@ -162,27 +152,4 @@ public interface CodingTools extends ToolRecovery, ToolTimeoutPolicy {
 
     }
 
-    /** 描述结构化单文件写入执行前必须满足的目标状态。 */
-    sealed interface WritePrecondition permits TargetAbsent, ExpectedContent, ExpectedDigest {
-    }
-
-    /** 当目标路径尚不存在时允许创建文件。 */
-    record TargetAbsent() implements WritePrecondition {
-    }
-
-    /**
-     * 当目标是普通文件且现有字节符合声明的内容时允许覆盖。
-     *
-     * @param content 现有文件须匹配的旧内容，以 UTF-8 编码
-     */
-    record ExpectedContent(String content) implements WritePrecondition {
-    }
-
-    /**
-     * 当目标是普通文件且现有字节的 SHA-256 摘要匹配时允许覆盖。
-     *
-     * @param sha256 现有文件须匹配的十六进制 SHA-256 摘要
-     */
-    record ExpectedDigest(String sha256) implements WritePrecondition {
-    }
 }

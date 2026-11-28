@@ -7,7 +7,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.jadecode.coding.tool.StandardCodingTools;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
 import com.jadecode.harness.tool.Sandbox.CreationResult;
 import com.jadecode.harness.tool.Sandbox.Environment;
@@ -36,7 +35,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
- * 以真实 Docker 与指定镜像验收沙箱：结构化写入的前置条件、按容器名定位与重建、
+ * 以真实 Docker 与指定镜像验收沙箱：结构化写入与编辑、按容器名定位与重建、
  * 超时停止与副作用核对、受控联网的范围限定、遗留实例的定位与清理。
  */
 class DockerSandboxTest {
@@ -46,9 +45,6 @@ class DockerSandboxTest {
 
     /** 构造调用块使用的节点工厂。 */
     private static final JsonNodeFactory NODES = JsonNodeFactory.instance;
-
-    /** 供验收中宿主摘要核对的工具集。 */
-    private static final StandardCodingTools DIGEST = new StandardCodingTools(3600);
 
     /** 每个测试独立的临时目录，存放工作目录。 */
     @TempDir
@@ -105,39 +101,39 @@ class DockerSandboxTest {
     }
 
     /**
-     * 真实 Worker 只在满足前置条件时写入，冲突保留原内容，路径规则拒绝越界与符号链接。
+     * 真实 Worker 创建、覆盖和编辑普通文件，路径规则拒绝越界与符号链接。
      */
     @Test
-    void workerWritesOnlyWhenPreconditionsHold() throws Exception {
+    void workerWritesAndEditsFiles() throws Exception {
         Registration registration = offlineRegistration("sandbox-a1");
         Path workspace = Files.createDirectories(folder.resolve("workspace"));
         assertEquals(CreationResult.CREATED, sandbox.create(offlineEnvironment(registration, workspace)));
         created.add(registration);
-        // 创建成功并返回摘要
-        WorkerResult create = execute(registration, "tool-1", "write_file",
-                NODES.objectNode().put("path", "notes.txt").put("content", "hello\n"));
-        assertEquals(WorkerStatus.SUCCESS, create.status());
-        assertTrue(create.payload().contains("WRITTEN notes.txt"));
-        // 重复创建冲突，内容保持
-        WorkerResult duplicate = execute(registration, "tool-2", "write_file",
-                NODES.objectNode().put("path", "notes.txt").put("content", "x"));
-        assertEquals(WorkerStatus.CONFLICT, duplicate.status());
-        // 错误旧内容覆盖冲突，附实际摘要
-        WorkerResult mismatch = execute(registration, "tool-3", "write_file",
-                NODES.objectNode().put("path", "notes.txt").put("content", "new\n").put("expectedContent", "WRONG"));
-        assertEquals(WorkerStatus.CONFLICT, mismatch.status());
-        assertTrue(mismatch.payload().contains("实际摘要"));
-        // 声明正确摘要时覆盖成功
-        String actualDigest = DIGEST.readFileDigest(workspace, "notes.txt").orElseThrow();
-        WorkerResult overwrite = execute(registration, "tool-4", "write_file",
-                NODES.objectNode().put("path", "notes.txt").put("content", "world\n")
-                        .put("expectedSha256", actualDigest));
-        assertEquals(WorkerStatus.SUCCESS, overwrite.status());
-        // 读取返回完整内容
+        assertEquals(WorkerStatus.SUCCESS, execute(registration, "tool-1", "write_file",
+                NODES.objectNode().put("path", "notes.txt").put("content", "hello\n")).status());
+        assertEquals(WorkerStatus.SUCCESS, execute(registration, "tool-2", "write_file",
+                NODES.objectNode().put("path", "notes.txt").put("content", "first\nworld\nend\n")).status());
+        ObjectNode edits = NODES.objectNode().put("path", "notes.txt");
+        edits.putArray("edits").addObject().put("oldText", "first").put("newText", "begin");
+        edits.withArray("edits").addObject().put("oldText", "end").put("newText", "finish");
+        ToolCallBlock edit = new ToolCallBlock("provider-edit", "edit_file", edits);
+        WorkerResult plan = sandbox.execute(registration, "tool-edit", edit, Duration.ofSeconds(10), 4000,
+                Optional.empty());
+        assertEquals(WorkerStatus.SUCCESS, plan.status());
+        assertEquals("first\nworld\nend\n", Files.readString(workspace.resolve("notes.txt")));
+        assertEquals(WorkerStatus.SUCCESS, sandbox.execute(registration, "tool-edit", edit, Duration.ofSeconds(10),
+                4000, plan.edit()).status());
         WorkerResult read = execute(registration, "tool-5", "read_file",
-                NODES.objectNode().put("path", "notes.txt"));
+                NODES.objectNode().put("path", "notes.txt").put("offset", 2).put("limit", 1));
         assertEquals(WorkerStatus.SUCCESS, read.status());
-        assertEquals("world\n", read.payload());
+        assertTrue(read.payload().contains("\nworld\n"));
+        assertTrue(read.payload().contains("\"offset\":3"));
+        assertFalse(read.payload().contains("\nfinish\n"));
+        WorkerResult grep = execute(registration, "tool-grep", "grep",
+                NODES.objectNode().put("pattern", "world|other").put("context", 1).put("glob", "*.txt"));
+        assertEquals(WorkerStatus.SUCCESS, grep.status());
+        assertTrue(grep.payload().contains("notes.txt:2:world"));
+        assertTrue(grep.payload().contains("notes.txt-3-finish"));
         // 越界路径与符号链接拒绝
         WorkerResult escape = execute(registration, "tool-6", "write_file",
                 NODES.objectNode().put("path", "../escape.txt").put("content", "x"));
@@ -147,8 +143,8 @@ class DockerSandboxTest {
         WorkerResult symlink = execute(registration, "tool-8", "write_file",
                 NODES.objectNode().put("path", "linkdir/passwd").put("content", "x"));
         assertEquals(WorkerStatus.INVALID_ARGUMENTS, symlink.status());
-        // 宿主核对：Workspace 只出现符合前置条件的写入
-        assertEquals("world\n", Files.readString(workspace.resolve("notes.txt")));
+        // 宿主核对：Workspace 只出现已执行的写入
+        assertEquals("begin\nworld\nfinish\n", Files.readString(workspace.resolve("notes.txt")));
         assertFalse(Files.exists(workspace.resolve("escape.txt")));
     }
 
@@ -169,7 +165,7 @@ class DockerSandboxTest {
         WorkerResult read = execute(registration, "tool-1", "read_file",
                 NODES.objectNode().put("path", "kept.txt"));
         assertEquals(WorkerStatus.SUCCESS, read.status());
-        assertEquals("kept\n", read.payload());
+        assertTrue(read.payload().endsWith("kept\n"));
         // 停止后可核对为未运行，归属不符的登记被拒绝
         sandbox.stop(registration);
         assertFalse(sandbox.find(registration.containerName()).orElseThrow().running());
@@ -182,8 +178,8 @@ class DockerSandboxTest {
         assertTrue(sandbox.find(registration.containerName()).isEmpty());
         assertEquals(CreationResult.CREATED, sandbox.create(offlineEnvironment(registration, workspace)));
         assertTrue(sandbox.find(registration.containerName()).orElseThrow().running());
-        assertEquals("kept\n", execute(registration, "tool-2", "read_file",
-                NODES.objectNode().put("path", "kept.txt")).payload());
+        assertTrue(execute(registration, "tool-2", "read_file",
+                NODES.objectNode().put("path", "kept.txt")).payload().endsWith("kept\n"));
     }
 
     /**
@@ -210,7 +206,7 @@ class DockerSandboxTest {
         WorkerResult after = execute(registration, "tool-after", "read_file",
                 NODES.objectNode().put("path", "before.txt"));
         assertEquals(WorkerStatus.SUCCESS, after.status());
-        assertEquals("done\n", after.payload());
+        assertTrue(after.payload().endsWith("done\n"));
     }
 
     /**
@@ -393,7 +389,7 @@ class DockerSandboxTest {
     private WorkerResult execute(Registration registration, String toolCallId, String name, ObjectNode arguments,
             Duration timeout) throws Exception {
         return sandbox.execute(registration, toolCallId, new ToolCallBlock("provider-call", name, arguments),
-                timeout);
+                timeout, 4000, Optional.empty());
     }
 
     /**

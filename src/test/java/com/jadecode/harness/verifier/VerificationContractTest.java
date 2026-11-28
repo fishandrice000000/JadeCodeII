@@ -45,6 +45,23 @@ class VerificationContractTest {
     Path folder;
 
     /**
+     * 报告的证据归一化保留原顺序、换行和有效文本，错误指出原下标。
+     */
+    @Test
+    void normalizesEvidenceBeforeCheckingTheReport() {
+        var parser = new StandardVerificationEvidenceParser();
+        var nodes = com.fasterxml.jackson.databind.node.JsonNodeFactory.instance;
+        assertEquals(List.of("编译通过", "测试通过"), parser.parse(nodes.arrayNode()
+                .add("编译通过").add(" ").add("测试通过")));
+        assertEquals(List.of("第一行\n第二行"), parser.parse(nodes.textNode("第一行\n第二行")));
+        assertEquals(List.of("通过"), parser.parse(nodes.textNode("[\"通过\", \" \"]")));
+        assertTrue(org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                () -> parser.parse(nodes.arrayNode().add("通过").add(3))).getMessage().contains("evidence[1]"));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                () -> parser.parse(nodes.arrayNode().add(" ").add("\n")));
+    }
+
+    /**
      * 验收期间追加的用户消息不进入当前 Verifier 输入；报告通过后回到 WORK，交由 Executor 纳入。
      */
     @Test

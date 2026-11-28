@@ -17,7 +17,7 @@ public final class TaskToolNames {
 
     /** 不进入 rollout 提炼的 harness 内部工具，避免 Task 记忆自反馈或重复引用。 */
     public static final Set<String> INTERNAL_TOOL_NAMES = Set.of(MEMORY_NOTE, READ_TASK_MEMORY,
-            HarnessContextTools.COMPACT_CONTEXT, HarnessContextTools.READ_TOOL_RESULT);
+            HarnessContextTools.COMPACT_CONTEXT, HarnessContextTools.READ_LOG);
 
     /** 工具类隐藏构造器。 */
     private TaskToolNames() {

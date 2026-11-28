@@ -86,7 +86,8 @@ class StandardAgentLoopTest {
 
         @Override
         public WorkerResult execute(Registration registration, String toolCallId, ToolCallBlock block,
-                java.time.Duration timeout) {
+                java.time.Duration timeout, int excerptChars,
+                Optional<com.jadecode.harness.tool.FileEditIntentStore.Intent> edit) {
             throw new AssertionError("模型请求推进不执行工具");
         }
 

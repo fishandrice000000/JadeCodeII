@@ -254,7 +254,7 @@ def read_runs(db, task_id):
             FROM executor_turns t JOIN model_replies m ON m.executor_turn_id = t.id
             JOIN agent_tool_calls c ON c.model_reply_id = m.id
             LEFT JOIN agent_tool_results r ON r.tool_call_id = c.id
-            WHERE t.executor_run_id = ? AND c.tool_name IN ('read_task_memory', 'read_tool_result')
+            WHERE t.executor_run_id = ? AND c.tool_name IN ('read_task_memory', 'read_log', 'read_tool_result')
             ORDER BY t.turn_no, c.block_index
         """, run["id"])
         previous = run

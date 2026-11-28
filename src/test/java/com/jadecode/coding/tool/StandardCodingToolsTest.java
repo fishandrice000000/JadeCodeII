@@ -8,12 +8,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.jadecode.coding.tool.CodingTools.ExpectedContent;
-import com.jadecode.coding.tool.CodingTools.ExpectedDigest;
 import com.jadecode.coding.tool.CodingTools.ReadFile;
-import com.jadecode.coding.tool.CodingTools.SearchFiles;
+import com.jadecode.coding.tool.CodingTools.Grep;
+import com.jadecode.harness.tool.LineReadWindow;
 import com.jadecode.coding.tool.CodingTools.Shell;
-import com.jadecode.coding.tool.CodingTools.TargetAbsent;
 import com.jadecode.coding.tool.CodingTools.WriteFile;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
 import com.jadecode.harness.model.ModelInput;
@@ -47,13 +45,13 @@ class StandardCodingToolsTest {
     @Test
     void definitionsExposeTheWorkerContract() {
         List<String> names = tools.definitions().stream().map(ModelInput.ToolDefinition::name).toList();
-        assertEquals(List.of("read_file", "search_files", "write_file", "shell"), names);
+        assertEquals(List.of("read_file", "grep", "write_file", "edit_file", "shell"), names);
         ObjectNode writeSchema = tools.definitions().get(2).inputSchema();
         assertEquals("object", writeSchema.path("type").asText());
         assertEquals("path", writeSchema.path("required").get(0).asText());
         assertEquals("content", writeSchema.path("required").get(1).asText());
-        assertEquals(4, writeSchema.path("properties").size());
-        ObjectNode shellSchema = tools.definitions().get(3).inputSchema();
+        assertEquals(2, writeSchema.path("properties").size());
+        ObjectNode shellSchema = tools.definitions().get(4).inputSchema();
         assertEquals("command", shellSchema.path("required").get(0).asText());
         assertEquals("array", shellSchema.path("properties").path("networkTargets").path("type").asText());
         assertEquals("string", shellSchema.path("properties").path("networkTargets").path("items")
@@ -61,29 +59,21 @@ class StandardCodingToolsTest {
     }
 
     /**
-     * 参数解析按工具名分派，前置条件相互冲突时拒绝。
+     * 参数解析按工具名分派，拒绝未声明字段或不满足约束的参数。
      */
     @Test
     void parsesArgumentsForEachTool() {
-        assertEquals(new ReadFile("notes.txt"), tools.parseArguments(block("read_file",
-                NODES.objectNode().put("path", "notes.txt"))));
-        assertEquals(new SearchFiles("hello", Optional.of("src")),
-                tools.parseArguments(block("search_files",
-                        NODES.objectNode().put("query", "hello").put("path", "src"))));
-        assertEquals(new SearchFiles("hello", Optional.empty()),
-                tools.parseArguments(block("search_files", NODES.objectNode().put("query", "hello"))));
-        assertEquals(new WriteFile("notes.txt", "hello\n", new TargetAbsent()),
-                tools.parseArguments(block("write_file",
-                        NODES.objectNode().put("path", "notes.txt").put("content", "hello\n"))));
-        assertEquals(new WriteFile("notes.txt", "new\n", new ExpectedContent("old\n")),
-                tools.parseArguments(block("write_file", NODES.objectNode().put("path", "notes.txt")
-                        .put("content", "new\n").put("expectedContent", "old\n"))));
-        assertEquals(new WriteFile("notes.txt", "new\n", new ExpectedDigest("abc123")),
-                tools.parseArguments(block("write_file", NODES.objectNode().put("path", "notes.txt")
-                        .put("content", "new\n").put("expectedSha256", "abc123"))));
-        assertThrows(IllegalArgumentException.class, () -> tools.parseArguments(block("write_file",
-                NODES.objectNode().put("path", "a").put("content", "b").put("expectedContent", "c")
-                        .put("expectedSha256", "d"))));
+        assertEquals(new ReadFile("notes.txt", new LineReadWindow(1, 100, 0)), tools.parseArguments(block(
+                "read_file", NODES.objectNode().put("path", "notes.txt"))));
+        assertEquals(new Grep("x|y", Optional.of("src"), Optional.empty(), false, 0, 200),
+                tools.parseArguments(block("grep", NODES.objectNode().put("pattern", "x|y").put("path", "src"))));
+        assertEquals(new WriteFile("notes.txt", ""),
+                tools.parseArguments(
+                        block("write_file", NODES.objectNode().put("path", "notes.txt").put("content", ""))));
+        assertThrows(IllegalArgumentException.class, () -> tools.parseArguments(block("read_file",
+                NODES.objectNode().put("path", "a").put("length", 2))));
+        assertThrows(IllegalArgumentException.class, () -> tools.parseArguments(block("edit_file",
+                NODES.objectNode().put("path", "a").set("edits", NODES.arrayNode()))));
         assertEquals(new Shell("echo hi", List.of(), Optional.empty()), tools.parseArguments(block("shell",
                 NODES.objectNode().put("command", "echo hi"))));
         assertEquals(new Shell("curl https://repo.example/v1", List.of("repo.example:443"), Optional.empty()),
@@ -111,7 +101,7 @@ class StandardCodingToolsTest {
     @Test
     void parsesShellTimeoutWithinConfiguredBound() {
         StandardCodingTools bounded = new StandardCodingTools(600);
-        ObjectNode timeoutSchema = bounded.definitions().get(3).inputSchema().path("properties")
+        ObjectNode timeoutSchema = bounded.definitions().get(4).inputSchema().path("properties")
                 .path("timeoutSeconds").deepCopy();
         assertEquals("integer", timeoutSchema.path("type").asText());
         assertEquals(1, timeoutSchema.path("minimum").asInt());
@@ -146,8 +136,8 @@ class StandardCodingToolsTest {
     void retryPolicyFollowsTheStaticSafetyList() {
         assertEquals(RetryPolicy.SAFE_RETRY, tools.retryPolicy(block("read_file",
                 NODES.objectNode().put("path", "notes.txt"))));
-        assertEquals(RetryPolicy.SAFE_RETRY, tools.retryPolicy(block("search_files",
-                NODES.objectNode().put("query", "x"))));
+        assertEquals(RetryPolicy.SAFE_RETRY, tools.retryPolicy(block("grep",
+                NODES.objectNode().put("pattern", "x"))));
         assertEquals(RetryPolicy.RECONCILE, tools.retryPolicy(block("write_file",
                 NODES.objectNode().put("path", "a").put("content", "b"))));
         assertEquals(RetryPolicy.SAFE_RETRY, tools.retryPolicy(block("shell",
@@ -196,19 +186,19 @@ class StandardCodingToolsTest {
         Files.writeString(workspace.resolve("notes.txt"), "world\n");
         ToolCallBlock write = block("write_file",
                 NODES.objectNode().put("path", "notes.txt").put("content", "world\n"));
-        ToolResult confirmed = tools.reconcile("tool-call-a1", write, workspace).orElseThrow();
+        ToolResult confirmed = tools.reconcile("tool-call-a1", write, workspace, Optional.empty()).orElseThrow();
         assertEquals("tool-call-a1", confirmed.toolCallId());
         assertEquals(ToolResult.Status.SUCCESS, confirmed.status());
         assertEquals(ToolResult.Source.RECONCILIATION, confirmed.source());
         assertTrue(confirmed.evidence().isPresent());
         ToolCallBlock changed = block("write_file",
                 NODES.objectNode().put("path", "notes.txt").put("content", "other\n"));
-        assertTrue(tools.reconcile("tool-call-a1", changed, workspace).isEmpty());
+        assertTrue(tools.reconcile("tool-call-a1", changed, workspace, Optional.empty()).isEmpty());
         ToolCallBlock absentTarget = block("write_file",
                 NODES.objectNode().put("path", "missing.txt").put("content", "x"));
-        assertTrue(tools.reconcile("tool-call-a1", absentTarget, workspace).isEmpty());
+        assertTrue(tools.reconcile("tool-call-a1", absentTarget, workspace, Optional.empty()).isEmpty());
         ToolCallBlock read = block("read_file", NODES.objectNode().put("path", "notes.txt"));
-        assertTrue(tools.reconcile("tool-call-a1", read, workspace).isEmpty());
+        assertTrue(tools.reconcile("tool-call-a1", read, workspace, Optional.empty()).isEmpty());
     }
 
     /**

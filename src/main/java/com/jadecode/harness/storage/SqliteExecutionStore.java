@@ -51,6 +51,62 @@ public final class SqliteExecutionStore implements ExecutionStore {
     }
 
     /**
+     * 将已匹配的编辑计划写入调用对应的 SQLite 行，保留首次提交的摘要。
+     *
+     * @param toolCallId 编辑调用标识
+     * @param intent 当前编辑计划
+     * @throws IllegalStateException 存储失败或同一调用已关联不同计划
+     */
+    @Override
+    public void save(String toolCallId, Intent intent) {
+        database.write(db -> {
+            try (PreparedStatement insert = db.jdbc().prepareStatement("""
+                    INSERT INTO file_edit_intents(tool_call_id, path, original_sha256, result_sha256)
+                    VALUES (?, ?, ?, ?) ON CONFLICT(tool_call_id) DO NOTHING
+                    """)) {
+                insert.setString(1, toolCallId);
+                insert.setString(2, intent.path());
+                insert.setString(3, intent.originalSha256());
+                insert.setString(4, intent.resultSha256());
+                if (insert.executeUpdate() == 0 && !findEdit(db.jdbc(), toolCallId).orElseThrow().equals(intent)) {
+                    throw new IllegalStateException("编辑计划与已提交记录不同: " + toolCallId);
+                }
+            }
+            return null;
+        });
+    }
+
+    /**
+     * 读取编辑调用在写盘前已提交的计划。
+     *
+     * @param toolCallId 编辑调用标识
+     * @return 已提交的计划，尚未登记时为空
+     */
+    @Override
+    public Optional<Intent> find(String toolCallId) {
+        return database.read(db -> findEdit(db.jdbc(), toolCallId));
+    }
+
+    /**
+     * 在当前事务读取同一调用的计划。
+     *
+     * @param jdbc 当前数据库连接
+     * @param toolCallId 编辑调用标识
+     * @return 已提交的计划，缺少记录时为空
+     * @throws SQLException 查询或读取字段失败
+     */
+    private static Optional<Intent> findEdit(Connection jdbc, String toolCallId) throws SQLException {
+        try (PreparedStatement query = jdbc.prepareStatement(
+                "SELECT path, original_sha256, result_sha256 FROM file_edit_intents WHERE tool_call_id=?")) {
+            query.setString(1, toolCallId);
+            try (ResultSet rows = query.executeQuery()) {
+                return rows.next() ? Optional.of(new Intent(rows.getString(1), rows.getString(2), rows.getString(3)))
+                        : Optional.empty();
+            }
+        }
+    }
+
+    /**
      * 按持久 ID 查询 Session。
      *
      * @param sessionId 会话 ID
@@ -1426,8 +1482,8 @@ public final class SqliteExecutionStore implements ExecutionStore {
                 : result.status() == ToolResult.Status.NOT_EXECUTED ? "INTERRUPTED" : result.status().name();
         finishOpenToolAttempt(jdbc, result.toolCallId(), attemptOutcome, null);
         try (PreparedStatement insert = jdbc.prepareStatement(
-                "INSERT INTO agent_tool_results(tool_call_id, status, output, source, evidence, evidence_sequence, committed_at) "
-                        + "VALUES(?, ?, ?, ?, ?, ?, ?)")) {
+                "INSERT INTO agent_tool_results(tool_call_id, status, output, source, evidence, evidence_sequence, committed_at, exit_code) "
+                        + "VALUES(?, ?, ?, ?, ?, ?, ?, ?)")) {
             insert.setString(1, result.toolCallId());
             insert.setString(2, result.status().name());
             insert.setString(3, result.output());
@@ -1435,6 +1491,7 @@ public final class SqliteExecutionStore implements ExecutionStore {
             insert.setString(5, result.evidence().orElse(null));
             insert.setLong(6, evidenceSequence);
             insert.setLong(7, System.currentTimeMillis());
+            insert.setObject(8, result.exitCode().isPresent() ? result.exitCode().getAsInt() : null);
             insert.executeUpdate();
         }
     }

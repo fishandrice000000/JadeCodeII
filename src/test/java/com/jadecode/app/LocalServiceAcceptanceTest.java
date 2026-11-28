@@ -89,7 +89,7 @@ class LocalServiceAcceptanceTest {
 
             JsonNode accepted = json(send(client, address, "POST", "/sessions/" + sessionId + "/messages",
                     """
-                            {"requestId":"request-1","body":"创建 notes.txt 并写入 hello，然后按旧内容覆盖为 world。"}
+                            {"requestId":"request-1","body":"创建 notes.txt 并写入 hello，然后整文件覆盖为 world。"}
                             """, 202));
             String runId = accepted.get("runId").asText();
             awaitCompleted(client, address, runId);
@@ -281,14 +281,10 @@ class LocalServiceAcceptanceTest {
      * @param providerCallId 供应商调用 ID
      * @param path 文件路径
      * @param content 新内容
-     * @param expected 旧内容，创建时为空
      * @return 尝试对象
      */
-    private static ObjectNode writeAttempt(String providerCallId, String path, String content, String expected) {
+    private static ObjectNode writeAttempt(String providerCallId, String path, String content) {
         ObjectNode arguments = JSON.createObjectNode().put("path", path).put("content", content);
-        if (expected != null) {
-            arguments.put("expectedContent", expected);
-        }
         ArrayNode blocks = JSON.createArrayNode();
         blocks.add(tool(providerCallId, "write_file", arguments));
         return attempt(blocks);
@@ -304,7 +300,7 @@ class LocalServiceAcceptanceTest {
         ObjectNode requests = root.putObject("requests");
         requests.set("delivery-run-1-t1", JSON.createArrayNode().add(decision(true)));
         requests.set("mr-run-1-t1", JSON.createArrayNode()
-                .add(writeAttempt("provider-create", "app.txt", "ok\n", null)));
+                .add(writeAttempt("provider-create", "app.txt", "ok\n")));
         ArrayNode submission = JSON.createArrayNode();
         ObjectNode submitCall = JSON.createObjectNode().put("type", "toolCall")
                 .put("providerCallId", "provider-submit").put("name", "submit_verification");
@@ -421,9 +417,9 @@ class LocalServiceAcceptanceTest {
         decisionBlocks.add(decision);
         requests.set("delivery-run-1-t1", JSON.createArrayNode().add(attempt(decisionBlocks)));
         requests.set("mr-run-1-t1", JSON.createArrayNode()
-                .add(writeAttempt("provider-create", "notes.txt", "hello\n", null)));
+                .add(writeAttempt("provider-create", "notes.txt", "hello\n")));
         requests.set("mr-run-1-t2", JSON.createArrayNode()
-                .add(writeAttempt("provider-overwrite", "notes.txt", "world\n", "hello\n")));
+                .add(writeAttempt("provider-overwrite", "notes.txt", "world\n")));
         ArrayNode finalBlocks = JSON.createArrayNode().add(text("文件已创建并覆盖。"));
         requests.set("mr-run-1-t3", JSON.createArrayNode().add(attempt(finalBlocks)));
         ArrayNode extractionBlocks = JSON.createArrayNode();
@@ -461,7 +457,6 @@ class LocalServiceAcceptanceTest {
      * @param method 方法
      * @param path 路径
      * @param body 请求正文，读取时为空
-     * @param expectedStatus 期望状态码
      * @return 响应
      * @throws Exception 请求失败
      */

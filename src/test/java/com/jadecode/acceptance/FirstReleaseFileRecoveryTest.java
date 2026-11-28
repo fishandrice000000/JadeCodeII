@@ -101,6 +101,122 @@ class FirstReleaseFileRecoveryTest {
     }
 
     /**
+     * 在编辑准备提交和实际写盘后分别退出，按已登记的目标摘要判断结果。
+     *
+     * @throws Exception 启动、HTTP 或数据库检查失败
+     */
+    @Test
+    void editRecoveryUsesTheCommittedIntentWithoutRepeatingReplacement() throws Exception {
+        for (boolean written : List.of(false, true)) {
+            Path testRoot = Files.createDirectories(folder.resolve("edit-" + written));
+            Path workspace = Files.createDirectory(testRoot.resolve("workspace")).toRealPath();
+            Files.writeString(workspace.resolve("notes.txt"), "before\n");
+            ObjectNode root = JSON.createObjectNode();
+            ObjectNode requests = root.putObject("requests");
+            requests.set("delivery-run-1-t1", JSON.createArrayNode().add(decision(false)));
+            ObjectNode args = JSON.createObjectNode().put("path", "notes.txt");
+            args.putArray("edits").addObject().put("oldText", "before").put("newText", "after");
+            requests.set("mr-run-1-t1", JSON.createArrayNode()
+                    .add(attempt(JSON.createArrayNode().add(tool("provider-edit", "edit_file", args)))));
+            requests.set("mr-run-1-t2", JSON.createArrayNode().add(textReply("完成")));
+            addTaskMaintenance(requests, root);
+            Path script = testRoot.resolve("script.json");
+            Files.writeString(script, root.toPrettyString(), StandardCharsets.UTF_8);
+            Settings settings = new Settings(testRoot.resolve("state"), 0, new ScriptedModel(script),
+                    ExecutionSettings.defaults(), TaskMaintenanceConfig.defaults(), IMAGE,
+                    Map.of(workspace, new WorkspaceExecution(IMAGE, List.of(), List.of())));
+            try (ProcessFirstReleaseFixture fixture = new ProcessFirstReleaseFixture()) {
+                URI address = fixture.start(settings);
+                String sessionId = createSession(address, workspace).get("sessionId").asText();
+                CrashPoint point = written ? CrashPoint.AFTER_FILE_WRITE_BEFORE_RESULT_COMMIT
+                        : CrashPoint.AFTER_FILE_EDIT_INTENT_BEFORE_WRITE;
+                fixture.armCrash(point);
+                String runId = submit(address, sessionId, "编辑 notes.txt");
+                String callId = "call-run-1-t1-b0";
+                assertEquals(point, fixture.awaitCrash(Duration.ofSeconds(90)).point());
+                assertTrue(result(settings.databaseFile(), callId).isEmpty());
+                try (var connection = DriverManager.getConnection("jdbc:sqlite:" + settings.databaseFile());
+                        var query = connection.prepareStatement(
+                                "SELECT path, original_sha256, result_sha256 FROM file_edit_intents WHERE tool_call_id=?")) {
+                    query.setString(1, callId);
+                    try (var rows = query.executeQuery()) {
+                        assertTrue(rows.next());
+                        assertEquals("notes.txt", rows.getString(1));
+                        assertEquals(64, rows.getString(2).length());
+                        assertNotEquals(rows.getString(2), rows.getString(3));
+                    }
+                }
+                String expected = written ? "after\n" : "before\n";
+                assertEquals(expected, Files.readString(workspace.resolve("notes.txt")));
+
+                URI restarted = fixture.start(settings);
+                awaitStatus(restarted, runId, "COMPLETED");
+                ResultRow recovered = result(settings.databaseFile(), callId).orElseThrow();
+                assertEquals(written ? "SUCCESS" : "OUTCOME_UNKNOWN", recovered.status());
+                assertEquals(written ? "RECONCILIATION" : "HARNESS", recovered.source());
+                assertEquals(1, attempts(settings.databaseFile(), callId));
+                assertEquals(expected, Files.readString(workspace.resolve("notes.txt")));
+            }
+        }
+    }
+
+    /**
+     * 从正式服务读取大文件的一页，直接核对模型输入快照与 SQLite 中保存的页。
+     *
+     * @throws Exception 启动、HTTP 或数据库检查失败
+     */
+    @Test
+    void storesExactlyTheFilePageDeliveredToTheModel() throws Exception {
+        Path workspace = Files.createDirectories(folder.resolve("workspace")).toRealPath();
+        StringBuilder source = new StringBuilder();
+        for (int line = 1; line <= 115; line++) {
+            source.append("line-").append(line).append('\n');
+        }
+        source.append("q".repeat(2_100_000));
+        Files.writeString(workspace.resolve("notes.txt"), source);
+        ObjectNode root = JSON.createObjectNode();
+        ObjectNode requests = root.putObject("requests");
+        requests.set("delivery-run-1-t1", JSON.createArrayNode().add(decision(false)));
+        ArrayNode blocks = JSON.createArrayNode().add(tool("provider-read", "read_file",
+                JSON.createObjectNode().put("path", "notes.txt")));
+        requests.set("mr-run-1-t1", JSON.createArrayNode().add(attempt(blocks)));
+        requests.set("mr-run-1-t2", JSON.createArrayNode().add(textReply("已读")));
+        addTaskMaintenance(requests, root);
+        Path script = folder.resolve("script.json");
+        Files.writeString(script, root.toPrettyString(), StandardCharsets.UTF_8);
+        Settings settings = settings(workspace, script);
+        try (ProcessFirstReleaseFixture fixture = new ProcessFirstReleaseFixture()) {
+            URI address = fixture.start(settings);
+            String sessionId = createSession(address, workspace).get("sessionId").asText();
+            String runId = submit(address, sessionId, "读取前一百行");
+            awaitStatus(address, runId, "COMPLETED");
+            try (var connection = DriverManager.getConnection("jdbc:sqlite:" + settings.databaseFile());
+                    var query = connection.prepareStatement("""
+                            SELECT r.status, r.output, t.input_snapshot
+                            FROM agent_tool_results r
+                            JOIN executor_turns t ON t.id='mr-run-1-t2'
+                            WHERE r.tool_call_id='call-run-1-t1-b0'
+                            """);
+                    var rows = query.executeQuery()) {
+                assertTrue(rows.next());
+                assertEquals("SUCCESS", rows.getString(1));
+                String output = rows.getString(2);
+                assertTrue(output.contains("line-100\n"));
+                assertFalse(output.contains("line-101\n"));
+                assertTrue(output.contains("\"offset\":101"));
+                assertTrue(output.length() < 2000);
+                JsonNode snapshot = JSON.readTree(rows.getString(3));
+                assertTrue(snapshot.findValues("content").stream()
+                        .flatMap(content -> java.util.stream.StreamSupport.stream(content.spliterator(), false))
+                        .anyMatch(block -> block.path("content").asText().endsWith(output)));
+                assertEquals(List.of("read_file", "grep", "write_file", "edit_file", "shell", "read_log",
+                        "compact_context", "memory_note", "read_task_memory", "submit_verification"),
+                        snapshot.path("tools").findValuesAsText("name"));
+            }
+        }
+    }
+
+    /**
      * 文件内容被外部改变后无法核对，应提交 OUTCOME_UNKNOWN 和同批剩余调用的 NOT_EXECUTED。
      *
      * @throws Exception 启动、HTTP、数据库或 Docker 检查失败

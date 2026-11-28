@@ -3,45 +3,56 @@ package com.jadecode.harness.context;
 import com.jadecode.harness.storage.HistoryReader.ModelTurn;
 import com.jadecode.harness.tool.ToolCall;
 import com.jadecode.harness.tool.ToolResult;
+import com.jadecode.harness.tool.ShellLogText;
 import java.util.Optional;
 
-/**
- * 生成进入模型输入的历史说明文本。
- * 工具结果正文超过片段上限时只带有限片段和持久 Tool Call ID，
- * 完整结果仍保存在 History 中供按需读取。缺失结果保持待确定状态。
- */
+/** 生成进入模型输入的已提交工具回执和缺失结果说明。 */
 final class ContextTexts {
 
-    /** 工具结果片段截断后的提示前缀。 */
-    private static final String TRUNCATED_PREFIX = "\n…（片段已截断，完整结果共 ";
-
-    /** 工具结果片段截断后的提示后缀。 */
-    private static final String TRUNCATED_SUFFIX = " 字符，可按 Tool Call ID 分次读取: ";
+    /** 处理有退出码的 Shell 回执，保留 SQLite 中完整的原日志。 */
+    private static final ShellLogPreview SHELL_LOG = new ShellLogText();
 
     /** 工具类隐藏构造器，只提供静态文本生成。 */
     private ContextTexts() {
     }
 
     /**
-     * 生成一条已提交工具结果在模型输入中的正文。
-     * 正文短于片段上限时原样保留；超过上限时截断并给出持久调用 ID，
-     * 供模型通过 {@code read_tool_result} 读取其余部分。
+     * 呈现工具状态及回执正文。分页工具的成功正文已经按额度生成，直接使用原页。
+     * Shell 的原始日志独立生成首屏，其余过大的结果只呈现可用前缀。
      *
-     * @param result 已提交的完整工具结果
-     * @param excerptChars 单条结果进入输入的字符上限，须为正数
-     * @return 含状态、来源、核对依据和可选引用的正文
+     * @param name 原调用的工具名
+     * @param result 已提交的工具结果
+     * @param excerptChars 正文额度
+     * @return 模型可见回执
      */
-    static String toolResultForModel(ToolResult result, int excerptChars) {
+    static String toolResultForModel(String name, ToolResult result, int excerptChars) {
         StringBuilder text = new StringBuilder();
         text.append("状态: ").append(result.status()).append("（来源: ").append(result.source()).append("）\n");
         result.evidence().ifPresent(evidence -> text.append("核对依据: ").append(evidence).append('\n'));
         String output = result.output();
-        if (output.length() <= excerptChars) {
-            text.append(output);
+        if ("shell".equals(name) && result.exitCode().isPresent()) {
+            try {
+                return text.append(SHELL_LOG.forModel(result.toolCallId(), result.exitCode().getAsInt(), output,
+                        excerptChars)).toString();
+            } catch (IllegalArgumentException smallBudget) {
+                output = "退出码 " + result.exitCode().getAsInt() + "。回执字符额度不足以显示日志引用。";
+            }
+        }
+        if (result.status() == ToolResult.Status.SUCCESS && switch (name) {
+            case "read_file", "read_log", "read_task_memory", "grep" -> true;
+            default -> false;
+        }) {
+            return text.append(output).toString();
+        }
+        if (output.length() > excerptChars) {
+            String notice = "\n…（回执片段已截断）";
+            int end = Math.max(0, excerptChars - notice.length());
+            if (Character.isLowSurrogate(output.charAt(end))) {
+                end = Math.max(0, end - 1);
+            }
+            text.append(output, 0, end).append(notice, 0, Math.min(notice.length(), excerptChars));
         } else {
-            text.append(output, 0, excerptChars);
-            text.append(TRUNCATED_PREFIX).append(output.length()).append(TRUNCATED_SUFFIX)
-                    .append(result.toolCallId()).append("）");
+            text.append(output);
         }
         return text.toString();
     }
@@ -53,7 +64,7 @@ final class ContextTexts {
      * @return 说明结果待确定及可查询位置的正文
      */
     static String missingToolResult(ToolCall call) {
-        return "状态: 未确定（该调用尚未提交 Tool Result）。完整结果可按 Tool Call ID 查询: " + call.id();
+        return "状态: 未确定（该调用尚未提交 Tool Result）。持久调用标识: " + call.id();
     }
 
     /**

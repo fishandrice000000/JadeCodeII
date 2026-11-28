@@ -274,11 +274,13 @@ public final class WebDtos {
      *
      * @param toolCallId 对应的持久 Tool Call ID
      * @param status 结束状态
-     * @param output 完整输出或说明
+     * @param output 已保存的回执正文
      * @param source 结果来源
      * @param evidence 核对依据，未提供时为空
+     * @param exitCode Shell 退出码，其他工具或命令未完成时为空
      */
-    public record ToolResultView(String toolCallId, String status, String output, String source, String evidence) {
+    public record ToolResultView(String toolCallId, String status, String output, String source, String evidence,
+            Integer exitCode) {
     }
 
     /**

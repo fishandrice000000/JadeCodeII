@@ -10,6 +10,8 @@ import com.jadecode.harness.storage.RunTimelineEvents.VerificationResult;
 import com.jadecode.harness.storage.SqliteDatabase.ReplyRow;
 import com.jadecode.harness.task.TaskContextSnapshot;
 import com.jadecode.harness.tool.ToolResult;
+import com.jadecode.harness.tool.LineReadWindow;
+import com.jadecode.harness.tool.ShellLogText;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -235,6 +237,45 @@ public final class SqliteHistoryReader implements HistoryReader {
     public Optional<ToolResult> readToolResult(String toolCallId) {
         Objects.requireNonNull(toolCallId, "toolCallId");
         return database.read(db -> db.findToolResult(db.jdbc(), toolCallId));
+    }
+
+    /**
+     * 在同一 SQLite 视图校验 Shell 结果的来源和所属历史，再按实际日志行生成一页。
+     *
+     * @param sessionId 当前 Executor 的 Session，Verifier 同时校验验收所属 Session
+     * @param verificationId 当前验收标识，Executor 为空
+     * @param logId Shell 持久调用标识
+     * @param window 读取位置和行数
+     * @param excerptChars 单页回执字符额度
+     * @return 日志页，日志不存在或超出角色历史时为空
+     */
+    @Override
+    public Optional<String> readPage(String sessionId, Optional<String> verificationId, String logId,
+            LineReadWindow window, int excerptChars) {
+        return database.read(db -> {
+            try (PreparedStatement query = db.jdbc().prepareStatement("""
+                    SELECT t.output FROM agent_tool_results t
+                    JOIN agent_tool_calls c ON c.id=t.tool_call_id
+                    JOIN model_replies r ON r.id=c.model_reply_id
+                    LEFT JOIN executor_turns et ON et.id=r.executor_turn_id
+                    LEFT JOIN executor_runs er ON er.id=et.executor_run_id
+                    LEFT JOIN verifier_turns vt ON vt.id=r.verifier_turn_id
+                    LEFT JOIN verifier_runs vr ON vr.id=vt.verifier_run_id
+                    WHERE t.tool_call_id=? AND c.tool_name='shell' AND t.exit_code IS NOT NULL
+                      AND ((? IS NULL AND er.session_id=?) OR (vr.id=? AND vr.session_id=?))
+                    """)) {
+                query.setString(1, logId);
+                query.setString(2, verificationId.orElse(null));
+                query.setString(3, sessionId);
+                query.setString(4, verificationId.orElse(null));
+                query.setString(5, sessionId);
+                try (ResultSet rows = query.executeQuery()) {
+                    return rows.next()
+                            ? Optional.of(ShellLogText.readPage(logId, rows.getString(1), window, excerptChars))
+                            : Optional.empty();
+                }
+            }
+        });
     }
 
     /**

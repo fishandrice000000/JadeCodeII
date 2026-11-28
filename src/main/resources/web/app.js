@@ -1421,6 +1421,9 @@ function renderToolResult(evidence) {
     el("span", { className: "muted small", text: `${TOOL_SOURCE_LABELS[result.source] || result.source}` }),
     el("span", { className: "muted small", text: `证据序号 ${evidence.sequence}` }),
   ]);
+  if (Number.isInteger(result.exitCode)) {
+    header.append(el("span", { className: "muted small", text: `退出码 ${result.exitCode}` }));
+  }
   const wrapper = el("div", {
     className: "tool-result",
     dataset: { testid: "tool-result", toolCallId: result.toolCallId },

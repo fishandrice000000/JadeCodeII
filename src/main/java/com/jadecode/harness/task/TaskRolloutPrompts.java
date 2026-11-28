@@ -351,14 +351,16 @@ final class TaskRolloutPrompts {
     private static String toolResultText(ToolResult result, int excerptChars) {
         StringBuilder text = new StringBuilder();
         text.append("状态 ").append(result.status()).append(" 来源 ").append(result.source());
+        result.exitCode().ifPresent(exit -> text.append(" 命令退出码 ").append(exit));
         result.evidence().ifPresent(evidence -> text.append(" 核对依据 ").append(evidence));
         text.append('\n');
         String output = result.output();
         if (output.length() <= excerptChars) {
             text.append(output);
         } else {
-            text.append(output, 0, excerptChars).append("\n…（片段已截断，完整结果共 ").append(output.length())
-                    .append(" 字符，可按 Tool Call ID 读取: ").append(result.toolCallId()).append("）");
+            int end = Character.isLowSurrogate(output.charAt(excerptChars)) ? excerptChars - 1 : excerptChars;
+            text.append(output, 0, end).append("\n…（提炼片段已截断，原回执共 ").append(output.length())
+                    .append(" 字符）");
         }
         return text.toString();
     }

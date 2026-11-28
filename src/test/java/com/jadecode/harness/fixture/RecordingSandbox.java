@@ -110,13 +110,16 @@ public final class RecordingSandbox implements Sandbox {
      * @param toolCallId 已授权且已有启动记录的持久调用 ID
      * @param block 从完整模型回复中读取的原始调用块
      * @param timeout 等待 Worker 回执的时限
+     * @param excerptChars 单页回执字符额度
+     * @param edit 已登记编辑计划
      * @return 计划配置的执行结果
      * @throws IOException 计划配置的环境异常
      * @throws TimeoutException 计划配置的超时
      * @throws InterruptedException 计划配置的中断
      */
     @Override
-    public WorkerResult execute(Registration registration, String toolCallId, ToolCallBlock block, Duration timeout)
+    public WorkerResult execute(Registration registration, String toolCallId, ToolCallBlock block, Duration timeout,
+            int excerptChars, Optional<com.jadecode.harness.tool.FileEditIntentStore.Intent> edit)
             throws IOException, TimeoutException, InterruptedException {
         Objects.requireNonNull(registration, "registration");
         Objects.requireNonNull(toolCallId, "toolCallId");

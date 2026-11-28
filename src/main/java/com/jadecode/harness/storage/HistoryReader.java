@@ -18,7 +18,7 @@ import java.util.SequencedMap;
  * 每次读取使用一致的已提交视图。证据序号用于跨 Session 比较原始证据的先后，
  * 回放游标用于定位同一 Session 的已提交更新。读取失败时抛出 {@link IllegalStateException}。
  */
-public interface HistoryReader {
+public interface HistoryReader extends ShellLogReader {
 
     /**
      * 按 run、会话消息序号、模型请求位置和工具调用位置组织已提交的历史记录。

@@ -2,10 +2,11 @@
 
 按次运行的工具执行进程，在 Docker 沙箱容器内由 Java 服务经 `docker exec` 启动。
 
-- 输入：标准输入上的 JSON 包络 `{"toolCallId","name","arguments"}`。
-- 输出：标准输出上的单行 JSON 回执 `{"status","payload"}`，取值 `SUCCESS`、`CONFLICT`、`INVALID_ARGUMENTS`、`FAILURE`，与 `Sandbox.WorkerStatus` 对应。
-- 工具：`read_file`、`search_files`、`write_file`、`shell`，参数契约与 `CodingTools.parseArguments` 一致。
-- 文件路径以容器工作目录（挂载的宿主 Workspace）为根按相对路径解析，目标及父目录禁止经过符号链接；`write_file` 无前置条件时创建，声明 `expectedContent` 或 `expectedSha256` 时按条件覆盖，不符返回冲突并保留原内容。
+- 标准输入是 JSON 包络，包含 `toolCallId`、`name`、`arguments` 以及由 Harness 提供的 `excerptChars`。提交编辑时附带已保存的 `edit` 计划。
+- 标准输出是单行 JSON 回执，包含 `status` 和 `payload`。Shell 完成时另外提供整数 `exitCode`，编辑准备成功时提供 `edit` 摘要。
+- `read_file` 按 1 起算的行号读取，默认每页 100 行，超长单行可按 UTF-16 偏移续读。`grep` 支持 Go 正则、字面文本、glob 过滤、上下文行和匹配数上限。两者在 Worker 内按字符额度生成回执，Harness 保存实际返回的正文。
+- `write_file` 创建或整文件覆盖。`edit_file` 在同一原文上一次定位全部片段，检查唯一性和重叠，待 Harness 保存前后摘要后再次核对并原子写回。工具以 Workspace 相对路径访问普通文件，禁止越界及经过符号链接。
+- `shell` 保存一次完整执行的原始日志。Harness 向模型显示退出码和长日志尾部，并提供从 SQLite 分页读取的 `read_log`。
 
 # 运行模式
 

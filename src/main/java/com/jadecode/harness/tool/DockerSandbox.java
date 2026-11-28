@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
@@ -182,6 +183,8 @@ public final class DockerSandbox implements Sandbox {
      * @param toolCallId 已授权且已有启动记录的持久调用 ID
      * @param block 根据该调用的持久引用从完整模型回复中读取的原始调用块
      * @param timeout 等待 Worker 回执的时限
+     * @param excerptChars 读取工具单页回执的字符额度
+     * @param edit 已持久提交的编辑计划，存在时 Worker 可在核对后写盘
      * @return Worker 返回的执行结果
      * @throws IllegalArgumentException 临时环境登记的调用 ID 与请求不一致，或等待时限不大于零
      * @throws IOException 实例不存在、归属与登记不符、进程异常退出或回执无效
@@ -189,7 +192,8 @@ public final class DockerSandbox implements Sandbox {
      * @throws InterruptedException 等待执行期间执行线程被中断
      */
     @Override
-    public WorkerResult execute(Registration registration, String toolCallId, ToolCallBlock block, Duration timeout)
+    public WorkerResult execute(Registration registration, String toolCallId, ToolCallBlock block, Duration timeout,
+            int excerptChars, Optional<FileEditIntentStore.Intent> edit)
             throws IOException, TimeoutException, InterruptedException {
         Objects.requireNonNull(registration, "registration");
         Objects.requireNonNull(toolCallId, "toolCallId");
@@ -210,6 +214,8 @@ public final class DockerSandbox implements Sandbox {
         envelope.put("toolCallId", toolCallId);
         envelope.put("name", block.name());
         envelope.set("arguments", block.arguments());
+        envelope.put("excerptChars", excerptChars);
+        edit.ifPresent(intent -> envelope.set("edit", JSON.valueToTree(intent)));
         Process process = new ProcessBuilder(List.of(dockerBinary, "exec", "-i", "-w", WORKSPACE_MOUNT,
                 registration.containerName(), WORKER_PATH)).start();
         ByteArrayOutputStream stdout = new ByteArrayOutputStream();
@@ -235,7 +241,13 @@ public final class DockerSandbox implements Sandbox {
             throw new IOException("Worker 进程异常退出 (" + exitCode + "): "
                     + excerpt(stderr.toString(StandardCharsets.UTF_8)));
         }
-        return parseReceipt(receiptText);
+        WorkerResult result = parseReceipt(receiptText);
+        if (result.status() == WorkerStatus.SUCCESS
+                && ("shell".equals(block.name()) != result.exitCode().isPresent()
+                        || ("edit_file".equals(block.name()) && edit.isEmpty()) != result.edit().isPresent())) {
+            throw new IOException("Worker 回执与工具阶段不匹配: " + block.name());
+        }
+        return result;
     }
 
     /**
@@ -572,7 +584,22 @@ public final class DockerSandbox implements Sandbox {
         } catch (IllegalArgumentException unknown) {
             throw new IOException("未知的 Worker 状态: " + root.path("status").asText());
         }
-        return new WorkerResult(status, root.path("payload").asText());
+        JsonNode exit = root.get("exitCode");
+        if (exit != null && (!exit.isIntegralNumber() || !exit.canConvertToInt())) {
+            throw new IOException("Worker 退出码不是整数");
+        }
+        Optional<FileEditIntentStore.Intent> edit = Optional.empty();
+        if (root.has("edit")) {
+            FileEditIntentStore.Intent intent = JSON.treeToValue(root.get("edit"), FileEditIntentStore.Intent.class);
+            if (intent == null || intent.path() == null || intent.originalSha256() == null
+                    || intent.resultSha256() == null || !intent.originalSha256().matches("[0-9a-f]{64}")
+                    || !intent.resultSha256().matches("[0-9a-f]{64}")) {
+                throw new IOException("Worker 编辑准备回执缺少有效摘要");
+            }
+            edit = Optional.of(intent);
+        }
+        return new WorkerResult(status, root.path("payload").asText(),
+                exit == null ? OptionalInt.empty() : OptionalInt.of(exit.intValue()), edit);
     }
 
     /**

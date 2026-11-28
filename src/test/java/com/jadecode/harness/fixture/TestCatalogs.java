@@ -54,11 +54,12 @@ public final class TestCatalogs {
             if (VerificationTools.isSubmission(tool.name()) || VerificationTools.isReport(tool.name())) {
                 continue;
             }
-            if (verifier && ("write_file".equals(tool.name())
-                    || TaskToolNames.INTERNAL_TOOL_NAMES.contains(tool.name()))) {
+            if (verifier && ("write_file".equals(tool.name()) || "edit_file".equals(tool.name())
+                    || TaskToolNames.MEMORY_NOTE.equals(tool.name())
+                    || TaskToolNames.READ_TASK_MEMORY.equals(tool.name()))) {
                 continue;
             }
-            ToolRoute route = HarnessContextTools.READ_TOOL_RESULT.equals(tool.name())
+            ToolRoute route = HarnessContextTools.READ_LOG.equals(tool.name())
                     || HarnessContextTools.COMPACT_CONTEXT.equals(tool.name())
                             ? ToolRoute.CONTEXT
                             : TaskToolNames.INTERNAL_TOOL_NAMES.contains(tool.name())

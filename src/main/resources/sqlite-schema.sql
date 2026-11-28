@@ -266,12 +266,20 @@ CREATE TABLE agent_tool_attempts (
     CHECK((finished_at IS NULL)=(outcome IS NULL))
 );
 
+CREATE TABLE file_edit_intents (
+    tool_call_id TEXT PRIMARY KEY NOT NULL REFERENCES agent_tool_calls(id),
+    path TEXT NOT NULL,
+    original_sha256 TEXT NOT NULL,
+    result_sha256 TEXT NOT NULL
+);
+
 CREATE TABLE agent_tool_results (
     tool_call_id TEXT PRIMARY KEY NOT NULL REFERENCES agent_tool_calls(id),
     status TEXT NOT NULL CHECK(status IN ('SUCCESS','FAILURE','OUTCOME_UNKNOWN','NOT_EXECUTED')),
     source TEXT NOT NULL CHECK(source IN ('WORKER','HARNESS','RECONCILIATION')),
     output TEXT NOT NULL,
     evidence TEXT,
+    exit_code INTEGER,
     evidence_sequence INTEGER NOT NULL UNIQUE,
     committed_at INTEGER NOT NULL,
     CHECK(status NOT IN ('OUTCOME_UNKNOWN','NOT_EXECUTED') OR source='HARNESS'),

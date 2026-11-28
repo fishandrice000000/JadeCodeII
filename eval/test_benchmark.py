@@ -289,7 +289,7 @@ def main():
         script["requests"]["mr-run-1-t2"] = reply({"type": "text", "text": "初稿完成"})
         retryable = {"error": {"kind": "MISSING_COMPLETION", "retryable": True, "message": "固定断流"}}
         script["requests"]["mr-run-2-t1"] = [
-            retryable, *tool("write_file", path="app.txt", content="ok", expectedContent="draft"),
+            retryable, *tool("edit_file", path="app.txt", edits=[{"oldText": "draft", "newText": "ok"}]),
         ]
         same = run_benchmark(root, repository, "same-session", script, 8,
                              [["请先准备初稿 same-session-user-cue", "直接交付最终版本"]])

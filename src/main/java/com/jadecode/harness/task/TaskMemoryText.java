@@ -8,6 +8,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 
 /**
  * 把已发布 Task 快照格式化为模型可见文本。
@@ -56,34 +57,25 @@ public final class TaskMemoryText {
     }
 
     /**
-     * 生成只读工具返回的完整 Task 内容，按 Workspace 分组。
+     * 建立稳定的分页条目顺序。每条记忆独立生成正文，覆盖范围也可跨页。
      *
-     * @param snapshot 要返回的 Task 快照
+     * @param snapshot 本次读取固定的 Task 快照
      * @param currentWorkspace 当前 Session 的 Workspace
-     * @return 版本、定义、全部记忆和覆盖范围
+     * @param historical 当前调用读取历史版本
+     * @return 按定义、共享记忆、当前 Workspace、其他 Workspace 和覆盖区间排列的按需渲染项
      */
-    public static String forTool(TaskSnapshot snapshot, Path currentWorkspace) {
-        return forTool(snapshot, currentWorkspace, false);
-    }
-
-    /**
-     * 生成只读工具返回的完整 Task 内容，按 Workspace 分组。
-     *
-     * @param snapshot 要返回的 Task 快照
-     * @param currentWorkspace 当前 Session 的 Workspace
-     * @param historical 是否明确读取历史版本
-     * @return 版本、定义、全部记忆和覆盖范围
-     */
-    public static String forTool(TaskSnapshot snapshot, Path currentWorkspace, boolean historical) {
-        StringBuilder text = new StringBuilder();
-        text.append("Task ").append(snapshot.taskId()).append(" 版本 ").append(snapshot.version())
-                .append("（内容版本 ").append(snapshot.contentVersion()).append("）\n");
-        if (historical) {
-            text.append("这是显式查询的历史版本，不代表当前状态。\n");
-        }
-        text.append("共享目标:\n").append(snapshot.definition().goal()).append('\n')
-                .append("共享约束:\n");
-        appendConstraints(text, snapshot);
+    static List<Supplier<String>> toolEntries(TaskSnapshot snapshot, Path currentWorkspace, boolean historical) {
+        List<Supplier<String>> entries = new ArrayList<>();
+        entries.add(() -> {
+            StringBuilder text = new StringBuilder();
+            if (historical) {
+                text.append("这是显式查询的历史版本。\n");
+            }
+            text.append("共享目标:\n").append(snapshot.definition().goal()).append('\n')
+                    .append("共享约束:\n");
+            appendConstraints(text, snapshot);
+            return text.toString();
+        });
         Map<String, List<MemoryItem>> byWorkspace = new LinkedHashMap<>();
         List<MemoryItem> shared = new ArrayList<>();
         for (MemoryItem item : snapshot.memory()) {
@@ -94,19 +86,41 @@ public final class TaskMemoryText {
                         ignored -> new ArrayList<>()).add(item);
             }
         }
-        text.append("共享记忆:\n");
-        appendItems(text, shared);
+        addMemoryEntries(entries, "共享记忆:\n", shared);
         String current = currentWorkspace.toAbsolutePath().normalize().toString();
         if (byWorkspace.containsKey(current)) {
-            text.append("当前 Workspace (").append(current).append("):\n");
-            appendItems(text, byWorkspace.remove(current));
+            addMemoryEntries(entries, "当前 Workspace (" + current + "):\n", byWorkspace.remove(current));
         }
-        for (Map.Entry<String, List<MemoryItem>> entry : byWorkspace.entrySet()) {
-            text.append("Workspace ").append(entry.getKey()).append(":\n");
-            appendItems(text, entry.getValue());
+        byWorkspace.forEach((path, memory) -> addMemoryEntries(entries, "Workspace " + path + ":\n", memory));
+        entries.add(() -> {
+            StringBuilder text = new StringBuilder();
+            appendCoverage(text, snapshot.coveredHistory());
+            return text.toString();
+        });
+        return entries;
+    }
+
+    /**
+     * 为一组记忆登记可以逐条读取的文本。
+     *
+     * @param entries 输出条目列表
+     * @param heading 该作用域的标题
+     * @param memory 此作用域下的记忆
+     */
+    private static void addMemoryEntries(List<Supplier<String>> entries, String heading, List<MemoryItem> memory) {
+        if (memory.isEmpty()) {
+            entries.add(() -> heading + "（无）\n");
+            return;
         }
-        appendCoverage(text, snapshot.coveredHistory());
-        return text.toString();
+        for (int index = 0; index < memory.size(); index++) {
+            MemoryItem item = memory.get(index);
+            String prefix = index == 0 ? heading : "";
+            entries.add(() -> {
+                StringBuilder text = new StringBuilder(prefix);
+                appendItems(text, List.of(item));
+                return text.toString();
+            });
+        }
     }
 
     /**

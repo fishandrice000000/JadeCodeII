@@ -39,6 +39,7 @@ import com.jadecode.harness.tool.Sandbox.CreationResult;
 import com.jadecode.harness.tool.Sandbox.Environment;
 import com.jadecode.harness.tool.Sandbox.Registration;
 import com.jadecode.harness.tool.Sandbox.WorkerResult;
+import com.jadecode.harness.tool.FileEditIntentStore;
 import com.jadecode.harness.tool.Sandbox.WorkerStatus;
 import com.jadecode.harness.tool.ToolAttempt;
 import com.jadecode.harness.tool.ToolCall;
@@ -420,7 +421,8 @@ public final class StandardAgentLoop implements AgentLoop {
             store.recordInProcessToolAttempt(call.id());
             ToolResult result;
             try {
-                result = taskTools.execute(call.id(), block, execution);
+                result = taskTools.execute(call.id(), block, execution,
+                        settings.contextLimits(execution.verificationId()).toolResultExcerptChars());
             } catch (RuntimeException failure) {
                 result = new ToolResult(call.id(), ToolResult.Status.FAILURE,
                         "Task 工具执行失败: " + failure.getMessage(), ToolResult.Source.HARNESS, Optional.empty());
@@ -643,14 +645,15 @@ public final class StandardAgentLoop implements AgentLoop {
         }
         WorkerResult worker;
         try {
-            worker = sandbox.execute(environment.registration(), call.id(), block, timeout);
+            worker = executeWorker(execution, call, block, environment, timeout);
         } catch (TimeoutException | IOException failure) {
             store.finishToolAttempt(call.id(), failure instanceof TimeoutException ? "TIMEOUT" : "FAILURE",
                     failure.getMessage());
             return handleExecutionFailure(execution, reply, call, block, environment, allowSafeRetry, failure,
                     onUpdate);
         }
-        if (execution.verificationId().isEmpty() && block.name().equals("write_file")
+        if (execution.verificationId().isEmpty()
+                && ("write_file".equals(block.name()) || "edit_file".equals(block.name()))
                 && worker.status() == WorkerStatus.SUCCESS) {
             faultHook.reached(CrashPoint.AFTER_FILE_WRITE_BEFORE_RESULT_COMMIT, call.id());
         }
@@ -665,6 +668,46 @@ public final class StandardAgentLoop implements AgentLoop {
             clearStopWaiting(runId);
         }
         return null;
+    }
+
+    /**
+     * 交付读取预算并执行 Worker。编辑先取得只读准备结果，在 SQLite 提交前后摘要，
+     * 再用剩余时间提交同一计划。准备失败时直接返回该回执。
+     *
+     * @param execution 当前角色的执行描述
+     * @param call 持久调用引用
+     * @param block 模型调用块
+     * @param environment 已启动的执行环境
+     * @param timeout 整次尝试的 Worker 等待时限
+     * @return 实际执行或准备失败的回执
+     * @throws IOException Worker 回执无效或编辑计划未能提交
+     * @throws TimeoutException 尝试的等待时限耗尽
+     * @throws InterruptedException 等待期间线程被中断
+     */
+    private WorkerResult executeWorker(Execution execution, ToolCall call, ToolCallBlock block,
+            Environment environment, Duration timeout) throws IOException, TimeoutException, InterruptedException {
+        int budget = settings.contextLimits(execution.verificationId()).toolResultExcerptChars();
+        long start = System.nanoTime();
+        WorkerResult prepared = sandbox.execute(environment.registration(), call.id(), block, timeout, budget,
+                Optional.empty());
+        if (!"edit_file".equals(block.name()) || prepared.status() != WorkerStatus.SUCCESS) {
+            return prepared;
+        }
+        FileEditIntentStore.Intent intent = prepared.edit().orElseThrow(() -> new IOException("缺少编辑准备回执"));
+        if (!intent.path().equals(block.arguments().path("path").asText())) {
+            throw new IOException("编辑计划路径与调用参数不一致");
+        }
+        try {
+            store.save(call.id(), intent);
+        } catch (IllegalStateException failure) {
+            throw new IOException("无法提交编辑计划", failure);
+        }
+        faultHook.reached(CrashPoint.AFTER_FILE_EDIT_INTENT_BEFORE_WRITE, call.id());
+        Duration remaining = timeout.minusNanos(System.nanoTime() - start);
+        if (remaining.isNegative() || remaining.isZero()) {
+            throw new TimeoutException("准备编辑后已达到等待时限: " + call.id());
+        }
+        return sandbox.execute(environment.registration(), call.id(), block, remaining, budget, Optional.of(intent));
     }
 
     /**
@@ -766,7 +809,8 @@ public final class StandardAgentLoop implements AgentLoop {
         if (retryPolicy == RetryPolicy.RECONCILE) {
             Optional<ToolResult> reconciled;
             try {
-                reconciled = toolRecovery.reconcile(call.id(), block, execution.workingDirectory());
+                reconciled = toolRecovery.reconcile(call.id(), block, execution.workingDirectory(),
+                        "edit_file".equals(block.name()) ? store.find(call.id()) : Optional.empty());
             } catch (IOException unreadable) {
                 // 核对所需的状态无法读取，按无法确认处理
                 reconciled = Optional.empty();
@@ -908,7 +952,7 @@ public final class StandardAgentLoop implements AgentLoop {
     private static ToolResult workerResult(String toolCallId, WorkerResult worker) {
         if (worker.status() == WorkerStatus.SUCCESS) {
             return new ToolResult(toolCallId, ToolResult.Status.SUCCESS, worker.payload(),
-                    ToolResult.Source.WORKER, Optional.empty());
+                    ToolResult.Source.WORKER, Optional.empty(), worker.exitCode());
         }
         return new ToolResult(toolCallId, ToolResult.Status.FAILURE,
                 worker.status() + ": " + worker.payload(), ToolResult.Source.WORKER, Optional.empty());

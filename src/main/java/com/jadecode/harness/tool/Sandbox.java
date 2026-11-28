@@ -7,6 +7,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.concurrent.TimeoutException;
 
 /**
@@ -47,13 +48,16 @@ public interface Sandbox {
      * @param toolCallId 已授权且已有启动记录的持久调用 ID
      * @param block 根据该调用的持久引用从完整模型回复中读取的原始调用块
      * @param timeout 等待 Worker 回执的时限
+     * @param excerptChars 读取工具单页回执的字符额度
+     * @param edit 已持久提交的编辑计划；准备编辑或执行其他工具时为空
      * @return Worker 返回的执行结果
      * @throws IllegalArgumentException 临时环境登记的调用 ID 与请求不一致，或等待时限小于等于零
      * @throws IOException 实例归属或执行环境异常，或无法取得有效 Worker 回执
      * @throws TimeoutException 时限内未收到 Worker 回执，调用实际结果仍待确认
      * @throws InterruptedException 等待执行期间线程被中断
      */
-    WorkerResult execute(Registration registration, String toolCallId, ToolCallBlock block, Duration timeout)
+    WorkerResult execute(Registration registration, String toolCallId, ToolCallBlock block, Duration timeout,
+            int excerptChars, Optional<FileEditIntentStore.Intent> edit)
             throws IOException, TimeoutException, InterruptedException;
 
     /**
@@ -192,22 +196,39 @@ public interface Sandbox {
     }
 
     /**
-     * 表示 Worker 已返回的结构化执行回执，供 Runtime 持久化实际结果。
+     * 表示 Worker 已返回的结构化回执。
      *
-     * @param status 工具执行结果的类别
-     * @param payload 完整的结果载荷，执行失败时包含错误详情
+     * @param status 执行状态
+     * @param payload 工具约定的正文，失败时为错误详情
+     * @param exitCode 已完成命令的退出码
+     * @param edit 编辑准备阶段返回的目标计划
      */
-    record WorkerResult(WorkerStatus status, String payload) {
+    record WorkerResult(WorkerStatus status, String payload, OptionalInt exitCode,
+            Optional<FileEditIntentStore.Intent> edit) {
 
         /**
-         * 保存 Worker 报告的结果和完整载荷。
+         * 保存 Worker 返回的正文与阶段元数据。
          *
-         * @param status 工具执行结果的类别
-         * @param payload 完整的结果载荷，执行失败时包含错误详情
+         * @param status 执行状态
+         * @param payload 回执正文
+         * @param exitCode 已完成命令的退出码
+         * @param edit 已准备的编辑计划
          */
         public WorkerResult {
             Objects.requireNonNull(status, "status");
             Objects.requireNonNull(payload, "payload");
+            Objects.requireNonNull(exitCode, "exitCode");
+            Objects.requireNonNull(edit, "edit");
+        }
+
+        /**
+         * 构造普通工具或执行失败的回执。
+         *
+         * @param status 执行状态
+         * @param payload 工具正文
+         */
+        public WorkerResult(WorkerStatus status, String payload) {
+            this(status, payload, OptionalInt.empty(), Optional.empty());
         }
     }
 

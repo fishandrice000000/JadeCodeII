@@ -25,6 +25,9 @@ import java.util.Set;
  */
 public final class TaskCurationValidator {
 
+    /** 生成模型可据此修正调用的错误回执。 */
+    private static final TaskCurationDiagnostics DIAGNOSTICS = new StandardTaskCurationDiagnostics();
+
     /** 工具类隐藏构造器。 */
     private TaskCurationValidator() {
     }
@@ -72,7 +75,7 @@ public final class TaskCurationValidator {
         known.addAll(notes.keySet());
         for (String materialId : reviewed) {
             if (!known.contains(materialId)) {
-                throw new IllegalArgumentException("材料不属于本轮可处理范围: " + materialId);
+                throw new IllegalArgumentException(DIAGNOSTICS.unknownMaterial(materialId));
             }
         }
         if (presentedMaterials != null) {
@@ -128,7 +131,9 @@ public final class TaskCurationValidator {
             note.candidate().scope().workspace().ifPresent(workspaces::add);
         }
         Set<String> sourceMaterials = new LinkedHashSet<>();
-        for (MemoryEdit edit : submission.edits()) {
+        for (int index = 0; index < submission.edits().size(); index++) {
+            MemoryEdit edit = submission.edits().get(index);
+            String change = "changes[" + index + "]";
             edit.scope().workspace().ifPresent(workspace -> {
                 if (!workspaces.contains(workspace.toAbsolutePath().normalize())) {
                     throw new IllegalArgumentException("改动作用域不在本轮已知 Workspace 中: " + workspace);
@@ -137,16 +142,21 @@ public final class TaskCurationValidator {
             Set<Long> allowed = new HashSet<>(baselineEvidence);
             for (String materialId : edit.sourceMaterials()) {
                 if (!known.contains(materialId)) {
-                    throw new IllegalArgumentException("改动引用的材料不属于本轮范围: " + materialId);
+                    throw new IllegalArgumentException(
+                            change + ".sourceMaterials: " + DIAGNOSTICS.unknownMaterial(materialId));
                 }
                 if (!reviewed.contains(materialId)) {
-                    throw new IllegalArgumentException("改动引用的材料尚未列入已审阅集合: " + materialId);
+                    throw new IllegalArgumentException(change + ".sourceMaterials 未列入 reviewedMaterials: " + materialId
+                            + "。请用 read_material 核对正文，再填写已审阅材料。");
                 }
                 allowed.addAll(materialEvidence.getOrDefault(materialId, Set.of()));
                 sourceMaterials.add(materialId);
             }
-            if (!allowed.containsAll(edit.evidenceSequences())) {
-                throw new IllegalArgumentException("改动引用了未呈现的证据: " + edit.topic());
+            List<Long> unsupported = edit.evidenceSequences().stream().filter(sequence -> !allowed.contains(sequence))
+                    .toList();
+            if (!unsupported.isEmpty()) {
+                throw new IllegalArgumentException(DIAGNOSTICS.unsupportedEvidence(index, unsupported,
+                        edit.sourceMaterials()));
             }
             validateScopeSupport(edit, baselineEvidenceScopes, materialEvidenceScopes);
         }

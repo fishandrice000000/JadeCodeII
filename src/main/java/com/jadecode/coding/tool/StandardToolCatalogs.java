@@ -9,6 +9,7 @@ import com.jadecode.harness.verifier.VerificationTools;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * 按角色装配正式服务的工具目录。
@@ -17,6 +18,9 @@ import java.util.Objects;
  * 目录项同时决定模型可见定义和执行路径，避免展示与调用分派使用不同清单。
  */
 public final class StandardToolCatalogs {
+
+    /** Verifier 可调用的 Sandbox 工具。 */
+    private static final Set<String> VERIFIER_CODING = Set.of("read_file", "grep", "shell");
 
     /** 隐藏构造器，工具目录只提供静态装配入口。 */
     private StandardToolCatalogs() {
@@ -71,7 +75,7 @@ public final class StandardToolCatalogs {
     private static void addCoding(List<ToolCatalog.Entry> entries, List<ModelInput.ToolDefinition> definitions,
             boolean verifier) {
         for (ModelInput.ToolDefinition definition : definitions) {
-            if (verifier && "write_file".equals(definition.name())) {
+            if (verifier && !VERIFIER_CODING.contains(definition.name())) {
                 continue;
             }
             entries.add(new ToolCatalog.Entry(definition, ToolRoute.SANDBOX));

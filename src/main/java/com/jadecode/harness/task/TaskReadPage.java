@@ -1,9 +1,10 @@
 package com.jadecode.harness.task;
 
+import java.util.function.Function;
 import java.util.function.IntFunction;
 
 /**
- * 保存 Curator 本次读到的文本及其后第一个未返回的位置。
+ * 保存 Task 工具本次读到的文本及其后第一个未返回的位置。
  *
  * @param text 包含续读提示的工具回执
  * @param next 下一次读取位置，到达末尾时指向条目总数
@@ -20,6 +21,20 @@ record TaskReadPage(String text, Cursor next) {
     }
 
     /**
+     * 使用 Curator 的参数提示格式读取一页条目。
+     *
+     * @param start 本次开始位置
+     * @param limit 本页最多读取的条目数
+     * @param count 可读条目总数
+     * @param maxChars 回执字符上限，零表示无额外上限
+     * @param render 按下标生成稳定的条目文本
+     * @return 本页正文及结束位置
+     */
+    static TaskReadPage read(Cursor start, int limit, int count, int maxChars, IntFunction<String> render) {
+        return read(start, limit, count, maxChars, render, cursor -> continuation(cursor, count));
+    }
+
+    /**
      * 依次读取条目。当前条目无法整段放下且本页还没有正文时，返回可续读的正文片段。
      *
      * @param start 本次开始位置
@@ -27,10 +42,12 @@ record TaskReadPage(String text, Cursor next) {
      * @param count 可读条目总数
      * @param maxChars 回执字符上限，零表示无额外上限
      * @param render 按下标生成稳定的条目文本
+     * @param footer 按下一页位置生成续读说明，位于末尾时返回空串
      * @return 有正文的分页结果，或到达末尾的空页
      * @throws IllegalArgumentException 字符位置无效，或上限无法容纳正文和续读提示
      */
-    static TaskReadPage read(Cursor start, int limit, int count, int maxChars, IntFunction<String> render) {
+    static TaskReadPage read(Cursor start, int limit, int count, int maxChars, IntFunction<String> render,
+            Function<Cursor, String> footer) {
         int capacity = maxChars == 0 ? Integer.MAX_VALUE : maxChars;
         StringBuilder body = new StringBuilder();
         int offset = start.offset();
@@ -41,7 +58,7 @@ record TaskReadPage(String text, Cursor next) {
                 throw new IllegalArgumentException("charOffset 必须指向可读条目");
             }
             if (empty.length() > capacity) {
-                throw new IllegalArgumentException("curationReadChars 无法容纳空页提示");
+                throw new IllegalArgumentException("字符额度无法容纳空页提示");
             }
             return new TaskReadPage(empty, new Cursor(count, 0));
         }
@@ -52,7 +69,7 @@ record TaskReadPage(String text, Cursor next) {
                 throw new IllegalArgumentException("charOffset 超出条目范围或位于字符中间");
             }
             Cursor afterItem = new Cursor(offset + 1, 0);
-            int available = capacity - body.length() - continuation(afterItem, count).length();
+            int available = capacity - body.length() - footer.apply(afterItem).length();
             if (item.length() - charOffset <= available) {
                 body.append(item, charOffset, item.length());
                 offset++;
@@ -61,17 +78,17 @@ record TaskReadPage(String text, Cursor next) {
             }
             if (body.isEmpty()) {
                 int firstCharEnd = charOffset + Character.charCount(item.codePointAt(charOffset));
-                int availableForFragment = capacity - continuation(new Cursor(offset, firstCharEnd), count).length();
+                int availableForFragment = capacity - footer.apply(new Cursor(offset, firstCharEnd)).length();
                 int fragmentLength = Math.min(item.length() - charOffset - 1, availableForFragment);
                 Cursor proposed = new Cursor(offset, charOffset + Math.max(0, fragmentLength));
                 // 续读位置的位数随正文推进变化，按候选位置的实际长度预留页尾
-                int remaining = capacity - continuation(proposed, count).length();
+                int remaining = capacity - footer.apply(proposed).length();
                 int nextCharOffset = charOffset + Math.max(0, Math.min(fragmentLength, remaining));
                 if (splitsCodePoint(item, nextCharOffset)) {
                     nextCharOffset--;
                 }
                 if (nextCharOffset <= charOffset) {
-                    throw new IllegalArgumentException("curationReadChars 无法同时容纳正文和续读位置");
+                    throw new IllegalArgumentException("字符额度无法同时容纳正文和续读位置");
                 }
                 body.append(item, charOffset, nextCharOffset);
                 charOffset = nextCharOffset;
@@ -79,7 +96,7 @@ record TaskReadPage(String text, Cursor next) {
             break;
         }
         Cursor next = new Cursor(offset, charOffset);
-        return new TaskReadPage(body.append(continuation(next, count)).toString(), next);
+        return new TaskReadPage(body.append(footer.apply(next)).toString(), next);
     }
 
     /**

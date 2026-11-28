@@ -32,6 +32,9 @@ import java.util.function.IntFunction;
  */
 final class TaskCuratorTools {
 
+    /** 生成模型可据此修正调用的错误回执。 */
+    private static final TaskCurationDiagnostics DIAGNOSTICS = new StandardTaskCurationDiagnostics();
+
     /** 读取基线 Task 的工具名。 */
     static final String READ_TASK = "read_task";
 
@@ -272,7 +275,7 @@ final class TaskCuratorTools {
         SummaryMaterial summary = summaries.get(materialId);
         MemoryNote note = notes.get(materialId);
         if (summary == null && note == null) {
-            throw new IllegalArgumentException("材料不属于本轮范围: " + materialId);
+            throw new IllegalArgumentException(DIAGNOSTICS.unknownMaterial(materialId));
         }
         List<MemoryItem> items = summary == null ? List.of(note.candidate()) : summary.summary().items();
         Cursor start = readCursor(arguments);

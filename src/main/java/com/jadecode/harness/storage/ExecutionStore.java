@@ -8,6 +8,7 @@ import com.jadecode.harness.session.SessionMessage;
 import com.jadecode.harness.task.TaskContextSnapshot.Injection;
 import com.jadecode.harness.session.Run;
 import com.jadecode.harness.tool.Sandbox;
+import com.jadecode.harness.tool.FileEditIntentStore;
 import com.jadecode.harness.tool.ToolAttempt;
 import com.jadecode.harness.tool.ToolCall;
 import com.jadecode.harness.tool.ToolResult;
@@ -21,7 +22,7 @@ import java.util.Optional;
  * 每次写入成功返回时，该方法约定的记录已整体提交。读操作使用已提交的数据。
  * 存储无法完成读写时抛出 {@link IllegalStateException}。失败的写入事务整体回滚。
  */
-public interface ExecutionStore {
+public interface ExecutionStore extends FileEditIntentStore {
 
     /**
      * 按持久 ID 查询 Session。

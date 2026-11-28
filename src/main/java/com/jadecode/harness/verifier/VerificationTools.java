@@ -24,6 +24,9 @@ public final class VerificationTools {
     /** Verifier 提交结构化报告的工具名。 */
     public static final String SUBMIT_VERIFICATION_REPORT = "submit_verification_report";
 
+    /** 归一化验收报告中的证据列表。 */
+    private static final VerificationEvidenceParser EVIDENCE = new StandardVerificationEvidenceParser();
+
     /** 构造工具 Schema 使用的节点工厂。 */
     private static final JsonNodeFactory NODES = JsonNodeFactory.instance;
 
@@ -127,7 +130,7 @@ public final class VerificationTools {
         if (summary == null || !summary.isTextual() || summary.asText().isBlank()) {
             throw new IllegalArgumentException("submit_verification_report 需要非空 summary");
         }
-        List<String> evidence = stringList(arguments, "evidence");
+        List<String> evidence = EVIDENCE.parse(arguments.get("evidence"));
         return new VerificationReport(verificationId, passed.asBoolean(), summary.asText(), evidence);
     }
 

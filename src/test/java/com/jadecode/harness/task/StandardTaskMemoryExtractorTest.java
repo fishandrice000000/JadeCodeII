@@ -254,7 +254,7 @@ class StandardTaskMemoryExtractorTest {
         }
 
         /**
-         * 保存一个仅含 read_tool_result 调用和结果的 turn。
+         * 保存一个仅含 read_task_memory 调用和结果的 turn。
          *
          * @param runId run ID
          */

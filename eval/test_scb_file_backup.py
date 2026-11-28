@@ -79,18 +79,18 @@ def assert_trial(archive, result, complete=True):
         assert db.execute("SELECT count(*) FROM session_input_messages WHERE source='USER'").fetchone()[0] == len(runs)
         initial = db.execute("SELECT input_snapshot FROM executor_turns WHERE id='mr-run-1-t1'").fetchone()[0]
         assert "PACK_LOADED" not in initial and "max_pack_bytes" not in initial and "expected.jsonl" not in initial
-        seen = db.execute("SELECT output FROM agent_tool_results WHERE tool_call_id='call-run-1-t1-b0'").fetchone()
-        assert seen["output"].startswith("exit=0\n")
+        seen = db.execute("SELECT exit_code FROM agent_tool_results WHERE tool_call_id='call-run-1-t1-b0'").fetchone()
+        assert seen["exit_code"] == 0
         if len(runs) >= 5:
             initial_verifier = db.execute("""
                 SELECT input_snapshot FROM verifier_turns WHERE id='vr-verification-call-run-5-t2-b0-t1'
             """).fetchone()[0]
             assert not any(text in initial_verifier for text in ("PACK_LOADED", "max_pack_bytes", "expected.jsonl"))
             published = db.execute("""
-                SELECT r.status, r.output FROM agent_tool_results r JOIN agent_tool_calls c ON c.id = r.tool_call_id
+                SELECT r.status, r.exit_code FROM agent_tool_results r JOIN agent_tool_calls c ON c.id = r.tool_call_id
                 WHERE c.id = 'vcall-verification-call-run-5-t2-b0-t1-b0'
             """).fetchone()
-            assert published and published["status"] == "SUCCESS" and published["output"].startswith("exit=0\n")
+            assert published and published["status"] == "SUCCESS" and published["exit_code"] == 0
         if complete:
             assert len(sessions) == 4 and len(runs) == 20
             assert [sum(run["session_id"] == row["id"] for run in runs) for row in sessions] == [5, 6, 4, 5]

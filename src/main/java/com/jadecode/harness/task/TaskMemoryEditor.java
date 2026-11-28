@@ -16,6 +16,9 @@ import java.util.Set;
  */
 public final class TaskMemoryEditor {
 
+    /** 生成模型可据此修正调用的错误回执。 */
+    private static final TaskCurationDiagnostics DIAGNOSTICS = new StandardTaskCurationDiagnostics();
+
     /** 工具类隐藏构造器。 */
     private TaskMemoryEditor() {
     }
@@ -33,7 +36,8 @@ public final class TaskMemoryEditor {
         Objects.requireNonNull(edits, "edits");
         List<MemoryItem> memory = new ArrayList<>(base);
         Set<Target> touched = new HashSet<>();
-        for (MemoryEdit edit : edits) {
+        for (int changeIndex = 0; changeIndex < edits.size(); changeIndex++) {
+            MemoryEdit edit = edits.get(changeIndex);
             Target target = new Target(edit.topic(), edit.scope());
             if (!touched.add(target)) {
                 throw new IllegalArgumentException("同一记忆条目在一次提交中被操作多次: " + edit.topic());
@@ -49,14 +53,16 @@ public final class TaskMemoryEditor {
                 }
                 case UPDATE -> {
                     if (index < 0) {
-                        throw new IllegalArgumentException("更新的记忆条目不存在: " + edit.topic());
+                        throw new IllegalArgumentException(
+                                DIAGNOSTICS.missingTarget(changeIndex, edit.topic(), edit.scope()));
                     }
                     memory.set(index, new MemoryItem(edit.topic(), edit.scope(), edit.text(),
                             edit.evidenceSequences()));
                 }
                 case REMOVE -> {
                     if (index < 0) {
-                        throw new IllegalArgumentException("移除的记忆条目不存在: " + edit.topic());
+                        throw new IllegalArgumentException(
+                                DIAGNOSTICS.missingTarget(changeIndex, edit.topic(), edit.scope()));
                     }
                     memory.remove(index);
                 }

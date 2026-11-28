@@ -78,8 +78,8 @@ class FirstReleaseFaultBaselineTest {
         ObjectNode requests = requests(root);
         requests.set("delivery-run-1-t1", JSON.createArrayNode().add(decision(false)));
         requests.set("mr-run-1-t1", JSON.createArrayNode()
-                .add(writeAttempt("provider-write-1", "notes.txt", "hello\n", null))
-                .add(writeAttempt("provider-write-2", "notes.txt", "hello\n", null)));
+                .add(writeAttempt("provider-write-1", "notes.txt", "hello\n"))
+                .add(writeAttempt("provider-write-2", "notes.txt", "hello\n")));
         requests.set("mr-run-1-t2", JSON.createArrayNode().add(text("完成")));
         Settings settings = settings("model-reply", workspace, writeScript(root, "model-reply"));
         try (ProcessFirstReleaseFixture fixture = new ProcessFirstReleaseFixture()) {
@@ -188,7 +188,7 @@ class FirstReleaseFaultBaselineTest {
         requests.set("mr-run-1-t1", JSON.createArrayNode().add(shellAttempt("provider-timeout",
                 "(echo started > started.txt; sleep 5; echo late > late.txt) & sleep 10", 3)));
         requests.set("mr-run-1-t2", JSON.createArrayNode()
-                .add(writeAttempt("provider-after", "after.txt", "after\n", null)));
+                .add(writeAttempt("provider-after", "after.txt", "after\n")));
         requests.set("mr-run-1-t3", JSON.createArrayNode().add(text("超时后重建完成")));
         Settings settings = settings("timeout", workspace, writeScript(root, "timeout"));
         try (ProcessFirstReleaseFixture fixture = new ProcessFirstReleaseFixture()) {
@@ -279,7 +279,7 @@ class FirstReleaseFaultBaselineTest {
         ObjectNode requests = requests(root);
         requests.set("delivery-run-1-t1", JSON.createArrayNode().add(decision(true)));
         requests.set("mr-run-1-t1", JSON.createArrayNode()
-                .add(writeAttempt("provider-app", "app.txt", "ok\n", null)));
+                .add(writeAttempt("provider-app", "app.txt", "ok\n")));
         requests.set("mr-run-1-t2", JSON.createArrayNode().add(submissionAttempt("app.txt")));
         requests.set("vr-verification-call-run-1-t2-b0-t1", JSON.createArrayNode()
                 .add(toolAttempt("provider-verifier-read", "read_file",
@@ -506,7 +506,6 @@ class FirstReleaseFaultBaselineTest {
      *
      * @param address 服务地址
      * @param runId run ID
-     * @param expected 期望状态
      * @throws Exception 请求或等待失败
      */
     private static void awaitStatus(URI address, String runId, String expected) throws Exception {
@@ -844,14 +843,10 @@ class FirstReleaseFaultBaselineTest {
      * @param providerId 供应商 ID
      * @param path 路径
      * @param content 内容
-     * @param expected 旧内容
      * @return 尝试
      */
-    private static ObjectNode writeAttempt(String providerId, String path, String content, String expected) {
+    private static ObjectNode writeAttempt(String providerId, String path, String content) {
         ObjectNode arguments = JSON.createObjectNode().put("path", path).put("content", content);
-        if (expected != null) {
-            arguments.put("expectedContent", expected);
-        }
         return attempt(JSON.createArrayNode().add(tool(providerId, "write_file", arguments)));
     }
 

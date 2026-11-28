@@ -384,7 +384,9 @@ public final class StandardContextAssembler implements ContextAssembler {
         List<com.jadecode.harness.model.ContentBlock> blocks = new ArrayList<>();
         for (ToolCall call : calls) {
             String content = resultOf(call, results)
-                    .map(result -> ContextTexts.toolResultForModel(result, excerptChars))
+                    .map(result -> ContextTexts.toolResultForModel(
+                            turn.reply().orElseThrow().value().resolveToolCall(call).name(),
+                            result, excerptChars))
                     .orElseGet(() -> ContextTexts.missingToolResult(call));
             blocks.add(new ToolResultContent(callProviderId(turn, call), content));
         }

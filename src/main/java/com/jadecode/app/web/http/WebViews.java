@@ -318,7 +318,8 @@ final class WebViews {
         ToolResult result = evidence.value();
         return new WebDtos.ToolResultEvidenceView(evidence.sequence(),
                 new WebDtos.ToolResultView(result.toolCallId(), result.status().name(), result.output(),
-                        result.source().name(), result.evidence().orElse(null)));
+                        result.source().name(), result.evidence().orElse(null),
+                        result.exitCode().isPresent() ? result.exitCode().getAsInt() : null));
     }
 
     /**

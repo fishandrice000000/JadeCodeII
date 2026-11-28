@@ -20,6 +20,8 @@ public interface FaultHook {
     enum CrashPoint {
         /** 模型回复和全部工具引用已写入事务，即将提交，主体为模型请求 ID。 */
         BEFORE_MODEL_REPLY_COMMIT,
+        /** 编辑前后摘要已提交，Worker 尚未写盘，主体为 Tool Call ID。 */
+        AFTER_FILE_EDIT_INTENT_BEFORE_WRITE,
         /** Executor 的文件写入已经成功，结果尚未提交，主体为 Tool Call ID。 */
         AFTER_FILE_WRITE_BEFORE_RESULT_COMMIT,
         /** 中止意图已提交，Runtime 尚未请求停止工具，主体为 run ID。 */

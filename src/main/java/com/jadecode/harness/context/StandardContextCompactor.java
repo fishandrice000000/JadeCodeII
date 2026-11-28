@@ -335,7 +335,7 @@ public final class StandardContextCompactor implements ContextCompactor {
                 ToolCallBlock block = reply.resolveToolCall(call);
                 if (block.name().equals("read_file")) {
                     reads.add(block.arguments().get("path").textValue());
-                } else if (block.name().equals("write_file")) {
+                } else if ((block.name().equals("write_file") || block.name().equals("edit_file"))) {
                     writes.add(block.arguments().get("path").textValue());
                 }
             }
@@ -406,7 +406,9 @@ public final class StandardContextCompactor implements ContextCompactor {
                         .filter(saved -> saved.toolCallId().equals(call.id())).findFirst();
                 if (result.isPresent()) {
                     transcript.append("【工具结果 ").append(call.id()).append("】\n")
-                            .append(ContextTexts.toolResultForModel(result.orElseThrow(),
+                            .append(ContextTexts.toolResultForModel(
+                                    turn.reply().orElseThrow().value().resolveToolCall(call).name(),
+                                    result.orElseThrow(),
                                     limits.toolResultExcerptChars()))
                             .append('\n');
                 } else {
