@@ -175,8 +175,9 @@ public final class StandardDeliveryRequirementJudge {
         Message message = new Message(Message.Role.USER, List.of(new TextBlock(transcript.toString())),
                 Optional.of(SessionMessage.Source.HARNESS));
         return new ModelInput(settings.modelOptions().forDeliveryJudgement(sessionId),
-                "判断本批新用户消息是否要求实际交付。只根据用户消息和前文含义判断，不执行代码。"
-                        + "必须调用 " + DECISION_TOOL + " 返回结论。",
+                "判断本批新用户消息是否要求实际交付。用已有历史理解“继续”“按方案做”等指代，以本批要求为准。"
+                        + "要求实现、修复、产出文件或继续已确认的交付时，判为需要交付。仅要求在会话中解释、比较或对齐方案时，判为无需交付。"
+                        + "只做判定，调用 " + DECISION_TOOL + " 返回结论和简短依据。",
                 List.of(message), List.of(DECISION_DEFINITION));
     }
 
