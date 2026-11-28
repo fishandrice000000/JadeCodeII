@@ -12,6 +12,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.jadecode.app.ExecutionSettings;
 import com.jadecode.app.LocalService.ScriptedModel;
 import com.jadecode.app.LocalService.Settings;
+import com.jadecode.app.LocalServiceConfig;
 import com.jadecode.app.TaskMaintenanceConfig;
 import com.jadecode.harness.FaultHook.CrashPoint;
 import com.jadecode.harness.runtime.WorkspaceExecution;
@@ -214,6 +215,111 @@ class FirstReleaseFileRecoveryTest {
                         snapshot.path("tools").findValuesAsText("name"));
             }
         }
+    }
+
+    /**
+     * 以固定模型经正式服务核对失败正文的持久化，以及长 Shell 首屏对输出尾部的保留。
+     *
+     * @throws Exception 启动服务、执行 Worker 或查询 SQLite 失败
+     */
+    @Test
+    void boundsReadFailuresBeforeCommitAndKeepsShellOutputTails() throws Exception {
+        int budget = 240;
+        Path workspace = Files.createDirectories(folder.resolve("workspace")).toRealPath();
+        String longLine = "前".repeat(500) + "END_OF_OUTPUT";
+        Files.writeString(workspace.resolve("sample.txt"), longLine);
+        String badPath = "/" + "x".repeat(500);
+        String badField = "😀".repeat(250);
+        ObjectNode root = JSON.createObjectNode();
+        ObjectNode requests = root.putObject("requests");
+        requests.set("delivery-run-1-t1", JSON.createArrayNode().add(decision(false)));
+        ArrayNode blocks = JSON.createArrayNode()
+                .add(tool("provider-file", "read_file", JSON.createObjectNode().put("path", badPath)))
+                .add(tool("provider-log", "read_log", JSON.createObjectNode().put("logId", "z".repeat(500))))
+                .add(tool("provider-task", "read_task_memory", JSON.createObjectNode().put(badField, "x")))
+                .add(tool("provider-grep", "grep", JSON.createObjectNode().put("pattern", "x").put("path", badPath)))
+                .add(tool("provider-rejected", "read_file",
+                        JSON.createObjectNode().put("path", "sample.txt").put(badField, "x")))
+                .add(tool("provider-shell", "shell", JSON.createObjectNode().put("command", "cat sample.txt; exit 7")))
+                .add(tool("provider-shell-mixed", "shell", JSON.createObjectNode()
+                        .put("command", "cat sample.txt; echo STDERR_LINE >&2; exit 8")));
+        requests.set("mr-run-1-t1", JSON.createArrayNode().add(attempt(blocks)));
+        requests.set("mr-run-1-t2", JSON.createArrayNode().add(textReply("核对完成")));
+        addTaskMaintenance(requests, root);
+        Path script = folder.resolve("script.json");
+        Files.writeString(script, root.toPrettyString(), StandardCharsets.UTF_8);
+        Path config = folder.resolve("service.json");
+        LocalServiceConfig.write(config, settings(workspace, script));
+        ObjectNode configJson = (ObjectNode) JSON.readTree(Files.readString(config));
+        ((ObjectNode) configJson.get("execution")).put("toolResultExcerptChars", budget);
+        Files.writeString(config, configJson.toString());
+        Settings settings = LocalServiceConfig.load(config);
+        try (ProcessFirstReleaseFixture fixture = new ProcessFirstReleaseFixture()) {
+            URI address = fixture.start(settings);
+            String sessionId = createSession(address, workspace).get("sessionId").asText();
+            send(address, "PUT", "/sessions/" + sessionId + "/mode", "{\"mode\":\"YOLO\"}", 200);
+            awaitStatus(address, submit(address, sessionId, "执行固定工具回执回归"), "COMPLETED");
+            try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + settings.databaseFile());
+                    PreparedStatement query = connection.prepareStatement("""
+                            SELECT c.id, c.provider_call_id, r.status, r.source, r.output, r.exit_code, t.input_snapshot
+                            FROM agent_tool_calls c
+                            JOIN agent_tool_results r ON r.tool_call_id=c.id
+                            JOIN executor_turns t ON t.id='mr-run-1-t2'
+                            WHERE c.model_reply_id='reply-run-1-t1'
+                            ORDER BY c.block_index
+                            """);
+                    ResultSet rows = query.executeQuery()) {
+                for (int index = 0; index < blocks.size(); index++) {
+                    assertTrue(rows.next(), "缺少第 " + index + " 条工具结果");
+                    String providerId = blocks.get(index).path("providerCallId").asText();
+                    assertEquals(providerId, rows.getString("provider_call_id"));
+                    String output = rows.getString("output");
+                    String body = toolBody(JSON.readTree(rows.getString("input_snapshot")), providerId);
+                    assertTrue(body.length() <= budget, providerId);
+                    if (index < 5) {
+                        assertEquals("FAILURE", rows.getString("status"), providerId);
+                        assertEquals(index == 0 || index == 3 ? "WORKER" : "HARNESS", rows.getString("source"),
+                                providerId);
+                        assertEquals(output, body, providerId);
+                        assertTrue(output.endsWith("（回执片段已截断）"), providerId);
+                        assertTrue(output.codePoints().noneMatch(cp -> cp >= 0xD800 && cp <= 0xDFFF), providerId);
+                    } else {
+                        boolean mixed = index == 6;
+                        int exitCode = mixed ? 8 : 7;
+                        assertEquals("SUCCESS", rows.getString("status"));
+                        assertEquals(exitCode, rows.getInt("exit_code"));
+                        assertTrue(output.contains(longLine), "完整原始日志应持久化");
+                        assertEquals(mixed, output.contains("--- stderr ---"), "仅非空通道带标题");
+                        assertTrue(body.contains("退出码 " + exitCode));
+                        assertTrue(body.contains("END_OF_OUTPUT"));
+                        assertEquals(mixed, body.contains("STDERR_LINE"));
+                        assertTrue(body.contains("read_log({\"logId\":\"" + rows.getString("id") + "\""));
+                    }
+                }
+                assertFalse(rows.next());
+            }
+        }
+    }
+
+    /**
+     * 从已保存的模型输入取得指定调用的正文，跳过 Harness 状态行。
+     *
+     * @param snapshot 下一次请求的模型输入快照
+     * @param providerId 供应商调用 ID
+     * @return 模型实际收到的工具结果正文
+     */
+    private static String toolBody(JsonNode snapshot, String providerId) {
+        for (JsonNode message : snapshot.path("messages")) {
+            for (JsonNode block : message.path("content")) {
+                if (block.path("type").asText().equals("tool_result")
+                        && block.path("providerCallId").asText().equals(providerId)) {
+                    String content = block.path("content").asText();
+                    assertTrue(content.startsWith("状态: "));
+                    return content.substring(content.indexOf('\n') + 1);
+                }
+            }
+        }
+        throw new AssertionError("缺少模型可见回执: " + providerId);
     }
 
     /**

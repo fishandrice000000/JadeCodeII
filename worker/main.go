@@ -304,12 +304,19 @@ func runShell(root string, raw json.RawMessage) Receipt {
 			return Receipt{Status: statusFailure, Payload: "无法执行命令: " + runErr.Error()}
 		}
 	}
-	out := stdout.String()
-	if out != "" && !strings.HasSuffix(out, "\n") {
-		out += "\n"
+	var payload strings.Builder
+	if stdout.Len() > 0 {
+		payload.WriteString("--- stdout ---\n")
+		payload.Write(stdout.Bytes())
 	}
-	payload := fmt.Sprintf("--- stdout ---\n%s--- stderr ---\n%s", out, stderr.String())
-	return Receipt{Status: statusSuccess, Payload: payload, ExitCode: &exitCode}
+	if stderr.Len() > 0 {
+		if stdout.Len() > 0 && stdout.Bytes()[stdout.Len()-1] != '\n' {
+			payload.WriteByte('\n')
+		}
+		payload.WriteString("--- stderr ---\n")
+		payload.Write(stderr.Bytes())
+	}
+	return Receipt{Status: statusSuccess, Payload: payload.String(), ExitCode: &exitCode}
 }
 
 // safeJoin 把相对路径解析到工作目录下，拒绝绝对路径、越界路径和经过符号链接的组件。

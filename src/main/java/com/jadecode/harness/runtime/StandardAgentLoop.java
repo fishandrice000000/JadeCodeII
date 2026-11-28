@@ -47,6 +47,7 @@ import com.jadecode.harness.tool.ToolCatalog;
 import com.jadecode.harness.tool.ToolRecovery;
 import com.jadecode.harness.tool.ToolRecovery.RetryPolicy;
 import com.jadecode.harness.tool.ToolResult;
+import com.jadecode.harness.tool.ToolResultOutput;
 import com.jadecode.harness.tool.ToolRoute;
 import com.jadecode.harness.tool.ToolTimeoutPolicy;
 import com.jadecode.harness.verifier.StandardDeliveryRequirementJudge;
@@ -399,7 +400,7 @@ public final class StandardAgentLoop implements AgentLoop {
         ToolCallBlock block = reply.resolveToolCall(call);
         Optional<ToolCatalog.Entry> entry = execution.toolCatalog().find(block.name());
         if (entry.isEmpty()) {
-            saveFailureIfAbsent(call.id(), "当前工具目录没有 `" + block.name() + "`");
+            saveFailureIfAbsent(execution, block.name(), call.id(), "当前工具目录没有 `" + block.name() + "`");
             return null;
         }
         ToolRoute route = entry.orElseThrow().route();
@@ -412,7 +413,7 @@ public final class StandardAgentLoop implements AgentLoop {
         if (route == ToolRoute.CONTEXT) {
             // 幂等的 Harness 工具在同一调用下重新执行。
             store.recordInProcessToolAttempt(call.id());
-            store.saveToolResult(harnessTools.execute(call.id(), block, execution,
+            saveToolResult(execution, block.name(), harnessTools.execute(call.id(), block, execution,
                     settings.contextLimits(execution.verificationId()).toolResultExcerptChars()));
             return null;
         }
@@ -427,7 +428,7 @@ public final class StandardAgentLoop implements AgentLoop {
                 result = new ToolResult(call.id(), ToolResult.Status.FAILURE,
                         "Task 工具执行失败: " + failure.getMessage(), ToolResult.Source.HARNESS, Optional.empty());
             }
-            store.saveToolResult(result);
+            saveToolResult(execution, block.name(), result);
             return null;
         }
         if (!callProgress.attempts().isEmpty()) {
@@ -436,7 +437,7 @@ public final class StandardAgentLoop implements AgentLoop {
         ToolAuthorizationStore.Mode runMode = authorizations.readRunMode(runId).orElseThrow();
         ToolAuthorizationPolicy.Assessment assessment = policy.assess(block, runMode, execution.workspace());
         if (assessment instanceof ToolAuthorizationPolicy.RejectArguments rejected) {
-            store.saveToolResult(new ToolResult(call.id(), ToolResult.Status.FAILURE,
+            saveToolResult(execution, block.name(), new ToolResult(call.id(), ToolResult.Status.FAILURE,
                     "参数错误: " + rejected.reason(), ToolResult.Source.HARNESS, Optional.empty()));
             return null;
         }
@@ -448,8 +449,9 @@ public final class StandardAgentLoop implements AgentLoop {
                 return StopReason.WAITING_FOR_APPROVAL;
             }
             if (approval.decision().get() == ToolAuthorizationStore.Decision.DENIED) {
-                store.saveToolResult(new ToolResult(call.id(), ToolResult.Status.FAILURE, deniedOutput(approval),
-                        ToolResult.Source.HARNESS, Optional.empty()));
+                saveToolResult(execution, block.name(),
+                        new ToolResult(call.id(), ToolResult.Status.FAILURE, deniedOutput(approval),
+                                ToolResult.Source.HARNESS, Optional.empty()));
                 return null;
             }
             networkTargets = approval.networkTargets();
@@ -474,7 +476,7 @@ public final class StandardAgentLoop implements AgentLoop {
             ToolCallBlock block, ActiveExecution active) throws InterruptedException {
         String runId = execution.runId();
         if (reply.toolCalls().size() > 1) {
-            saveFailureIfAbsent(call.id(),
+            saveFailureIfAbsent(execution, block.name(), call.id(),
                     "提交验收动作必须独占工具批次；请单独调用 " + VerificationTools.SUBMIT_VERIFICATION + "。");
             return null;
         }
@@ -482,7 +484,7 @@ public final class StandardAgentLoop implements AgentLoop {
         try {
             delivery = VerificationTools.parseDelivery(block);
         } catch (IllegalArgumentException invalid) {
-            saveFailureIfAbsent(call.id(), "提交验收参数错误: " + invalid.getMessage());
+            saveFailureIfAbsent(execution, block.name(), call.id(), "提交验收参数错误: " + invalid.getMessage());
             return null;
         }
         if (!stopEnvironments(runId, active, true)) {
@@ -497,10 +499,10 @@ public final class StandardAgentLoop implements AgentLoop {
                     new Submission(runId, reply.id(), call.id(), delivery));
             return result.verification().isPresent() ? StopReason.PHASE_CHANGED : null;
         } catch (IOException failure) {
-            saveFailureIfAbsent(call.id(), "无法准备验收副本: " + failure.getMessage());
+            saveFailureIfAbsent(execution, block.name(), call.id(), "无法准备验收副本: " + failure.getMessage());
             return null;
         } catch (IllegalArgumentException | IllegalStateException failure) {
-            saveFailureIfAbsent(call.id(), "无法受理验收: " + failure.getMessage());
+            saveFailureIfAbsent(execution, block.name(), call.id(), "无法受理验收: " + failure.getMessage());
             return null;
         }
     }
@@ -521,7 +523,7 @@ public final class StandardAgentLoop implements AgentLoop {
             ToolCallBlock block, ActiveExecution active) throws InterruptedException {
         String runId = execution.runId();
         if (reply.toolCalls().size() > 1) {
-            saveFailureIfAbsent(call.id(),
+            saveFailureIfAbsent(execution, block.name(), call.id(),
                     "验收报告动作必须独占工具批次；请单独调用 " + VerificationTools.SUBMIT_VERIFICATION_REPORT + "。");
             return null;
         }
@@ -531,7 +533,7 @@ public final class StandardAgentLoop implements AgentLoop {
         try {
             report = VerificationTools.parseReport(block, verificationId);
         } catch (IllegalArgumentException invalid) {
-            saveFailureIfAbsent(call.id(), "验收报告参数错误: " + invalid.getMessage());
+            saveFailureIfAbsent(execution, block.name(), call.id(), "验收报告参数错误: " + invalid.getMessage());
             return null;
         }
         if (!stopEnvironments(runId, active, true)) {
@@ -548,7 +550,7 @@ public final class StandardAgentLoop implements AgentLoop {
             verifications.commitReport(report, result);
             return StopReason.PHASE_CHANGED;
         } catch (IllegalArgumentException | IllegalStateException failure) {
-            saveFailureIfAbsent(call.id(), "无法提交验收报告: " + failure.getMessage());
+            saveFailureIfAbsent(execution, block.name(), call.id(), "无法提交验收报告: " + failure.getMessage());
             return null;
         }
     }
@@ -556,12 +558,14 @@ public final class StandardAgentLoop implements AgentLoop {
     /**
      * 在调用尚无最终结果时保存一条 Harness 失败结果，已有结果时保持幂等。
      *
+     * @param execution 当前角色的执行描述
+     * @param name 原调用的工具名
      * @param toolCallId 需要结束的调用 ID
      * @param message 失败原因
      */
-    private void saveFailureIfAbsent(String toolCallId, String message) {
+    private void saveFailureIfAbsent(Execution execution, String name, String toolCallId, String message) {
         try {
-            store.saveToolResult(new ToolResult(toolCallId, ToolResult.Status.FAILURE, message,
+            saveToolResult(execution, name, new ToolResult(toolCallId, ToolResult.Status.FAILURE, message,
                     ToolResult.Source.HARNESS, Optional.empty()));
         } catch (IllegalStateException alreadySettled) {
             // 并发恢复或重试已经提交了结果，保持原结果
@@ -657,7 +661,7 @@ public final class StandardAgentLoop implements AgentLoop {
                 && worker.status() == WorkerStatus.SUCCESS) {
             faultHook.reached(CrashPoint.AFTER_FILE_WRITE_BEFORE_RESULT_COMMIT, call.id());
         }
-        store.saveToolResult(workerResult(call.id(), worker));
+        saveToolResult(execution, block.name(), workerResult(call.id(), worker));
         if (!networkTargets.isEmpty()) {
             // 联网临时环境必须在推进批次下一项之前确认停止并清理
             EnvironmentStopper.Confirmation confirmation = stopper.stopConfirmed(environment.registration());
@@ -820,27 +824,31 @@ public final class StandardAgentLoop implements AgentLoop {
                 return null;
             }
         }
-        saveUnknownBatch(reply, call, "旧 Sandbox 已停止，原调用可能已执行并产生副作用: " + cause);
+        saveUnknownBatch(execution, reply, call, "旧 Sandbox 已停止，原调用可能已执行并产生副作用: " + cause);
         return null;
     }
 
     /**
      * 在一个事务中保存结果未知的结论和同批尚未启动调用的未执行结果。
      *
+     * @param execution 当前角色的执行描述
      * @param reply 调用所属的完整模型回复
      * @param call 结果未知的调用引用
      * @param note 供 Executor 重规划参考的说明
      */
-    private void saveUnknownBatch(StoredModelReply reply, ToolCall call, String note) {
+    private void saveUnknownBatch(Execution execution, StoredModelReply reply, ToolCall call, String note) {
         List<ToolResult> unstartedTail = new ArrayList<>();
         List<ToolCall> calls = reply.toolCalls();
         for (int index = calls.indexOf(call) + 1; index < calls.size(); index++) {
             ToolCall tailCall = calls.get(index);
-            unstartedTail.add(new ToolResult(tailCall.id(), ToolResult.Status.NOT_EXECUTED,
-                    "批次因前一条调用的结果未知而结束。", ToolResult.Source.HARNESS, Optional.empty()));
+            ToolResult notExecuted = new ToolResult(tailCall.id(), ToolResult.Status.NOT_EXECUTED,
+                    "批次因前一条调用的结果未知而结束。", ToolResult.Source.HARNESS, Optional.empty());
+            unstartedTail.add(boundReadError(execution, reply.resolveToolCall(tailCall).name(), notExecuted));
         }
-        store.saveUnknownToolBatch(new ToolResult(call.id(), ToolResult.Status.OUTCOME_UNKNOWN, note,
-                ToolResult.Source.HARNESS, Optional.empty()), unstartedTail);
+        ToolResult unknown = new ToolResult(call.id(), ToolResult.Status.OUTCOME_UNKNOWN, note,
+                ToolResult.Source.HARNESS, Optional.empty());
+        store.saveUnknownToolBatch(boundReadError(execution, reply.resolveToolCall(call).name(), unknown),
+                unstartedTail);
     }
 
     /**
@@ -940,6 +948,37 @@ public final class StandardAgentLoop implements AgentLoop {
      * @param failure 创建未成功时的原因，创建成功时为空
      */
     private record PreparedEnvironment(Environment environment, Optional<String> failure) {
+    }
+
+    /**
+     * 持久化工具结果。读取工具的错误正文先按当前角色额度裁剪，使它与模型看到的正文一致。
+     *
+     * @param execution 当前角色的执行描述
+     * @param name 原调用的工具名
+     * @param result 待保存的工具结果
+     */
+    private void saveToolResult(Execution execution, String name, ToolResult result) {
+        store.saveToolResult(boundReadError(execution, name, result));
+    }
+
+    /**
+     * 裁剪读取工具的失败、结果未知和未执行正文。成功页已在读取时按额度生成。
+     *
+     * @param execution 当前角色的执行描述
+     * @param name 原调用的工具名
+     * @param result 待保存的结果
+     * @return 正文符合角色额度的读取错误回执，其他结果原样返回
+     */
+    private ToolResult boundReadError(Execution execution, String name, ToolResult result) {
+        if (!ToolResultOutput.isBoundedRead(name) || result.status() == ToolResult.Status.SUCCESS) {
+            return result;
+        }
+        int budget = settings.contextLimits(execution.verificationId()).toolResultExcerptChars();
+        if (result.output().length() <= budget) {
+            return result;
+        }
+        return new ToolResult(result.toolCallId(), result.status(), ToolResultOutput.excerpt(result.output(), budget),
+                result.source(), result.evidence(), result.exitCode());
     }
 
     /**

@@ -13,7 +13,7 @@ public final class ShellLogText implements ShellLogPreview {
     }
 
     /**
-     * 保留短日志的完整内容，长日志优先保留尾部和一条可直接调用的日志读取指令。
+     * 保留短日志的完整内容。长日志预留读取指令后，从末尾选取连续的整行及首行尾部。
      *
      * @param logId Shell 调用持久标识
      * @param exitCode 命令退出码
@@ -42,30 +42,37 @@ public final class ShellLogText implements ShellLogPreview {
         }
         int first = lines.size();
         int width = 0;
+        String partial = "";
         for (int index = lines.size() - 1; index >= 0; index--) {
-            int nextWidth = width + lines.get(index).length() + 1;
-            String header = tailHeader(total, index + 1, lines.size());
-            if (exit.length() + header.length() + nextWidth + reference.length() > excerptChars) {
-                break;
+            String line = lines.get(index);
+            int nextWidth = width + line.length() + 1;
+            String header = tailHeader(total, index + 1, lines.size(), false);
+            if (exit.length() + header.length() + nextWidth + reference.length() <= excerptChars) {
+                first = index;
+                width = nextWidth;
+                continue;
             }
-            first = index;
-            width = nextWidth;
+            // 保留已选的尾部整行，用剩余额度补上前一行的实际输出尾部。
+            String partialHeader = tailHeader(total, index + 1, lines.size(), true);
+            int room = excerptChars - exit.length() - partialHeader.length() - reference.length() - width - 1;
+            if (room > 0) {
+                int from = Math.max(0, line.length() - room);
+                if (splitsCharacter(line, from)) {
+                    from++;
+                }
+                if (from < line.length()) {
+                    partial = line.substring(from) + "\n";
+                }
+            }
+            break;
         }
-        if (first == lines.size()) {
-            String header = total + "以下是末行片段。\n";
-            int room = excerptChars - exit.length() - header.length() - reference.length() - 1;
-            if (lines.isEmpty() || room <= 1) {
-                return exit + total + "\n" + reference;
-            }
-            String last = lines.getLast();
-            int from = Math.max(0, last.length() - room);
-            if (from < last.length() && Character.isLowSurrogate(last.charAt(from))) {
-                from++;
-            }
-            return exit + header + last.substring(from) + "\n" + reference;
+        if (first == lines.size() && partial.isEmpty()) {
+            return exit + total + "\n" + reference;
         }
-        return exit + tailHeader(total, first + 1, lines.size())
-                + String.join("\n", lines.subList(first, lines.size())) + "\n" + reference;
+        boolean hasPartial = !partial.isEmpty();
+        String tail = first == lines.size() ? "" : String.join("\n", lines.subList(first, lines.size())) + "\n";
+        return exit + tailHeader(total, hasPartial ? first : first + 1, lines.size(), hasPartial)
+                + partial + tail + reference;
     }
 
     /**
@@ -146,10 +153,11 @@ public final class ShellLogText implements ShellLogPreview {
      * @param total 包含总行数的说明
      * @param first 实际首行
      * @param last 实际末行
+     * @param partial 首行是否只显示尾部
      * @return 范围标题
      */
-    private static String tailHeader(String total, int first, int last) {
-        return total + "当前显示第 " + first + "–" + last + " 行。\n";
+    private static String tailHeader(String total, int first, int last, boolean partial) {
+        return total + "当前显示第 " + first + "–" + last + " 行" + (partial ? "，首行仅显示尾部。\n" : "。\n");
     }
 
     /**

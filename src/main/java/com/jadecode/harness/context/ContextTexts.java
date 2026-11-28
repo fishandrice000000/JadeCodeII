@@ -3,6 +3,7 @@ package com.jadecode.harness.context;
 import com.jadecode.harness.storage.HistoryReader.ModelTurn;
 import com.jadecode.harness.tool.ToolCall;
 import com.jadecode.harness.tool.ToolResult;
+import com.jadecode.harness.tool.ToolResultOutput;
 import com.jadecode.harness.tool.ShellLogText;
 import java.util.Optional;
 
@@ -17,7 +18,7 @@ final class ContextTexts {
     }
 
     /**
-     * 呈现工具状态及回执正文。分页工具的成功正文已经按额度生成，直接使用原页。
+     * 呈现工具状态及回执正文。读取工具的分页和错误正文已经按额度提交，直接使用持久化正文。
      * Shell 的原始日志独立生成首屏，其余过大的结果只呈现可用前缀。
      *
      * @param name 原调用的工具名
@@ -38,23 +39,8 @@ final class ContextTexts {
                 output = "退出码 " + result.exitCode().getAsInt() + "。回执字符额度不足以显示日志引用。";
             }
         }
-        if (result.status() == ToolResult.Status.SUCCESS && switch (name) {
-            case "read_file", "read_log", "read_task_memory", "grep" -> true;
-            default -> false;
-        }) {
-            return text.append(output).toString();
-        }
-        if (output.length() > excerptChars) {
-            String notice = "\n…（回执片段已截断）";
-            int end = Math.max(0, excerptChars - notice.length());
-            if (Character.isLowSurrogate(output.charAt(end))) {
-                end = Math.max(0, end - 1);
-            }
-            text.append(output, 0, end).append(notice, 0, Math.min(notice.length(), excerptChars));
-        } else {
-            text.append(output);
-        }
-        return text.toString();
+        String body = ToolResultOutput.isBoundedRead(name) ? output : ToolResultOutput.excerpt(output, excerptChars);
+        return text.append(body).toString();
     }
 
     /**
