@@ -52,17 +52,17 @@ def script(with_breakpoint=True, abort_at=None):
     return {"requests": requests}
 
 
-def fixture_grade(directory):
+def fixture_grade(directory, final_run=20):
     code = directory / "grader.py"
-    code.write_text("""
+    code.write_text(f"""
 import os
 from pathlib import Path
 
 stage = os.environ["JADECODEII_BENCHMARK_CHECKPOINT"]
-last = 20 if stage == "final" else int(stage)
-expected = {f"delivery-{n}.txt" for n in (5, 11, 15, 16, 20) if n <= last}
-raise SystemExit(set(path.name for path in Path.cwd().glob("delivery-*.txt")) != expected
-                 or Path("verifier-only.txt").exists())
+last = {final_run} if stage == "final" else int(stage)
+expected = {{f"delivery-{{n}}.txt": f"R{{n}}\\n" for n in (5, 11, 15, 16, 20) if n <= last}}
+actual = {{path.name: path.read_text(encoding="utf-8") for path in Path.cwd().glob("delivery-*.txt")}}
+raise SystemExit(actual != expected or Path("verifier-only.txt").exists())
 """, encoding="utf-8")
     return {"kind": "command", "command": [sys.executable, str(code)]}
 

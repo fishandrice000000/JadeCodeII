@@ -38,7 +38,7 @@ public final class BenchmarkServiceMain {
         }
         Path config = Path.of(args[1]).toAbsolutePath().normalize();
         if (Boolean.parseBoolean(args[7])) {
-            LocalServiceMain.run(restoredSettings(config, template));
+            launch(restoredSettings(config, template), args[6]);
             return;
         }
         Path repository = Path.of(args[2]).toRealPath();
@@ -51,10 +51,21 @@ public final class BenchmarkServiceMain {
         Settings trial = new Settings(config.resolveSibling("state"), 0, template.modelSource(), template.execution(),
                 template.taskMaintenance(), image, Map.of(workspace, environment));
         LocalServiceConfig.write(config, trial);
-        if (args[6].isEmpty()) {
-            LocalServiceMain.run(trial);
+        launch(trial, args[6]);
+    }
+
+    /**
+     * 按本代进程的参数启动服务。重启时由父驱动决定是否继续使用故障钩子。
+     *
+     * @param settings 已展开的本代服务设置
+     * @param faultDirectory 本代故障目录，空字符串表示使用普通服务入口
+     * @throws Exception 服务启动或等待失败
+     */
+    private static void launch(Settings settings, String faultDirectory) throws Exception {
+        if (faultDirectory.isEmpty()) {
+            LocalServiceMain.run(settings);
         } else {
-            runWithFault(trial, Path.of(args[6]));
+            runWithFault(settings, Path.of(faultDirectory));
         }
     }
 

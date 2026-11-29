@@ -166,13 +166,15 @@ class TrialObservation:
                 print(f"{self.result['trialId']} {self.active_run} 已运行 {RUN_NOTICE_SECONDS // 60} 分钟，继续观察",
                       flush=True)
 
-    def sample(self, event, process, reachable=None):
+    def sample(self, event, process, reachable=None, *, run_id=None):
         path = self.database if self.database.exists() else self.archive / "trace.sqlite"
         pid = process.pid if process is not None else None
         code = process.poll() if process is not None else None
         at = now_ms()
         result = {"atMs": at, "event": event, "pid": pid, "exitCode": code,
                   "httpReachable": reachable, "errors": []}
+        if run_id is not None:
+            result["runId"] = run_id
 
         def capture(label, action):
             try:

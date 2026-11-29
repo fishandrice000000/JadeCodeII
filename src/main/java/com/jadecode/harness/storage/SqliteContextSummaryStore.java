@@ -2,6 +2,7 @@ package com.jadecode.harness.storage;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.json.JsonMapper;
+import com.jadecode.harness.FaultHook.CrashPoint;
 import com.jadecode.harness.context.ContextSummaryStore;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -123,6 +124,7 @@ public final class SqliteContextSummaryStore implements ContextSummaryStore {
                 upsert.setString(4, writeAppendix(summary.appendix()));
                 upsert.executeUpdate();
             }
+            db.reachFault(CrashPoint.BEFORE_CONTEXT_SUMMARY_COMMIT, summary.coveredThroughRequestId());
             return true;
         });
     }

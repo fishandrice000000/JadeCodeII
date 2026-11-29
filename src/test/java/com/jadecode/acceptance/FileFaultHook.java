@@ -13,7 +13,7 @@ import java.nio.file.StandardOpenOption;
 import java.util.Objects;
 
 /**
- * 通过临时目录中的登记文件接收一次性故障，并在命中断点时同步写入回执后强制退出进程。
+ * 通过临时目录中的登记文件接收一次性故障，并在命中断点及可选的业务 ID 时写入回执后强制退出进程。
  * 业务线程在返回前完成回执落盘；父测试据此区分命中断点、普通异常退出和未触发超时。
  */
 public final class FileFaultHook implements FaultHook {
@@ -59,13 +59,14 @@ public final class FileFaultHook implements FaultHook {
             if (!Files.isRegularFile(armed)) {
                 return;
             }
-            String registered;
+            String[] registered;
             try {
-                registered = Files.readString(armed, StandardCharsets.UTF_8).strip();
+                registered = Files.readString(armed, StandardCharsets.UTF_8).strip().split("\\R", -1);
             } catch (IOException unreadable) {
                 return;
             }
-            if (!point.name().equals(registered)) {
+            if (!point.name().equals(registered[0]) || registered.length > 2
+                    || (registered.length == 2 && !subjectId.equals(registered[1]))) {
                 return;
             }
             writeHit(point, subjectId, hit);

@@ -95,6 +95,12 @@ class VerifierRestart:
         self.database = database
         self.data = {"status": "NOT_REACHED", "targetRunNumber": FAULT_RUN, "point": FAULT_POINT, "restarts": 0}
 
+    def generation_directory(self, resume):
+        return "" if resume else self.directory
+
+    def accepts_startup_exit(self):
+        return False
+
     def arm(self, number):
         if number != FAULT_RUN:
             return

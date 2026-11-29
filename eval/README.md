@@ -16,6 +16,31 @@ python3 eval/benchmark.py run \
 
 `--profile` 是归档标签。宽额度基线使用 `execution.executorReplyLimit = 120`、`execution.verifierReplyLimit = 60`、`taskMaintenance.curationTurnLimit = 36` 和 `taskMaintenance.contextWaitSeconds = 180`。 [服务模板](profiles/opencode-go-deepseek-flash-high-wide.json)
 
+### 无真实模型的长程恢复验收
+
+[固定脚本入口](benchmark_scripted_recovery.py)使用已准备的 `file_backup` 题目和本地 Maven 缓存。执行前确认题目配置固定的 Worker 镜像与本轮源码对应。基线和故障场各独立运行 1 Task、4 Session、20 Run，阶段判据为固定脚本写入的交付文件及内容。
+
+```sh
+python3 eval/benchmark_scripted_recovery.py \
+  --case eval/local/scb-file-backup/case.json \
+  --output eval/results/scripted-recovery
+```
+
+`--mode` 默认 `both`。也可单独选择 `baseline` 或 `faults`。`smoke` 执行前五个 Run，只检查 R5 双重中断及入口接线。每次填写一个新的输出目录。
+
+| 故障场中的位置 | 触发条件与判据 |
+| --- | --- |
+| R5 第一次退出 | 指定文件写入已成功，原工具结果尚未提交 |
+| R5 第二次退出 | 新进程核对写入成功，回执事务仍未提交。再次重启后原 Tool Call 保持一次启动和一份成功核对回执 |
+| R11 退出 | 结构化摘要的发布事务尚未提交。重开库只看到已提交状态，续跑请求必须收到摘要和写入文件清单 |
+| R16 退出 | Verifier 已登记文件读取，Worker 尚未执行。原验收与副本在重启后继续使用 |
+
+R11 核对实际请求中的摘要正文和独立写入清单。R20 核对上一 Turn 对指定文件的成功读取及与原调用一致的模型可见回执。断言失败时保留请求快照并阻止登记模型尝试，驱动从 SQLite 读取失败原因、写入 `input-failure.json`、中止原 Run 并返回失败。正常 Run 仍等到终态。
+
+两场均通过时，对比 R5、R11、R15、R20 的交付补丁。每代进程的日志、故障回执、重启前的 SQLite 快照和工作区差异保存在试次目录，`acceptance.json` 汇总断言。R5 的两份断点补丁都必须含预期文件和内容。R16 用原 Run 终态的资源采样核对旧容器状态，并检查旧尝试在新尝试之前结束。断点、业务 ID、进程 PID 和退出码必须吻合。未命中或意外退出会令入口返回失败。
+
+单故障验收可复用 `FirstReleaseFaultBaselineTest` 和 `FirstReleaseFileRecoveryTest`。HTTP 错误响应可用 `AnthropicStubServer`，调度与停止确认可复用 `StandardAgentRuntimeTest` 的确定性替身。长程入口的交接检查以持久 Workspace 和会话摘要为证据。Task 记忆发布与重启仍有独立的进程级测试用例。
+
 ### 自定义题目
 
 ```json

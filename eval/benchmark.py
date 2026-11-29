@@ -53,6 +53,10 @@ class ReceiptUnconfirmed(RuntimeError):
     """请求结果无法确认，继续发送可能改变本试次的 Session 或 Run 数。"""
 
 
+class TrialCheckFailed(RuntimeError):
+    """试次专用的断言失败，停止观察并请求结束当前 Run。"""
+
+
 def write_json(path, data):
     # 同一路径可被汇总器读取，替换完成时始终是一份完整的 JSON。
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as temp:
@@ -128,7 +132,7 @@ def service_address(process, log, seconds):
             if match := re.fullmatch(r"JADECODEII_SERVICE_URL=(http://127\.0\.0\.1:[0-9]+)", line):
                 return match[1]
         if process.poll() is not None:
-            raise RuntimeError(f"JadeCode II 启动退出 {process.returncode}，详见 service.log")
+            raise ServiceExited(f"JadeCode II 启动退出 {process.returncode}，详见 {log.name}")
         time.sleep(0.1)
     raise TimeoutError("等待 JadeCode II 启动超时")
 
@@ -240,7 +244,7 @@ def send_message(process, address, database, receipt, body, persist):
 
 
 def run_sessions(case, workspace, database, process, address, progress, seconds, observation_seconds,
-                 *, persist, on_run, observer=None, fault=None, restart=None):
+                 *, persist, on_run, observer=None, fault=None, restart=None, check_run=None):
     progress.update(sessionReceipts=[], messageReceipts=[])
     for index, prompts in enumerate(case["sessions"], start=1):
         task = {"existingTaskId": progress["taskId"]} if progress["taskId"] else {
@@ -280,19 +284,27 @@ def run_sessions(case, workspace, database, process, address, progress, seconds,
             if observer is not None:
                 observer.accepted(run)
             on_run()
-            on_poll = observer.poll if observer else None
-            try:
-                terminal = await_run(process, address, run_id, seconds, on_poll=on_poll)
-            except ServiceExited:
-                if restart is None:
-                    raise
-                process, address = restart(receipt)
-                terminal = await_run(process, address, run_id, seconds, on_poll=on_poll)
+            def on_poll(process, status):
+                if check_run is not None:
+                    check_run(run_id)
+                if observer is not None:
+                    observer.poll(process, status)
+
+            while True:
+                try:
+                    terminal = await_run(process, address, run_id, seconds, on_poll=on_poll)
+                    break
+                except ServiceExited:
+                    if restart is None:
+                        raise
+                    process, address = restart(receipt)
             run.update(terminal)
             run["observedTerminalAtMs"] = observation.now_ms()
             on_run()
             if fault is not None:
                 fault.finished(receipt["runNumber"])
+                if observer is not None:
+                    observer.sample("RUN_TERMINAL", process, True, run_id=run_id)
                 persist()
             if run["status"] == "ABORTED":
                 if observer is not None:
@@ -508,7 +520,7 @@ def reconcile_run_progress(archive, result, case, workspace, baseline, index):
         record_run_progress(archive, result, case, workspace, baseline, index)
 
 
-def run_trial(args, case, batch, *, trial_id=None, prepare_trace=None):
+def run_trial(args, case, batch, *, trial_id=None, prepare_trace=None, fault_factory=None, check_run=None):
     archive = batch / (trial_id or uuid.uuid4().hex)
     archive.mkdir(mode=0o700)
     scratch = Path(tempfile.mkdtemp(prefix="jadecodeii-benchmark-"))
@@ -521,7 +533,9 @@ def run_trial(args, case, batch, *, trial_id=None, prepare_trace=None):
               "taskId": None, "runs": [], "taskObservation": None,
               "graderStatus": "NOT_REACHED" if case.get("gradeFinalOnlyOnCompletion") else "NOT_RUN",
               "trace": None, "errors": [], "checkpointGrades": {}}
-    fault = recovery.VerifierRestart(scratch / "fault", archive, database) if args.restart_at_r16 else None
+    if args.restart_at_r16:
+        fault_factory = recovery.VerifierRestart
+    fault = fault_factory(scratch / "fault", archive, database) if fault_factory else None
     expected_exit_pid = None
     manifest = {"trialId": archive.name, "startedAt": datetime.now(timezone.utc).isoformat(),
                 "case": case, "profile": args.profile, "serviceTemplate": str(args.service),
@@ -553,8 +567,11 @@ def run_trial(args, case, batch, *, trial_id=None, prepare_trace=None):
 
     def start_generation(resume=False):
         nonlocal process, address
-        generation_log = archive / "service-restart.log" if resume else log
-        fault_dir = fault.directory if fault is not None and not resume else ""
+        number = len(manifest["serviceGenerations"]) + 1
+        generation_log = {
+            1: log, 2: archive / "service-restart.log",
+        }.get(number, archive / f"service-restart-{number - 1}.log")
+        fault_dir = fault.generation_directory(resume) if fault is not None else ""
         address = None
         with generation_log.open("ab") as output:
             process = subprocess.Popen(
@@ -571,15 +588,24 @@ def run_trial(args, case, batch, *, trial_id=None, prepare_trace=None):
 
     def restart(receipt):
         nonlocal expected_exit_pid
-        fault.capture_exit(process, receipt, lambda path: save_patch(workspace, baseline, scratch / "patch.index", path))
-        expected_exit_pid = process.pid
-        manifest["serviceGenerations"][-1].update(exitCode=process.returncode, exitedAtMs=fault.data["exitObservedAtMs"])
-        sample("BEFORE_RESTART", False)
-        try:
-            start_generation(resume=True)
-        except (OSError, RuntimeError, subprocess.SubprocessError) as failure:
-            fault.data.update(status="ERROR", error=str(failure))
-            raise
+        while True:
+            fault.capture_exit(process, receipt,
+                               lambda path: save_patch(workspace, baseline, scratch / "patch.index", path))
+            expected_exit_pid = process.pid
+            manifest["serviceGenerations"][-1].update(exitCode=process.returncode,
+                                                     exitedAtMs=fault.data["exitObservedAtMs"])
+            sample("BEFORE_RESTART", False)
+            try:
+                start_generation(resume=True)
+                break
+            except ServiceExited:
+                if fault.accepts_startup_exit():
+                    continue
+                fault.data.update(status="UNEXPECTED_EXIT", error="服务在预期恢复就绪前退出")
+                raise
+            except (OSError, RuntimeError, subprocess.SubprocessError) as failure:
+                fault.data.update(status="ERROR", error=str(failure))
+                raise
         fault.restarted(process, address)
         sample("AFTER_RESTART", True)
         return process, address
@@ -601,7 +627,8 @@ def run_trial(args, case, batch, *, trial_id=None, prepare_trace=None):
             case, workspace, database, process, address, result, args.run_timeout, args.observe,
             persist=persist, observer=observer,
             on_run=lambda: record_run_progress(archive, result, case, workspace, baseline, scratch / "patch.index"),
-            fault=fault, restart=restart if fault else None)
+            fault=fault, restart=restart if fault else None,
+            check_run=(lambda run_id: check_run(database, archive, run_id)) if check_run else None)
         stage = "observe"
         result["taskObservation"] = observe_task(database, result, args.observe)
     except (Exception, KeyboardInterrupt) as error:
@@ -615,7 +642,8 @@ def run_trial(args, case, batch, *, trial_id=None, prepare_trace=None):
         result["runTimeout"] = isinstance(error, RunObservationTimeout)
         if stage == "run" and result["runs"]:
             last = result["runs"][-1]
-            if "status" not in last and process.poll() is None and (observer is None or interrupted):
+            if ("status" not in last and process.poll() is None
+                    and (observer is None or interrupted or isinstance(error, TrialCheckFailed))):
                 try:
                     abort_run(process, address, last["runId"])
                 except (OSError, RuntimeError) as failure:

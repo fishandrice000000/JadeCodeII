@@ -1255,6 +1255,9 @@ public final class SqliteExecutionStore implements ExecutionStore {
             long evidenceSequence = db.nextCounter(jdbc, "evidence-sequence");
             insertToolResult(jdbc, result, evidenceSequence);
             logResultTurnView(db, jdbc, call.id(), List.of(new Evidence<>(evidenceSequence, result)));
+            if (result.source() == ToolResult.Source.RECONCILIATION) {
+                db.reachFault(CrashPoint.BEFORE_RECOVERED_TOOL_RESULT_COMMIT, call.id());
+            }
             return null;
         });
     }
@@ -1325,6 +1328,7 @@ public final class SqliteExecutionStore implements ExecutionStore {
                 saved.add(new Evidence<>(evidenceSequence, result));
             }
             logResultTurnView(db, jdbc, unknownCall.id(), saved);
+            db.reachFault(CrashPoint.BEFORE_RECOVERED_TOOL_RESULT_COMMIT, unknownCall.id());
             return null;
         });
     }

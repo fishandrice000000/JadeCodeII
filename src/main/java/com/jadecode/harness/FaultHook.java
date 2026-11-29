@@ -24,11 +24,15 @@ public interface FaultHook {
         AFTER_FILE_EDIT_INTENT_BEFORE_WRITE,
         /** Executor 的文件写入已经成功，结果尚未提交，主体为 Tool Call ID。 */
         AFTER_FILE_WRITE_BEFORE_RESULT_COMMIT,
+        /** 恢复核对或结果未知的记录已写入事务，尚未提交，主体为原 Tool Call ID。 */
+        BEFORE_RECOVERED_TOOL_RESULT_COMMIT,
         /** 中止意图已提交，Runtime 尚未请求停止工具，主体为 run ID。 */
         AFTER_ABORT_INTENT_COMMIT_BEFORE_TOOL_STOP,
         /** Task 新版本及材料状态已写入事务，即将提交，主体为 Task ID。 */
         BEFORE_TASK_PUBLICATION_COMMIT,
         /** Verifier 工具启动已登记，最终结果尚待提交，主体为 Tool Call ID。 */
-        AFTER_VERIFIER_TOOL_START_BEFORE_RESULT_COMMIT
+        AFTER_VERIFIER_TOOL_START_BEFORE_RESULT_COMMIT,
+        /** 摘要正文、清单和覆盖端点已写入事务，尚未提交，主体为覆盖端点的请求 ID。 */
+        BEFORE_CONTEXT_SUMMARY_COMMIT
     }
 }
