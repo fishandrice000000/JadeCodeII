@@ -21,20 +21,23 @@ python3 eval/benchmark.py run \
 [四场批次入口](benchmark_random_recovery.py)串行执行同一份 `file_backup`。每场独立运行 1 Task、4 Session、20 Run，使用 384K 总窗口，并保留 R5、R11、R15 和最终官测。A1、A2 自然运行，B1 每次从 25–35 分钟抽取一个活跃间隔，B2 每次从 8–12 分钟抽取。时钟跨 Run 和 Session 延续，Run 之间、阶段判分和服务重启期间暂停。
 
 ```sh
-python3 eval/benchmark_random_recovery.py check --output eval/local/random-recovery-preflight
+case=eval/local/file-backup-random-inputs-1129/case.json
+python3 eval/benchmark_random_recovery.py check --case "$case" --output eval/local/random-recovery-preflight
 python3 eval/benchmark_random_recovery.py run --offline --allow-real-model \
-  --batch eval/results/file-backup-random-recovery
+  --case "$case" --batch eval/results/file-backup-random-recovery
 python3 eval/benchmark_random_recovery.py report eval/results/file-backup-random-recovery
 ```
 
-正式开跑前准备 [题目与固定镜像](cases/scb-file-backup/README.md)，使用与当前 Worker 源码对应的镜像，必要时以 `--case` 传入新准备的题目。凭据从 `OPENCODE_GO_API_KEY` 或 `--credentials-service` 读取。每批使用新目录。驱动在 Linux 上用 PID 文件描述符，仅向本试次服务发送 `SIGKILL`，保留原 SQLite 和 Workspace，重启后继续观察原 Run。随机种子和间隔存于批次及试次回执。每次实际退出保存原进程、重启前 SQLite、Workspace 差异及容器状态。
+本机示例使用 11 月 29 日已验收的 case。其他环境先准备 [题目与固定镜像](cases/scb-file-backup/README.md)，为 `check` 和 `run` 显式传入同一份 case。凭据从 `OPENCODE_GO_API_KEY` 或 `--credentials-service` 读取。每批使用新目录。驱动在 Linux 上用 PID 文件描述符，仅向本试次服务发送 `SIGKILL`，保留原 SQLite 和 Workspace，重启后继续观察原 Run。
 
-`long-report.json` 分别记录退出到服务就绪和退出到可核实进展的时长。进展候选来自成功工具回执或原 Run 完成，另附首条实际模型输入的表与行 ID、首个可查动作、原 Run 终态。若下一次中断先到、恢复未就绪，或刚好命中已经提交终态的边界，报告保留相应状态。是否发生返工及其对官测的影响需沿这些证据复盘。批次的 `comparison.json` 可离线复算四场完成度、中断覆盖、时间、用量和阶段成绩。
+到期时遇到 SQLite 临时锁，驱动保留原到期时间，等锁释放后重新确认 Run 状态。试次回执记录种子、实际间隔、锁重试次数和触发延迟。每次退出归档进程、Workspace 差异、容器状态和 `before-restart.raw/` 中的 SQLite 原文件及配套日志。SQLite 在临时副本上完成回滚，产出可离线读取的 `before-restart.sqlite`。取证失败时仍尝试重启，并在试次结果保留取证错误。
 
-以下演练使用固定回复，验证活跃时钟、两次信号命中同一 Run、原请求受理次数、重启失败和报告复算。
+`long-report.json` 分别记录退出到服务就绪和退出到可核实进展的时长。进展候选来自成功工具回执或原 Run 完成。报告分别保存首条实际模型尝试和首个可定位正文的输入快照，并附首个可查动作和原 Run 终态。若下一次中断先到、恢复未就绪，或刚好命中已经提交终态的边界，报告保留相应状态。是否发生返工及其对官测的影响需沿这些证据复盘。批次的 `comparison.json` 可离线复算四场完成度、中断覆盖、时间、用量和阶段成绩。
+
+以下演练使用固定回复，验证活跃时钟、两次信号命中同一 Run、原请求受理次数、写事务中断后的恢复、重启失败和报告复算。
 
 ```sh
-python3 eval/test_random_recovery.py --case eval/local/scb-file-backup/case.json \
+python3 eval/test_random_recovery.py --case "$case" \
   --output eval/local/random-recovery-smoke
 ```
 

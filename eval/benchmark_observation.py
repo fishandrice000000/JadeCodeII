@@ -166,7 +166,7 @@ class TrialObservation:
                 print(f"{self.result['trialId']} {self.active_run} 已运行 {RUN_NOTICE_SECONDS // 60} 分钟，继续观察",
                       flush=True)
 
-    def sample(self, event, process, reachable=None, *, run_id=None):
+    def sample(self, event, process, reachable=None, *, run_id=None, snapshot=None):
         path = self.database if self.database.exists() else self.archive / "trace.sqlite"
         pid = process.pid if process is not None else None
         code = process.poll() if process is not None else None
@@ -188,8 +188,14 @@ class TrialObservation:
                                                           else self.archive).free)
         if path.is_file():
             capture("databaseBytes", lambda: sum(file.stat().st_size for file in path.parent.glob(path.name + "*")))
+        query_path = snapshot or path
+        if (snapshot is None and code is not None and path == self.database
+                and path.with_name(path.name + "-journal").is_file()):
+            # 退出后的热回滚日志交给快照流程处理，采样用已经可读的归档。
+            query_path = self.archive / "trace.sqlite"
+        if query_path.is_file():
             try:
-                with closing(metrics.open_trace(path)) as db:
+                with closing(metrics.open_trace(query_path)) as db:
                     if self.active_run is not None:
                         capture("run", lambda: read_activity(db, self.active_run))
                     capture("usage", lambda: live_usage(db))

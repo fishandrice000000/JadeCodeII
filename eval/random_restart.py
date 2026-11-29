@@ -14,6 +14,10 @@ import benchmark_metrics as metrics
 from benchmark_observation import container_states, now_ms, read_activity
 
 
+def sqlite_locked(error):
+    return (getattr(error, "sqlite_errorcode", 0) & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
 class RandomRestart:
     def __init__(self, _directory, archive, database, *, interval, seed, clock=time.monotonic,
                  wall_clock=now_ms, timer_factory=threading.Timer):
@@ -61,6 +65,7 @@ class RandomRestart:
         self.error = None
         self.signalled = False
         self.paused = False
+        self.cancelled = threading.Event()
         # 就绪时间和受理时间来自墙钟，只用于将边界映射到本地单调时钟。
         anchor = self.clock()
         self.anchor_wall = self.wall_clock()
@@ -75,6 +80,7 @@ class RandomRestart:
             try:
                 yield self
             finally:
+                self.cancelled.set()
                 with self.lock:
                     self.pause()
                     timer.cancel()
@@ -85,7 +91,7 @@ class RandomRestart:
 
     def check(self):
         if self.error is not None:
-            raise RuntimeError("随机中断调度失败") from self.error
+            raise RuntimeError(f"随机中断调度失败: {self.error}") from self.error
 
     def status_at_boundary(self):
         with closing(sqlite3.connect(self.database.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as db:
@@ -94,8 +100,15 @@ class RandomRestart:
 
     def terminal_observed(self):
         with self.lock:
-            boundary = self.status_at_boundary()
+            try:
+                boundary = self.status_at_boundary()
+            except sqlite3.OperationalError as error:
+                if not sqlite_locked(error):
+                    raise
+                # HTTP 已确认终态。数据库暂时锁定时，以该观测时间暂停。
+                boundary = None
             self.pause(boundary[0] if boundary else None)
+            self.cancelled.set()
 
     def pause(self, finished_at=None):
         if self.paused:
@@ -107,35 +120,44 @@ class RandomRestart:
         self.paused = True
 
     def expire(self, process, pidfd):
-        with self.lock:
-            if self.paused or process.poll() is not None:
+        busy_retries = 0
+        try:
+            while not self.cancelled.is_set() and process.poll() is None:
+                try:
+                    boundary = self.status_at_boundary()
+                except sqlite3.OperationalError as error:
+                    if not sqlite_locked(error):
+                        raise
+                    busy_retries += 1
+                    self.cancelled.wait(0.1)
+                    continue
+                with self.lock:
+                    if not self.paused and not self.cancelled.is_set():
+                        self.signal_if_active(process, pidfd, boundary, busy_retries)
                 return
-            try:
-                boundary = self.status_at_boundary()
-                if boundary is None:
-                    raise RuntimeError("随机中断无法定位已受理的 Run")
-                if boundary[0] is not None:
-                    self.pause(boundary[0])
-                    return
-                at = self.wall_clock()
-                delay = max(0, self.clock() - self.deadline)
-                self.pending = {"number": len(self.data["hits"]) + 1, "generation": self.generation,
-                                "pid": process.pid, "runNumber": self.receipt["runNumber"],
-                                "runId": self.receipt["runId"], "drawSeconds": self.data["draws"][-1],
-                                "dueAtMs": at - round(delay * 1000), "signalAtMs": at,
-                                "signal": "SIGKILL"}
-                signal.pidfd_send_signal(pidfd, signal.SIGKILL)
-                self.signalled = True
-                process.wait(timeout=5)
-                self.pending["exitAtMs"] = self.wall_clock()
-            except ProcessLookupError:
-                # 原进程已自行退出，由等待器按照非计划退出处理。
-                return
-            except (OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as error:
-                self.error = error
-            finally:
-                if self.error is not None:
-                    self.pause()
+        except ProcessLookupError:
+            # 原进程已自行退出，由等待器按照非计划退出处理。
+            return
+        except (OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as error:
+            self.error = error
+
+    def signal_if_active(self, process, pidfd, boundary, busy_retries):
+        if boundary is None:
+            raise RuntimeError("随机中断无法定位已受理的 Run")
+        if boundary[0] is not None:
+            self.pause(boundary[0])
+            return
+        due = self.anchor_wall + round((self.deadline - self.anchor) * 1000)
+        self.pending = {"number": len(self.data["hits"]) + 1, "generation": self.generation,
+                        "pid": process.pid, "runNumber": self.receipt["runNumber"],
+                        "runId": self.receipt["runId"], "drawSeconds": self.data["draws"][-1],
+                        "dueAtMs": due, "signalAtMs": self.wall_clock(),
+                        "triggerDelayMs": round(max(0, self.clock() - self.deadline) * 1000),
+                        "busyRetries": busy_retries, "signal": "SIGKILL"}
+        signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+        self.signalled = True
+        process.wait(timeout=5)
+        self.pending["exitAtMs"] = self.wall_clock()
 
     def capture_exit(self, process, receipt, save_workspace_patch):
         hit = self.pending
@@ -147,25 +169,38 @@ class RandomRestart:
             self.data["status"] = "UNEXPECTED_EXIT" if self.error is None else "ERROR"
             raise RuntimeError(f"第 {self.generation} 代退出与本次随机中断记录不符") from self.error
         evidence = self.archive / f"generation-{self.generation}"
-        evidence.mkdir()
         hit.update(exitCode=process.returncode, evidence=evidence.relative_to(self.archive.parent).as_posix())
         self.data["hits"].append(hit)
         self.data["status"] = "HIT"
         self.pending = None
         snapshot = evidence / "before-restart.sqlite"
-        metrics.snapshot(self.database, snapshot)
+        errors = []
+        try:
+            evidence.mkdir()
+            self.capture_database(snapshot, receipt["runId"], hit)
+        except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
+            errors.append(error)
+        try:
+            save_workspace_patch(evidence / "workspace.diff")
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            errors.append(error)
+        if errors:
+            hit["evidenceErrors"] = [str(error) for error in errors]
+        return snapshot, errors
+
+    def capture_database(self, snapshot, run_id, hit):
+        metrics.snapshot_after_exit(self.database, snapshot)
         with closing(metrics.open_trace(snapshot)) as db:
-            activity = read_activity(db, receipt["runId"])
+            activity = read_activity(db, run_id)
             active = metrics.rows(db, """
                 SELECT id, status, copy_id, reply_limit FROM verifier_runs
                 WHERE executor_run_id=? AND status IN ('ACCEPTED','RUNNING')
-            """, receipt["runId"])
+            """, run_id)
             names = [row["container_name"] for row in metrics.rows(db, "SELECT container_name FROM sandbox_registrations")]
         activity["activeVerification"] = active[0] if active else None
         hit["before"] = activity
         hit["runBoundary"] = activity["finished_at"] is not None
         hit["containersAtExit"] = container_states(names)
-        save_workspace_patch(evidence / "workspace.diff")
 
     def restarted(self, process, address):
         self.ready_at = self.wall_clock()

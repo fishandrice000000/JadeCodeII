@@ -1,9 +1,12 @@
 """从 JadeCode II 执行数据库提取可重算的 Benchmark 指标。"""
 
 import json
+import shutil
 import sqlite3
+import tempfile
 from collections import defaultdict
 from contextlib import closing
+from pathlib import Path
 
 
 def open_trace(path):
@@ -15,6 +18,32 @@ def open_trace(path):
 def snapshot(source, destination):
     with closing(open_trace(source)) as live, closing(sqlite3.connect(destination)) as saved:
         live.backup(saved)
+
+
+def snapshot_after_exit(source, destination, *, preserve_raw=True):
+    """服务退出后保留原始文件，允许 SQLite 在临时副本上恢复热日志。"""
+    sidecars = [source.with_name(source.name + suffix) for suffix in ("-journal", "-wal", "-shm")]
+    files = [source, *(path for path in sidecars if path.is_file())]
+    if not preserve_raw and len(files) == 1:
+        snapshot(source, destination)
+        return
+    raw = destination.with_suffix(".raw")
+    raw.mkdir()
+    for path in files:
+        shutil.copyfile(path, raw / path.name)
+    with tempfile.TemporaryDirectory(prefix=".sqlite-recovery-", dir=destination.parent) as temporary:
+        work = Path(temporary)
+        for path in files:
+            # -shm 是 WAL 索引。保留现场原件，恢复副本由 SQLite 重建索引。
+            if path != sidecars[-1]:
+                shutil.copyfile(raw / path.name, work / path.name)
+        recovered = work / source.name
+        backup = work / "snapshot.sqlite"
+        with (closing(sqlite3.connect(recovered.as_uri() + "?mode=rw", uri=True)) as writable,
+              closing(sqlite3.connect(backup)) as saved):
+            writable.backup(saved)
+            saved.execute("PRAGMA journal_mode=DELETE").fetchone()
+        backup.replace(destination)
 
 
 def rows(db, sql, *args):

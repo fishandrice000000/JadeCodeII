@@ -462,7 +462,8 @@ def run_grader(command, directory, log, env, seconds):
 def result_status(result, case):
     if result.get("runTimeout"):
         return "RUN_TIMEOUT"
-    if result["trace"] is None or any(error["stage"] in {"prepare", "run"} for error in result["errors"]):
+    if result["trace"] is None or any(error["stage"] in {"prepare", "run", "recovery-evidence"}
+                                      for error in result["errors"]):
         return "INCOMPLETE"
     if len(result["runs"]) != run_count(case) or any(
             run.get("status") != "COMPLETED" for run in result["runs"]):
@@ -567,10 +568,10 @@ def run_trial(args, case, batch, *, trial_id=None, prepare_trace=None, fault_fac
     cleanup_failed = False
     retain_evidence = False
 
-    def sample(event, reachable=None):
+    def sample(event, reachable=None, *, snapshot=None):
         if observer is not None:
             try:
-                observer.sample(event, process, reachable)
+                observer.sample(event, process, reachable, snapshot=snapshot)
             except OSError as failure:
                 record_error(result, "observation", failure)
 
@@ -596,14 +597,17 @@ def run_trial(args, case, batch, *, trial_id=None, prepare_trace=None, fault_fac
         write_json(archive / "manifest.json", manifest)
 
     def restart(receipt):
-        nonlocal expected_exit_pid
+        nonlocal expected_exit_pid, retain_evidence
         while True:
-            fault.capture_exit(process, receipt,
-                               lambda path: save_patch(workspace, baseline, scratch / "patch.index", path))
+            snapshot, evidence_errors = fault.capture_exit(
+                process, receipt, lambda path: save_patch(workspace, baseline, scratch / "patch.index", path))
+            for error in evidence_errors:
+                record_error(result, "recovery-evidence", error)
+                retain_evidence = True
             expected_exit_pid = process.pid
             manifest["serviceGenerations"][-1].update(exitCode=process.returncode,
                                                      exitedAtMs=fault.data["exitObservedAtMs"])
-            sample("BEFORE_RESTART", False)
+            sample("BEFORE_RESTART", False, snapshot=snapshot if snapshot.is_file() else None)
             persist()
             try:
                 start_generation(resume=True)
@@ -645,7 +649,7 @@ def run_trial(args, case, batch, *, trial_id=None, prepare_trace=None, fault_fac
     except (Exception, KeyboardInterrupt) as error:
         interrupted = isinstance(error, KeyboardInterrupt)
         record_error(result, stage, error)
-        retain_evidence = observer is not None and isinstance(error, (ReceiptUnconfirmed, ServiceExited))
+        retain_evidence |= observer is not None and isinstance(error, (ReceiptUnconfirmed, ServiceExited))
         if fault and fault.data["status"] in {"ARMED", "HIT", "RESTARTED"}:
             state = "UNEXPECTED_EXIT" if isinstance(error, ServiceExited) else "ERROR"
             fault.data.update(status=state, error=str(error))
@@ -682,15 +686,19 @@ def run_trial(args, case, batch, *, trial_id=None, prepare_trace=None, fault_fac
         except (OSError, ValueError, KeyError) as failure:
             record_error(result, "config_archive", failure)
         if database.is_file():
+            trace = archive / "trace.sqlite"
             try:
-                metrics.snapshot(database, archive / "trace.sqlite")
-                result["trace"] = metrics.collect(archive / "trace.sqlite")
+                if process is not None and process.poll() is None:
+                    metrics.snapshot(database, trace)
+                else:
+                    metrics.snapshot_after_exit(database, trace, preserve_raw=False)
+                result["trace"] = metrics.collect(trace)
                 reconcile_run_progress(archive, result, case, workspace, baseline, scratch / "patch.index")
             except (OSError, ValueError, sqlite3.Error) as failure:
                 record_error(result, "trace", failure)
                 cleanup_failed = True
             try:
-                remove_sandbox_registrations(database, log)
+                remove_sandbox_registrations(trace if result["trace"] is not None else database, log)
             except (OSError, sqlite3.Error, subprocess.SubprocessError) as failure:
                 record_error(result, "cleanup", failure)
                 cleanup_failed = True

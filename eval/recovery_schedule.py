@@ -97,12 +97,14 @@ class ScheduledRestart:
         })
         self.armed = None
         self.next_crash += 1
+        snapshot = evidence / "before-restart.sqlite"
         try:
-            metrics.snapshot(self.database, evidence / "before-restart.sqlite")
+            metrics.snapshot_after_exit(self.database, snapshot)
             save_workspace_patch(evidence / "workspace.diff")
         except (OSError, RuntimeError, sqlite3.Error) as error:
             self.data.update(status="ERROR", error=str(error))
             raise
+        return snapshot, ()
 
     def restarted(self, process, address):
         # 这里按实际启动次数计数，包含启动期间再次命中退出的进程。

@@ -226,7 +226,7 @@ def recovered(archive, data, trace, runs):
 def run_events(db, run_id):
     return metrics.rows(db, """
         WITH attempts AS (
-            SELECT a.*, coalesce(e.id,t.id) AS turn_id, v.id AS verification_id
+            SELECT a.*, a.rowid AS attempt_order, coalesce(e.id,t.id) AS turn_id, v.id AS verification_id
             FROM model_attempts a LEFT JOIN executor_turns e ON e.id=a.executor_turn_id
             LEFT JOIN verifier_turns t ON t.id=a.verifier_turn_id
             LEFT JOIN verifier_runs v ON v.id=t.verifier_run_id
@@ -239,23 +239,25 @@ def run_events(db, run_id):
                request_id AS subjectId, purpose AS detail, NULL AS outcome, verification_id AS verificationId,
                CASE purpose WHEN 'EXECUTOR' THEN 'executor_turns'
                             WHEN 'VERIFIER' THEN 'verifier_turns' END AS snapshotTable,
-               CASE WHEN purpose IN ('EXECUTOR','VERIFIER') THEN turn_id END AS snapshotId
+               CASE WHEN purpose IN ('EXECUTOR','VERIFIER') THEN turn_id END AS snapshotId,
+               attempt_order AS eventOrder
         FROM attempts
         UNION ALL
-        SELECT 'MODEL_REPLY', m.id, m.committed_at, a.request_id, a.purpose, NULL, a.verification_id, NULL, NULL
+        SELECT 'MODEL_REPLY', m.id, m.committed_at, a.request_id, a.purpose, NULL, a.verification_id, NULL, NULL,
+               m.evidence_sequence
         FROM attempts a JOIN model_replies m USING (attempt_id)
         UNION ALL
         SELECT 'TOOL_ATTEMPT', c.id || '/' || t.attempt_no, t.started_at, c.id, c.tool_name,
-               NULL, c.verification_id, NULL, NULL
+               NULL, c.verification_id, NULL, NULL, t.attempt_no
         FROM calls c JOIN agent_tool_attempts t ON t.tool_call_id=c.id
         UNION ALL
         SELECT 'TOOL_RESULT', c.id, r.committed_at, c.id, c.tool_name, r.status || '/' || r.source,
-               c.verification_id, NULL, NULL
+               c.verification_id, NULL, NULL, r.evidence_sequence
         FROM calls c JOIN agent_tool_results r ON r.tool_call_id=c.id
         UNION ALL
-        SELECT 'RUN_TERMINAL', id, finished_at, id, NULL, status, NULL, NULL, NULL
+        SELECT 'RUN_TERMINAL', id, finished_at, id, NULL, status, NULL, NULL, NULL, NULL
         FROM executor_runs WHERE id=? AND finished_at IS NOT NULL
-        ORDER BY atMs, kind, id
+        ORDER BY atMs, kind, eventOrder, id
     """, run_id, run_id)
 
 
@@ -279,7 +281,8 @@ def random_recovery(archive, data, trace):
                 earlier = {(event["kind"], event["id"]) for event in run_events(before, run_id)}
             events = [event for event in final_events if hit["signalAtMs"] <= event["atMs"] < limit
                       and (event["kind"], event["id"]) not in earlier]
-            entry["firstModelInput"] = next((event for event in events if event["snapshotId"]), None)
+            entry["firstModelAttempt"] = next((event for event in events if event["kind"] == "MODEL_ATTEMPT"), None)
+            entry["firstInputSnapshot"] = next((event for event in events if event["snapshotId"]), None)
             entry["firstAction"] = next((event for event in events if event["kind"] != "MODEL_ATTEMPT"), None)
             progress = next((event for event in events if
                              (event["kind"] == "TOOL_RESULT" and event["outcome"].startswith("SUCCESS/"))

@@ -125,7 +125,7 @@ class VerifierRestart:
             if point != FAULT_POINT or int(pid) != process.pid:
                 raise ValueError("命中回执中的断点名或 PID 不符")
             snapshot = self.archive / "before-restart.sqlite"
-            metrics.snapshot(self.database, snapshot)
+            metrics.snapshot_after_exit(self.database, snapshot)
             state = call_evidence(snapshot, call_id)
             attempts = state["attempts"]
             if (state["runId"] != receipt["runId"] or state["sessionId"] != receipt["sessionId"]
@@ -154,6 +154,7 @@ class VerifierRestart:
             raise
         finally:
             (self.directory / "armed").unlink(missing_ok=True)
+        return snapshot, ()
 
     def restarted(self, process, address):
         self.data.update(status="RESTARTED", restarts=1, newPid=process.pid, newAddress=address, readyAtMs=now_ms())

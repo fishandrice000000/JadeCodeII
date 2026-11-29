@@ -20,7 +20,6 @@ from random_restart import RandomRestart
 TRIALS = {"A1": None, "A2": None, "B1": (25 * 60, 35 * 60), "B2": (8 * 60, 12 * 60)}
 INPUT = 348_651
 OUTPUT = 32_768
-CASE = bench.EVAL / "local/scb-file-backup/case.json"
 
 
 def preflight(case_path, batch, offline):
@@ -142,13 +141,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     run = commands.add_parser("run", help="串行执行四个真实模型试次")
-    run.add_argument("--case", type=Path, default=CASE)
+    run.add_argument("--case", type=Path, required=True)
     run.add_argument("--batch", type=Path, required=True, help="本批次使用的新目录")
     run.add_argument("--allow-real-model", action="store_true", required=True)
     run.add_argument("--offline", action="store_true")
     run.add_argument("--credentials-service", type=Path)
     check = commands.add_parser("check", help="离线核对正式题目、镜像与有效上下文参数")
-    check.add_argument("--case", type=Path, default=CASE)
+    check.add_argument("--case", type=Path, required=True)
     check.add_argument("--output", type=Path, required=True)
     merge = commands.add_parser("report", help="从四场归档重新生成 comparison.json")
     merge.add_argument("batch", type=Path)
