@@ -16,6 +16,28 @@ python3 eval/benchmark.py run \
 
 `--profile` 是归档标签。宽额度基线使用 `execution.executorReplyLimit = 120`、`execution.verifierReplyLimit = 60`、`taskMaintenance.curationTurnLimit = 36` 和 `taskMaintenance.contextWaitSeconds = 180`。 [服务模板](profiles/opencode-go-deepseek-flash-high-wide.json)
 
+### 随机中断的长程真实模型对照
+
+[四场批次入口](benchmark_random_recovery.py)串行执行同一份 `file_backup`。每场独立运行 1 Task、4 Session、20 Run，使用 384K 总窗口，并保留 R5、R11、R15 和最终官测。A1、A2 自然运行，B1 每次从 25–35 分钟抽取一个活跃间隔，B2 每次从 8–12 分钟抽取。时钟跨 Run 和 Session 延续，Run 之间、阶段判分和服务重启期间暂停。
+
+```sh
+python3 eval/benchmark_random_recovery.py check --output eval/local/random-recovery-preflight
+python3 eval/benchmark_random_recovery.py run --offline --allow-real-model \
+  --batch eval/results/file-backup-random-recovery
+python3 eval/benchmark_random_recovery.py report eval/results/file-backup-random-recovery
+```
+
+正式开跑前准备 [题目与固定镜像](cases/scb-file-backup/README.md)，使用与当前 Worker 源码对应的镜像，必要时以 `--case` 传入新准备的题目。凭据从 `OPENCODE_GO_API_KEY` 或 `--credentials-service` 读取。每批使用新目录。驱动在 Linux 上用 PID 文件描述符，仅向本试次服务发送 `SIGKILL`，保留原 SQLite 和 Workspace，重启后继续观察原 Run。随机种子和间隔存于批次及试次回执。每次实际退出保存原进程、重启前 SQLite、Workspace 差异及容器状态。
+
+`long-report.json` 分别记录退出到服务就绪和退出到可核实进展的时长。进展候选来自成功工具回执或原 Run 完成，另附首条实际模型输入的表与行 ID、首个可查动作、原 Run 终态。若下一次中断先到、恢复未就绪，或刚好命中已经提交终态的边界，报告保留相应状态。是否发生返工及其对官测的影响需沿这些证据复盘。批次的 `comparison.json` 可离线复算四场完成度、中断覆盖、时间、用量和阶段成绩。
+
+以下演练使用固定回复，验证活跃时钟、两次信号命中同一 Run、原请求受理次数、重启失败和报告复算。
+
+```sh
+python3 eval/test_random_recovery.py --case eval/local/scb-file-backup/case.json \
+  --output eval/local/random-recovery-smoke
+```
+
 ### 无真实模型的长程恢复验收
 
 [固定脚本入口](benchmark_scripted_recovery.py)使用已准备的 `file_backup` 题目和本地 Maven 缓存。执行前确认题目配置固定的 Worker 镜像与本轮源码对应。基线和故障场各独立运行 1 Task、4 Session、20 Run，阶段判据为固定脚本写入的交付文件及内容。

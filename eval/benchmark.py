@@ -23,7 +23,7 @@ import urllib.request
 import uuid
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -245,6 +245,7 @@ def send_message(process, address, database, receipt, body, persist):
 
 def run_sessions(case, workspace, database, process, address, progress, seconds, observation_seconds,
                  *, persist, on_run, observer=None, fault=None, restart=None, check_run=None):
+    watch_run = getattr(fault, "watch", None)
     progress.update(sessionReceipts=[], messageReceipts=[])
     for index, prompts in enumerate(case["sessions"], start=1):
         task = {"existingTaskId": progress["taskId"]} if progress["taskId"] else {
@@ -284,7 +285,12 @@ def run_sessions(case, workspace, database, process, address, progress, seconds,
             if observer is not None:
                 observer.accepted(run)
             on_run()
+
             def on_poll(process, status):
+                if timer:
+                    timer.check()
+                    if status and status["status"] in TERMINAL:
+                        timer.terminal_observed()
                 if check_run is not None:
                     check_run(run_id)
                 if observer is not None:
@@ -292,7 +298,10 @@ def run_sessions(case, workspace, database, process, address, progress, seconds,
 
             while True:
                 try:
-                    terminal = await_run(process, address, run_id, seconds, on_poll=on_poll)
+                    with (watch_run(process, receipt) if watch_run else nullcontext()) as timer:
+                        terminal = await_run(process, address, run_id, seconds, on_poll=on_poll)
+                    if timer and timer.signalled:
+                        raise ServiceExited(f"已向服务 PID {process.pid} 发送中断信号")
                     break
                 except ServiceExited:
                     if restart is None:
@@ -595,6 +604,7 @@ def run_trial(args, case, batch, *, trial_id=None, prepare_trace=None, fault_fac
             manifest["serviceGenerations"][-1].update(exitCode=process.returncode,
                                                      exitedAtMs=fault.data["exitObservedAtMs"])
             sample("BEFORE_RESTART", False)
+            persist()
             try:
                 start_generation(resume=True)
                 break
@@ -608,6 +618,7 @@ def run_trial(args, case, batch, *, trial_id=None, prepare_trace=None, fault_fac
                 raise
         fault.restarted(process, address)
         sample("AFTER_RESTART", True)
+        persist()
         return process, address
 
     try:

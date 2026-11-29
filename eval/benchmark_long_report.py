@@ -209,6 +209,8 @@ def service_health(archive, generations):
 
 
 def recovered(archive, data, trace, runs):
+    if data.get("mode") == "RANDOM_SIGKILL":
+        return random_recovery(archive, data, trace)
     if data.get("status") not in {"RECOVERED", "RECOVERY_FAILED"}:
         return data
     call_id = data["hit"]["toolCallId"]
@@ -219,6 +221,82 @@ def recovered(archive, data, trace, runs):
     return {**data, "before": before, "after": after, "checks": checks,
             "status": "RECOVERED" if all(checks.values()) else "RECOVERY_FAILED",
             "followingRunId": following["id"] if following else None}
+
+
+def run_events(db, run_id):
+    return metrics.rows(db, """
+        WITH attempts AS (
+            SELECT a.*, coalesce(e.id,t.id) AS turn_id, v.id AS verification_id
+            FROM model_attempts a LEFT JOIN executor_turns e ON e.id=a.executor_turn_id
+            LEFT JOIN verifier_turns t ON t.id=a.verifier_turn_id
+            LEFT JOIN verifier_runs v ON v.id=t.verifier_run_id
+            WHERE coalesce(a.executor_run_id,e.executor_run_id,v.executor_run_id)=?
+        ), calls AS (
+            SELECT c.*, a.verification_id FROM attempts a JOIN model_replies m USING (attempt_id)
+            JOIN agent_tool_calls c ON c.model_reply_id=m.id
+        )
+        SELECT 'MODEL_ATTEMPT' AS kind, attempt_id AS id, started_at AS atMs,
+               request_id AS subjectId, purpose AS detail, NULL AS outcome, verification_id AS verificationId,
+               CASE purpose WHEN 'EXECUTOR' THEN 'executor_turns'
+                            WHEN 'VERIFIER' THEN 'verifier_turns' END AS snapshotTable,
+               CASE WHEN purpose IN ('EXECUTOR','VERIFIER') THEN turn_id END AS snapshotId
+        FROM attempts
+        UNION ALL
+        SELECT 'MODEL_REPLY', m.id, m.committed_at, a.request_id, a.purpose, NULL, a.verification_id, NULL, NULL
+        FROM attempts a JOIN model_replies m USING (attempt_id)
+        UNION ALL
+        SELECT 'TOOL_ATTEMPT', c.id || '/' || t.attempt_no, t.started_at, c.id, c.tool_name,
+               NULL, c.verification_id, NULL, NULL
+        FROM calls c JOIN agent_tool_attempts t ON t.tool_call_id=c.id
+        UNION ALL
+        SELECT 'TOOL_RESULT', c.id, r.committed_at, c.id, c.tool_name, r.status || '/' || r.source,
+               c.verification_id, NULL, NULL
+        FROM calls c JOIN agent_tool_results r ON r.tool_call_id=c.id
+        UNION ALL
+        SELECT 'RUN_TERMINAL', id, finished_at, id, NULL, status, NULL, NULL, NULL
+        FROM executor_runs WHERE id=? AND finished_at IS NOT NULL
+        ORDER BY atMs, kind, id
+    """, run_id, run_id)
+
+
+def random_recovery(archive, data, trace):
+    hits = []
+    with closing(metrics.open_trace(trace)) as final:
+        for index, hit in enumerate(data["hits"]):
+            entry = dict(hit)
+            hits.append(entry)
+            next_hit = data["hits"][index + 1] if index + 1 < len(data["hits"]) else None
+            limit = next_hit["signalAtMs"] if next_hit else float("inf")
+            entry["serviceRecoveryMs"] = metrics.duration(hit.get("exitAtMs"), hit.get("readyAtMs"))
+            run_id = hit["runId"]
+            final_events = run_events(final, run_id)
+            entry["runTerminal"] = next((event for event in final_events if event["kind"] == "RUN_TERMINAL"), None)
+            snapshot = archive / hit["evidence"] / "before-restart.sqlite"
+            if not snapshot.is_file():
+                entry["progressStatus"] = "EVIDENCE_MISSING"
+                continue
+            with closing(metrics.open_trace(snapshot)) as before:
+                earlier = {(event["kind"], event["id"]) for event in run_events(before, run_id)}
+            events = [event for event in final_events if hit["signalAtMs"] <= event["atMs"] < limit
+                      and (event["kind"], event["id"]) not in earlier]
+            entry["firstModelInput"] = next((event for event in events if event["snapshotId"]), None)
+            entry["firstAction"] = next((event for event in events if event["kind"] != "MODEL_ATTEMPT"), None)
+            progress = next((event for event in events if
+                             (event["kind"] == "TOOL_RESULT" and event["outcome"].startswith("SUCCESS/"))
+                             or event["outcome"] == "COMPLETED"), None)
+            entry["firstProgress"] = progress
+            entry["progressRecoveryMs"] = metrics.duration(hit.get("exitAtMs"), progress["atMs"] if progress else None)
+            if hit.get("runBoundary"):
+                entry["progressStatus"] = "RUN_BOUNDARY"
+            elif "readyAtMs" not in hit:
+                entry["progressStatus"] = "RESTART_NOT_READY"
+            elif progress:
+                entry["progressStatus"] = "DURABLE_PROGRESS"
+            elif next_hit:
+                entry["progressStatus"] = "NO_PROGRESS_BEFORE_NEXT_KILL"
+            else:
+                entry["progressStatus"] = "NO_PROGRESS_OBSERVED"
+    return {**data, "hits": hits}
 
 
 def collect(archive):
@@ -297,6 +375,12 @@ def render(report):
         verifications = stage["verifications"]
         verification = " / ".join({1: "通过", 0: "退回", None: v["status"]}[v["passed"]] for v in verifications) or "—"
         output.append(f"| R{stage['runNumber']} | {stage['status']} | {score} | {verification} |")
+    if recovery.get("mode") == "RANDOM_SIGKILL":
+        output += ["", "| 中断 | 原 Run | 退出到就绪 | 退出到持久进展 | 进展状态 |",
+                   "| --- | --- | --- | --- | --- |"]
+        for hit in recovery["hits"]:
+            output.append(f"| {hit['number']} | R{hit['runNumber']} | {seconds(hit.get('serviceRecoveryMs'))} | "
+                          f"{seconds(hit.get('progressRecoveryMs'))} | {hit.get('progressStatus', '—')} |")
     if usage := report["usage"]:
         total = usage["total"]
         output += ["", f"模型调用 {total['attempts']} 次，重试 {total['retries']} 次，缺结束快照 "
