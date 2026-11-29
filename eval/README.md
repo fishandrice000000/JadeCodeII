@@ -66,6 +66,33 @@ R11 核对实际请求中的摘要正文和独立写入清单。R20 核对上一
 
 单故障验收可复用 `FirstReleaseFaultBaselineTest` 和 `FirstReleaseFileRecoveryTest`。HTTP 错误响应可用 `AnthropicStubServer`，调度与停止确认可复用 `StandardAgentRuntimeTest` 的确定性替身。长程入口的交接检查以持久 Workspace 和会话摘要为证据。Task 记忆发布与重启仍有独立的进程级测试用例。
 
+### Pi 与 JadeCode II 自然运行对照
+
+[批次入口](benchmark_pi_comparison.py)引用第 13 批的 A1、A2，自然补跑 A3、P1、P2、P3。第一波运行 A3 与 P1，第二波运行 P2 与 P3。每场使用同一份 `file_backup` 起始树，按 5、6、4、5 条消息划分四个 Session。R5、R11、R15、R20 的补丁交给同一个官方判分器。
+
+```sh
+case=eval/local/file-backup-random-inputs-1129/case.json
+historical=eval/results/13-scb-file-backup-random-1129
+preflight=eval/local/pi-comparison-preflight
+batch=eval/results/file-backup-pi-comparison
+python3 eval/benchmark_pi_comparison.py check \
+  --case "$case" --historical "$historical" --output "$preflight"
+python3 eval/benchmark_pi_comparison.py run \
+  --case "$case" --historical "$historical" --preflight "$preflight" \
+  --batch "$batch" --allow-real-model
+python3 eval/benchmark_pi_comparison.py report "$batch"
+```
+
+`check` 使用本机 Pi 1.6.1 发布目录、Node 与已固定 Worker 构建隔离镜像。不同安装路径可用 `--pi-release` 和 `--node` 指定。检查包含固定版本 JadeCode II 的配置、参考程序官测，以及真实 Pi 进程接本地模拟供应商的演练。预检和正式批次各使用一个新目录。正式运行的凭据从宿主机 `OPENCODE_GO_API_KEY` 或 `--credentials-service` 提供。
+
+[Pi 驱动](benchmark_pi.py)使用原生 RPC，在每条需求的 `agent_settled` 后推进。每个 Session 启动一个隔离容器，四个 Session 沿用同一 Workspace。Pi 的模型请求经 [宿主侧转发器](pi_model_broker.py)访问固定供应商。Pi 与其工具运行在无外部网络的容器内，只挂载当前 Workspace、当前 Session 状态和转发套接字。
+
+`comparison.json` 和 `comparison.md` 可从归档重建。预检和汇总核对阶段编号、补丁文件、交付记录和官测回执的 SHA256，并从逐例结果复核通过数与通过结论。首阶段前中止的试次照常出现在对照表，未交付的阶段标为未到达。
+
+预检固定实际判分脚本及其摘要计算依赖，正式启动时及每波前后均核对。波次结束时发现变更，批次保留该波的运行和交付记录，将该波判分标为证据无效。汇总保留其他有效成绩并以非零状态退出。
+
+完整执行时长和提前结束的观察时长分别汇总。用量报告列出已知 token、缺结束记录的尝试数，以及缺最终输入或输出用量的尝试数。HTTP 错误可以有结束记录，同时缺最终用量。Pi 另保留会话、原生事件及模型请求归档，供跨 Session 复盘。A3 在隔离检出中使用与 A1、A2 相同的 JadeCode II 服务提交。
+
 ### 自定义题目
 
 ```json
