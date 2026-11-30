@@ -11,9 +11,10 @@ import com.jadecode.harness.context.ContextAssembler;
 import com.jadecode.harness.context.HarnessContextTools;
 import com.jadecode.harness.context.StandardContextAssembler;
 import com.jadecode.harness.context.StandardContextCompactor;
-import com.jadecode.harness.model.ModelCalls;
 import com.jadecode.harness.model.ExecutionModelOptions;
 import com.jadecode.harness.model.ExecutionModelOptions.RequestRole;
+import com.jadecode.harness.model.ModelAdapter;
+import com.jadecode.harness.model.ModelCalls;
 import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.runtime.AgentRole;
 import com.jadecode.harness.runtime.AgentRuntimeSettings;
@@ -48,6 +49,8 @@ import java.util.Optional;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiFunction;
+import java.util.function.UnaryOperator;
 
 /**
  * 首版本地服务的正式装配。
@@ -231,6 +234,22 @@ public final class StandardLocalService implements LocalService {
      */
     @Override
     public synchronized URI start(Settings settings) throws IOException {
+        return start(settings, UnaryOperator.identity(), (request, input) -> input, new DockerSandbox());
+    }
+
+    /**
+     * 装配本地服务。评测入口可以在固定输入组装和模型发送边界接入试次专用行为。
+     *
+     * @param settings 本次服务的本地设置
+     * @param decorateModel 模型适配器的包装函数
+     * @param configureInput 在窗口估算前调整展开输入的函数
+     * @param sandbox Worker 容器的装配与执行组件
+     * @return 服务实际监听的本地 HTTP 地址
+     * @throws IOException 初始化失败、启动恢复被中断或模型来源与未结束 run 冲突
+     */
+    synchronized URI start(Settings settings, UnaryOperator<ModelAdapter> decorateModel,
+            BiFunction<ContextAssembler.Request, ModelInput, ModelInput> configureInput, DockerSandbox sandbox)
+            throws IOException {
         Objects.requireNonNull(settings, "settings");
         if (closed) {
             throw new IllegalStateException("服务实例已经关闭");
@@ -244,7 +263,6 @@ public final class StandardLocalService implements LocalService {
             ExecutionSettings execution = settings.execution();
             ServiceModel model = ServiceModel.create(settings.modelSource(),
                     execution.maxOutputTokens().get(RequestRole.EXECUTOR));
-            DockerSandbox sandbox = new DockerSandbox();
             String defaultImage = sandbox.resolveImageIdentity(settings.defaultSandboxImage());
             Map<Path, WorkspaceExecution> workspaces = resolveWorkspaceImages(
                     normalizeWorkspaces(settings.workspaces()), sandbox);
@@ -260,7 +278,7 @@ public final class StandardLocalService implements LocalService {
             HarnessContextTools contextTools = new HarnessContextTools(database.historyReader());
             TaskMaintenanceSettings taskSettings = taskSettings(model.baseOptions(), execution,
                     settings.taskMaintenance());
-            ModelCalls modelCalls = new ModelCalls(model.adapter(), database.modelAttemptStore());
+            ModelCalls modelCalls = new ModelCalls(decorateModel.apply(model.adapter()), database.modelAttemptStore());
             StandardTaskMaintainer maintainer = taskMaintainer(database, modelCalls, taskSettings);
             TaskTools taskTools = new TaskTools(database.taskStore(), maintainer);
             ToolCatalog executorCatalog = StandardToolCatalogs.executor(coding, contextTools, taskTools);
@@ -271,7 +289,7 @@ public final class StandardLocalService implements LocalService {
                     execution.stopAttemptTimeout(), execution.stopRetryDelays(),
                     EnvironmentStopper.Delayer::sleep);
             StandardContextAssembler assembler = new StandardContextAssembler(
-                    database.historyReader(), database.contextSummaryStore());
+                    database.historyReader(), database.contextSummaryStore(), configureInput);
             StandardContextCompactor compactor = new StandardContextCompactor(
                     database.historyReader(), database.contextSummaryStore(), modelCalls,
                     wiredSettings.modelOptions(), execution.summaryOutputTokens(), SUMMARY_INSTRUCTIONS,

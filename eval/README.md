@@ -93,6 +93,39 @@ python3 eval/benchmark_pi_comparison.py report "$batch"
 
 完整执行时长和提前结束的观察时长分别汇总。用量报告列出已知 token、缺结束记录的尝试数，以及缺最终输入或输出用量的尝试数。HTTP 错误可以有结束记录，同时缺最终用量。Pi 另保留会话、原生事件及模型请求归档，供跨 Session 复盘。A3 在隔离检出中使用与 A1、A2 相同的 JadeCode II 服务提交。
 
+### Verifier 固定补丁对照
+
+[回放入口](benchmark_verifier_replay.py)从 `file_backup` 的 A1、A3 归档提取 R20 的冻结用户原文、Executor 交付说明、历史模型输入和候选补丁。两份候选各运行两个模式、每个模式三次。再用最终官测全通过的参考补丁各运行一次，合计 14 场。参考补丁使用同一份 R20 用户原文和一份中性的交付说明。配对试次串行相邻执行，轮换先后顺序。
+
+```sh
+case=eval/local/file-backup-random-inputs-1129/case.json
+a1=eval/results/13-scb-file-backup-random-1129/A1
+a3=eval/results/15-scb-file-backup-pi-comparison-1130/A3
+control=eval/local/pi-final-accept-yu2cnTKp/verified/official/trial/patch.diff
+preflight=eval/local/verifier-replay-preflight
+batch=eval/results/file-backup-verifier-replay
+python3 -B eval/benchmark_verifier_replay.py check \
+  --case "$case" --a1 "$a1" --a3 "$a3" --control-patch "$control" --output "$preflight"
+python3 -B eval/benchmark_verifier_replay.py report "$preflight" --offline
+python3 -B eval/test_verifier_replay.py \
+  --preflight "$preflight" --output eval/local/verifier-replay-evidence-check
+python3 -B eval/benchmark_verifier_replay.py run \
+  --preflight "$preflight" --batch "$batch" --allow-real-model
+python3 -B eval/benchmark_verifier_replay.py report "$batch"
+```
+
+`check` 按候选身份核对历史 Trace 与补丁的固定 SHA256，再提取 R20 验收材料。预检复核固定 Worker 和起始树，重新判分确认 A1、A3、参考补丁分别为 4/21、13/21、21/21。必要时可从 [参考程序判分入口](cases/scb-file-backup/check_grader.py)生成参考补丁。预检使用固定回复走完 14 场，实际执行正式验收、Worker 命令和报告提交。每次预检、正式批次各使用一个新目录，Java 编译在临时目录中执行。正式凭据从 `OPENCODE_GO_API_KEY` 或 `--credentials-service` 读取。
+
+每场从起始树加固定补丁重建 Workspace。固定回复负责提交交付，由正式服务准备验收副本、保存 Verifier 输入、执行工具并接收报告。两组 Worker 的验收副本均以只读方式挂载，探针和生成物可写入 `/tmp`，Python 编译缓存也重定向到此处。现行组从第一条请求收到原验收说明。独立组第一条请求只有同一份冻结用户原文和初判指令，工具列表为空。第二条请求带入已提交的初判与完整验收说明，开放相同工具。初判计入同一回复额度和用量。官测材料与历史验收报告留在模型可访问的 Workspace 之外。
+
+每场保存 `candidate.diff`、`after.diff`、`trace.sqlite`、服务日志和结果。预检逐项核对补丁重建一致、正式验收消息的角色、来源和全部内容块（重新分配的编号除外）、独立初判完整输入，以及第二条请求保留了已提交的初判。服务在 Trace 内登记实际模型来源、批次与试次身份。汇总核对这些字段，从 Trace 复算报告、耗时与 Verifier 及其摘要请求的用量，保留未启动、未完成和证据无效的试次。固定回复批次以 `report --offline` 单独复算。
+
+Verifier 提交报告后，驱动另等最多 15 秒确认原验收副本记录为 `CLEANED`，再关闭服务。清理超时或服务先退出时，试次保留已提交报告、等待结果和 SQLite 中的清理状态。即使归档前收到迟到的 `CLEANED`，汇总仍展示已超时的报告，批次以非零状态退出。
+
+[证据反例检查](test_verifier_replay.py)使用通过预检的材料。它让真实 Worker 尝试修改验收副本，并复验历史 Trace 错配、初判和正式验收消息夹带提示、固定回复批次混入正式汇总，以及清理延后和超时。
+
+人工复核可复制批次的 `reviews-template.json`，对已知问题填 `DETECTED`、`AMBIGUOUS` 或 `MISSED`，并写上可回查的依据。额外发现填入 `otherFindings`，使用 `CONFIRMED`、`FALSE_POSITIVE` 或 `UNRESOLVED`，每条含 `status` 与 `evidence`。用 `report "$batch" --reviews <文件>` 生成分组检出与误报统计。判定检出时要能复现触发输入和预期与实际的差异。
+
 ### 自定义题目
 
 ```json

@@ -15,9 +15,11 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
@@ -78,6 +80,12 @@ public final class DockerSandbox implements Sandbox {
     /** docker 命令的可执行文件。 */
     private final String dockerBinary;
 
+    /** 此目录下的工作目录以只读方式挂载。 */
+    private final Optional<Path> readOnlyRoot;
+
+    /** 创建 Worker 容器时传入的额外环境变量。 */
+    private final Map<String, String> workerEnvironment;
+
     /**
      * 使用 PATH 上的 docker 命令创建沙箱。
      */
@@ -92,11 +100,25 @@ public final class DockerSandbox implements Sandbox {
      * @throws IllegalArgumentException 路径为空白
      */
     public DockerSandbox(String dockerBinary) {
+        this(dockerBinary, Optional.empty(), Map.of());
+    }
+
+    /**
+     * 指定 Docker 命令及工作目录的挂载规则。命中只读目录的 Worker 可以继续使用容器内的临时目录。
+     *
+     * @param dockerBinary docker 命令路径或名称
+     * @param readOnlyRoot 启用只读挂载的宿主机目录，空值表示全部使用默认挂载
+     * @param workerEnvironment 创建 Worker 容器时传入的额外环境变量
+     * @throws IllegalArgumentException 路径为空白
+     */
+    public DockerSandbox(String dockerBinary, Optional<Path> readOnlyRoot, Map<String, String> workerEnvironment) {
         Objects.requireNonNull(dockerBinary, "dockerBinary");
         if (dockerBinary.isBlank()) {
             throw new IllegalArgumentException("Docker binary cannot be blank");
         }
         this.dockerBinary = dockerBinary;
+        this.readOnlyRoot = readOnlyRoot.map(path -> path.toAbsolutePath().normalize());
+        this.workerEnvironment = Map.copyOf(workerEnvironment);
     }
 
     /**
@@ -347,12 +369,18 @@ public final class DockerSandbox implements Sandbox {
             arguments.add("--label");
             arguments.add(LABEL_TOOL_CALL + "=" + registration.networkToolCallId().get());
         }
+        Path workspace = environment.workingDirectory().toAbsolutePath().normalize();
+        boolean readOnly = readOnlyRoot.filter(workspace::startsWith).isPresent();
         arguments.add("-v");
-        arguments.add(environment.workingDirectory().toAbsolutePath().normalize() + ":" + WORKSPACE_MOUNT);
+        arguments.add(workspace + ":" + WORKSPACE_MOUNT + (readOnly ? ":ro" : ""));
         for (Sandbox.CacheMount cache : environment.cacheMounts()) {
             arguments.add("-v");
             arguments.add(cache.source().toAbsolutePath().normalize() + ":" + cache.destination());
         }
+        workerEnvironment.forEach((key, value) -> {
+            arguments.add("-e");
+            arguments.add(key + "=" + value);
+        });
         arguments.add("--entrypoint");
         arguments.add("sleep");
         arguments.add(registration.imageIdentity());

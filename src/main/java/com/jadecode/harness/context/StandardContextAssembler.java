@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.BiFunction;
 
 /**
  * 基于已提交 History 和最近已提交 Context Summary 组装模型请求。
@@ -48,6 +49,9 @@ public final class StandardContextAssembler implements ContextAssembler {
     /** 读取每个历史作用域最近已提交的摘要。 */
     private final ContextSummaryStore summaries;
 
+    /** 在计算占用前调整模型输入，普通组装直接使用原输入。 */
+    private final BiFunction<Request, ModelInput, ModelInput> configureInput;
+
     /**
      * 创建基于已提交记录组装上下文的组装器。
      *
@@ -55,8 +59,21 @@ public final class StandardContextAssembler implements ContextAssembler {
      * @param summaries 读取最近已提交摘要的存储
      */
     public StandardContextAssembler(HistoryReader history, ContextSummaryStore summaries) {
+        this(history, summaries, (request, input) -> input);
+    }
+
+    /**
+     * 创建组装器，并允许调用方在估算上下文和持久化之前调整展开的输入。
+     *
+     * @param history 读取已提交会话历史的读取器
+     * @param summaries 读取最近已提交摘要的存储
+     * @param configureInput 接收本次组装请求和展开的输入，返回实际用于占用检查的输入
+     */
+    public StandardContextAssembler(HistoryReader history, ContextSummaryStore summaries,
+            BiFunction<Request, ModelInput, ModelInput> configureInput) {
         this.history = Objects.requireNonNull(history, "history");
         this.summaries = Objects.requireNonNull(summaries, "summaries");
+        this.configureInput = Objects.requireNonNull(configureInput, "configureInput");
     }
 
     /**
@@ -126,7 +143,8 @@ public final class StandardContextAssembler implements ContextAssembler {
             messages.add(new Message(Message.Role.USER, List.of(new TextBlock(pending.body())),
                     Optional.of(pending.source())));
         }
-        ModelInput input = new ModelInput(request.options(), instructions, List.copyOf(messages), request.tools());
+        ModelInput input = configureInput.apply(request,
+                new ModelInput(request.options(), instructions, messages, request.tools()));
         int estimated = estimate(input, turns);
         return new Assembly(input, request.pendingMessages().stream().map(SessionMessage::id).toList(), estimated,
                 windowStatus(estimated, limits), taskInjection);
