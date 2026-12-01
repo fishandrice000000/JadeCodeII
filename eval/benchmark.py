@@ -244,7 +244,7 @@ def send_message(process, address, database, receipt, body, persist):
 
 
 def run_sessions(case, workspace, database, process, address, progress, seconds, observation_seconds,
-                 *, persist, on_run, observer=None, fault=None, restart=None, check_run=None):
+                 *, persist, on_run, observer=None, fault=None, restart=None, check_run=None, on_terminal=None):
     watch_run = getattr(fault, "watch", None)
     progress.update(sessionReceipts=[], messageReceipts=[])
     for index, prompts in enumerate(case["sessions"], start=1):
@@ -312,6 +312,8 @@ def run_sessions(case, workspace, database, process, address, progress, seconds,
                     process, address = restart(receipt)
             run.update(terminal)
             run["observedTerminalAtMs"] = observation.now_ms()
+            if on_terminal is not None:
+                on_terminal(database, progress)
             on_run()
             if fault is not None:
                 fault.finished(receipt["runNumber"])
@@ -533,7 +535,8 @@ def reconcile_run_progress(archive, result, case, workspace, baseline, index):
         record_run_progress(archive, result, case, workspace, baseline, index)
 
 
-def run_trial(args, case, batch, *, trial_id=None, prepare_trace=None, fault_factory=None, check_run=None):
+def run_trial(args, case, batch, *, trial_id=None, prepare_trace=None, fault_factory=None, check_run=None,
+              prepare_workspace=None, finish_runs=None, on_terminal=None, service_main=None):
     archive = batch / (trial_id or uuid.uuid4().hex)
     archive.mkdir(mode=0o700)
     scratch = Path(tempfile.mkdtemp(prefix="jadecodeii-benchmark-"))
@@ -588,7 +591,7 @@ def run_trial(args, case, batch, *, trial_id=None, prepare_trace=None, fault_fac
         address = None
         with generation_log.open("ab") as output:
             process = subprocess.Popen(
-                java(EVAL / "java/BenchmarkServiceMain.java", args.service, service_config,
+                java(service_main or EVAL / "java/BenchmarkServiceMain.java", args.service, service_config,
                      case["repository"], workspace, case.get("image", ""), str(args.allow_real_model).lower(),
                      fault_dir, str(resume).lower()),
                 cwd=ROOT, stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
@@ -633,6 +636,8 @@ def run_trial(args, case, batch, *, trial_id=None, prepare_trace=None, fault_fac
         manifest["jadecodeWorktreeDirty"] = bool(git(ROOT, "status", "--porcelain"))
         baseline = start_workspace(case["repository"], case["baseCommit"], workspace)
         manifest["workspaceBaseCommit"] = baseline
+        if prepare_workspace is not None:
+            result["taskId"] = prepare_workspace(workspace, database)
         start_generation()
         manifest["effectiveServiceConfig"] = read_json(service_config)
         write_json(archive / "manifest.json", manifest)
@@ -645,10 +650,13 @@ def run_trial(args, case, batch, *, trial_id=None, prepare_trace=None, fault_fac
             case, workspace, database, process, address, result, args.run_timeout, args.observe,
             persist=persist, observer=observer,
             on_run=lambda: record_run_progress(archive, result, case, workspace, baseline, scratch / "patch.index"),
-            fault=fault, restart=restart if fault else None,
+            fault=fault, restart=restart if fault else None, on_terminal=on_terminal,
             check_run=(lambda run_id: check_run(database, archive, run_id)) if check_run else None)
         stage = "observe"
-        result["taskObservation"] = observe_task(database, result, args.observe)
+        if finish_runs is None:
+            result["taskObservation"] = observe_task(database, result, args.observe)
+        else:
+            result["taskObservation"] = finish_runs(database, result, process)
     except (Exception, KeyboardInterrupt) as error:
         interrupted = isinstance(error, KeyboardInterrupt)
         record_error(result, stage, error)

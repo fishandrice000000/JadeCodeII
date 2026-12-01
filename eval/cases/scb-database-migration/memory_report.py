@@ -1,0 +1,265 @@
+"""Compare the same SQLite task using archived logical inputs, model usage and official grades."""
+import argparse
+import json
+from collections import Counter
+from contextlib import closing
+from pathlib import Path
+
+from prepare_case import bench
+from pilot import STAGES, candidate_receipts, stage_result
+from task_maintenance import snapshot as maintenance_snapshot
+
+
+RECALL_TOOLS = ("task_memory_search", "read_task_memory")
+TASK_HEADER = "【Harness Task 自动快照】\n"
+TOKEN_FIELDS = bench.metrics.TOKEN_FIELDS
+
+
+def input_counts(snapshot, schema, run_id, turn_id, versions, workspace):
+    """Count Unicode code points in model-visible messages, pairing tool blocks within one input."""
+    directories = []
+    tools = {}
+    exposed = Counter()
+    violations = []
+    for index, message in enumerate(snapshot["messages"]):
+        blocks = message["content"]
+        for block in blocks:
+            kind = block["type"]
+            if (message.get("source") == "HARNESS" and kind == "text"
+                    and block["text"].startswith(TASK_HEADER)):
+                directories.append((index, block["text"], message.get("taskInjection", {})))
+            elif kind == "tool_call":
+                tools[block["providerCallId"]] = block["name"]
+            elif kind == "tool_result":
+                name = tools.pop(block["providerCallId"], None)
+                if name in RECALL_TOOLS:
+                    exposed[name] += len(block["content"])
+    if schema == 8:
+        indices = [index for index, _, _ in directories]
+        at = snapshot.get("taskDirectoryIndex")
+        if indices != ([] if at is None else [at]) or snapshot.get("taskInjectionIndex", at) != at:
+            violations.append("directory count or position")
+        for _, body, marker in directories:
+            version = versions.get((marker.get("taskId"), marker.get("version")))
+            if version is None or body != directory_text(version, workspace):
+                violations.append("directory differs from its frozen Task version")
+    return {"runId": run_id, "turnId": turn_id, "automaticBlocks": len(directories),
+            "automaticChars": sum(len(body) for _, body, _ in directories),
+            "directoryVersion": directories[-1][2].get("version") if directories else None,
+            "recallReceiptCharsInInput": dict(exposed), "violations": violations}
+
+
+def directory_text(version, workspace):
+    # Reconstruct exactly the scope-visible routes from persisted data, independent of the request under audit.
+    lines = ["【Harness Task 自动快照】",
+             f"Task {version['task_id']} 版本 {version['version']}（内容版本 {version['content_version']}）",
+             "共享目标:", version["goal"], "共享约束:"]
+    lines.extend(["- " + c for c in version["constraints"]] or ["（无）"])
+    for scope, heading in ((workspace, f"当前 Workspace ({workspace}):"), (None, "共享记忆:")):
+        lines.append(heading)
+        lines.extend([f"- [{i['topic']}] {i['readWhen']}" for i in version["memory"]
+                      if i["workspace"] == scope] or ["（无）"])
+    lines.extend(["按本目录版本调用 read_task_memory(version, scope, topic) 读取正文和证据。"
+                  "scope 填 shared 或 Workspace 绝对路径。可用 task_memory_search(query) 搜索正文。",
+                  "【Harness Task 自动快照结束】"])
+    return "\n".join(lines)
+
+
+def memory_trace(db, schema):
+    versions = {}
+    growth = []
+    for raw in db.execute("SELECT * FROM task_versions ORDER BY created_order"):
+        version = dict(raw)
+        for key in ("memory", "constraints"):
+            version[key] = json.loads(version[key])
+        versions[version["task_id"], version["version"]] = version
+        items = version["memory"]
+        growth.append({"task": version["task_id"], "version": version["version"], "items": len(items),
+                       "bodyChars": sum(len(i["text"]) for i in items),
+                       "readWhenChars": sum(len(i.get("readWhen", "")) for i in items)})
+    turns = []
+    for row in db.execute("""
+            SELECT r.id AS run_id, r.session_id, s.workspace_path, t.id AS turn_id, t.turn_no, t.input_snapshot
+            FROM executor_turns t JOIN executor_runs r ON r.id=t.executor_run_id
+            JOIN sessions s ON s.id=r.session_id
+            WHERE EXISTS (SELECT 1 FROM model_attempts a WHERE a.executor_turn_id=t.id AND a.purpose='EXECUTOR')
+            ORDER BY r.accepted_order,t.turn_no"""):
+        turn = input_counts(json.loads(row["input_snapshot"]), schema, row["run_id"], row["turn_id"],
+                            versions, row["workspace_path"])
+        turns.append(dict(turn, sessionId=row["session_id"], turnNumber=row["turn_no"]))
+    calls = []
+    for row in db.execute("""
+            SELECT t.executor_run_id AS runId, t.id AS turnId, c.id AS callId, c.tool_name AS tool,
+                   c.arguments_json, u.status, length(u.output) AS resultChars
+            FROM agent_tool_calls c JOIN model_replies m ON m.id=c.model_reply_id
+            JOIN executor_turns t ON t.id=m.executor_turn_id
+            LEFT JOIN agent_tool_results u ON u.tool_call_id=c.id
+            WHERE c.tool_name IN ('task_memory_search','read_task_memory') ORDER BY t.created_at,c.block_index"""):
+        call = dict(row)
+        call["arguments"] = json.loads(call.pop("arguments_json"))
+        calls.append(call)
+    failed_submissions = bench.metrics.rows(db, """
+            SELECT m.curator_turn_id AS turnId,c.id AS callId,u.output AS reason
+            FROM agent_tool_calls c JOIN model_replies m ON m.id=c.model_reply_id
+            JOIN agent_tool_results u ON u.tool_call_id=c.id
+            WHERE m.curator_turn_id IS NOT NULL AND c.tool_name='submit_task_memory' AND u.status!='SUCCESS'""")
+    return {"growth": growth, "turns": turns, "recallCalls": calls, "failedCuratorSubmissions": failed_submissions,
+            "logicalInputs": len(turns), "inputsWithoutTask": sum(t["automaticBlocks"] == 0 for t in turns),
+            "automaticChars": sum(t["automaticChars"] for t in turns),
+            "recallReceiptCharsInInputs": {name: sum(t["recallReceiptCharsInInput"].get(name, 0) for t in turns)
+                                           for name in RECALL_TOOLS},
+            "turnsWithDirectoryViolation": [t["turnId"] for t in turns if t["violations"]]}
+
+
+def archived_grades(directory, result, manifest):
+    grades = {}
+    for stage, expected in STAGES:
+        card = stage_result(directory, result, stage, expected)
+        if card["status"] in ("PASSED", "FAILED"):
+            folder = directory / ("grader" if stage == "final" else f"checkpoints/{stage}")
+            grade = bench.read_json(folder / "summary.json")
+            if grade["imageId"] != manifest["case"]["provenance"]["gradingImageId"]:
+                raise ValueError(f"{directory.name}/{stage}: grading image mismatch")
+            card["cases"] = grade["cases"]
+        grades[stage] = card
+    return grades
+
+
+def verify_drain(directory, maintenance):
+    """Cross-check a successful drain against the archived service database before comparing costs."""
+    if maintenance["status"] != "DRAINED":
+        return
+    result = bench.read_json(directory / "result.json")
+    if len(result["runs"]) != 20:
+        raise ValueError("Reported successful drain before R20")
+    persisted = maintenance_snapshot(directory / "trace.sqlite", result["taskId"], result["runs"], {})
+    final = maintenance["final"]
+    for key in ("runId", "runStatus", "runFinishedAtMs", "taskVersion", "coverage", "usage", "usageAtRunEnd",
+                "atRunTransition", "pendingRollouts", "pendingNotes", "activeCurators", "unresolvedFailures", "drained"):
+        if persisted[key] != final[key]:
+            raise ValueError(f"Drain receipt differs from trace: {key}")
+    terminal = maintenance["terminal"]
+    expected_tail = {k: count - persisted["usageAtRunEnd"][k] for k, count in persisted["usage"].items()}
+    if (not persisted["drained"] or terminal["runId"] != persisted["runId"]
+            or terminal["runFinishedAtMs"] != persisted["runFinishedAtMs"]
+            or terminal["usageAtRunEnd"] != persisted["usageAtRunEnd"]
+            or terminal["atRunTransition"] != persisted["atRunTransition"]
+            or expected_tail != maintenance["tailUsage"]):
+        raise ValueError("R20 terminal or tail cost differs from service trace")
+
+
+def summarize(directory):
+    directory = directory.resolve()
+    manifest = bench.read_json(directory / "manifest.json")
+    result = bench.read_json(directory / "result.json")
+    if manifest["trialId"] != result["trialId"]:
+        raise ValueError(f"{directory}: trial mismatch")
+    case = manifest["case"]
+    config = manifest["effectiveServiceConfig"]
+    with closing(bench.metrics.open_trace(directory / "trace.sqlite")) as db:
+        schema = db.execute("PRAGMA user_version").fetchone()[0]
+        service_source = db.execute("SELECT model_source FROM service_state").fetchone()[0]
+        users = bench.metrics.rows(db, """
+            SELECT r.id, r.session_id, r.run_no, r.status, m.body, r.accepted_at, r.finished_at
+            FROM executor_runs r JOIN session_input_messages m ON m.original_executor_run_id=r.id
+            WHERE m.source='USER' ORDER BY r.accepted_order,m.message_no""")
+        expected = ["/goal " + prompt for session in case["sessions"] for prompt in session]
+        session_run_numbers = [i for prompts in case["sessions"] for i in range(1, len(prompts) + 1)]
+        if ([u["body"] for u in users] != expected[:len(users)]
+                or [u["run_no"] for u in users] != session_run_numbers[:len(users)]
+                or [u["session_id"] for u in users] != [r["sessionId"] for r in result["runs"]]
+                or [u["id"] for u in users] != [r["runId"] for r in result["runs"]]
+                or [u["status"] for u in users] != [r.get("status") for r in result["runs"]]):
+            raise ValueError(f"{directory.name}: user messages or Run receipts differ from the trace")
+        memory = memory_trace(db, schema)
+        usage = bench.metrics.read_token_usage(db)
+        boundary = None
+        if len(users) == 20 and users[-1]["status"] == "COMPLETED":
+            # A reply already in flight may deliver usage after R20. Use the same cutoff for v7 and v8.
+            end = users[-1]["finished_at"]
+            observed = db.execute("""
+                SELECT count(*) AS attemptsAtEnd, count(u.attempt_id) AS endRecordsAtEnd,
+                       count(*) FILTER (WHERE u.input_tokens IS NOT NULL AND u.output_tokens IS NOT NULL
+                          AND u.cache_read_tokens IS NOT NULL AND u.cache_write_tokens IS NOT NULL) AS completeUsageAtEnd,
+                       sum(coalesce(u.input_tokens,0)+coalesce(u.cache_read_tokens,0)
+                           +coalesce(u.cache_write_tokens,0)+coalesce(u.output_tokens,0)) AS knownTokensAtEnd
+                FROM model_attempts a LEFT JOIN model_attempt_usage u ON u.attempt_id=a.attempt_id AND u.finished_at<=?
+                WHERE a.started_at<=?""", (end, end)).fetchone()
+            boundary = {"finishedAtMs": end, **dict(observed)}
+    totals = usage["total"]
+    complete_usage = all(totals["reported_attempts"][f] == totals["attempts"] for f in TOKEN_FIELDS)
+    known = sum(totals[f] or 0 for f in TOKEN_FIELDS)
+    complete = len(users) == 20 and all(u["status"] == "COMPLETED" for u in users)
+    routes = [{"provider": g["provider"], "model": g["model"]} for g in usage["byProviderModelPurpose"]
+              if g["purpose"] == "EXECUTOR"]
+    return {"trialId": result["trialId"], "schema": schema, "modelSource": config["model"]["type"],
+            "serviceCommit": manifest["jadecodeCommit"], "serviceWorktreeDirty": manifest["jadecodeWorktreeDirty"],
+            "execution": config["execution"], "reasoningEffort": config["model"].get("reasoningEffort"),
+            "userMessagesSha256": bench.json_digest(case["sessions"]), "workerImage": config["defaultSandboxImage"],
+            "serviceModelSource": service_source, "executorRoutes": routes, "atR20Terminal": boundary,
+            "completed": complete, "usageComplete": complete_usage, "knownTokens": known,
+            "runWindowMs": users[-1]["finished_at"] - users[0]["accepted_at"] if complete else None,
+            "runsCompleted": sum(u["status"] == "COMPLETED" for u in users), "status": result["status"],
+            "provenance": case["provenance"], "usage": usage, "memory": memory, "errors": result["errors"],
+            "stages": archived_grades(directory, result, manifest), "candidates": candidate_receipts(directory)}
+
+
+def write_comparison(trial: Path, baseline: Path, output: Path):
+    trial, baseline = trial.resolve(), baseline.resolve()
+    plan = bench.read_json(trial.parent / "plan.json")
+    if (bench.file_digest(baseline / "trace.sqlite") != plan["baselineTraceSha256"]
+            or bench.file_digest(baseline / "result.json") != plan["baselineResultSha256"]):
+        raise ValueError("Historical J1 trace or result differs from the recorded baseline")
+    mode = plan["mode"]
+    old, new = summarize(baseline), summarize(trial)
+    if (old["schema"], new["schema"]) != (7, 8) or old["provenance"] != new["provenance"]:
+        raise ValueError("Expected matching SQLite migration inputs on v7 and v8")
+    if any(old[key] != new[key] for key in ("execution", "userMessagesSha256", "workerImage")):
+        raise ValueError("Execution budget, prompt list or worker image differs from J1")
+    if mode not in ("scripted", "real") or (new["modelSource"] == "deepseek") != (mode == "real"):
+        raise ValueError("Trial model source disagrees with mode")
+    if mode == "scripted" and not new["serviceModelSource"].startswith("script:"):
+        raise ValueError("Fixed trial lacks a scripted service trace")
+    if mode == "real" and (old["modelSource"] != new["modelSource"] or old["executorRoutes"] != new["executorRoutes"]
+                           or old["serviceModelSource"] != new["serviceModelSource"]
+                           or old["reasoningEffort"] != new["reasoningEffort"]):
+        raise ValueError("Historical and new provider/model differ")
+    changes = {}
+    comparable_grades = True
+    for stage, _ in STAGES:
+        before, after = old["stages"][stage].get("cases"), new["stages"][stage].get("cases")
+        if before is None or after is None:
+            comparable_grades = False
+            continue
+        if before.keys() != after.keys():
+            raise ValueError(f"{stage}: official case IDs changed")
+        changes[stage] = {"regressions": sorted(k for k in before if before[k] == "passed" and after[k] == "failed"),
+                          "improvements": sorted(k for k in before if before[k] == "failed" and after[k] == "passed")}
+    maintenance = bench.read_json(trial / "task-maintenance.json")
+    verify_drain(trial, maintenance)
+    within = None
+    change = None
+    interval = bench.read_json(baseline.parent / "plan.json")["historical"]["interval"]
+    observed_directory = any(turn["automaticBlocks"] for turn in new["memory"]["turns"])
+    if (mode == "real" and new["completed"] and old["completed"] and new["usageComplete"] and old["usageComplete"]
+            and comparable_grades and maintenance["status"] == "DRAINED" and observed_directory
+            and not new["memory"]["turnsWithDirectoryViolation"]):
+        within = interval[0] <= new["knownTokens"] <= interval[1]
+        change = (new["knownTokens"] / old["knownTokens"] - 1) * 100
+    data = {"mode": mode, "baseline": old, "trial": new, "taskMaintenance": maintenance,
+            "knownTokensDifferencePercent": change, "historicalBudgetInterval": interval,
+            "withinHistoricalBudget": within, "gradeChanges": changes, "allStagesComparable": comparable_grades,
+            "baselineTail": "No separate post-R20 drain receipt exists for J1. Its archived total includes only recorded usage.",
+            "units": "Task text and visible recall results count Unicode code points per logical Executor input. "
+                     "Model usage counts each attempt. Token totals include input, cache reads, cache writes and output."}
+    bench.write_json(output, data)
+    return data
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--trial", required=True, type=Path)
+    parser.add_argument("--baseline", required=True, type=Path)
+    parser.add_argument("--output", required=True, type=Path)
+    args = parser.parse_args()
+    write_comparison(args.trial, args.baseline, args.output)

@@ -13,7 +13,7 @@ from datetime import datetime
 from functools import partial
 from pathlib import Path
 
-from prepare_case import GRADER_DIR, bench
+from prepare_case import GRADER_DIR, bench, contents_digest
 from candidates import observe
 import benchmark_pi as pi
 from benchmark_compaction import install_capture
@@ -29,26 +29,129 @@ def known_tokens(usage):
     return sum(usage.get(field) or 0 for field in TOKENS)
 
 
-def jade(case_file, profile, batch):
+def jade(case_file, profile, batch, *, trial_id="J1", scripted=False, drain=None):
     case = bench.read_case(case_file)
     stop = threading.Event()
-    settings = argparse.Namespace(service=profile, profile="Jade-pilot", parallel_cases=2,
+    settings = argparse.Namespace(service=profile, profile="Jade-pilot", parallel_cases=2 if drain is None else 1,
                                   run_timeout=None, startup_timeout=90, grade_timeout=1800, observe=180,
-                                  allow_real_model=True, restart_at_r16=False)
+                                  allow_real_model=not scripted, restart_at_r16=False)
     with ThreadPoolExecutor(max_workers=1) as pool:
         tasks = []
 
         def prepare(database):
             install_capture(database)
-            tasks.append(pool.submit(observe, database, batch / "J1", case, stop))
+            if drain:
+                from task_maintenance import install_terminal_capture
+                install_terminal_capture(database)
+            tasks.append(pool.submit(observe, database, batch / trial_id, case, stop))
 
         try:
-            result = bench.run_trial(settings, case, batch, trial_id="J1", prepare_trace=prepare)
+            result = bench.run_trial(settings, case, batch, trial_id=trial_id, prepare_trace=prepare,
+                                     finish_runs=drain.finish if drain else None,
+                                     on_terminal=drain.terminal if drain else None,
+                                     service_main="com.jadecode.app.TaskMemorySmokeMain" if scripted else None)
         finally:
             stop.set()
         for task in tasks:
             task.result()
     return 2 if bench.trial_has_errors(result) else 0
+
+
+def check_memory_inputs(case_file, preflight, historical):
+    case = bench.read_case(case_file)
+    old = bench.read_json(historical / "plan.json")
+    profile = historical / "profile-384k.json"
+    receipt = bench.read_json(preflight / "receipt.json")
+    grades = [(r["stage"], r["reference"], r["passed"], r["total"]) for r in receipt["grades"]]
+    expected = [(s, i, n, n) for i, (s, n) in enumerate(STAGES, 1)] + [("final", 4, 0, 20)]
+    if (old["trials"] != ["J1", "P1"] or case["id"] != "scb-database-migration"
+            or list(map(len, case["sessions"])) != [4] * 5 or case["goalRuns"] != list(range(1, 21))
+            or case["gradeAfterRuns"] != [4, 8, 12, 16] or not case["gradeFinalOnlyOnCompletion"]
+            or grades != expected or case["image"] != old["workerImage"]
+            or not (bench.file_digest(case_file) == bench.file_digest(historical / "case.json")
+                    == receipt["caseSha256"] == old["caseSha256"])
+            or bench.file_digest(profile) != old["profileSha256"]
+            or bench.json_digest(case["sessions"]) != receipt["promptsSha256"]
+            or bench.file_digest(GRADER_DIR / "grade.py") != receipt["graderSha256"]
+            or bench.file_digest(GRADER_DIR / "prepare.py") != receipt["graderInputsCodeSha256"]
+            or contents_digest(case_file.parent / "upstream/database_migration", ("tests",))
+            != case["provenance"]["testsAndAssetsSha256"]):
+        raise ValueError("Frozen database_migration case/profile/grader/preflight mismatch")
+    baseline = historical / "J1"
+    result = bench.read_json(baseline / "result.json")
+    if (len(result["runs"]) != 20 or any(r["status"] != "COMPLETED" for r in result["runs"])
+            or any(stage_result(baseline, result, s, n)["status"] not in {"PASSED", "FAILED"} for s, n in STAGES)):
+        raise ValueError("Historical J1 lacks all 20 completed Runs and five valid grades")
+    return case, old, profile
+
+
+def fixed_profile(template, batch):
+    from test_benchmark import delivery_script, reply, tool, verify
+    complete = reply({"type": "text", "text": "阶段需求已完成。"})
+    requests = delivery_script("print('fixture')")
+    requests["mr-run-1-t1"] = complete
+    requests["mr-run-1-t2"] = tool("write_file", path="migration_tool.py", content="print('fixture')\n")
+    for number in range(2, 21):
+        requests[f"mr-run-{number}-t1"] = complete
+        requests[f"vr-verification-reply-run-{number}-t1-t1"] = verify(True)
+    for number in range(1, 101):
+        requests[f"task-rollout-{number}"] = tool("record_task_memory", items=[])
+    script = batch / "fixed-replies.json"
+    bench.write_json(script, {"requests": requests})
+    settings = bench.read_json(template)
+    settings["model"] = {"type": "scripted", "scriptFile": str(script)}
+    profile = batch / "profile-scripted.json"
+    bench.write_json(profile, settings)
+    return profile
+
+
+def jade_only(args):
+    from memory_report import write_comparison
+    from task_maintenance import TaskDrain
+    case_file = args.case.resolve(strict=True)
+    historical = args.historical.resolve(strict=True)
+    preflight = args.preflight.resolve(strict=True)
+    case, old, profile = check_memory_inputs(case_file, preflight, historical)
+    if args.drain_seconds < 0:
+        raise ValueError("--drain-seconds must be nonnegative")
+    if not args.scripted and not os.environ.get("OPENCODE_GO_API_KEY", "").strip():
+        raise ValueError("Set OPENCODE_GO_API_KEY for the real Jade trial")
+    bench.build_service(True)
+    batch = args.batch.resolve()
+    batch.mkdir(mode=0o700, parents=True)
+    shutil.copyfile(case_file, batch / "case.json")
+    shutil.copyfile(profile, batch / "profile-384k.json")
+    baseline = historical / "J1"
+    plan = {"trials": ["J2"], "mode": "scripted" if args.scripted else "real",
+            "case": str(case_file), "caseSha256": old["caseSha256"], "workerImage": case["image"],
+            "profileSha256": old["profileSha256"], "sessions": [4] * 5, "preflight": str(preflight),
+            "preflightSha256": bench.file_digest(preflight / "receipt.json"),
+            "historical": str(historical), "baseline": str(baseline),
+            "baselineTraceSha256": bench.file_digest(baseline / "trace.sqlite"),
+            "baselineResultSha256": bench.file_digest(baseline / "result.json"),
+            "drainSeconds": args.drain_seconds}
+    bench.write_json(batch / "plan.json", plan)
+    effective = fixed_profile(profile, batch) if args.scripted else batch / "profile-384k.json"
+    drain = TaskDrain(batch / "J2", args.drain_seconds)
+    code = jade(case_file, effective, batch, trial_id="J2", scripted=args.scripted, drain=drain)
+    if not drain.path.exists():
+        bench.write_json(drain.path, drain.record)
+    if not (batch / "J2/trace.sqlite").is_file():
+        bench.write_json(batch / "memory-comparison.json", {"mode": plan["mode"], "status": "MISSING_TRACE",
+                        "errors": bench.read_json(batch / "J2/result.json")["errors"]})
+        return 2
+    try:
+        comparison = write_comparison(batch / "J2", baseline, batch / "memory-comparison.json")
+    except (ValueError, KeyError, OSError, sqlite3.Error) as failure:
+        result = bench.read_json(batch / "J2/result.json")
+        bench.write_json(batch / "memory-comparison.json", {
+            "mode": plan["mode"], "status": "INVALID_EVIDENCE", "reason": str(failure),
+            "runsObserved": len(result["runs"]), "runErrors": result["errors"],
+            "taskMaintenanceStatus": drain.record["status"],
+        })
+        return 2
+    return 0 if (not code and comparison["trial"]["completed"] and comparison["allStagesComparable"]
+                 and drain.record["status"] == "DRAINED") else 2
 
 
 def stage_result(directory, result, stage, expected):
@@ -75,6 +178,27 @@ def stage_result(directory, result, stage, expected):
     return {"status": accepted, "passed": passed, "total": expected, "patchSha256": patch["sha256"]}
 
 
+def candidate_receipts(directory):
+    candidates = []
+    trace = directory / "trace.sqlite"
+    if trace.is_file():
+        with sqlite3.connect(trace.resolve().as_uri() + "?mode=ro", uri=True) as db:
+            for vid, rid, reply, digest, passed, summary in db.execute("""
+                SELECT v.id, v.executor_run_id, v.executor_final_reply_id, v.content_digest,
+                       p.passed, p.summary FROM verifier_runs v
+                LEFT JOIN verifier_reports p ON p.verifier_run_id = v.id ORDER BY v.created_order
+            """):
+                receipt = directory / "candidates" / f"{vid}.json"
+                captured = bench.read_json(receipt) if receipt.is_file() else {}
+                patch = receipt.parent / captured.get("patch", "")
+                evidence = (captured.get("contentDigest") == digest and captured.get("replyId") == reply
+                            and captured.get("runId") == rid
+                            and patch.is_file() and bench.file_digest(patch) == captured.get("patchSha256"))
+                candidates.append({"id": vid, "runId": rid, "replyId": reply, "passed": passed,
+                                   "summary": summary, "verifiedPatch": evidence})
+    return candidates
+
+
 def report(batch):
     plan = bench.read_json(batch / "plan.json")
     output = {"historical": plan["historical"], "trials": {}}
@@ -94,24 +218,7 @@ def report(batch):
                "stages": {s: stage_result(directory, result, s, n) for s, n in STAGES}}
         output["trials"][name] = row
         if name == "J1":
-            candidates = []
-            trace = directory / "trace.sqlite"
-            if trace.is_file():
-                with sqlite3.connect(trace.resolve().as_uri() + "?mode=ro", uri=True) as db:
-                    for vid, rid, reply, digest, passed, summary in db.execute("""
-                        SELECT v.id, v.executor_run_id, v.executor_final_reply_id, v.content_digest,
-                               p.passed, p.summary FROM verifier_runs v
-                        LEFT JOIN verifier_reports p ON p.verifier_run_id = v.id ORDER BY v.created_order
-                    """):
-                        receipt = directory / "candidates" / f"{vid}.json"
-                        captured = bench.read_json(receipt) if receipt.is_file() else {}
-                        patch = receipt.parent / captured.get("patch", "")
-                        evidence = (captured.get("contentDigest") == digest and captured.get("replyId") == reply
-                                    and captured.get("runId") == rid
-                                    and patch.is_file() and bench.file_digest(patch) == captured.get("patchSha256"))
-                        candidates.append({"id": vid, "runId": rid, "replyId": reply, "passed": passed,
-                                           "summary": summary, "verifiedPatch": evidence})
-            row["candidates"] = candidates
+            row["candidates"] = candidate_receipts(directory)
             lower, upper = plan["historical"]["interval"]
             usable = row["runsCompleted"] == 20 and all(usage.get(k) is not None for k in TOKENS)
             row["differencePercent"] = (row["knownTokens"] / plan["historical"]["median"] - 1) * 100 if usable else None
@@ -199,9 +306,18 @@ if __name__ == "__main__":
     launch.add_argument("--not-before", type=datetime.fromisoformat, required=True)
     launch.add_argument("--batch", type=Path, required=True)
     launch.add_argument("--allow-real-model", action="store_true", required=True)
+    memory = commands.add_parser("jade-only", help="仅运行新版 Task 记忆的数据库迁移 J2")
+    for option in ("case", "preflight", "historical", "batch"):
+        memory.add_argument("--" + option, type=Path, required=True)
+    memory.add_argument("--drain-seconds", type=int, default=300, help="R20 后自然排空观察窗口")
+    mode = memory.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--scripted", action="store_true")
+    mode.add_argument("--allow-real-model", action="store_true")
     replay = commands.add_parser("report")
     replay.add_argument("batch", type=Path)
     args = parser.parse_args()
     if args.command == "run":
         sys.exit(run(args))
+    if args.command == "jade-only":
+        sys.exit(jade_only(args))
     report(args.batch.resolve())

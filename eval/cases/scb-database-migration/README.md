@@ -28,3 +28,41 @@ python3 -B eval/cases/scb-database-migration/pilot.py report eval/results/18-scb
 ```
 
 用量合计普通输入、缓存读、缓存写和输出，保留用量缺失次数。比较区间取历史三场 JadeCode II 自然场已知 token 总数中位数的 80% 至 120%。未完成的试次保留已发生的消耗和已交付阶段。
+
+## Task 记忆短目录与按需召回
+
+本轮复用同题的历史 J1（`47dacf3`，SQLite v7），对照短目录机制（产品基线 `12b39a7`，SQLite v8）。三个入口分别创建独立的状态目录。J1 归档只读。运行短场前，从项目根目录准备 Java 编译产物、评测 classpath 和已固定的本地 Worker 镜像。
+
+```sh
+mvn -o -q -DskipTests test-compile dependency:build-classpath -Dmdep.outputFile=target/benchmark-classpath.txt
+suite=eval/cases/scb-database-migration
+history=eval/results/18-scb-database-migration-pilot-1201
+case_file=eval/local/database-migration-pilot-1201/case/case.json
+profile="$history/profile-384k.json"
+batch=$(mktemp -d eval/local/task-memory-check-XXXXXXXX)
+
+python3 -B "$suite/recall_probe.py" --history "$history" --case "$case_file" \
+  --profile "$profile" --output "$batch/recall"
+python3 -B "$suite/curation_probe.py" --source "$history/J1/trace.sqlite" \
+  --profile "$profile" --output "$batch/curation"
+python3 -B "$suite/check_grader.py" --case "$case_file" --output "$batch/grader"
+python3 -B "$suite/pilot.py" jade-only --scripted --historical "$history" \
+  --case "$case_file" --preflight "$batch/grader" --batch "$batch/long"
+```
+
+- **E1，Executor 召回。** [短场入口](recall_probe.py)从 J1 V38 取 16 个真实主题，在新 Task 发布后开启新 Session。候选代码从 J1 R16 补丁生成，在多版本回滚中加入一次提前提交。用户消息只描述故障。回执逐项核对模型调用、工具结果及下一次实际输入；[独立判分](recall_grader.py)用隔离容器运行 CLI，核对失败退出、输出、库结构、外键、数据和迁移账本，并检验正常批量回滚。起始故障和原 R16 补丁各有一份对照回执。交付通过但未见目标正文时，报告单列该结果。
+- **C1，Extractor 与 Curator 整理。** [短场入口](curation_probe.py)从 J1 V36 取能装入新版预算的连续条目，带入 R18 历史区间和原验收报告。原始 v7 条目用中性模板补齐读取提示。生产 Extractor 重新读取这个区间，报告保存实际发送的提炼输入、模型新生成的事实、Curator 的调用与发布前后两份记忆。复核覆盖 validate 主待办、其他条目的待办指令、读取提示与仍有效的共享约束。正式场还要人工审阅改名、改写或迁移的同义内容。`--incomplete-script` 可单独生成只关主待办的固定反例。
+- **J2，完整长场。** [Jade-only 入口](pilot.py)沿用 J1 的五个 Session、20 条原始 `/goal`、384K 配置、起始代码与五阶段官测。R20 的交付终态和后台 Task 维护各有一份观测。驱动记录五个 Session 的证据覆盖点、待审材料、失败原因和尾段用量。默认只为 R20 后的后台观察设置 300 秒窗口，可用 `--drain-seconds` 调整。完整试次的执行时间不限。
+
+两个短场默认使用固定模型；正式短场须显式加 `--allow-real-model`。长场必须在 `--scripted` 与 `--allow-real-model` 中指定一种。真实模式使用 J1 的模型路由及环境变量 `OPENCODE_GO_API_KEY`，每次使用新输出目录。
+
+长场的 `J2/task-maintenance.json` 给出 R20 终态、后台最终状态及两者之间的已知 token。`memory-comparison.json` 按实际 Executor 逻辑输入统计自动注入的 Unicode 码点，以及搜索和精读回执在后续输入中重复出现的码点。它另列各角色的供应商用量、缓存命中率、Session 和 Run 首轮、五阶段逐例得失及 J1 的同边界用量。J1 缺少单独的后台排空回执。正式场满足完成、用量、官测和收尾证据条件后，才判断其总量是否落在旧 `file_backup` 成本区间。固定模型回执只供验收设施使用。
+
+每次 Verifier 受理的候选均可从 Trace 定位。汇总逐份标记候选补丁是否成功采集并核对摘要，短暂存在的候选可能只留下验收记录。五份官测阶段补丁另行保存。批次遇到回执错配时将对应原因写入 `memory-comparison.json` 并返回非零退出码。
+
+下面的命令从已归档结果复算长场对照。
+
+```sh
+python3 -B "$suite/memory_report.py" --trial "$batch/long/J2" --baseline "$history/J1" \
+  --output "$batch/comparison-replay.json"
+```

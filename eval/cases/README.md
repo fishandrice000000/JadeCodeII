@@ -5,4 +5,4 @@
 - [多仓库存回放](inventory-replay/README.md)在同一个 Task 下交付三个模块，再接线并验收完整应用。
 - [Task 上下文等待对照题](context-wait/README.md)使用配置、日报和备份场景比较 90 秒、180 秒与零等待。
 - [SlopCodeBench 备份调度长程题](scb-file-backup/README.md)使用一个 Task、四个 Session 和四次官方判分。
-- [SlopCodeBench SQLite 迁移工具](scb-database-migration/README.md)在五个 Session 比较 JadeCode II 和 Pi 的阶段成绩、验收和 token 用量。
+- [SlopCodeBench SQLite 迁移工具](scb-database-migration/README.md)包含五个 Session 的 JadeCode II 与 Pi 对照、Executor 召回和 Curator 整理短场，以及复用同题 J1 的 Task 记忆长程对照。
