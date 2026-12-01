@@ -222,7 +222,7 @@ class StandardMemoryCuratorTest {
             var curator = new StandardMemoryCurator(new ModelCalls(model, database.modelAttemptStore()),
                     changedSettings, database.curatorRunStore());
             assertEquals(List.of("note:note-1"), curator.curate(context()).orElseThrow().reviewedMaterials());
-            assertEquals(List.of("task-1"), database.taskStore().tasksWithUnfinishedCuration());
+            assertEquals(List.of("task-1"), database.taskStore().tasksWithPendingMaintenance());
             var replay = database.curatorRunStore().readReplayAfter(interruptedRequest.get().runId(), 0);
             assertEquals(1, replay.stream().filter(entry -> entry.recordKind().equals("submission")).count());
             long lastPosition = replay.getLast().commitPosition();

@@ -488,20 +488,27 @@ public final class SqliteTaskStore implements TaskStore {
     }
 
     /**
-     * 查询仍在整理或等待发布的 Task。
+     * 合并尚未完成的 rollout 请求、待审阅笔记以及在途或待发布的整理轮，供服务启动时安排维护。
      *
-     * @return 按整理开始顺序排列的 Task ID
+     * @return 按 Task ID 排序的去重列表
      */
     @Override
-    public List<String> tasksWithUnfinishedCuration() {
+    public List<String> tasksWithPendingMaintenance() {
         return database.read(db -> {
             List<String> result = new ArrayList<>();
-            try (PreparedStatement list = db.jdbc().prepareStatement(
-                    "SELECT task_id FROM curator_runs WHERE " + SqliteCuratorRunStore.UNFINISHED
-                            + " ORDER BY started_at, id");
-                    ResultSet rows = list.executeQuery()) {
-                while (rows.next()) {
-                    result.add(rows.getString(1));
+            try (PreparedStatement list = db.jdbc().prepareStatement("""
+                    SELECT task_id FROM task_rollout_requests WHERE completed = 0
+                    UNION
+                    SELECT task_id FROM task_memory_notes WHERE status = ?
+                    UNION
+                    SELECT task_id FROM curator_runs WHERE %s
+                    ORDER BY task_id
+                    """.formatted(SqliteCuratorRunStore.UNFINISHED))) {
+                list.setString(1, NOTE_PENDING);
+                try (ResultSet rows = list.executeQuery()) {
+                    while (rows.next()) {
+                        result.add(rows.getString(1));
+                    }
                 }
             }
             return List.copyOf(result);

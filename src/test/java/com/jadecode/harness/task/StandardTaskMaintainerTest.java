@@ -17,7 +17,6 @@ import com.jadecode.harness.model.ModelAdapter.AttemptResult;
 import com.jadecode.harness.model.ModelAdapter.Success;
 import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.ModelRequest;
-import com.jadecode.harness.model.ScriptedModelAdapter;
 import com.jadecode.harness.model.StoredModelReply;
 import com.jadecode.harness.model.TokenUsage;
 import com.jadecode.harness.session.Session;
@@ -51,7 +50,6 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -64,6 +62,8 @@ import java.util.function.Function;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * 用真实临时 SQLite 和固定提炼器/整理器核对 rollout 分组、摘要复用、版本发布、用户编辑冲突和有限等待。
@@ -520,21 +520,30 @@ class StandardTaskMaintainerTest {
     }
 
     /**
-     * 仅审阅并舍弃重复笔记时沿用当前版本。
+     * 关库时只有待审阅笔记，重启主动送审。舍弃重复笔记后沿用当前版本。
+     *
+     * @throws Exception 建库、重开数据库或审阅笔记失败
      */
     @Test
     void reviewingOnlyNotesKeepsCurrentVersion() throws Exception {
+        String taskId;
         try (Fixture fixture = new Fixture(folder)) {
             Seed seed = fixture.seedNote("session-a");
+            taskId = seed.session().taskId();
+            assertTrue(fixture.store().readPendingMaintenance(taskId).requests().isEmpty());
+            assertEquals(1, fixture.store().readPendingMaintenance(taskId).notes().size());
+            assertTrue(fixture.store().readUnfinishedCuration(taskId).isEmpty());
+        }
+        try (Fixture fixture = new Fixture(folder, true)) {
             FakeExtractor extractor = new FakeExtractor(ignored -> Optional.empty());
             FakeCurator curator = new FakeCurator(context -> Optional.of(new CurationSubmission(
                     context.base().version(), List.of(),
                     context.notes().stream().map(note -> TaskMaterialIds.note(note.toolCallId())).toList())));
-            TaskSnapshot snapshot = fixture.maintainer(fixture.settings(100000), extractor, curator,
-                    Runnable::run).maintain(seed.session().taskId()).toCompletableFuture().get();
+            fixture.maintainer(fixture.settings(100000), extractor, curator, Runnable::run).recoverPendingMaintenance();
+            TaskSnapshot snapshot = fixture.store().findLatest(taskId).orElseThrow();
             assertEquals(1, snapshot.version());
             assertTrue(snapshot.memory().isEmpty());
-            assertTrue(fixture.store().readPendingMaintenance(seed.session().taskId()).notes().isEmpty());
+            assertTrue(fixture.store().readPendingMaintenance(taskId).notes().isEmpty());
         }
     }
 
@@ -600,7 +609,7 @@ class StandardTaskMaintainerTest {
             }, fixture.database.modelAttemptStore()), fixture.settings(100000).curation(),
                     fixture.database.curatorRunStore());
             assertTrue(curator.curate(context).isPresent());
-            assertEquals(List.of(taskId), fixture.store().tasksWithUnfinishedCuration());
+            assertEquals(List.of(taskId), fixture.store().tasksWithPendingMaintenance());
             assertEquals(1, fixture.store().findLatest(taskId).orElseThrow().version());
         }
         try (Fixture reopened = new Fixture(folder, true)) {
@@ -610,9 +619,9 @@ class StandardTaskMaintainerTest {
             }, reopened.database.modelAttemptStore()), settings.curation(), reopened.database.curatorRunStore());
             var maintainer = reopened.maintainer(settings, new FakeExtractor(request -> Optional.empty()),
                     curator, Runnable::run);
-            maintainer.recoverCuratorRuns();
+            maintainer.recoverPendingMaintenance();
             assertEquals(2, reopened.store().findLatest(taskId).orElseThrow().version());
-            assertTrue(reopened.store().tasksWithUnfinishedCuration().isEmpty());
+            assertTrue(reopened.store().tasksWithPendingMaintenance().isEmpty());
             var replay = reopened.database.curatorRunStore().readReplayAfter(runId.get(), 0);
             assertEquals(1, replay.stream().filter(entry -> entry.recordKind().equals("publication")).count());
             assertTrue(replay.getLast().recordJson().contains("\"publishedVersion\":2"));
@@ -620,33 +629,118 @@ class StandardTaskMaintainerTest {
     }
 
     /**
-     * Curator turn 额度耗尽时保持已发布版本和待处理材料。
+     * 重启时先用原整理轮发布已冻结的区间，再提炼并发布冻结之后登记的区间。
+     *
+     * @throws Exception 临时数据库或测试会话创建失败
      */
     @Test
-    void curatorTurnLimitLeavesMaterialsPending() throws Exception {
+    void startupRecoversFrozenCurationThenProcessesLaterRollout() throws Exception {
+        String sessionId;
+        String taskId;
+        String frozenRunId;
+        RolloutRequest frozen;
+        RolloutRequest later;
+        try (Fixture fixture = new Fixture(folder)) {
+            Seed seed = fixture.seedSession("source", 2, "结论 ");
+            sessionId = seed.session().id();
+            taskId = seed.session().taskId();
+            List<HistoryRange> ranges = groups(sessionId, seed.latestEvidence());
+            frozen = fixture.store().registerRolloutGroups(sessionId, List.of(ranges.getFirst()), 1, 200).getFirst();
+            RolloutSummary summary = fixture.store().saveRolloutSummary(frozen.id(), List.of());
+            TaskSnapshot base = fixture.store().findLatest(taskId).orElseThrow();
+            CurationContext context = new CurationContext(base,
+                    List.of(new SummaryMaterial(frozen, seed.session().workspace(), summary)), List.of());
+            frozenRunId = fixture.database.curatorRunStore().open(context, fixture.settings(100000).curation()).runId();
+            later = fixture.store().registerRolloutGroups(sessionId, List.of(ranges.getLast()), 1, 200).getFirst();
+        }
+        try (Fixture reopened = new Fixture(folder, true)) {
+            var settings = reopened.settings(100000);
+            var extractor = new FakeExtractor(request -> Optional.of(new RolloutSummary(request.id(), List.of())));
+            var curator = new StandardMemoryCurator(new ModelCalls((request, attempt, updates) -> {
+                boolean resuming = frozenRunId.equals(request.runId());
+                String material = TaskMaterialIds.rollout(resuming ? frozen.id() : later.id());
+                ToolCallBlock block;
+                if (request.turnNumber() == 1) {
+                    block = new ToolCallBlock("read", TaskCuratorTools.READ_MATERIAL,
+                            JsonNodeFactory.instance.objectNode().put("materialId", material));
+                } else {
+                    var arguments = JsonNodeFactory.instance.objectNode().put("baselineVersion", resuming ? 1 : 2);
+                    arguments.putArray("reviewedMaterials").add(material);
+                    arguments.putArray("changes");
+                    block = new ToolCallBlock("submit", TaskCuratorTools.SUBMIT_TASK_MEMORY, arguments);
+                }
+                return new Success(new Message(Message.Role.ASSISTANT, List.of(block), Optional.empty()),
+                        TokenUsage.UNKNOWN, Optional.empty());
+            }, reopened.database.modelAttemptStore()), settings.curation(), reopened.database.curatorRunStore());
+            var maintainer = reopened.maintainer(settings, extractor, curator, Runnable::run);
+
+            maintainer.recoverPendingMaintenance();
+
+            assertEquals(List.of(later), extractor.requests());
+            assertEquals(List.of(frozen.range()),
+                    reopened.store().findVersion(taskId, 2).orElseThrow().coveredHistory());
+            TaskSnapshot latest = reopened.store().findLatest(taskId).orElseThrow();
+            assertEquals(3, latest.version());
+            assertEquals(List.of(new HistoryRange(sessionId, 0, later.range().throughEvidenceSequence())),
+                    latest.coveredHistory());
+            assertTrue(reopened.store().tasksWithPendingMaintenance().isEmpty());
+        }
+    }
+
+    /**
+     * 普通维护与重启续接均在 Curator 耗尽本轮额度时保留材料，等待下次触发。
+     *
+     * @param resumeFrozen 是否在关闭数据库前冻结整理轮，再由启动扫描续接
+     * @throws Exception 创建测试会话或执行普通维护失败
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void curatorTurnLimitLeavesMaterialsPending(boolean resumeFrozen) throws Exception {
+        String taskId;
+        RolloutRequest request;
+        TaskMaintenanceSettings settings;
         try (Fixture fixture = new Fixture(folder)) {
             Seed seed = fixture.seedSession("session-a", 1, "第 ");
-            RolloutRequest request = fixture.store().registerRolloutGroups(seed.session().id(),
+            taskId = seed.session().taskId();
+            request = fixture.store().registerRolloutGroups(seed.session().id(),
                     List.of(new HistoryRange(seed.session().id(), 0, 2)), 1, 200).getFirst();
-            FakeExtractor extractor = new FakeExtractor(
-                    ignored -> Optional.of(new RolloutSummary(request.id(), List.of())));
-            TaskMaintenanceSettings settings = new TaskMaintenanceSettings(Duration.ofSeconds(2),
+            settings = new TaskMaintenanceSettings(Duration.ofSeconds(2),
                     fixture.extraction(100000),
                     new CurationSettings(2, 3, 100_000, 0, 0, 0,
                             "整理 Task 记忆。", options()));
+            if (resumeFrozen) {
+                var summary = fixture.store().saveRolloutSummary(request.id(), List.of());
+                var context = new CurationContext(fixture.store().findLatest(taskId).orElseThrow(),
+                        List.of(new SummaryMaterial(request, seed.session().workspace(), summary)), List.of());
+                fixture.database.curatorRunStore().open(context, settings.curation());
+            }
+        }
+        try (Fixture reopened = new Fixture(folder, true)) {
+            FakeExtractor extractor = new FakeExtractor(
+                    ignored -> Optional.of(new RolloutSummary(request.id(), List.of())));
             ToolCallBlock call = new ToolCallBlock("provider-read", TaskCuratorTools.READ_TASK,
                     JsonNodeFactory.instance.objectNode());
             Success readReply = new Success(new Message(Message.Role.ASSISTANT, List.of(call), Optional.empty()),
                     TokenUsage.UNKNOWN, Optional.empty());
-            StandardMemoryCurator curator = new StandardMemoryCurator(
-                    new ModelCalls(new ScriptedModelAdapter(Map.of(), readReply), fixture.database.modelAttemptStore()),
-                    settings.curation(),
-                    fixture.database.curatorRunStore());
-            TaskSnapshot snapshot = fixture.maintainer(settings, extractor, curator, Runnable::run)
-                    .maintain(seed.session().taskId()).toCompletableFuture().get();
-            assertEquals(1, snapshot.version());
-            assertEquals(1, fixture.store().readPendingMaintenance(seed.session().taskId()).requests().size());
-            assertEquals(1, fixture.store().readPendingMaintenance(seed.session().taskId()).summaries().size());
+            List<Long> modelTurns = new ArrayList<>();
+            StandardMemoryCurator curator = new StandardMemoryCurator(new ModelCalls((turn, attempt, updates) -> {
+                modelTurns.add(turn.turnNumber());
+                assertTrue(modelTurns.size() <= settings.curation().turnLimit(), "同一批材料已耗尽本轮额度");
+                return readReply;
+            }, reopened.database.modelAttemptStore()), settings.curation(), reopened.database.curatorRunStore());
+            var maintainer = reopened.maintainer(settings, extractor, curator, Runnable::run);
+            if (resumeFrozen) {
+                maintainer.recoverPendingMaintenance();
+            } else {
+                maintainer.maintain(taskId).toCompletableFuture().get();
+            }
+            assertEquals(List.of(1L, 2L), modelTurns);
+            assertEquals(resumeFrozen ? List.of() : List.of(request), extractor.requests());
+            assertTrue(reopened.store().readUnfinishedCuration(taskId).isEmpty());
+            var pending = reopened.store().readPendingMaintenance(taskId);
+            assertEquals(1, pending.base().version());
+            assertEquals(List.of(request), pending.requests());
+            assertEquals(List.of(new RolloutSummary(request.id(), List.of())), pending.summaries());
         }
     }
 

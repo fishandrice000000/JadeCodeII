@@ -136,11 +136,11 @@ public interface TaskStore {
     MaintenanceBatch readPendingMaintenance(String taskId);
 
     /**
-     * 返回重启时需要恢复的整理轮所属 Task。
+     * 列出有未完成 rollout 请求、待审阅笔记或未结束整理的 Task。请求保存摘要后仍待处理，直到发布推进覆盖范围。
      *
-     * @return 有在途整理或待发布提交的 Task ID
+     * @return 按 Task ID 排序的去重列表
      */
-    List<String> tasksWithUnfinishedCuration();
+    List<String> tasksWithPendingMaintenance();
 
     /**
      * 读取尚未结束的 Curator Run 冻结的输入。

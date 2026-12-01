@@ -10,8 +10,13 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.jadecode.app.LocalService.ScriptedModel;
 import com.jadecode.app.LocalService.Settings;
+import com.jadecode.harness.fixture.TaskSessions;
 import com.jadecode.harness.runtime.WorkspaceExecution;
+import com.jadecode.harness.storage.ExecutionStore.MessageReceipt;
 import com.jadecode.harness.storage.SqliteDatabase;
+import com.jadecode.harness.task.TaskStore.HistoryRange;
+import com.jadecode.harness.task.TaskStore.MemoryFact;
+import com.jadecode.harness.task.TaskStore.Scope;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -27,6 +32,8 @@ import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * 通过正式服务和真实 Docker Worker 验收最小文件写入链路。
@@ -203,6 +210,53 @@ class LocalServiceAcceptanceTest {
                 var rows = query.executeQuery()) {
             assertTrue(rows.next());
             assertEquals(0, rows.getInt(1));
+        }
+    }
+
+    /**
+     * 从只有已登记 rollout 的数据库启动服务，核对自动发布的覆盖区间和实际提炼次数。
+     *
+     * @param summarySaved 关库前是否已经保存同一请求的提炼摘要
+     * @throws Exception 服务启动、状态查询或数据库审计失败
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void startupPublishesIdleTaskRollout(boolean summarySaved) throws Exception {
+        Path workspace = Files.createDirectories(folder.resolve("workspace")).toRealPath();
+        Path scriptFile = Files.writeString(folder.resolve("script.json"), script().toPrettyString());
+        Settings settings = new Settings(folder.resolve("state"), 0, new ScriptedModel(scriptFile),
+                ExecutionSettings.defaults(), TaskMaintenanceConfig.defaults(), IMAGE, Map.of());
+        HistoryRange range;
+        try (SqliteDatabase database = SqliteDatabase.open(settings.databaseFile())) {
+            var session = TaskSessions.create(database, workspace);
+            var executions = database.executionStore();
+            var receipt = (MessageReceipt) executions.acceptUserMessage(session.id(), "request-1", "保留回滚约束", 8);
+            executions.recordAbortIntent(receipt.runId(), "结束本次执行");
+            executions.commitAbortedRun(receipt.runId());
+            assertTrue(executions.listRecoverableRuns().isEmpty());
+            var tasks = database.taskStore();
+            range = new HistoryRange(session.id(), 0, tasks.readRolloutState(session.id()).latestEvidenceSequence());
+            var request = tasks.registerRolloutGroups(session.id(), List.of(range), 1, 200).getFirst();
+            if (summarySaved) {
+                tasks.saveRolloutSummary(request.id(), List.of(new MemoryFact("回滚约束", Scope.shared(), "保留回滚约束",
+                        List.of(range.throughEvidenceSequence()))));
+            }
+            assertTrue(tasks.readUnfinishedCuration(session.taskId()).isEmpty());
+        }
+        try (StandardLocalService service = new StandardLocalService()) {
+            URI address = service.start(settings);
+            assertEquals(2, awaitTaskVersion(address, 2).get("version").asInt());
+        }
+        try (SqliteDatabase database = SqliteDatabase.open(settings.databaseFile())) {
+            var tasks = database.taskStore();
+            assertEquals(List.of(range), tasks.findLatest("task-1").orElseThrow().coveredHistory());
+            assertTrue(tasks.readPendingMaintenance("task-1").requests().isEmpty());
+        }
+        try (var connection = DriverManager.getConnection("jdbc:sqlite:" + settings.databaseFile());
+                var query = connection.prepareStatement("SELECT COUNT(*) FROM model_attempts WHERE purpose='ROLLOUT'");
+                var rows = query.executeQuery()) {
+            assertTrue(rows.next());
+            assertEquals(summarySaved ? 0 : 1, rows.getInt(1));
         }
     }
 

@@ -304,7 +304,7 @@ public final class StandardLocalService implements LocalService {
             webServer = new LocalWebServer(new StandardSessionApi(database.executionStore(), database.taskStore(),
                     database.toolAuthorizationStore(), database.historyReader(), database.verificationStore(),
                     runtime), updates);
-            maintainer.recoverCuratorRuns();
+            maintainer.recoverPendingMaintenance();
             runtime.recoverAfterRestart();
             URI address = webServer.start(settings.port());
             started = true;

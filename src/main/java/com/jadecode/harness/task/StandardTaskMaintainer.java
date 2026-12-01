@@ -40,6 +40,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import java.util.stream.Collectors;
 
 /**
  * 按 Task 独立协调后台记忆整理。
@@ -131,9 +132,9 @@ public final class StandardTaskMaintainer implements TaskMaintainer {
         return future;
     }
 
-    /** 重新安排崩溃前仍在整理或等待发布的 Task。 */
-    public void recoverCuratorRuns() {
-        store.tasksWithUnfinishedCuration().forEach(this::maintain);
+    /** 服务启动时，为有待处理材料、在途整理或待发布提交的每个 Task 安排一次后台维护。 */
+    public void recoverPendingMaintenance() {
+        store.tasksWithPendingMaintenance().forEach(this::maintain);
     }
 
     /**
@@ -305,7 +306,8 @@ public final class StandardTaskMaintainer implements TaskMaintainer {
     }
 
     /**
-     * 执行一轮维护：补登记、提炼尚无摘要的请求、冻结材料并运行一次 Memory Curator。
+     * 续接已冻结的整理轮，并为冻结范围之外的材料安排后续维护。
+     * 没有在途整理时，补登记并提炼尚无摘要的请求，再冻结材料交给 Memory Curator。
      *
      * @param taskId Task ID
      * @param fallback 读取失败时使用的已发布版本
@@ -315,7 +317,13 @@ public final class StandardTaskMaintainer implements TaskMaintainer {
     private TaskSnapshot runOnce(String taskId, TaskSnapshot fallback) throws InterruptedException {
         Optional<CurationContext> unfinished = store.readUnfinishedCuration(taskId);
         if (unfinished.isPresent()) {
-            return curateAndPublish(unfinished.orElseThrow());
+            CurationContext frozen = unfinished.orElseThrow();
+            TaskSnapshot resumed = curateAndPublish(frozen);
+            // 原整理轮只能处理其冻结材料，其他已登记材料交给同一 Task 的下一轮。
+            if (hasMaterialsOutside(frozen, store.readPendingMaintenance(taskId))) {
+                maintain(taskId);
+            }
+            return resumed;
         }
         catchUp(taskId);
         Set<String> attempted = new HashSet<>();
@@ -352,6 +360,21 @@ public final class StandardTaskMaintainer implements TaskMaintainer {
             return latestOrFallback(taskId, fallback);
         }
         return curateAndPublish(curationContext(frozen));
+    }
+
+    /**
+     * 检查当前待处理材料是否有旧整理轮未冻结的请求或笔记，用于恢复中断前尚未安排的后续维护。
+     *
+     * @param frozen 续接的整理轮及其原始材料
+     * @param pending 恢复原整理轮后仍待处理的请求和笔记
+     * @return 存在原整理轮之外的材料时为 true
+     */
+    private static boolean hasMaterialsOutside(CurationContext frozen, MaintenanceBatch pending) {
+        Set<String> requestIds = frozen.summaries().stream().map(material -> material.request().id())
+                .collect(Collectors.toSet());
+        Set<String> noteIds = frozen.notes().stream().map(note -> note.toolCallId()).collect(Collectors.toSet());
+        return pending.requests().stream().anyMatch(request -> !requestIds.contains(request.id()))
+                || pending.notes().stream().anyMatch(note -> !noteIds.contains(note.toolCallId()));
     }
 
     /**
