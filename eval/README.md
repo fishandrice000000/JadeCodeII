@@ -6,6 +6,8 @@
 
 长程稳定性实测使用 [SlopCodeBench 备份调度题](cases/scb-file-backup/README.md)。
 
+[SQLite 迁移工具长程对照](cases/scb-database-migration/README.md)在新题上分别运行一场 JadeCode II 和 Pi，复核二十条需求、五次阶段官测、自然退回的候选补丁及整场 token 消耗。
+
 ```sh
 python3 eval/benchmark.py run \
   --service local-service.json --case path/to/case.json \

@@ -1,0 +1,32 @@
+[
+  [
+    {"request":"Implement the migration CLI, migration file format, create_table operation and migration tracking described below.","lines":[[4,73],[118,153],[176,209],[304,317]]},
+    {"request":"Extend the existing migration tool to add columns as described in the public specification.","lines":[[74,95],[210,242]]},
+    {"request":"Add column removal while preserving the remaining columns and their data.","lines":[[96,117],[281,303],[336,346]]},
+    {"request":"Complete the basic schema checkpoint. Verify the combined operations, outputs, error behavior and constraints in these public requirements.","lines":[[138,175],[243,280],[318,346]]}
+  ],
+  [
+    {"request":"Extend the existing CLI with the transform_data operation.","lines":[[4,32],[152,182]]},
+    {"request":"Add migrate_column_data to the migration pipeline using the specified mapping behavior.","lines":[[33,51]]},
+    {"request":"Implement the backfill_data operation and exercise it using the public example.","lines":[[52,70],[124,151]]},
+    {"request":"Complete the data migration checkpoint. Check combined schema and data migrations, including their failure behavior.","lines":[[71,123],[152,182]]}
+  ],
+  [
+    {"request":"Add support for defining and dropping foreign keys and for enforcing them as specified.","lines":[[4,62],[146,153],[189,228],[347,376]]},
+    {"request":"Implement index creation and removal, including the public composite index example.","lines":[[63,108],[154,160],[229,253],[377,381]]},
+    {"request":"Extend the tool with check constraints while preserving data when recreating a table.","lines":[[109,145],[254,277],[382,395]]},
+    {"request":"Complete the constraint and index checkpoint. Exercise the combined migration, error handling and ordering requirements.","lines":[[161,188],[278,346],[396,416]]}
+  ],
+  [
+    {"request":"Introduce the rollback command and the stored metadata it needs to undo the last migration.","lines":[[4,54],[96,114],[144,167],[348,362]]},
+    {"request":"Extend rollback to support multiple steps and a specific target version.","lines":[[8,20],[96,114],[168,219]]},
+    {"request":"Support explicit rollback operations and the specified behavior for data and dropped columns.","lines":[[55,95],[220,312],[313,347]]},
+    {"request":"Complete the rollback checkpoint. Verify the output, error handling, atomicity and migration history described below.","lines":[[103,143],[328,362]]}
+  ],
+  [
+    {"request":"Add dependency declarations and graph resolution to the existing migration tool.","lines":[[4,46],[90,99],[339,367]]},
+    {"request":"Implement dependency validation, including cycle checks and the validate command.","lines":[[47,89],[118,134],[269,338],[352,376]]},
+    {"request":"Add directory discovery and batch application of migrations using the specified order and outputs.","lines":[[90,117],[135,152],[182,268],[377,385]]},
+    {"request":"Complete the dependency checkpoint. Verify graph handling, error behavior and rollback in the presence of dependencies.","lines":[[153,181],[339,399]]}
+  ]
+]

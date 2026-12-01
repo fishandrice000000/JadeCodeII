@@ -27,10 +27,11 @@ PUBLIC_FILES = (
 )
 
 
-def contents_digest(problem):
+def contents_digest(problem, directories=("tests", "files")):
     """覆盖受信测试及公开静态资源，保留文件名、链接目标与内容。"""
     records = []
-    for directory in (problem / "tests", problem / "files"):
+    for name in directories:
+        directory = problem / name
         if not directory.is_dir():
             raise FileNotFoundError(directory)
         for path in sorted(directory.rglob("*")):

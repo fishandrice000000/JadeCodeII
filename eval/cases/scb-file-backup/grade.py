@@ -19,6 +19,7 @@ from prepare import bench, contents_digest
 
 
 STAGES = {"5": (1, 32), "11": (2, 18), "15": (3, 18), "final": (4, 21)}
+DATABASE_STAGES = {"4": (1, 39), "8": (2, 23), "12": (3, 25), "16": (4, 30), "final": (5, 20)}
 CONTAINER_LABEL = "jadecodeii.scb-grader"
 
 
@@ -59,7 +60,7 @@ def remove_unsafe_outputs(directory):
 
 def invoke_candidate(arguments):
     env = os.environ
-    static = Path(env["SCB_STATIC_FILES"])
+    static = env["SCB_STATIC_FILES"]
     base = Path(env["SCB_PYTEST_TEMP"])
     label = env["SCB_GRADER_ID"]
     name = f"scb-{label}-{uuid.uuid4().hex[:12]}"
@@ -71,12 +72,13 @@ def invoke_candidate(arguments):
             "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
             "--user", f"{os.getuid()}:{os.getgid()}", "--tmpfs", "/tmp:rw,mode=1777",
             "--mount", bind(env["SCB_WORKSPACE"], "/submission", read_only=True),
-            "--mount", bind(static.resolve(strict=True), static, read_only=True),
             "--workdir", str(case or "/tmp"),
         ]
+        if static:
+            command += ["--mount", bind(Path(static).resolve(strict=True), static, read_only=True)]
         if case is not None:
             command += ["--mount", bind(case, case)]
-        command += ["--entrypoint", "python3", env["SCB_IMAGE"], "-B", "/submission/backup_scheduler.py", *arguments]
+        command += ["--entrypoint", "python3", env["SCB_IMAGE"], "-B", "/submission/" + env["SCB_ENTRY_FILE"], *arguments]
         try:
             run = subprocess.run(command, capture_output=True, timeout=20)
         except subprocess.TimeoutExpired:
@@ -120,8 +122,13 @@ class PytestResults:
             self.cases[report.nodeid] = "passed" if report.passed else "failed"
 
 
-def run_grade(problem, image, expected_digest, artifacts, workspace, checkpoint, patch_digest):
-    number, expected = STAGES[checkpoint]
+def run_grade(problem, image, expected_digest, artifacts, workspace, checkpoint, patch_digest, *, problem_name="file_backup"):
+    if problem_name == "database_migration":
+        number, expected = DATABASE_STAGES[checkpoint]
+        entry_file, directories, static = "migration_tool.py", ("tests",), None
+    else:
+        number, expected = STAGES[checkpoint]
+        entry_file, directories, static = "backup_scheduler.py", ("tests", "files"), problem / "tests/assets/files"
     suite = f"checkpoint_{number}"
     artifacts.mkdir(mode=0o700, parents=True)
     summary = {"checkpoint": suite, "expected": expected, "patchSha256": patch_digest,
@@ -130,10 +137,9 @@ def run_grade(problem, image, expected_digest, artifacts, workspace, checkpoint,
     infra = artifacts / "infrastructure.log"
     with (artifacts / "pytest.log").open("w", encoding="utf-8") as log, redirect_stdout(log), redirect_stderr(log):
         try:
-            if contents_digest(problem) != expected_digest:
+            if contents_digest(problem, directories) != expected_digest:
                 raise ValueError("固定测试或静态资源的摘要不符")
-            static = problem / "tests/assets/files"
-            if static.resolve(strict=True) != problem / "files":
+            if static is not None and static.resolve(strict=True) != problem / "files":
                 raise ValueError("上游静态资源路径映射不符")
             subprocess.run(["docker", "image", "inspect", image], check=True, stdout=subprocess.DEVNULL,
                            stderr=log, timeout=15)
@@ -146,7 +152,7 @@ def run_grade(problem, image, expected_digest, artifacts, workspace, checkpoint,
             label = uuid.uuid4().hex
             with tempfile.TemporaryDirectory(prefix="jadecodeii-scb-grade-") as directory:
                 base = Path(directory) / "cases"
-                os.environ.update(SCB_STATIC_FILES=str(static), SCB_PYTEST_TEMP=str(base),
+                os.environ.update(SCB_STATIC_FILES=str(static or ""), SCB_ENTRY_FILE=entry_file, SCB_PYTEST_TEMP=str(base),
                                   SCB_WORKSPACE=str(workspace), SCB_IMAGE=image, SCB_GRADER_ID=label,
                                   SCB_INFRA_LOG=str(infra))
                 os.chdir(problem)
@@ -185,12 +191,14 @@ def main():
         return invoke_candidate(sys.argv[2:])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--problem", type=Path, required=True)
+    parser.add_argument("--problem-name", choices=("file_backup", "database_migration"), default="file_backup")
     parser.add_argument("--image", required=True)
     parser.add_argument("--test-sha", required=True)
     args = parser.parse_args()
     return run_grade(args.problem.resolve(), args.image, args.test_sha,
                      Path(os.environ["JADECODEII_BENCHMARK_GRADE_ARTIFACTS"]).resolve(), Path.cwd(),
-                     os.environ["JADECODEII_BENCHMARK_CHECKPOINT"], os.environ["JADECODEII_BENCHMARK_PATCH_SHA256"])
+                     os.environ["JADECODEII_BENCHMARK_CHECKPOINT"], os.environ["JADECODEII_BENCHMARK_PATCH_SHA256"],
+                     problem_name=args.problem_name)
 
 
 if __name__ == "__main__":
