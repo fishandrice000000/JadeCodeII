@@ -14,6 +14,9 @@ import java.util.Objects;
  */
 public record TaskMaintenanceSettings(Duration contextWait, ExtractionSettings extraction, CurationSettings curation) {
 
+    /** 渲染主题清单标题时容纳总数、已列数与省略数三个十位整数所需的最小估算 token 数。 */
+    public static final int MIN_TOPIC_BUDGET_TOKENS = 11;
+
     /**
      * 保存 Task 维护配置。
      *
@@ -37,7 +40,7 @@ public record TaskMaintenanceSettings(Duration contextWait, ExtractionSettings e
      * @param attemptLimit 单条请求允许的提炼尝试次数
      * @param inputWindowTokens 提炼请求的输入 token 上限
      * @param toolResultExcerptChars 单条工具结果进入提炼输入的字符上限
-     * @param existingTopicBudgetTokens 提炼输入中已有主题的固定 token 预算
+     * @param existingTopicBudgetTokens 提炼输入中已有主题清单的估算 token 上限
      * @param maxSummaryItems 单次提炼最多接受的事实条数
      * @param instructions 提炼请求使用的系统指令
      * @param modelOptions 提炼请求使用的供应商、模型与输出 token 上限
@@ -52,7 +55,7 @@ public record TaskMaintenanceSettings(Duration contextWait, ExtractionSettings e
          * @param attemptLimit 单条请求允许的提炼尝试次数
          * @param inputWindowTokens 提炼请求输入上限
          * @param toolResultExcerptChars 工具结果片段上限
-         * @param existingTopicBudgetTokens 已有主题的固定 token 预算
+         * @param existingTopicBudgetTokens 已有主题清单的估算 token 上限
          * @param maxSummaryItems 单次提炼最多接受的事实条数
          * @param instructions 提炼系统指令
          * @param modelOptions 提炼请求的模型路由和输出 token 上限
@@ -61,8 +64,11 @@ public record TaskMaintenanceSettings(Duration contextWait, ExtractionSettings e
         public ExtractionSettings {
             Objects.requireNonNull(instructions, "instructions");
             Objects.requireNonNull(modelOptions, "modelOptions");
-            if (attemptLimit < 1 || inputWindowTokens < 1 || toolResultExcerptChars < 1
-                    || existingTopicBudgetTokens < 1 || maxSummaryItems < 1) {
+            if (existingTopicBudgetTokens < MIN_TOPIC_BUDGET_TOKENS) {
+                throw new IllegalArgumentException(
+                        "extractionExistingTopicBudgetTokens 至少为 " + MIN_TOPIC_BUDGET_TOKENS);
+            }
+            if (attemptLimit < 1 || inputWindowTokens < 1 || toolResultExcerptChars < 1 || maxSummaryItems < 1) {
                 throw new IllegalArgumentException("Task extraction limits must be positive");
             }
             if (instructions.isBlank()) {

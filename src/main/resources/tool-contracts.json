@@ -28,12 +28,28 @@
     }
   },
   "read_task_memory": {
-    "description": "按条目读取当前 Session 所绑定 Task 的已发布记忆。首次默认最新版；续读直接使用上一页返回的游标。",
+    "description": "按 version、scope、topic 精读指定版本的正文和证据号。也可完整分页读取 Task 定义、各 Workspace 的条目和覆盖范围，省略版本时读最新版。续页复制 cursor。",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "version": {"type": "integer", "minimum": 1, "description": "首次读取的版本；与游标同时传入时须一致"},
-        "cursor": {"type": "string", "minLength": 1, "description": "固定 Task、版本、条目及条目内位置的续读游标"}
+        "version": {"type": "integer", "minimum": 1, "description": "精读的固定版本，完整分页时可省略"},
+        "scope": {"type": "string", "minLength": 1, "description": "精读目标的 shared 或 Workspace 绝对路径，与 topic 同时给出"},
+        "topic": {"type": "string", "minLength": 1, "description": "精读目标的完整主题名"},
+        "cursor": {"type": "string", "minLength": 1, "description": "上一页给出的续读游标"}
+      },
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  "task_memory_search": {
+    "description": "按字面搜索已发布 Task 条目的主题、读取提示和正文。Executor 默认搜索可见目录版本的共享与当前 Workspace，Curator 默认搜索冻结基线全部作用域。命中给出可复制的精读调用。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": {"type": "string", "minLength": 1, "description": "首次查询必填的字面文本"},
+        "version": {"type": "integer", "minimum": 1, "description": "固定版本；Curator 仅可查本轮冻结基线"},
+        "scope": {"type": "string", "minLength": 1, "description": "shared、Workspace 的规范绝对路径或 all"},
+        "cursor": {"type": "string", "minLength": 1, "description": "续页时复制原游标"}
       },
       "required": [],
       "additionalProperties": false

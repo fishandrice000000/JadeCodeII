@@ -126,7 +126,7 @@ class LocalServiceConfigTest {
         assertEquals(0, settings.execution().outputReservePercent());
         assertEquals(0, settings.execution().estimationMarginPercent());
         assertEquals(100, settings.execution().compactionThresholdPercent());
-        assertEquals(new TaskMaintenanceConfig(0, OptionalInt.empty(), 32_768, 16_000, 8_000, 50,
+        assertEquals(new TaskMaintenanceConfig(0, OptionalInt.empty(), 32_768, 16_000, 16_000, 50,
                 OptionalInt.empty(), 3000, 20, 0, 0, 9), settings.taskMaintenance());
         LocalServiceConfig.write(config, settings);
         String written = Files.readString(config);

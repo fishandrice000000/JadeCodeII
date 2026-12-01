@@ -7,11 +7,12 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
 import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.runtime.AgentLoop.Execution;
-import com.jadecode.harness.task.TaskStore.MemoryItem;
+import com.jadecode.harness.task.TaskStore.MemoryFact;
 import com.jadecode.harness.task.TaskStore.Scope;
 import com.jadecode.harness.tool.ToolCatalog;
 import com.jadecode.harness.tool.ToolContracts;
 import com.jadecode.harness.tool.ToolResult;
+import com.jadecode.harness.tool.ToolResultOutput;
 import com.jadecode.harness.tool.ToolRoute;
 import java.util.ArrayList;
 import java.util.List;
@@ -23,7 +24,7 @@ import java.util.OptionalLong;
 /**
  * 由 Harness 直接执行的 Task 工具。
  * {@code memory_note} 保存候选记忆，默认限定到当前 Workspace，也可显式选择共享范围；
- * {@code read_task_memory} 按固定版本返回一页已发布 Task 内容。
+ * {@code read_task_memory} 与 {@code task_memory_search} 按固定版本返回正文或命中。
  * 工具失败以 {@link ToolResult.Status#FAILURE} 交付，不中断同批其他调用。
  */
 public final class TaskTools {
@@ -37,7 +38,8 @@ public final class TaskTools {
                     "提出一条候选 Task 记忆。默认适用于当前 Workspace；scope=shared 时适用于共享范围。"
                             + "Harness 按原 Tool Call 溯源并去重，候选由 Task Maintainer 合并。",
                     memoryNoteSchema()),
-            ToolContracts.definition(TaskToolNames.READ_TASK_MEMORY));
+            ToolContracts.definition(TaskToolNames.READ_TASK_MEMORY),
+            ToolContracts.definition(TaskToolNames.TASK_MEMORY_SEARCH));
 
     /** 保存候选笔记和 Task 快照。 */
     private final TaskStore store;
@@ -81,10 +83,12 @@ public final class TaskTools {
      * @param block 原始调用块
      * @param execution 当前 Executor 执行描述
      * @param excerptChars 读取回执的字符额度
+     * @param visibleVersion 本次请求实际可见的目录版本
      * @return 成功回执或说明失败原因的结果
      * @throws IllegalArgumentException 工具名不属于 Task 工具
      */
-    public ToolResult execute(String toolCallId, ToolCallBlock block, Execution execution, int excerptChars) {
+    public ToolResult execute(String toolCallId, ToolCallBlock block, Execution execution, int excerptChars,
+            OptionalLong visibleVersion) {
         Objects.requireNonNull(toolCallId, "toolCallId");
         Objects.requireNonNull(block, "block");
         Objects.requireNonNull(execution, "execution");
@@ -94,8 +98,9 @@ public final class TaskTools {
         if (TaskToolNames.MEMORY_NOTE.equals(block.name())) {
             return saveNote(toolCallId, block, execution);
         }
-        if (TaskToolNames.READ_TASK_MEMORY.equals(block.name())) {
-            return read(toolCallId, block, execution, excerptChars);
+        if (TaskToolNames.READ_TASK_MEMORY.equals(block.name())
+                || TaskToolNames.TASK_MEMORY_SEARCH.equals(block.name())) {
+            return read(toolCallId, block, execution, excerptChars, visibleVersion);
         }
         throw new IllegalArgumentException("未知的 Task 工具: " + block.name());
     }
@@ -124,7 +129,7 @@ public final class TaskTools {
                 return failure(toolCallId, "scope 必须是 shared 或 workspace");
             }
             List<Long> evidence = optionalEvidence(arguments.get("evidenceSequences"));
-            MemoryItem candidate = new MemoryItem(topic, scope, text, evidence);
+            MemoryFact candidate = new MemoryFact(topic, scope, text, evidence);
             TaskStore.MemoryNote note = store.saveMemoryNote(toolCallId, candidate);
             return new ToolResult(toolCallId, ToolResult.Status.SUCCESS,
                     "候选记忆已保存: [" + note.candidate().topic() + "] " + note.candidate().text()
@@ -146,20 +151,21 @@ public final class TaskTools {
      * @param block 原始调用块
      * @param execution 当前执行描述
      * @param excerptChars 回执字符额度
+     * @param visibleVersion 本次请求实际可见的目录版本
      * @return 本页或错误回执
      */
-    private ToolResult read(String toolCallId, ToolCallBlock block, Execution execution, int excerptChars) {
+    private ToolResult read(String toolCallId, ToolCallBlock block, Execution execution, int excerptChars,
+            OptionalLong visibleVersion) {
         ObjectNode arguments = block.arguments();
         try {
-            ToolContracts.validate(TaskToolNames.READ_TASK_MEMORY, arguments);
-            OptionalLong version = arguments.has("version") ? OptionalLong.of(arguments.path("version").longValue())
-                    : OptionalLong.empty();
-            String page = pageReader.readPage(execution.sessionId(), execution.workspace(), version,
-                    ToolContracts.optionalText(arguments, "cursor"), excerptChars);
+            ToolContracts.validate(block.name(), arguments);
+            String page = pageReader.readPage(execution.sessionId(), execution.workspace(), block.name(), arguments,
+                    visibleVersion, excerptChars);
             return new ToolResult(toolCallId, ToolResult.Status.SUCCESS, page, ToolResult.Source.HARNESS,
                     Optional.empty());
         } catch (NoSuchElementException | IllegalArgumentException invalid) {
-            return failure(toolCallId, "read_task_memory: " + invalid.getMessage());
+            return failure(toolCallId,
+                    ToolResultOutput.excerpt(block.name() + ": " + invalid.getMessage(), excerptChars));
         }
     }
 

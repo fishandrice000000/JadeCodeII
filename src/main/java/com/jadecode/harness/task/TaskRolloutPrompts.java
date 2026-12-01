@@ -11,6 +11,7 @@ import com.jadecode.harness.model.ContentBlock.ThinkingBlock;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
 import com.jadecode.harness.model.Message;
 import com.jadecode.harness.model.ModelInput;
+import com.jadecode.harness.model.ModelInputTokenEstimator;
 import com.jadecode.harness.model.StoredModelReply;
 import com.jadecode.harness.session.Run;
 import com.jadecode.harness.session.SessionMessage;
@@ -46,12 +47,6 @@ final class TaskRolloutPrompts {
     /** 内部结构化输出工具名。 */
     static final String RECORD_TOOL = "record_task_memory";
 
-    /** 已有主题为空时的占位文本。 */
-    private static final String NO_TOPICS = "（无）\n";
-
-    /** 已有主题超出预算时的省略说明。 */
-    private static final String OMITTED_TOPICS = "（其余主题已按提炼预算省略，可用 read_task_memory 查看完整内容）\n";
-
     /** 内部结构化输出工具定义。 */
     private static final ModelInput.ToolDefinition RECORD_DEFINITION = new ModelInput.ToolDefinition(RECORD_TOOL,
             "记录从本段历史中提炼出的 Task 事实。每项事实给出稳定主题、适用范围、正文和支持它的原始证据序号。"
@@ -68,11 +63,13 @@ final class TaskRolloutPrompts {
      *
      * @param context 提炼材料
      * @param settings 提炼配置
+     * @param topicBudgetTokens 登记本区间时使用的主题清单估算 token 上限
      * @return 固定模型输入和可引用的证据序号
      */
-    static Prompt prepare(RolloutContext context, TaskMaintenanceSettings.ExtractionSettings settings) {
+    static Prompt prepare(RolloutContext context, TaskMaintenanceSettings.ExtractionSettings settings,
+            int topicBudgetTokens) {
         Set<Long> evidence = new LinkedHashSet<>();
-        String transcript = transcript(context, settings, evidence);
+        String transcript = transcript(context, settings, topicBudgetTokens, evidence);
         Message message = new Message(Message.Role.USER, List.of(new TextBlock(transcript)),
                 Optional.of(SessionMessage.Source.HARNESS));
         ModelInput.Options options = new ModelInput.Options(settings.modelOptions().provider(),
@@ -94,9 +91,7 @@ final class TaskRolloutPrompts {
         return estimateText(instructions(settings))
                 + estimateText(RECORD_DEFINITION.name() + RECORD_DEFINITION.description()
                         + RECORD_DEFINITION.inputSchema())
-                + estimateText(headerPrefix(context))
-                + Math.max(settings.existingTopicBudgetTokens(), estimateText(NO_TOPICS))
-                + estimateText(headerSuffix());
+                + estimateText(header(context, settings.existingTopicBudgetTokens()));
     }
 
     /**
@@ -114,15 +109,16 @@ final class TaskRolloutPrompts {
      *
      * @param context 提炼材料
      * @param settings 提炼配置
+     * @param topicBudgetTokens 登记时的主题清单估算 token 上限
      * @param evidence 接收实际呈现的证据序号
      * @return 含 Task 定义、已有主题、历史块和报告块的说明
      */
-    static String transcript(RolloutContext context, TaskMaintenanceSettings.ExtractionSettings settings,
-            Set<Long> evidence) {
+    private static String transcript(RolloutContext context, TaskMaintenanceSettings.ExtractionSettings settings,
+            int topicBudgetTokens, Set<Long> evidence) {
         SessionHistory history = context.history();
         Map<String, List<Evidence<SessionMessage>>> included = includedEvidence(history);
         Map<String, Run> runs = runsById(history);
-        StringBuilder text = new StringBuilder(header(context, settings));
+        StringBuilder text = new StringBuilder(header(context, topicBudgetTokens));
         List<ModelTurn> turns = history.turns();
         for (ModelTurn turn : turns) {
             text.append(turnBlock(turn, included.getOrDefault(turn.requestId(), List.of()), runs,
@@ -146,12 +142,12 @@ final class TaskRolloutPrompts {
      * 生成任务固定标题和受预算限制的已有主题。
      *
      * @param context 提炼材料
-     * @param settings 提炼配置
+     * @param topicBudgetTokens 主题清单估算 token 上限
      * @return 标题文本
      */
-    static String header(RolloutContext context, TaskMaintenanceSettings.ExtractionSettings settings) {
+    private static String header(RolloutContext context, int topicBudgetTokens) {
         StringBuilder text = new StringBuilder(headerPrefix(context));
-        appendTopics(text, context.base().memory(), settings.existingTopicBudgetTokens());
+        text.append(topics(context.base().memory(), topicBudgetTokens));
         text.append(headerSuffix());
         return text.toString();
     }
@@ -175,8 +171,7 @@ final class TaskRolloutPrompts {
                 text.append("- ").append(constraint).append('\n');
             }
         }
-        text.append("来源 Workspace: ").append(context.workspace()).append('\n')
-                .append("已有主题:\n");
+        text.append("来源 Workspace: ").append(context.workspace()).append('\n');
         return text.toString();
     }
 
@@ -191,37 +186,61 @@ final class TaskRolloutPrompts {
     }
 
     /**
-     * 按固定 token 预算追加已有主题，必要时省略其余主题。
+     * 按作用域分组渲染基线主题，只在完整清单超限时跳过放不下的整行。
+     * 标题始终报告总数、可见数和省略数。
      *
-     * @param text 输出
      * @param memory 已发布记忆
-     * @param budget 主题段预算
+     * @param budget 含作用域和数量说明的主题段估算 token 上限
+     * @return 用于规划和提炼的完整主题段
      */
-    private static void appendTopics(StringBuilder text, List<MemoryItem> memory, int budget) {
-        if (memory.isEmpty()) {
-            text.append(NO_TOPICS);
-            return;
-        }
-        int markerTokens = estimateText(OMITTED_TOPICS);
-        int available = Math.max(0, budget - markerTokens);
-        int used = 0;
-        boolean omitted = false;
+    static String topics(List<MemoryItem> memory, int budget) {
+        Map<Scope, List<String>> groups = new LinkedHashMap<>();
         for (MemoryItem item : memory) {
-            String line = "- " + item.topic() + "（" + scopeLabel(item.scope()) + "）\n";
-            int tokens = estimateText(line);
-            if (used + tokens > available) {
-                omitted = true;
-                continue;
+            groups.computeIfAbsent(item.scope(), ignored -> new ArrayList<>()).add(item.topic());
+        }
+        long capacity = ModelInputTokenEstimator.textCapacity(budget);
+        int total = memory.size();
+        long fullLength = topicCounts(total, total).length();
+        for (var group : groups.entrySet()) {
+            fullLength += scopeLabel(group.getKey()).length() + 2L;
+            for (String topic : group.getValue()) {
+                fullLength += topic.length() + 3L;
             }
-            text.append(line);
-            used += tokens;
         }
-        if (used == 0 && !omitted) {
-            text.append(NO_TOPICS);
+        boolean fitsAll = fullLength <= capacity;
+        StringBuilder body = new StringBuilder();
+        int shown = 0;
+        for (var group : groups.entrySet()) {
+            String heading = scopeLabel(group.getKey()) + ":\n";
+            boolean groupStarted = false;
+            for (String topic : group.getValue()) {
+                if (!fitsAll) {
+                    long length = (long) body.length() + (groupStarted ? 0 : heading.length())
+                            + topic.length() + 3L + topicCounts(total, shown + 1).length();
+                    if (length > capacity) {
+                        continue;
+                    }
+                }
+                if (!groupStarted) {
+                    body.append(heading);
+                    groupStarted = true;
+                }
+                body.append("- ").append(topic).append('\n');
+                shown++;
+            }
         }
-        if (omitted && used + markerTokens <= budget) {
-            text.append(OMITTED_TOPICS);
-        }
+        return topicCounts(total, shown) + body;
+    }
+
+    /**
+     * 构造主题数量说明。
+     *
+     * @param total 基线中的全部主题数
+     * @param shown 本次呈现的主题数
+     * @return 清单标题和可见范围
+     */
+    private static String topicCounts(int total, int shown) {
+        return "已有主题（共" + total + "，已列" + shown + "，省略" + (total - shown) + "）\n";
     }
 
     /**
@@ -267,45 +286,44 @@ final class TaskRolloutPrompts {
             return text.toString();
         }
         StoredModelReply reply = turn.reply().orElseThrow().value();
-        boolean replyPresented = false;
+        Map<String, Evidence<ToolResult>> results = new LinkedHashMap<>();
+        for (Evidence<ToolResult> evidence : turn.results()) {
+            results.put(evidence.value().toolCallId(), evidence);
+        }
+        // 调用引用与消息中的调用块一一同序，先在原位置附上配对结果的证据号，再按批次返回回执。
+        var calls = reply.toolCalls().iterator();
         for (ContentBlock block : reply.message().content()) {
             if (block instanceof TextBlock value) {
                 text.append("[#").append(turnSequence).append("] 助手: ").append(value.text()).append('\n');
-                replyPresented = true;
+                presented.add(turnSequence);
             } else if (block instanceof ThinkingBlock value) {
                 text.append("[#").append(turnSequence).append("] 思考: ").append(value.payload()).append('\n');
-                replyPresented = true;
+                presented.add(turnSequence);
             } else if (block instanceof ToolCallBlock value) {
-                if (!TaskToolNames.INTERNAL_TOOL_NAMES.contains(value.name())) {
-                    text.append("[#").append(turnSequence).append("] 调用 ").append(value.name())
-                            .append(" 参数 ").append(value.arguments()).append('\n');
-                    replyPresented = true;
+                ToolCall call = calls.next();
+                if (TaskToolNames.INTERNAL_TOOL_NAMES.contains(value.name())) {
+                    continue;
                 }
+                Evidence<ToolResult> receipt = results.get(call.id());
+                text.append("[#").append(turnSequence).append("] 调用 ").append(value.name()).append(" 参数 ")
+                        .append(value.arguments());
+                if (receipt == null) {
+                    text.append("（尚未提交结果）");
+                } else {
+                    text.append("（回执 #").append(receipt.sequence()).append("）");
+                }
+                text.append('\n');
+                presented.add(turnSequence);
             }
-        }
-        if (replyPresented) {
-            presented.add(turnSequence);
-        }
-        Map<String, ToolResult> results = new LinkedHashMap<>();
-        for (Evidence<ToolResult> evidence : turn.results()) {
-            results.put(evidence.value().toolCallId(), evidence.value());
         }
         for (ToolCall call : reply.toolCalls()) {
-            ToolCallBlock block = reply.resolveToolCall(call);
-            if (TaskToolNames.INTERNAL_TOOL_NAMES.contains(block.name())) {
-                continue;
+            ToolCallBlock block = (ToolCallBlock) reply.message().content().get(call.blockIndex());
+            Evidence<ToolResult> receipt = results.get(call.id());
+            if (receipt != null && !TaskToolNames.INTERNAL_TOOL_NAMES.contains(block.name())) {
+                text.append("[#").append(receipt.sequence()).append("] 结果 ").append(block.name()).append(' ')
+                        .append(toolResultText(receipt.value(), excerptChars)).append('\n');
+                presented.add(receipt.sequence());
             }
-            ToolResult result = results.get(call.id());
-            if (result == null) {
-                text.append("[调用 ").append(call.id()).append("] ").append(block.name())
-                        .append(" 尚未提交结果。\n");
-                continue;
-            }
-            Evidence<ToolResult> evidence = turn.results().stream()
-                    .filter(value -> value.value().toolCallId().equals(call.id())).findFirst().orElseThrow();
-            text.append("[#").append(evidence.sequence()).append("] 结果 ").append(block.name()).append(' ')
-                    .append(toolResultText(result, excerptChars)).append('\n');
-            presented.add(evidence.sequence());
         }
         return text.toString();
     }

@@ -33,6 +33,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import org.junit.jupiter.api.Test;
@@ -57,16 +58,21 @@ class TaskToolsTest {
         try (Fixture fixture = new Fixture(folder)) {
             ToolResult saved = fixture.tools().execute(fixture.noteCallId(), noteCall(JsonNodeFactory.instance
                     .objectNode().put("topic", "阻塞").put("text", "等待依赖").put("scope", "workspace")),
-                    fixture.execution(), 4000);
+                    fixture.execution(), 4000, OptionalLong.empty());
             assertEquals(ToolResult.Status.SUCCESS, saved.status());
             assertEquals(1, fixture.store().readPendingMaintenance(fixture.session().taskId()).notes().size());
             TaskStore.MemoryNote note = fixture.store().readPendingMaintenance(fixture.session().taskId())
                     .notes().getFirst();
-            fixture.store().publish(new Publication(fixture.session().taskId(), 1, List.of(note.candidate()),
-                    List.of(MemoryEdit.add("阻塞", note.candidate().scope(), "等待依赖",
-                            note.candidate().evidenceSequences(), List.of("note:" + note.toolCallId()))),
-                    List.of(), List.of(note.toolCallId()), List.of(), "采用笔记")).orElseThrow();
-            ToolResult read = fixture.tools().execute("call-read", readCall(), fixture.execution(), 4000);
+            fixture.store()
+                    .publish(new Publication(fixture.session().taskId(), 1,
+                            List.of(new TaskStore.MemoryItem(note.candidate().topic(), note.candidate().scope(),
+                                    "核对当前阻塞时读", note.candidate().text(), note.candidate().evidenceSequences())),
+                            List.of(MemoryEdit.add("阻塞", note.candidate().scope(), "核对当前阻塞时读", "等待依赖",
+                                    note.candidate().evidenceSequences(), List.of("note:" + note.toolCallId()))),
+                            List.of(), List.of(note.toolCallId()), List.of(), "采用笔记"))
+                    .orElseThrow();
+            ToolResult read = fixture.tools().execute("call-read", readCall(), fixture.execution(), 4000,
+                    OptionalLong.empty());
             assertEquals(ToolResult.Status.SUCCESS, read.status());
             assertTrue(read.output().contains("版本 2"));
             assertTrue(read.output().contains("共享目标"));
@@ -85,15 +91,17 @@ class TaskToolsTest {
         try (Fixture fixture = new Fixture(folder)) {
             ToolCallBlock note = noteCall(JsonNodeFactory.instance.objectNode().put("topic", "进展")
                     .put("text", "第一步完成"));
-            ToolResult first = fixture.tools().execute(fixture.noteCallId(), note, fixture.execution(), 4000);
-            ToolResult second = fixture.tools().execute(fixture.noteCallId(), note, fixture.execution(), 4000);
+            ToolResult first = fixture.tools().execute(fixture.noteCallId(), note, fixture.execution(), 4000,
+                    OptionalLong.empty());
+            ToolResult second = fixture.tools().execute(fixture.noteCallId(), note, fixture.execution(), 4000,
+                    OptionalLong.empty());
             assertEquals(ToolResult.Status.SUCCESS, first.status());
             assertEquals(ToolResult.Status.SUCCESS, second.status());
             assertEquals(1, fixture.store().readPendingMaintenance(fixture.session().taskId()).notes().size());
             ToolResult invalid = fixture.tools().execute("call-other",
                     noteCall(JsonNodeFactory.instance.objectNode().put("topic", "进展").put("text", "第二步")
                             .put("scope", "other")),
-                    fixture.execution(), 4000);
+                    fixture.execution(), 4000, OptionalLong.empty());
             assertEquals(ToolResult.Status.FAILURE, invalid.status());
         }
     }
@@ -107,21 +115,24 @@ class TaskToolsTest {
     void readsHistoricalVersionExplicitly() throws Exception {
         try (Fixture fixture = new Fixture(folder)) {
             fixture.store().publish(new Publication(fixture.session().taskId(), 1,
-                    List.of(new TaskStore.MemoryItem("进展", TaskStore.Scope.shared(), "第一步完成", List.of(1L))),
-                    List.of(MemoryEdit.add("进展", TaskStore.Scope.shared(), "第一步完成", List.of(1L), List.of())),
+                    List.of(new TaskStore.MemoryItem("进展", TaskStore.Scope.shared(), "接续工作时读", "第一步完成", List.of(1L))),
+                    List.of(MemoryEdit.add("进展", TaskStore.Scope.shared(), "接续工作时读", "第一步完成", List.of(1L), List.of())),
                     List.of(), List.of(), List.of(), "初始记忆")).orElseThrow();
             fixture.store().updateDefinition(fixture.session().taskId(),
                     new TaskDefinition("新目标", List.of("新约束")));
-            ToolResult latest = fixture.tools().execute("call-latest", readCall(), fixture.execution(), 4000);
+            ToolResult latest = fixture.tools().execute("call-latest", readCall(), fixture.execution(), 4000,
+                    OptionalLong.empty());
             assertEquals(ToolResult.Status.SUCCESS, latest.status());
             assertTrue(latest.output().contains("新目标"));
             assertTrue(latest.output().contains("版本 3"));
-            ToolResult historical = fixture.tools().execute("call-history", readCall(2), fixture.execution(), 4000);
+            ToolResult historical = fixture.tools().execute("call-history", readCall(2), fixture.execution(), 4000,
+                    OptionalLong.empty());
             assertEquals(ToolResult.Status.SUCCESS, historical.status());
             assertTrue(historical.output().contains("历史版本"));
             assertTrue(historical.output().contains("共享目标"));
             assertTrue(historical.output().contains("第一步完成"));
-            ToolResult missing = fixture.tools().execute("call-missing", readCall(9), fixture.execution(), 4000);
+            ToolResult missing = fixture.tools().execute("call-missing", readCall(9), fixture.execution(), 4000,
+                    OptionalLong.empty());
             assertEquals(ToolResult.Status.FAILURE, missing.status());
         }
     }
@@ -136,7 +147,8 @@ class TaskToolsTest {
         try (Fixture fixture = new Fixture(folder)) {
             String task = fixture.session().taskId();
             fixture.store().updateDefinition(task, new TaskDefinition("旧目标" + "😀".repeat(320), List.of("旧约束")));
-            ToolResult page = fixture.tools().execute("call-page-1", readCall(), fixture.execution(), 200);
+            ToolResult page = fixture.tools().execute("call-page-1", readCall(), fixture.execution(), 200,
+                    OptionalLong.empty());
             assertEquals(ToolResult.Status.SUCCESS, page.status());
             assertTrue(page.output().length() <= 200);
             var token = java.util.regex.Pattern.compile("\"cursor\":\"([^\"]+)\"").matcher(page.output());
@@ -144,14 +156,16 @@ class TaskToolsTest {
             fixture.store().updateDefinition(task, new TaskDefinition("新目标", List.of("新约束")));
             ToolCallBlock continuation = new ToolCallBlock("provider-next", TaskToolNames.READ_TASK_MEMORY,
                     JsonNodeFactory.instance.objectNode().put("cursor", token.group(1)));
-            ToolResult next = fixture.tools().execute("call-page-2", continuation, fixture.execution(), 200);
+            ToolResult next = fixture.tools().execute("call-page-2", continuation, fixture.execution(), 200,
+                    OptionalLong.empty());
             assertEquals(ToolResult.Status.SUCCESS, next.status());
             assertTrue(next.output().contains("版本 2"));
             assertTrue(next.output().length() <= 200);
             assertTrue(next.output().contains("😀"));
             assertFalse(next.output().contains("新目标"));
-            assertTrue(fixture.tools().execute("call-latest", readCall(), fixture.execution(), 200)
-                    .output().contains("新目标"));
+            assertTrue(
+                    fixture.tools().execute("call-latest", readCall(), fixture.execution(), 200, OptionalLong.empty())
+                            .output().contains("新目标"));
         }
     }
 
@@ -166,10 +180,104 @@ class TaskToolsTest {
             Execution verifier = new Execution(fixture.session().id(), fixture.runId(),
                     Optional.of("verification-1"), fixture.workspace(), 8, fixture.workspace(),
                     new ToolCatalog(List.of()));
-            ToolResult result = fixture.tools().execute("call-read", readCall(), verifier, 4000);
+            ToolResult result = fixture.tools().execute("call-read", readCall(), verifier, 4000, OptionalLong.empty());
             assertEquals(ToolResult.Status.FAILURE, result.status());
             assertTrue(result.output().contains("Verifier"));
         }
+    }
+
+    /**
+     * 目录版本决定默认搜索范围；命中的精读参数与分页游标在后来发布新版后仍指向原文。
+     *
+     * @throws Exception 创建数据库、解析定位或写入版本失败
+     */
+    @Test
+    void searchesTheVisibleVersionAndReadsThePinnedRollbackEntry() throws Exception {
+        try (Fixture fixture = new Fixture(folder)) {
+            String oldTopic = "rollback-multi-version-atomicity";
+            TaskStore.Scope here = TaskStore.Scope.of(fixture.workspace());
+            TaskStore.Scope elsewhere = TaskStore.Scope.of(folder.resolve("elsewhere"));
+            var rollback = new TaskStore.MemoryItem(oldTopic, here, "核对批量回滚时读",
+                    "v4 外键恢复，_migrations 仍含 1–4。" + "😀".repeat(450), List.of(2223L));
+            var remote = new TaskStore.MemoryItem("另一工作区", elsewhere, "诊断时读", "该工作区回滚步骤", List.of(1L));
+            List<TaskStore.MemoryItem> items = List.of(rollback, remote);
+            List<MemoryEdit> adds = items.stream().map(item -> MemoryEdit.add(item.topic(), item.scope(),
+                    item.readWhen(), item.text(), item.evidenceSequences(), List.of())).toList();
+            String taskId = fixture.session().taskId();
+            fixture.store().publish(new Publication(taskId, 1, items, adds, List.of(), List.of(), List.of(), "新增回滚记忆"))
+                    .orElseThrow();
+
+            ObjectNode query = JsonNodeFactory.instance.objectNode().put("query", "回滚");
+            ToolResult first = search(fixture, query, OptionalLong.of(2));
+            assertEquals(ToolResult.Status.SUCCESS, first.status());
+            assertTrue(first.output().contains("读取提示："), first.output());
+            assertFalse(first.output().contains("另一工作区"));
+            assertFalse(first.output().contains("_migrations"));
+            assertTrue(search(fixture, query.deepCopy().put("scope", "all"), OptionalLong.of(2)).output()
+                    .contains("另一工作区"));
+            assertEquals(ToolResult.Status.FAILURE, search(fixture, query, OptionalLong.empty()).status());
+
+            var parser = new com.fasterxml.jackson.databind.ObjectMapper();
+            String command = first.output().lines().filter(line -> line.stripLeading().startsWith("read_task_memory("))
+                    .findFirst().orElseThrow().strip();
+            ObjectNode locator = (ObjectNode) parser
+                    .readTree(command.substring(command.indexOf('(') + 1, command.length() - 1));
+            assertEquals(2, locator.path("version").asInt());
+            assertEquals(here.workspace().orElseThrow().toString(), locator.path("scope").asText());
+            assertEquals(oldTopic, locator.path("topic").asText());
+            ToolResult page = fixture.tools().execute("read-old",
+                    new ToolCallBlock("read-old", TaskToolNames.READ_TASK_MEMORY, locator),
+                    fixture.execution(), 520, OptionalLong.of(2));
+            assertEquals(ToolResult.Status.SUCCESS, page.status(), page.output());
+            ObjectNode missingTopic = locator.deepCopy().put("topic", "😀".repeat(500));
+            ToolResult diagnostic = fixture.tools().execute("missing-topic",
+                    new ToolCallBlock("missing-topic", TaskToolNames.READ_TASK_MEMORY, missingTopic),
+                    fixture.execution(), 100, OptionalLong.of(2));
+            assertEquals(ToolResult.Status.FAILURE, diagnostic.status());
+            assertTrue(diagnostic.output().length() <= 100);
+            assertTrue(diagnostic.output().contains("topic"));
+            assertTrue(page.output().contains("_migrations"));
+            var match = java.util.regex.Pattern.compile("\"cursor\":\"([^\"]+)\"").matcher(page.output());
+            assertTrue(match.find(), page.output());
+            ObjectNode next = JsonNodeFactory.instance.objectNode().put("cursor", match.group(1));
+            fixture.store().publish(new Publication(taskId, 2, List.of(remote),
+                    List.of(MemoryEdit.remove(oldTopic, here, "主题合并", List.of(2223L), List.of())),
+                    List.of(), List.of(), List.of(), "条目移除")).orElseThrow();
+            StringBuilder body = new StringBuilder(page.output());
+            while (next.has("cursor")) {
+                page = fixture.tools().execute("read-next",
+                        new ToolCallBlock("read-next", TaskToolNames.READ_TASK_MEMORY, next),
+                        fixture.execution(), 520, OptionalLong.of(3));
+                assertEquals(ToolResult.Status.SUCCESS, page.status(), page.output());
+                assertTrue(page.output().contains("版本 2"));
+                assertTrue(page.output().length() <= 520);
+                body.append(page.output());
+                match = java.util.regex.Pattern.compile("\"cursor\":\"([^\"]+)\"").matcher(page.output());
+                next = JsonNodeFactory.instance.objectNode();
+                if (match.find()) {
+                    next.put("cursor", match.group(1));
+                }
+            }
+            assertTrue(body.toString().contains("2223"));
+            assertFalse(search(fixture, query, OptionalLong.of(3)).output().contains(oldTopic));
+            assertTrue(search(fixture, query, OptionalLong.of(2)).output().contains(oldTopic));
+            assertEquals(ToolResult.Status.FAILURE, fixture.tools().execute("missing",
+                    new ToolCallBlock("missing", TaskToolNames.READ_TASK_MEMORY, locator.deepCopy().put("version", 3)),
+                    fixture.execution(), 520, OptionalLong.of(3)).status());
+        }
+    }
+
+    /**
+     * 通过 Executor 工具入口查找当前 Task 的记忆。
+     *
+     * @param fixture 当前测试会话
+     * @param args 搜索或续页条件
+     * @param visible 输入中的目录版本
+     * @return 包含成功或失败状态的工具回执
+     */
+    private static ToolResult search(Fixture fixture, ObjectNode args, OptionalLong visible) {
+        return fixture.tools().execute("search", new ToolCallBlock("search", TaskToolNames.TASK_MEMORY_SEARCH, args),
+                fixture.execution(), 4_000, visible);
     }
 
     /**

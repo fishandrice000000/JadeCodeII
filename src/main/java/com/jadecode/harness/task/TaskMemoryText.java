@@ -12,7 +12,7 @@ import java.util.function.Supplier;
 
 /**
  * 把已发布 Task 快照格式化为模型可见文本。
- * 上下文自动装入共享记忆和当前 Workspace 的记忆；只读工具返回全部 Workspace 分组。
+ * 自动目录按作用域列出主题及读取提示，分页工具展开已发布正文和证据。
  */
 public final class TaskMemoryText {
 
@@ -21,11 +21,11 @@ public final class TaskMemoryText {
     }
 
     /**
-     * 生成带固定边界标记的 Executor 自动快照正文。
+     * 为当前 Workspace 生成带版本定位的短目录，每个适用条目占一行。
      *
      * @param snapshot 最新已发布快照
      * @param workspace 当前 Session 的 Workspace
-     * @return 共享目标、约束、当前 Workspace 和共享记忆、覆盖范围
+     * @return 共享目标、约束、当前 Workspace 和共享条目的读取提示
      */
     public static String forContext(TaskSnapshot snapshot, Path workspace) {
         StringBuilder text = new StringBuilder();
@@ -35,25 +35,33 @@ public final class TaskMemoryText {
                 .append("共享目标:\n").append(snapshot.definition().goal()).append('\n')
                 .append("共享约束:\n");
         appendConstraints(text, snapshot);
-        List<MemoryItem> shared = new ArrayList<>();
-        List<MemoryItem> current = new ArrayList<>();
+        Path local = workspace.toAbsolutePath().normalize();
+        StringBuilder shared = new StringBuilder();
+        StringBuilder current = new StringBuilder();
         for (MemoryItem item : snapshot.memory()) {
             if (item.scope().workspace().isEmpty()) {
-                shared.add(item);
-            } else if (item.scope().workspace().orElseThrow().equals(workspace.toAbsolutePath().normalize())) {
-                current.add(item);
+                appendRoute(shared, item);
+            } else if (item.scope().workspace().orElseThrow().equals(local)) {
+                appendRoute(current, item);
             }
         }
-        text.append("当前 Workspace 记忆 (")
-                .append(workspace.toAbsolutePath().normalize()).append("):\n");
-        appendItems(text, current);
-        text.append("共享记忆:\n");
-        appendItems(text, shared);
-        text.append("其他 Workspace 的记忆不在本次输入中；如需完整内容可调用 ")
-                .append(TaskToolNames.READ_TASK_MEMORY).append("。\n");
-        appendCoverage(text, snapshot.coveredHistory());
+        text.append("当前 Workspace (").append(local).append("):\n")
+                .append(current.isEmpty() ? "（无）\n" : current)
+                .append("共享记忆:\n").append(shared.isEmpty() ? "（无）\n" : shared)
+                .append("按本目录版本调用 read_task_memory(version, scope, topic) 读取正文和证据。")
+                .append("scope 填 shared 或 Workspace 绝对路径。可用 task_memory_search(query) 搜索正文。\n");
         text.append("【Harness Task 自动快照结束】");
         return text.toString();
+    }
+
+    /**
+     * 把已发布条目的主题名和读取提示追加到对应的目录分组。
+     *
+     * @param group 接收本条目录的分组
+     * @param item 当前版本的一条记忆
+     */
+    private static void appendRoute(StringBuilder group, MemoryItem item) {
+        group.append("- [").append(item.topic()).append("] ").append(item.readWhen()).append('\n');
     }
 
     /**
@@ -131,8 +139,8 @@ public final class TaskMemoryText {
      */
     public static String reminder(TaskSnapshot snapshot) {
         return TaskToolNames.TASK_REMINDER_PREFIX + " Task " + snapshot.taskId() + " 已有内容更新（最新版本 "
-                + snapshot.version() + "，内容版本 " + snapshot.contentVersion() + "）。可调用 "
-                + TaskToolNames.READ_TASK_MEMORY + " 查询最新内容。";
+                + snapshot.version() + "，内容版本 " + snapshot.contentVersion()
+                + "）。可指定 version=" + snapshot.version() + " 搜索或读取新版。";
     }
 
     /**
@@ -163,7 +171,8 @@ public final class TaskMemoryText {
             return;
         }
         for (MemoryItem item : items) {
-            text.append("- [").append(item.topic()).append("] ").append(item.text());
+            appendRoute(text, item);
+            text.append(item.text());
             if (item.evidenceSequences().isEmpty()) {
                 text.append("（无证据序号）");
             } else {

@@ -211,7 +211,7 @@ class FirstReleaseFileRecoveryTest {
                         .flatMap(content -> java.util.stream.StreamSupport.stream(content.spliterator(), false))
                         .anyMatch(block -> block.path("content").asText().endsWith(output)));
                 assertEquals(List.of("read_file", "grep", "write_file", "edit_file", "shell", "read_log",
-                        "compact_context", "memory_note", "read_task_memory"),
+                        "compact_context", "memory_note", "read_task_memory", "task_memory_search"),
                         snapshot.path("tools").findValuesAsText("name"));
             }
         }

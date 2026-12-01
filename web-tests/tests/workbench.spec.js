@@ -126,10 +126,15 @@ test("空闲 Session 切换 YOLO，Task 历史版本和编辑立即生效", asyn
   const versionSelect = page.locator('[data-testid="task-version-select"]');
   const historicalBadge = page.locator('[data-testid="task-panel"] .badge')
     .filter({ hasText: "历史版本" });
+  const versionMemory = page.locator('.task-section').filter({
+    has: page.getByRole("heading", { name: "语义记忆", exact: true }),
+  });
   await versionSelect.selectOption("1");
   await expect(historicalBadge).toHaveCount(1);
+  await expect(versionMemory).not.toContainText("核对公共接口时读");
   await versionSelect.selectOption("2");
   await expect(historicalBadge).toHaveCount(0);
+  await expect(versionMemory).toContainText("核对公共接口时读");
 
   await page.locator('[data-testid="task-edit"]').click();
   await page.locator('[data-testid="task-goal-input"]').fill("接入支付（更新）");

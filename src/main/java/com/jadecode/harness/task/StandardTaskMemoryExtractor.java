@@ -14,7 +14,7 @@ import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.task.TaskMemoryExtractor.RolloutContext;
 import com.jadecode.harness.task.TaskStore.RolloutSummary;
-import com.jadecode.harness.task.TaskStore.MemoryItem;
+import com.jadecode.harness.task.TaskStore.MemoryFact;
 import com.jadecode.harness.task.TaskStore.RolloutRequest;
 import com.jadecode.harness.task.TaskStore.Scope;
 import java.util.ArrayList;
@@ -67,7 +67,7 @@ public final class StandardTaskMemoryExtractor implements TaskMemoryExtractor {
             throws InterruptedException {
         Objects.requireNonNull(request, "request");
         Objects.requireNonNull(context, "context");
-        TaskRolloutPrompts.Prompt prompt = TaskRolloutPrompts.prepare(context, settings);
+        TaskRolloutPrompts.Prompt prompt = TaskRolloutPrompts.prepare(context, settings, request.topicBudgetTokens());
         int estimated = ModelInputTokenEstimator.estimateInput(prompt.input());
         if (estimated > settings.inputWindowTokens()) {
             // 分组规划已尽量保证单组可放入窗口；单 turn 过大时保持请求待处理
@@ -87,7 +87,7 @@ public final class StandardTaskMemoryExtractor implements TaskMemoryExtractor {
                     // 截断输出会丢失已提供证据，重试同一输入仍不可靠
                     return Optional.empty();
                 }
-                Optional<List<MemoryItem>> items = parse(success, context, presentedEvidence);
+                Optional<List<MemoryFact>> items = parse(success, context, presentedEvidence);
                 if (items.isPresent()) {
                     return Optional.of(new RolloutSummary(request.id(), items.orElseThrow()));
                 }
@@ -110,7 +110,7 @@ public final class StandardTaskMemoryExtractor implements TaskMemoryExtractor {
      * @param presentedEvidence 提炼输入中实际呈现的证据序号
      * @return 有效条目列表，输出结构或证据引用无效时为空
      */
-    private Optional<List<MemoryItem>> parse(Success success, RolloutContext context, Set<Long> presentedEvidence) {
+    private Optional<List<MemoryFact>> parse(Success success, RolloutContext context, Set<Long> presentedEvidence) {
         for (com.jadecode.harness.model.ContentBlock block : success.reply().content()) {
             if (!(block instanceof ToolCallBlock call) || !TaskRolloutPrompts.RECORD_TOOL.equals(call.name())) {
                 continue;
@@ -120,9 +120,9 @@ public final class StandardTaskMemoryExtractor implements TaskMemoryExtractor {
             if (itemsNode == null || !itemsNode.isArray()) {
                 return Optional.empty();
             }
-            List<MemoryItem> items = new ArrayList<>();
+            List<MemoryFact> items = new ArrayList<>();
             for (JsonNode element : itemsNode) {
-                Optional<MemoryItem> item = parseItem(element, context, presentedEvidence);
+                Optional<MemoryFact> item = parseItem(element, context, presentedEvidence);
                 if (item.isEmpty()) {
                     return Optional.empty();
                 }
@@ -143,7 +143,7 @@ public final class StandardTaskMemoryExtractor implements TaskMemoryExtractor {
      * @param presentedEvidence 提炼输入中实际呈现的证据序号
      * @return 有效事实，结构或证据无效时为空
      */
-    private Optional<MemoryItem> parseItem(JsonNode element, RolloutContext context, Set<Long> presentedEvidence) {
+    private Optional<MemoryFact> parseItem(JsonNode element, RolloutContext context, Set<Long> presentedEvidence) {
         if (!element.isObject()) {
             return Optional.empty();
         }
@@ -178,7 +178,7 @@ public final class StandardTaskMemoryExtractor implements TaskMemoryExtractor {
             evidence.add(value);
         }
         try {
-            return Optional.of(new MemoryItem(topicNode.asText(), scope, textNode.asText(), evidence));
+            return Optional.of(new MemoryFact(topicNode.asText(), scope, textNode.asText(), evidence));
         } catch (IllegalArgumentException invalid) {
             return Optional.empty();
         }

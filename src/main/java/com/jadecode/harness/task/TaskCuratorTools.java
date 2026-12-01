@@ -11,10 +11,13 @@ import com.jadecode.harness.task.MemoryCurator.CurationSubmission;
 import com.jadecode.harness.task.MemoryCurator.SummaryMaterial;
 import com.jadecode.harness.task.TaskReadPage.Cursor;
 import com.jadecode.harness.task.TaskStore.MemoryEdit;
+import com.jadecode.harness.task.TaskStore.MemoryFact;
 import com.jadecode.harness.task.TaskStore.MemoryItem;
 import com.jadecode.harness.task.TaskStore.MemoryNote;
 import com.jadecode.harness.task.TaskStore.Scope;
+import com.jadecode.harness.tool.ToolContracts;
 import com.jadecode.harness.tool.ToolResult;
+import com.jadecode.harness.tool.ToolResultOutput;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -138,8 +141,9 @@ final class TaskCuratorTools {
     List<ModelInput.ToolDefinition> definitions() {
         return List.of(
                 new ModelInput.ToolDefinition(READ_TASK,
-                        "读取基线版本的定义、覆盖范围和记忆条目。按回执给出的 offset 和 charOffset 续读记忆。",
-                        pageSchema()),
+                        "读取冻结基线的定义、覆盖范围与记忆，或提供 scope 与 topic 精读一条。按回执给出的参数续页。",
+                        readTaskSchema()),
+                ToolContracts.definition(TaskToolNames.TASK_MEMORY_SEARCH),
                 new ModelInput.ToolDefinition(LIST_MATERIALS,
                         "列出本轮冻结的 rollout 摘要和候选笔记索引。按回执给出的 offset 和 charOffset 续读，列表本身不能作为已审阅依据。",
                         pageSchema()),
@@ -188,13 +192,19 @@ final class TaskCuratorTools {
         try {
             return switch (block.name()) {
                 case READ_TASK -> readTask(callId, block.arguments());
+                case TaskToolNames.TASK_MEMORY_SEARCH -> lookup(callId, block.name(), block.arguments());
                 case LIST_MATERIALS -> listMaterials(callId, block.arguments());
                 case READ_MATERIAL -> readMaterial(callId, block.arguments());
                 case SUBMIT_TASK_MEMORY -> submit(callId, block.arguments());
                 default -> failure(callId, "未知的整理工具: " + block.name());
             };
         } catch (IllegalArgumentException invalid) {
-            return failure(callId, invalid.getMessage());
+            String diagnostic = invalid.getMessage();
+            if (settings.readChars() > 0
+                    && (READ_TASK.equals(block.name()) || TaskToolNames.TASK_MEMORY_SEARCH.equals(block.name()))) {
+                diagnostic = ToolResultOutput.excerpt(diagnostic, settings.readChars());
+            }
+            return failure(callId, diagnostic);
         }
     }
 
@@ -206,6 +216,12 @@ final class TaskCuratorTools {
      * @return 带续读位置的读取结果
      */
     private ToolResult readTask(String callId, ObjectNode arguments) {
+        if (arguments.has("topic") || arguments.has("scope") || arguments.has("cursor")) {
+            return lookup(callId, READ_TASK, arguments);
+        }
+        if (arguments.has("version") && longArgument(arguments, "version") != context.base().version()) {
+            throw new IllegalArgumentException("仅可读取本轮冻结基线版本 " + context.base().version());
+        }
         List<MemoryItem> memory = context.base().memory();
         StringBuilder header = new StringBuilder();
         header.append("Task ").append(context.base().taskId()).append(" 基线版本 ")
@@ -225,6 +241,22 @@ final class TaskCuratorTools {
         TaskReadPage page = readPage(arguments, readCursor(arguments), header.toString(), memory.size(), "（无）\n",
                 index -> TaskCurationPrompts.memoryItem(index, memory.get(index)));
         return success(callId, page.text());
+    }
+
+    /**
+     * 在冻结基线内搜索或精读，回执不改变候选材料的阅读进度。
+     *
+     * @param callId 工具调用 ID
+     * @param tool 搜索或精读工具名
+     * @param arguments 首次调用或续页的参数
+     * @return 一页带定位的搜索结果或条目正文
+     * @throws IllegalArgumentException 范围、版本、游标或定位无效
+     */
+    private ToolResult lookup(String callId, String tool, ObjectNode arguments) {
+        ToolContracts.validate(READ_TASK.equals(tool) ? TaskToolNames.READ_TASK_MEMORY : tool, arguments);
+        TaskMemoryLookup lookup = TaskMemoryLookup.parse(tool, context.base(), Optional.empty(), arguments,
+                context.base().version());
+        return success(callId, lookup.page(context.base(), Optional.empty(), settings.readChars()));
     }
 
     /**
@@ -277,7 +309,7 @@ final class TaskCuratorTools {
         if (summary == null && note == null) {
             throw new IllegalArgumentException(DIAGNOSTICS.unknownMaterial(materialId));
         }
-        List<MemoryItem> items = summary == null ? List.of(note.candidate()) : summary.summary().items();
+        List<MemoryFact> items = summary == null ? List.of(note.candidate()) : summary.summary().items();
         Cursor start = readCursor(arguments);
         Set<Integer> completed = readItems.computeIfAbsent(materialId, ignored -> new LinkedHashSet<>());
         Map<Integer, Integer> partial = partialReads.computeIfAbsent(materialId, ignored -> new HashMap<>());
@@ -298,7 +330,7 @@ final class TaskCuratorTools {
         }
         header.append("条目 ").append(items.size()).append('\n');
         TaskReadPage page = readPage(arguments, start, header.toString(), items.size(), "（无新增事实）\n",
-                index -> TaskCurationPrompts.memoryItem(index, items.get(index)));
+                index -> TaskCurationPrompts.fact(index, items.get(index)));
         Cursor next = page.next();
         for (int index = start.offset(); index < next.offset(); index++) {
             completed.add(index);
@@ -369,7 +401,11 @@ final class TaskCuratorTools {
         }
         List<MemoryEdit> edits = new ArrayList<>();
         for (JsonNode change : changesNode) {
-            edits.add(parseEdit(change));
+            try {
+                edits.add(parseEdit(change));
+            } catch (IllegalArgumentException invalid) {
+                throw new IllegalArgumentException("changes[" + edits.size() + "]: " + invalid.getMessage(), invalid);
+            }
         }
         CurationSubmission candidateSubmission = new CurationSubmission(baselineVersion, edits, reviewed);
         TaskCurationValidator.CurationPlan plan = TaskCurationValidator.validate(context, candidateSubmission,
@@ -410,11 +446,12 @@ final class TaskCuratorTools {
         } else {
             throw new IllegalArgumentException("scope 必须是 shared 或 workspace");
         }
+        String readWhen = kind == MemoryEdit.Kind.REMOVE ? "" : textArgument(change, "readWhen");
         String text = kind == MemoryEdit.Kind.REMOVE ? "" : textArgument(change, "text");
         String reason = optionalText(change, "reason");
         List<Long> evidence = longArray(change.get("evidenceSequences"), "evidenceSequences");
         List<String> sources = stringArray(change.get("sourceMaterials"), "sourceMaterials");
-        return new MemoryEdit(kind, topic, scope, text, evidence, reason, sources);
+        return new MemoryEdit(kind, topic, scope, readWhen, text, evidence, reason, sources);
     }
 
     /**
@@ -445,11 +482,11 @@ final class TaskCuratorTools {
      * @param items 记忆条目
      * @return 主题列表文本
      */
-    private static String topics(List<MemoryItem> items) {
+    private static String topics(List<MemoryFact> items) {
         if (items.isEmpty()) {
             return "（无新增事实）";
         }
-        return String.join(", ", items.stream().map(MemoryItem::topic).toList());
+        return String.join(", ", items.stream().map(MemoryFact::topic).toList());
     }
 
     /**
@@ -599,6 +636,20 @@ final class TaskCuratorTools {
     }
 
     /**
+     * 为旧有按位置读取和固定主题精读提供同一工具定义。
+     *
+     * @return 冻结基线读取参数
+     */
+    private static ObjectNode readTaskSchema() {
+        ObjectNode schema = pageSchema();
+        ObjectNode properties = (ObjectNode) schema.get("properties");
+        properties.setAll((ObjectNode) ToolContracts.definition(TaskToolNames.READ_TASK_MEMORY)
+                .inputSchema().get("properties"));
+        properties.withObjectProperty("version").put("description", "仅可指定冻结基线版本，可省略");
+        return schema;
+    }
+
+    /**
      * 构造读取材料参数 Schema。
      *
      * @return 参数对象 Schema
@@ -641,6 +692,8 @@ final class TaskCuratorTools {
         scopes.add("shared");
         scopes.add("workspace");
         changeProperties.putObject("workspace").put("type", "string");
+        changeProperties.putObject("readWhen").put("type", "string").put("minLength", 1)
+                .put("description", "add 和 update 时必填，以非空单行文本说明何时值得读取该条正文");
         changeProperties.putObject("text").put("type", "string");
         ObjectNode evidence = changeProperties.putObject("evidenceSequences");
         evidence.put("type", "array");

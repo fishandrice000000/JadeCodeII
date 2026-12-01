@@ -28,7 +28,7 @@ import java.util.function.BiFunction;
 
 /**
  * 基于已提交 History 和最近已提交 Context Summary 组装模型请求。
- * 先放摘要，再按历史位置重放各 Turn 的 Task 自动快照、实际纳入的用户与 Harness 消息、助手回复和配对工具结果。
+ * 先放摘要，再按历史位置重放最近可见的 Task 目录、实际纳入的消息、助手回复和配对工具结果。
  * 本次新注入的 Task 快照位于保留历史之后、本次纳入的待处理消息之前。
  * 摘要覆盖范围内的消息不再重复出现，按 Q130 从中止 run 带入的消息只在实际纳入的位置出现。
  * 工具结果正文过大时提供有限片段和持久 Tool Call ID，完整结果仍可通过 History 读取。
@@ -38,8 +38,9 @@ public final class StandardContextAssembler implements ContextAssembler {
 
     /** Executor 解释自动快照的固定指令，适用范围和证据规则遵循 Q108。 */
     private static final String TASK_CONTEXT_INSTRUCTIONS = """
-            【Harness Task 自动快照】内是当前 Workspace 适用的 Task 记忆。最近一次自动快照完整替代同一 Task 的旧快照，
-            缺少的旧条目已退出当前 Task 记忆。旧快照用于理解当时的执行。
+            【Harness Task 自动快照】给出选定版本的目标、约束、共享及当前 Workspace 的主题目录。
+            遇到读取提示所述情形时按版本、作用域和主题读正文。未知主题名时用 task_memory_search 搜索。
+            主动读过的正文按其版本和作用域解释。内容更新提醒给出可主动查询的新版本。
             Task、Context Summary 和近期 History 冲突时，先判断证据对当前交付和 Workspace 的适用范围，
             再采用最新且直接相关的证据。证据不足时核对现场。共享目标与约束遵循用户明确设定的适用范围。""";
 
@@ -77,7 +78,7 @@ public final class StandardContextAssembler implements ContextAssembler {
     }
 
     /**
-     * 按角色组装下一个模型请求，Executor 同时重放已提交的自动快照并定位本次新增快照。
+     * 按角色组装下一个模型请求，在历史位置或新注入位置放置本轮唯一的 Task 目录。
      *
      * @param request 当前角色、模型配置及 Executor 本次可纳入的待处理消息
      * @return 组装后的输入、纳入的消息 ID、窗口占用和可选的自动注入位置
@@ -95,7 +96,7 @@ public final class StandardContextAssembler implements ContextAssembler {
         Optional<ContextSummary> summary;
         Map<String, List<SessionMessage>> includedByRequest;
         Map<String, Run> runsById;
-        Map<String, TaskContextSnapshot> injections;
+        Map.Entry<String, TaskContextSnapshot> lastDirectory = null;
         String instructions = request.systemInstructions();
         if (request.verification().isPresent()) {
             VerificationRun verification = request.verification().orElseThrow();
@@ -112,7 +113,6 @@ public final class StandardContextAssembler implements ContextAssembler {
             turns = history.readVerifierHistory(verification.id());
             includedByRequest = Map.of();
             runsById = Map.of();
-            injections = Map.of();
         } else {
             if (request.execution().verificationId().isPresent()) {
                 throw new IllegalArgumentException("Verifier 执行缺少正式验收资料");
@@ -126,23 +126,28 @@ public final class StandardContextAssembler implements ContextAssembler {
             turns = committed.turns();
             includedByRequest = includedMessages(committed);
             runsById = runsById(committed);
-            injections = history.readTaskContextInjections(sessionId,
-                    summary.map(ContextSummary::coveredThroughRequestId));
+            lastDirectory = history.readTaskContextInjections(sessionId,
+                    summary.map(ContextSummary::coveredThroughRequestId)).lastEntry();
             instructions += "\n\n" + TASK_CONTEXT_INSTRUCTIONS;
         }
         summary.ifPresent(value -> messages.add(summaryMessage(value)));
         int firstTurn = firstTurnAfter(turns, summary);
-        TaskContextSnapshot lastInjection = null;
+        TaskContextSnapshot selected = request.taskMemory().orElse(null);
+        // 选中其他版本时跳过旧目录；同版续轮在原来的消息位置重放。
+        boolean insertNew = selected != null && (lastDirectory == null
+                || !lastDirectory.getValue().taskId().equals(selected.taskId())
+                || lastDirectory.getValue().version() != selected.version());
+        Optional<Injection> taskInjection = Optional.empty();
         for (int index = firstTurn; index < turns.size(); index++) {
             ModelTurn turn = turns.get(index);
-            TaskContextSnapshot saved = injections.get(turn.requestId());
-            if (saved != null) {
-                messages.add(saved.message());
-                lastInjection = saved;
+            if (!insertNew && lastDirectory != null && lastDirectory.getKey().equals(turn.requestId())) {
+                taskInjection = Optional.of(appendDirectory(messages, lastDirectory.getValue(), false));
             }
             appendTurn(messages, turn, includedByRequest, runsById, limits.toolResultExcerptChars());
         }
-        Optional<Injection> taskInjection = appendTaskContext(messages, request.taskMemory(), lastInjection);
+        if (insertNew) {
+            taskInjection = Optional.of(appendDirectory(messages, selected, true));
+        }
         for (SessionMessage pending : request.pendingMessages()) {
             messages.add(new Message(Message.Role.USER, List.of(new TextBlock(pending.body())),
                     Optional.of(pending.source())));
@@ -169,21 +174,17 @@ public final class StandardContextAssembler implements ContextAssembler {
     }
 
     /**
-     * 在保留历史末尾追加新选定的完整快照，最近自动注入与选定版本一致时沿用原位置。
+     * 放入选定的目录，并记录本次模型请求实际看到的版本和下标。
      *
      * @param messages 已放入摘要和保留历史的有序输入消息
-     * @param selected 本次选定的 Task 快照
-     * @param lastInjection 有效历史的最近一次自动注入，没有该快照时为空引用
-     * @return 新增快照在输入中的位置，本次无需注入时为空
+     * @param directory 选定的 Task 目录
+     * @param firstUse 本轮首次注入时为真，在历史位置重放时为假
+     * @return 输入中的目录定位
      */
-    private static Optional<Injection> appendTaskContext(List<Message> messages, Optional<TaskContextSnapshot> selected,
-            TaskContextSnapshot lastInjection) {
-        return selected.filter(snapshot -> lastInjection == null || !snapshot.taskId().equals(lastInjection.taskId())
-                || snapshot.version() != lastInjection.version()).map(snapshot -> {
-                    int messageIndex = messages.size();
-                    messages.add(snapshot.message());
-                    return new Injection(snapshot.taskId(), snapshot.version(), messageIndex);
-                });
+    private static Injection appendDirectory(List<Message> messages, TaskContextSnapshot directory, boolean firstUse) {
+        int messageIndex = messages.size();
+        messages.add(directory.message());
+        return new Injection(directory.taskId(), directory.version(), messageIndex, firstUse);
     }
 
     /**

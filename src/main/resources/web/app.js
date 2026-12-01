@@ -1691,7 +1691,7 @@ function renderTaskPanel() {
   ]);
   card.append(el("p", {
     className: "muted small task-version-hint",
-    text: "版本是 Task 的不可变发布快照；内容版本只在定义或记忆正文变化时推进。选择历史版本只读查看。",
+    text: "版本记录每次发布时的 Task 快照。定义或记忆条目（含读取提示）发生变化时，内容版本随之推进。选择历史版本只读查看。",
   }));
   card.append(el("div", { className: "task-section" }, [
     el("h4", { text: "共享目标" }),
@@ -1744,6 +1744,7 @@ function renderTaskMemory(task) {
         el("span", { className: "card-title", text: item.topic }),
         badge(scope, item.scope && item.scope.workspace ? "neutral" : "success"),
       ]),
+      el("div", { className: "muted small", text: item.readWhen }),
       el("div", { className: "small message-body", text: item.text }),
       el("div", {
         className: "muted small",
@@ -1804,6 +1805,9 @@ function renderTaskChanges() {
           badge(scope, edit.scope && edit.scope.workspace ? "neutral" : "success"),
         ]),
       ]);
+      if (edit.readWhen) {
+        body.append(el("div", { className: "muted small", text: edit.readWhen }));
+      }
       if (edit.text) {
         body.append(el("div", { className: "small message-body", text: edit.text }));
       }

@@ -105,7 +105,8 @@ public final class StandardLocalService implements LocalService {
             上下文压缩后，从摘要中的目标、已作决定、文件清单和未完成事项继续工作。
             用近期工具回执确认哪些步骤已经完成。需要知道文件当前内容时，重新读取相关区间。
             历史中的方案、尝试和待办各有自己的状态，只有实际执行和验证的记录可以作为已完成的依据。
-            需要查询当前 Task 已发布的记忆时，使用 read_task_memory。发现有证据支持、对后续 Session 仍有用的项目事实时，
+            查 Task 记忆时，先看目录。知道主题就用 read_task_memory 按版本、作用域和主题读取；
+            需要查找相关条目时用 task_memory_search 搜主题、读取提示和正文。发现有证据支持、对后续 Session 仍有用的项目事实时，
             可用 memory_note 提出候选记忆，并选择适当的作用域。
 
             # 验证与交付
@@ -156,12 +157,15 @@ public final class StandardLocalService implements LocalService {
     /** 压缩摘要系统指令。 */
     private static final String SUMMARY_INSTRUCTIONS = """
             将给定历史整理成交接摘要。保留用户目标、已确认的约束和决定、关键工具结果以及未解决的问题。
+            若后续工作还需复查已经读过的 Task 条目，可保留工具回执中的版本、作用域和主题。
             区分已执行的动作、尚未落实的方案和结果未知的尝试。保留接手者复查所需的路径、错误或测试结果，省去重复过程。
             """;
 
     /** Task rollout 提炼系统指令。 */
     private static final String EXTRACTION_INSTRUCTIONS = """
             从本段 rollout 历史提炼后续 Session 能复用的 Task 事实。每项结论引用本段中支持它的原始证据序号。
+            遇到工作完成、规则纠正、决定撤回或替换时，写清变化、适用范围与支持它的观察。区分用户要求、提议、已执行和已验证。
+            只有计划或缺少结果时保留原状态。已有主题可帮助命名，即使清单没有对应项，也可提交有依据的新事实。
             局部事实使用 workspace 范围，只有证据明确适用于整个 Task 时才使用 shared。
             用 record_task_memory 提交结果。没有符合条件的事实时，提交空数组。
             """;

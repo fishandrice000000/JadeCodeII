@@ -9,6 +9,7 @@ import com.jadecode.harness.task.TaskStore.ExistingTask;
 import com.jadecode.harness.task.TaskStore.HistoryRange;
 import com.jadecode.harness.task.TaskStore.MaintenanceBatch;
 import com.jadecode.harness.task.TaskStore.MemoryEdit;
+import com.jadecode.harness.task.TaskStore.MemoryFact;
 import com.jadecode.harness.task.TaskStore.MemoryItem;
 import com.jadecode.harness.task.TaskStore.MemoryNote;
 import com.jadecode.harness.task.TaskStore.NewTask;
@@ -229,7 +230,7 @@ public final class SqliteTaskStore implements TaskStore {
      * @throws IllegalStateException 同一调用已保存不同内容
      */
     @Override
-    public MemoryNote saveMemoryNote(String toolCallId, MemoryItem candidate) {
+    public MemoryNote saveMemoryNote(String toolCallId, MemoryFact candidate) {
         Objects.requireNonNull(toolCallId, "toolCallId");
         Objects.requireNonNull(candidate, "candidate");
         return database.write(db -> {
@@ -252,7 +253,7 @@ public final class SqliteTaskStore implements TaskStore {
                             Path.of(rows.getString("workspace_path")), rows.getLong("source_sequence"));
                 }
             }
-            MemoryItem normalized = normalizeNote(candidate, source.workspace(), source.sourceSequence());
+            MemoryFact normalized = normalizeNote(candidate, source.workspace(), source.sourceSequence());
             Optional<MemoryNote> existing = findNote(jdbc, toolCallId);
             if (existing.isPresent()) {
                 if (!existing.orElseThrow().candidate().equals(normalized)) {
@@ -312,12 +313,15 @@ public final class SqliteTaskStore implements TaskStore {
      *
      * @param sessionId 来源 Session ID
      * @param groups 按证据序号从旧到新排列的非空区间组
+     * @param baselineVersion 规划本批分组时使用的 Task 版本
+     * @param topicBudgetTokens 登记时渲染主题清单使用的估算 token 上限
      * @return 按登记顺序排列的请求，空列表入参返回空列表
      * @throws NoSuchElementException Session 不存在
      * @throws IllegalArgumentException 区间不连续、超出证据范围或与已登记位置冲突
      */
     @Override
-    public List<RolloutRequest> registerRolloutGroups(String sessionId, List<HistoryRange> groups) {
+    public List<RolloutRequest> registerRolloutGroups(String sessionId, List<HistoryRange> groups, long baselineVersion,
+            int topicBudgetTokens) {
         Objects.requireNonNull(sessionId, "sessionId");
         Objects.requireNonNull(groups, "groups");
         List<HistoryRange> requested = List.copyOf(groups);
@@ -362,17 +366,20 @@ public final class SqliteTaskStore implements TaskStore {
                 String requestId = "rollout-" + order;
                 try (PreparedStatement insert = jdbc.prepareStatement(
                         "INSERT INTO task_rollout_requests(id, task_id, session_id, after_evidence_sequence, "
-                                + "through_evidence_sequence, completed, completed_version, created_order) "
-                                + "VALUES(?, ?, ?, ?, ?, 0, NULL, ?)")) {
+                                + "through_evidence_sequence, baseline_version, topic_budget_tokens, completed, completed_version, created_order) "
+                                + "VALUES(?, ?, ?, ?, ?, ?, ?, 0, NULL, ?)")) {
                     insert.setString(1, requestId);
                     insert.setString(2, session.taskId());
                     insert.setString(3, sessionId);
                     insert.setLong(4, group.afterEvidenceSequence());
                     insert.setLong(5, group.throughEvidenceSequence());
-                    insert.setLong(6, order);
+                    insert.setLong(6, baselineVersion);
+                    insert.setInt(7, topicBudgetTokens);
+                    insert.setLong(8, order);
                     insert.executeUpdate();
                 }
-                saved.add(new RolloutRequest(requestId, session.taskId(), group, false));
+                saved.add(new RolloutRequest(requestId, session.taskId(), group, baselineVersion, topicBudgetTokens,
+                        false));
             }
             try (PreparedStatement update = jdbc.prepareStatement(
                     "UPDATE sessions SET rollout_registered_through = ? WHERE id = ?")) {
@@ -453,10 +460,10 @@ public final class SqliteTaskStore implements TaskStore {
      * @throws IllegalStateException 请求已经完成，或同一请求已保存不同摘要
      */
     @Override
-    public RolloutSummary saveRolloutSummary(String requestId, List<MemoryItem> items) {
+    public RolloutSummary saveRolloutSummary(String requestId, List<MemoryFact> items) {
         Objects.requireNonNull(requestId, "requestId");
         Objects.requireNonNull(items, "items");
-        List<MemoryItem> summaryItems = List.copyOf(items);
+        List<MemoryFact> summaryItems = List.copyOf(items);
         return database.write(db -> {
             Connection jdbc = db.jdbc();
             RolloutRequest request = requireRequest(jdbc, requestId);
@@ -473,7 +480,7 @@ public final class SqliteTaskStore implements TaskStore {
             try (PreparedStatement insert = jdbc.prepareStatement(
                     "INSERT INTO task_rollout_summaries(request_id, items) VALUES(?, ?)")) {
                 insert.setString(1, requestId);
-                insert.setString(2, TaskJson.writeMemory(summaryItems));
+                insert.setString(2, TaskJson.writeFacts(summaryItems));
                 insert.executeUpdate();
             }
             return new RolloutSummary(requestId, summaryItems);
@@ -990,8 +997,7 @@ public final class SqliteTaskStore implements TaskStore {
     private static List<RolloutRequest> pendingRequests(Connection jdbc, String taskId) throws SQLException {
         List<RolloutRequest> requests = new ArrayList<>();
         try (PreparedStatement list = jdbc.prepareStatement(
-                "SELECT id, task_id, session_id, after_evidence_sequence, through_evidence_sequence, completed "
-                        + "FROM task_rollout_requests WHERE task_id = ? AND completed = 0 ORDER BY created_order")) {
+                "SELECT * FROM task_rollout_requests WHERE task_id = ? AND completed = 0 ORDER BY created_order")) {
             list.setString(1, taskId);
             try (ResultSet rows = list.executeQuery()) {
                 while (rows.next()) {
@@ -1013,8 +1019,7 @@ public final class SqliteTaskStore implements TaskStore {
     private static List<RolloutRequest> allRequests(Connection jdbc, String taskId) throws SQLException {
         List<RolloutRequest> requests = new ArrayList<>();
         try (PreparedStatement list = jdbc.prepareStatement(
-                "SELECT id, task_id, session_id, after_evidence_sequence, through_evidence_sequence, completed "
-                        + "FROM task_rollout_requests WHERE task_id = ? ORDER BY created_order")) {
+                "SELECT * FROM task_rollout_requests WHERE task_id = ? ORDER BY created_order")) {
             list.setString(1, taskId);
             try (ResultSet rows = list.executeQuery()) {
                 while (rows.next()) {
@@ -1038,8 +1043,7 @@ public final class SqliteTaskStore implements TaskStore {
             throws SQLException {
         List<RolloutRequest> requests = new ArrayList<>();
         try (PreparedStatement list = jdbc.prepareStatement(
-                "SELECT id, task_id, session_id, after_evidence_sequence, through_evidence_sequence, completed "
-                        + "FROM task_rollout_requests WHERE task_id = ? AND completed = 1 AND completed_version = ? "
+                "SELECT * FROM task_rollout_requests WHERE task_id = ? AND completed = 1 AND completed_version = ? "
                         + "ORDER BY created_order")) {
             list.setString(1, taskId);
             list.setLong(2, version);
@@ -1063,6 +1067,7 @@ public final class SqliteTaskStore implements TaskStore {
         return new RolloutRequest(rows.getString("id"), rows.getString("task_id"),
                 new HistoryRange(rows.getString("session_id"), rows.getLong("after_evidence_sequence"),
                         rows.getLong("through_evidence_sequence")),
+                rows.getLong("baseline_version"), rows.getInt("topic_budget_tokens"),
                 rows.getInt("completed") != 0);
     }
 
@@ -1100,8 +1105,7 @@ public final class SqliteTaskStore implements TaskStore {
     private static Optional<RolloutRequest> findRequest(Connection jdbc, String sessionId, HistoryRange group)
             throws SQLException {
         try (PreparedStatement find = jdbc.prepareStatement(
-                "SELECT id, task_id, session_id, after_evidence_sequence, through_evidence_sequence, completed "
-                        + "FROM task_rollout_requests WHERE session_id = ? AND after_evidence_sequence = ? "
+                "SELECT * FROM task_rollout_requests WHERE session_id = ? AND after_evidence_sequence = ? "
                         + "AND through_evidence_sequence = ?")) {
             find.setString(1, sessionId);
             find.setLong(2, group.afterEvidenceSequence());
@@ -1123,8 +1127,7 @@ public final class SqliteTaskStore implements TaskStore {
      */
     private static RolloutRequest requireRequest(Connection jdbc, String requestId) throws SQLException {
         try (PreparedStatement find = jdbc.prepareStatement(
-                "SELECT id, task_id, session_id, after_evidence_sequence, through_evidence_sequence, completed "
-                        + "FROM task_rollout_requests WHERE id = ?")) {
+                "SELECT * FROM task_rollout_requests WHERE id = ?")) {
             find.setString(1, requestId);
             try (ResultSet rows = find.executeQuery()) {
                 if (!rows.next()) {
@@ -1153,7 +1156,7 @@ public final class SqliteTaskStore implements TaskStore {
             try (ResultSet rows = list.executeQuery()) {
                 while (rows.next()) {
                     summaries.add(new RolloutSummary(rows.getString("request_id"),
-                            TaskJson.readMemory(rows.getString("items"))));
+                            TaskJson.readFacts(rows.getString("items"))));
                 }
             }
         }
@@ -1177,7 +1180,7 @@ public final class SqliteTaskStore implements TaskStore {
                     return Optional.empty();
                 }
                 return Optional.of(new RolloutSummary(rows.getString("request_id"),
-                        TaskJson.readMemory(rows.getString("items"))));
+                        TaskJson.readFacts(rows.getString("items"))));
             }
         }
     }
@@ -1219,7 +1222,7 @@ public final class SqliteTaskStore implements TaskStore {
         List<Long> evidence = TaskJson.readStrings(rows.getString("evidence_sequences")).stream()
                 .map(Long::parseLong).toList();
         return new MemoryNote(rows.getString("tool_call_id"), rows.getString("session_id"),
-                new MemoryItem(rows.getString("topic"), scope, rows.getString("text"), evidence));
+                new MemoryFact(rows.getString("topic"), scope, rows.getString("text"), evidence));
     }
 
     /**
@@ -1405,7 +1408,7 @@ public final class SqliteTaskStore implements TaskStore {
      * @return 已规范化的候选
      * @throws IllegalArgumentException Workspace 不属于来源 Session
      */
-    private static MemoryItem normalizeNote(MemoryItem candidate, Path sessionWorkspace, long sourceSequence) {
+    private static MemoryFact normalizeNote(MemoryFact candidate, Path sessionWorkspace, long sourceSequence) {
         Optional<Path> workspace = candidate.scope().workspace().map(path -> {
             Path normalized = path.isAbsolute() ? path.normalize() : sessionWorkspace.resolve(path).normalize();
             if (!normalized.equals(sessionWorkspace)) {
@@ -1415,7 +1418,7 @@ public final class SqliteTaskStore implements TaskStore {
         });
         List<Long> evidence = new ArrayList<>(candidate.evidenceSequences());
         evidence.add(sourceSequence);
-        return new MemoryItem(candidate.topic(), new Scope(workspace), candidate.text(), evidence);
+        return new MemoryFact(candidate.topic(), new Scope(workspace), candidate.text(), evidence);
     }
 
     /**

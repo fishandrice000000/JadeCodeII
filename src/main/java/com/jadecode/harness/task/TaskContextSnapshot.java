@@ -10,7 +10,7 @@ import java.util.Objects;
 import java.util.Optional;
 
 /**
- * Executor 自动装入的完整 Task 快照，消息正文只展开当前 Workspace 可见的内容。
+ * Executor 自动装入的 Task 目录，消息正文列出共享和当前 Workspace 的主题与读取提示。
  *
  * @param taskId 会话固定绑定的 Task ID
  * @param version 已发布的快照版本
@@ -63,13 +63,14 @@ public record TaskContextSnapshot(String taskId, long version, long contentVersi
     }
 
     /**
-     * 描述本次自动注入在 Executor Turn 输入快照中的位置。
+     * 描述本次 Executor Turn 实际可见的目录及其来源。
      *
      * @param taskId 被注入的 Task ID
      * @param version 被注入的发布版本
      * @param messageIndex 自动快照在输入消息列表中从零开始的下标
+     * @param firstUse 目录在本轮新增时为真，复用摘要后的历史位置时为假
      */
-    public record Injection(String taskId, long version, int messageIndex) {
+    public record Injection(String taskId, long version, int messageIndex, boolean firstUse) {
 
         /**
          * 保存随 Turn 提交的 Task 版本及输入消息位置。
@@ -77,6 +78,7 @@ public record TaskContextSnapshot(String taskId, long version, long contentVersi
          * @param taskId 被注入的 Task ID
          * @param version 被注入的发布版本
          * @param messageIndex 自动快照在输入消息列表中从零开始的下标
+         * @param firstUse 本轮是否首次放入这份目录
          * @throws IllegalArgumentException Task 身份、版本或下标不合法
          */
         public Injection {

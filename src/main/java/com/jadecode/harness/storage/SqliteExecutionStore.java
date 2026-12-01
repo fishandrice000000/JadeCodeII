@@ -28,6 +28,7 @@ import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 
 /**
@@ -652,7 +653,7 @@ public final class SqliteExecutionStore implements ExecutionStore {
      * @param request 带有输入快照及稳定位置的 Executor 请求，验收 ID 为空
      * @param includedMessageIds 本次纳入的待处理会话消息 ID，按会话消息序号排列
      * @param goal 本批消息和此前实际纳入的消息所确定的目标，尚未设置时为空
-     * @param taskInjection 自动快照在本次输入中的位置，没有新增快照时为空
+     * @param taskInjection 自动目录在本次输入中的位置，缺少目录时为空
      * @throws NoSuchElementException 请求归属的 run 或指定消息不存在
      * @throws IllegalArgumentException 请求带有验收 ID，消息或目标不满足纳入条件，或自动注入的归属、位置或消息形状不合法
      * @throws IllegalStateException run 未处于进行中、已登记中止意图、请求身份或位置已登记，或指定消息已纳入
@@ -777,6 +778,35 @@ public final class SqliteExecutionStore implements ExecutionStore {
             db.appendSessionReplayEntry(jdbc, sessionId, position, CommitLogJson.TASK_CONTEXT_WAIT_KIND,
                     wait.id(), CommitLogJson.writeTimelineEvent(wait));
             return null;
+        });
+    }
+
+    /**
+     * 按原请求保存的目录下标读取版本，恢复工具批次时也使用当时的输入。
+     *
+     * @param requestId 工具调用所属回复的模型请求 ID
+     * @return 该输入所见目录的版本，未记录目录时为空
+     */
+    @Override
+    public OptionalLong readTaskDirectoryVersion(String requestId) {
+        return database.read(db -> {
+            try (PreparedStatement find = db.jdbc().prepareStatement(
+                    """
+                            SELECT json_extract(input_snapshot,
+                                '$.messages[' || json_extract(input_snapshot, '$.taskDirectoryIndex') || '].taskInjection.version')
+                            FROM executor_turns WHERE id = ?
+                            """)) {
+                find.setString(1, requestId);
+                try (ResultSet rows = find.executeQuery()) {
+                    if (rows.next()) {
+                        long version = rows.getLong(1);
+                        if (!rows.wasNull()) {
+                            return OptionalLong.of(version);
+                        }
+                    }
+                    return OptionalLong.empty();
+                }
+            }
         });
     }
 
@@ -1752,7 +1782,7 @@ public final class SqliteExecutionStore implements ExecutionStore {
      *
      * @param jdbc 写事务使用的连接
      * @param request 已校验的请求位置及完整输入
-     * @param injection 本轮新注入的 Task 快照位置，Verifier 或未注入时为空
+     * @param injection 本轮实际可见的 Task 目录位置，Verifier 或缺少目录时为空
      * @param goal Executor 输入绑定的 Run 目标，Verifier 或无目标时为空
      * @throws SQLException 请求无法写入
      */
@@ -1793,8 +1823,9 @@ public final class SqliteExecutionStore implements ExecutionStore {
             throw new IllegalArgumentException("自动快照不属于当前 Session 的 Task");
         }
         int index = injection.messageIndex();
-        if (index != request.input().messages().size() - includedCount - 1) {
-            throw new IllegalArgumentException("自动快照应位于本次纳入的会话消息之前");
+        int lastPosition = request.input().messages().size() - includedCount - 1;
+        if (index > lastPosition || (injection.firstUse() && index != lastPosition)) {
+            throw new IllegalArgumentException("Task 目录位置无效，新目录应紧邻本次纳入的会话消息");
         }
         TaskContextSnapshot.requireSnapshotMessage(request.input().messages().get(index));
         try (PreparedStatement find = jdbc.prepareStatement(

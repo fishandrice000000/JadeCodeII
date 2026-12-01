@@ -114,7 +114,7 @@ final class WebViews {
     static List<WebDtos.MemoryItemView> memory(List<MemoryItem> items) {
         List<WebDtos.MemoryItemView> views = new ArrayList<>();
         for (MemoryItem item : items) {
-            views.add(new WebDtos.MemoryItemView(item.topic(), scope(item.scope()), item.text(),
+            views.add(new WebDtos.MemoryItemView(item.topic(), scope(item.scope()), item.readWhen(), item.text(),
                     item.evidenceSequences()));
         }
         return views;
@@ -194,7 +194,8 @@ final class WebViews {
     static WebDtos.MemoryEditView edit(MemoryEdit edit) {
         boolean removed = edit.kind() == MemoryEdit.Kind.REMOVE;
         return new WebDtos.MemoryEditView(edit.kind().name(), edit.topic(), scope(edit.scope()),
-                removed ? null : edit.text(), edit.reason().isBlank() ? null : edit.reason(),
+                removed ? null : edit.readWhen(), removed ? null : edit.text(),
+                edit.reason().isBlank() ? null : edit.reason(),
                 edit.evidenceSequences(), edit.sourceMaterials());
     }
 

@@ -24,6 +24,8 @@ import com.jadecode.harness.session.Session;
 import com.jadecode.harness.session.SessionMessage;
 import com.jadecode.harness.storage.ExecutionStore.MessageReceipt;
 import com.jadecode.harness.storage.ExecutionStore.StartResult;
+import com.jadecode.harness.storage.HistoryReader.Evidence;
+import com.jadecode.harness.storage.HistoryReader.ModelTurn;
 import com.jadecode.harness.storage.HistoryReader.SessionHistory;
 import com.jadecode.harness.storage.SqliteDatabase;
 import com.jadecode.harness.storage.SqliteExecutionStore;
@@ -32,6 +34,8 @@ import com.jadecode.harness.storage.SqliteTaskStore;
 import com.jadecode.harness.task.TaskMemoryExtractor.RolloutContext;
 import com.jadecode.harness.task.TaskStore.RolloutSummary;
 import com.jadecode.harness.task.TaskStore.HistoryRange;
+import com.jadecode.harness.task.TaskStore.MemoryItem;
+import com.jadecode.harness.task.TaskStore.Scope;
 import com.jadecode.harness.task.TaskStore.NewTask;
 import com.jadecode.harness.task.TaskStore.RolloutRequest;
 import com.jadecode.harness.task.TaskStore.TaskDefinition;
@@ -43,6 +47,9 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.Map;
+import java.util.Set;
+import java.util.HashSet;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -115,7 +122,9 @@ class StandardTaskMemoryExtractorTest {
     @Test
     void recordSchemaRequiresEvidencePerItem() throws Exception {
         try (Fixture fixture = new Fixture(folder)) {
-            ModelInput input = TaskRolloutPrompts.prepare(fixture.contextA(), fixture.settings()).input();
+            ModelInput input = TaskRolloutPrompts
+                    .prepare(fixture.contextA(), fixture.settings(), fixture.settings().existingTopicBudgetTokens())
+                    .input();
             assertTrue(input.systemInstructions().contains("最多记录 " + fixture.settings().maxSummaryItems() + " 条事实"));
             ObjectNode schema = input.tools().getFirst().inputSchema();
             JsonNode item = schema.path("properties").path("items").path("items");
@@ -125,6 +134,74 @@ class StandardTaskMemoryExtractorTest {
             assertEquals(1, item.path("properties").path("evidenceSequences").path("minItems").asInt());
             assertFalse(schema.path("properties").path("items").has("minItems"));
         }
+    }
+
+    /**
+     * 验证主题按作用域分组、预算边界和省略数，并确认固定开销取实际清单长度。
+     *
+     * @throws Exception 建库或读取会话材料失败
+     */
+    @Test
+    void groupsTopicsAndCountsOnlyRenderedText() throws Exception {
+        Path path = folder.resolve("workspace-name-that-exceeds-the-smallest-topic-budget");
+        Scope workspace = Scope.of(path);
+        List<MemoryItem> topics = List.of(
+                new MemoryItem("a", workspace, "读提示", "条目机密正文", List.of(1L)),
+                new MemoryItem("回滚", Scope.shared(), "查事务", "共享正文", List.of(2L)),
+                new MemoryItem("b", workspace, "核对局部规则", "其他正文", List.of(3L)));
+        String full = TaskRolloutPrompts.topics(topics, 16_000);
+        assertEquals("已有主题（共3，已列3，省略0）\n" + path + ":\n- a\n- b\n共享:\n- 回滚\n", full);
+        int exact = com.jadecode.harness.model.ModelInputTokenEstimator.estimateText(full);
+        assertEquals(full, TaskRolloutPrompts.topics(topics, exact));
+        String partial = TaskRolloutPrompts.topics(topics, TaskMaintenanceSettings.MIN_TOPIC_BUDGET_TOKENS);
+        assertEquals("已有主题（共3，已列1，省略2）\n共享:\n- 回滚\n", partial);
+        try (Fixture fixture = new Fixture(folder)) {
+            var narrow = fixture.settings();
+            var wide = new TaskMaintenanceSettings.ExtractionSettings(narrow.attemptLimit(), narrow.inputWindowTokens(),
+                    narrow.toolResultExcerptChars(), 16_000, narrow.maxSummaryItems(), narrow.instructions(),
+                    narrow.modelOptions());
+            assertEquals(TaskRolloutPrompts.fixedTokens(fixture.contextA(), narrow),
+                    TaskRolloutPrompts.fixedTokens(fixture.contextA(), wide));
+        }
+    }
+
+    /**
+     * 用同批混合工具调用核对写入参数、乱序回执的证据号、失败、截断和缺失结果。
+     */
+    @Test
+    void pairsWriteOperationsWithTheirActualReceipts() {
+        var nodes = JsonNodeFactory.instance;
+        var write = new ToolCallBlock("w", "write_file",
+                nodes.objectNode().put("path", "A").put("content", "new-file"));
+        ObjectNode editArgs = nodes.objectNode().put("path", "B");
+        editArgs.putArray("edits").addObject().put("oldText", "before").put("newText", "after");
+        var edit = new ToolCallBlock("e", "edit_file", editArgs);
+        var pending = new ToolCallBlock("p", "write_file",
+                nodes.objectNode().put("path", "C").put("content", "pending"));
+        var search = new ToolCallBlock("s", "task_memory_search",
+                nodes.objectNode().put("query", "hidden-search-term"));
+        var reply = new StoredModelReply("r", "mr", new Message(Message.Role.ASSISTANT,
+                List.of(write, edit, pending, search), Optional.empty()),
+                List.of(new ToolCall("w-call", "r", 0), new ToolCall("e-call", "r", 1),
+                        new ToolCall("p-call", "r", 2), new ToolCall("s-call", "r", 3)));
+        var succeeded = new ToolResult("w-call", ToolResult.Status.SUCCESS, "written", ToolResult.Source.WORKER,
+                Optional.empty());
+        var failed = new ToolResult("e-call", ToolResult.Status.FAILURE, "edit failed", ToolResult.Source.WORKER,
+                Optional.empty());
+        var searched = new ToolResult("s-call", ToolResult.Status.SUCCESS, "hidden-result", ToolResult.Source.HARNESS,
+                Optional.empty());
+        var turn = new ModelTurn("run", Optional.empty(), "mr", 1, Optional.of(new Evidence<>(1L, reply)),
+                List.of(new Evidence<>(4L, searched), new Evidence<>(3L, failed), new Evidence<>(2L, succeeded)));
+        Set<Long> presented = new HashSet<>();
+        String text = TaskRolloutPrompts.turnBlock(turn, List.of(), Map.of(), 7, presented);
+        assertTrue(text.contains(write.arguments() + "（回执 #2）"));
+        assertTrue(text.contains(edit.arguments() + "（回执 #3）"));
+        assertTrue(text.contains(pending.arguments() + "（尚未提交结果）"));
+        assertTrue(text.contains("[#2] 结果 write_file 状态 SUCCESS"));
+        assertTrue(text.contains("[#3] 结果 edit_file 状态 FAILURE"));
+        assertTrue(text.contains("提炼片段已截断"));
+        assertFalse(text.contains("hidden"));
+        assertEquals(Set.of(1L, 2L, 3L), presented);
     }
 
     /**
@@ -279,7 +356,7 @@ class StandardTaskMemoryExtractorTest {
          * @return rollout 请求
          */
         private RolloutRequest requestA() {
-            return tasks.registerRolloutGroups(sessionA.id(), List.of(new HistoryRange(sessionA.id(), 0, 3)))
+            return tasks.registerRolloutGroups(sessionA.id(), List.of(new HistoryRange(sessionA.id(), 0, 3)), 1, 200)
                     .getFirst();
         }
 
@@ -300,7 +377,7 @@ class StandardTaskMemoryExtractorTest {
          * @return rollout 请求
          */
         private RolloutRequest internalRequest() {
-            return tasks.registerRolloutGroups(sessionC.id(), List.of(new HistoryRange(sessionC.id(), 0, 3)))
+            return tasks.registerRolloutGroups(sessionC.id(), List.of(new HistoryRange(sessionC.id(), 0, 3)), 1, 200)
                     .getFirst();
         }
 

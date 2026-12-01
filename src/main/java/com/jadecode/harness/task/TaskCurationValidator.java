@@ -4,6 +4,7 @@ import com.jadecode.harness.task.MemoryCurator.CurationContext;
 import com.jadecode.harness.task.MemoryCurator.CurationSubmission;
 import com.jadecode.harness.task.MemoryCurator.SummaryMaterial;
 import com.jadecode.harness.task.TaskStore.MemoryEdit;
+import com.jadecode.harness.task.TaskStore.MemoryFact;
 import com.jadecode.harness.task.TaskStore.MemoryItem;
 import com.jadecode.harness.task.TaskStore.MemoryNote;
 import com.jadecode.harness.task.TaskStore.Scope;
@@ -99,7 +100,7 @@ public final class TaskCurationValidator {
         for (Map.Entry<String, SummaryMaterial> entry : summaries.entrySet()) {
             Set<Long> evidence = new HashSet<>();
             Map<Long, Set<Scope>> scopes = new HashMap<>();
-            for (MemoryItem item : entry.getValue().summary().items()) {
+            for (MemoryFact item : entry.getValue().summary().items()) {
                 evidence.addAll(item.evidenceSequences());
                 for (Long sequence : item.evidenceSequences()) {
                     scopes.computeIfAbsent(sequence, ignored -> new HashSet<>()).add(item.scope());
@@ -109,7 +110,7 @@ public final class TaskCurationValidator {
             materialEvidenceScopes.put(entry.getKey(), scopes);
         }
         for (Map.Entry<String, MemoryNote> entry : notes.entrySet()) {
-            MemoryItem candidate = entry.getValue().candidate();
+            MemoryFact candidate = entry.getValue().candidate();
             materialEvidence.put(entry.getKey(), Set.copyOf(candidate.evidenceSequences()));
             Map<Long, Set<Scope>> scopes = new HashMap<>();
             for (Long sequence : candidate.evidenceSequences()) {
@@ -123,7 +124,7 @@ public final class TaskCurationValidator {
         }
         for (SummaryMaterial material : context.summaries()) {
             workspaces.add(material.workspace().toAbsolutePath().normalize());
-            for (MemoryItem item : material.summary().items()) {
+            for (MemoryFact item : material.summary().items()) {
                 item.scope().workspace().ifPresent(workspaces::add);
             }
         }

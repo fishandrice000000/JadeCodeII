@@ -16,6 +16,9 @@ import java.util.Set;
  */
 public final class TaskMemoryEditor {
 
+    /** 单个发布版本所有作用域正文合计可使用的 Unicode 码点数。 */
+    static final int MAX_BODY_CODE_POINTS = 100_000;
+
     /** 生成模型可据此修正调用的错误回执。 */
     private static final TaskCurationDiagnostics DIAGNOSTICS = new StandardTaskCurationDiagnostics();
 
@@ -29,7 +32,7 @@ public final class TaskMemoryEditor {
      * @param base 发布基线中的记忆
      * @param edits 按提交顺序排列的改动
      * @return 应用改动后的完整记忆
-     * @throws IllegalArgumentException 目标重复、目标不存在、新增已存在，或最终出现重复条目
+     * @throws IllegalArgumentException 目标重复、目标不存在、新增已存在，最终出现重复条目，或正文总量超过上限
      */
     public static List<MemoryItem> apply(List<MemoryItem> base, List<MemoryEdit> edits) {
         Objects.requireNonNull(base, "base");
@@ -48,7 +51,7 @@ public final class TaskMemoryEditor {
                     if (index >= 0) {
                         throw new IllegalArgumentException("新增的记忆条目已经存在: " + edit.topic());
                     }
-                    memory.add(new MemoryItem(edit.topic(), edit.scope(), edit.text(),
+                    memory.add(new MemoryItem(edit.topic(), edit.scope(), edit.readWhen(), edit.text(),
                             edit.evidenceSequences()));
                 }
                 case UPDATE -> {
@@ -56,7 +59,7 @@ public final class TaskMemoryEditor {
                         throw new IllegalArgumentException(
                                 DIAGNOSTICS.missingTarget(changeIndex, edit.topic(), edit.scope()));
                     }
-                    memory.set(index, new MemoryItem(edit.topic(), edit.scope(), edit.text(),
+                    memory.set(index, new MemoryItem(edit.topic(), edit.scope(), edit.readWhen(), edit.text(),
                             edit.evidenceSequences()));
                 }
                 case REMOVE -> {
@@ -69,10 +72,16 @@ public final class TaskMemoryEditor {
             }
         }
         Set<Target> keys = new HashSet<>();
+        long bodySize = 0;
         for (MemoryItem item : memory) {
+            bodySize += item.text().codePointCount(0, item.text().length());
             if (!keys.add(new Target(item.topic(), item.scope()))) {
                 throw new IllegalArgumentException("Task 记忆存在重复条目: " + item.topic());
             }
+        }
+        if (bodySize > MAX_BODY_CODE_POINTS) {
+            throw new IllegalArgumentException("正文 " + bodySize + "，上限 " + MAX_BODY_CODE_POINTS
+                    + "，还需压减 " + (bodySize - MAX_BODY_CODE_POINTS) + " 个 Unicode 码点");
         }
         return List.copyOf(memory);
     }

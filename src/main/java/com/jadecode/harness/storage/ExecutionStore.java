@@ -16,6 +16,7 @@ import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 
 /**
  * 提供 Session 受理、run 推进及模型和工具断点的持久化操作。
@@ -186,7 +187,7 @@ public interface ExecutionStore extends FileEditIntentStore {
      * @param request 带有输入快照及稳定位置的 Executor 请求，验收 ID 为空
      * @param includedMessageIds 本次纳入的待处理会话消息 ID，按会话消息序号排列
      * @param goal 根据本次纳入消息和此前已纳入消息确定的 run 目标，尚无目标时为空
-     * @param taskInjection 与输入和消息关联一起提交的自动快照位置，本次未注入时为空
+     * @param taskInjection 与输入和消息关联一起提交的目录位置，本次缺少目录时为空
      * @throws NoSuchElementException 请求归属的 run 或指定消息不存在
      * @throws IllegalArgumentException 请求带有验收 ID，消息、目标或自动注入的位置和归属不合法
      * @throws IllegalStateException run 未处于进行中、已登记中止意图、请求身份或位置已登记，或指定消息已纳入
@@ -241,6 +242,14 @@ public interface ExecutionStore extends FileEditIntentStore {
      * @return 已提交的请求进度，请求不存在时返回空值
      */
     Optional<ModelProgress> readTurnProgress(String requestId);
+
+    /**
+     * 读取 Executor 原请求实际看见的目录版本，供该回复中的搜索在恢复后仍查询同一版本。
+     *
+     * @param requestId 工具调用所属回复的模型请求 ID
+     * @return 输入快照中标记的目录版本，请求或目录缺失时为空
+     */
+    OptionalLong readTaskDirectoryVersion(String requestId);
 
     /**
      * 按 run 查找 Executor 最近的模型请求及其已提交的进度。

@@ -44,14 +44,16 @@ def continuation_script():
             {"topic": "结算规则", "scope": "shared", "text": "输出 ok，规则编号 benchmark-rule-42",
              "evidenceSequences": [1]}
         ]),
-        "mr-run-2-t1": tool("write_file", path="app.txt", content="ok"),
-        "mr-run-2-t2": reply({"type": "text", "text": "完成"}),
+        "mr-run-2-t1": tool("task_memory_search", query="结算"),
+        "mr-run-2-t2": tool("read_task_memory", version=2, scope="shared", topic="结算规则"),
+        "mr-run-2-t3": tool("write_file", path="app.txt", content="ok"),
+        "mr-run-2-t4": reply({"type": "text", "text": "完成"}),
     }
     curator = [
         {"taskId": "task-1", "turn": 1, "attempts": tool("read_material", materialId="rollout:rollout-1")},
         {"taskId": "task-1", "turn": 2, "attempts": tool(
             "submit_task_memory", baselineVersion=1, reviewedMaterials=["rollout:rollout-1"], changes=[
-                {"kind": "add", "topic": "结算规则", "scope": "shared",
+                {"kind": "add", "topic": "结算规则", "scope": "shared", "readWhen": "写交付输出前查看",
                  "text": "输出 ok，规则编号 benchmark-rule-42", "evidenceSequences": [1],
                  "sourceMaterials": ["rollout:rollout-1"]}
             ])},
@@ -104,7 +106,14 @@ def run_benchmark(root, repository, profile, script, limit, sessions):
             first_input = db.execute("""
                 SELECT input_snapshot FROM executor_turns WHERE executor_run_id = 'run-2' AND turn_no = 1
             """).fetchone()[0]
-            assert "benchmark-rule-42" in first_input
+            assert "写交付输出前查看" in first_input and "benchmark-rule-42" not in first_input
+            reads = result["trace"]["tasks"][0]["runs"][1]["tool_readbacks"]
+            assert [(entry["tool_name"], entry["status"]) for entry in reads] == [
+                ("task_memory_search", "SUCCESS"), ("read_task_memory", "SUCCESS")]
+            after_read = db.execute("""
+                SELECT input_snapshot FROM executor_turns WHERE executor_run_id = 'run-2' AND turn_no = 3
+            """).fetchone()[0]
+            assert "benchmark-rule-42" in after_read
         if profile == "same-session":
             first_input = db.execute("""
                 SELECT input_snapshot FROM executor_turns WHERE executor_run_id = 'run-2' AND turn_no = 1
@@ -285,6 +294,7 @@ def main():
         script["requests"]["mr-run-2-t1"] = [
             retryable, *tool("edit_file", path="app.txt", edits=[{"oldText": "draft", "newText": "ok"}]),
         ]
+        script["requests"]["mr-run-2-t2"] = reply({"type": "text", "text": "完成"})
         same = run_benchmark(root, repository, "same-session", script, 8,
                              [["请先准备初稿 same-session-user-cue", "直接交付最终版本"]])
         assert same["status"] == "PASSED"

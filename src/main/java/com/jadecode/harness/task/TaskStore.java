@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.regex.Pattern;
 
 /** 保存 Task、Session 的固定归属、rollout 请求与摘要、候选笔记和不可变版本。 */
 public interface TaskStore {
@@ -80,7 +81,7 @@ public interface TaskStore {
      * @throws IllegalArgumentException 候选内容不合法，或候选 Workspace 与来源 Session 不一致
      * @throws IllegalStateException 同一调用已保存不同内容
      */
-    MemoryNote saveMemoryNote(String toolCallId, MemoryItem candidate);
+    MemoryNote saveMemoryNote(String toolCallId, MemoryFact candidate);
 
     /**
      * 读取 Session 的 rollout 登记游标和当前最大原始证据序号。
@@ -98,11 +99,14 @@ public interface TaskStore {
      *
      * @param sessionId 来源 Session ID
      * @param groups 按证据序号从旧到新排列的非空区间组
+     * @param baselineVersion 规划本批分组时使用的 Task 版本
+     * @param topicBudgetTokens 登记时渲染主题清单使用的估算 token 上限
      * @return 按登记顺序排列的请求，空列表入参返回空列表
      * @throws NoSuchElementException Session 不存在
      * @throws IllegalArgumentException 区间不连续、超出证据范围或与已登记位置冲突
      */
-    List<RolloutRequest> registerRolloutGroups(String sessionId, List<HistoryRange> groups);
+    List<RolloutRequest> registerRolloutGroups(String sessionId, List<HistoryRange> groups, long baselineVersion,
+            int topicBudgetTokens);
 
     /**
      * 列出绑定到同一 Task 的全部 Session，用于补登记遗漏区间和跨 Session 读取材料。
@@ -185,7 +189,7 @@ public interface TaskStore {
      * @throws NoSuchElementException 请求不存在
      * @throws IllegalStateException 请求已经完成，或同一请求已保存不同摘要
      */
-    RolloutSummary saveRolloutSummary(String requestId, List<MemoryItem> items);
+    RolloutSummary saveRolloutSummary(String requestId, List<MemoryFact> items);
 
     /**
      * 在同一事务校验基线版本、保存完整不可变快照与变更记录、推进当前版本，
@@ -346,17 +350,17 @@ public interface TaskStore {
     }
 
     /**
-     * 表示一项候选或已发布的语义记忆。
+     * 表示 rollout 摘要或候选笔记提供的事实和依据。
      *
      * @param topic 用于识别并合并同一事项的主题
      * @param scope 该结论适用的 Workspace；空值表示共享范围
      * @param text 计划、进展、决策或阻塞等语义内容
      * @param evidenceSequences 支持结论的原始证据序号，按升序排列
      */
-    record MemoryItem(String topic, Scope scope, String text, List<Long> evidenceSequences) {
+    record MemoryFact(String topic, Scope scope, String text, List<Long> evidenceSequences) {
 
         /**
-         * 保存一项语义记忆并规范化证据序号。
+         * 保存候选事实并规范化证据序号。
          *
          * @param topic 识别同一事项的主题
          * @param scope 该结论适用的 Workspace；空值表示共享范围
@@ -364,7 +368,7 @@ public interface TaskStore {
          * @param evidenceSequences 支持结论的原始证据序号
          * @throws IllegalArgumentException 主题或内容为空白，或证据序号不是正数
          */
-        public MemoryItem {
+        public MemoryFact {
             Objects.requireNonNull(topic, "topic");
             Objects.requireNonNull(scope, "scope");
             Objects.requireNonNull(text, "text");
@@ -379,6 +383,57 @@ public interface TaskStore {
                 }
             }
             evidenceSequences = evidenceSequences.stream().distinct().sorted().toList();
+        }
+    }
+
+    /**
+     * 保存随一个 Task 版本发布的条目与读取提示。
+     *
+     * @param topic 用于检索的主题
+     * @param scope 条目适用的范围
+     * @param readWhen 提示 Executor 何时读取正文
+     * @param text 该版本冻结的正文
+     * @param evidenceSequences 支持正文的原始证据序号
+     */
+    record MemoryItem(String topic, Scope scope, String readWhen, String text, List<Long> evidenceSequences) {
+
+        /** 匹配可将一个目录条目拆成多行的 Unicode 换行序列。 */
+        private static final Pattern LINE_BREAK = Pattern.compile("\\R");
+
+        /**
+         * 校验已发布条目并按升序保存去重后的证据。
+         *
+         * @param topic 用于检索的主题
+         * @param scope 条目适用的范围
+         * @param readWhen 提示 Executor 何时读取正文
+         * @param text 本版正文
+         * @param evidenceSequences 支持正文的原始证据序号
+         * @throws IllegalArgumentException 主题、读取提示或正文为空白，主题或提示含换行，或证据序号缺失或小于一
+         */
+        public MemoryItem {
+            topic = directoryLine("topic", topic);
+            readWhen = directoryLine("readWhen", readWhen);
+            MemoryFact fact = new MemoryFact(topic, scope, text, evidenceSequences);
+            evidenceSequences = fact.evidenceSequences();
+            if (evidenceSequences.isEmpty()) {
+                throw new IllegalArgumentException("已发布条目需要 evidenceSequences 证据序号: " + topic);
+            }
+        }
+
+        /**
+         * 检查目录字段只占一行并去掉首尾空白。
+         *
+         * @param field 供错误回执指明的字段名
+         * @param value Curator 提交或版本中保存的原始值
+         * @return 去掉首尾空白的单行文本
+         * @throws IllegalArgumentException 字段为空白或包含 Unicode 换行序列
+         */
+        private static String directoryLine(String field, String value) {
+            Objects.requireNonNull(value, field);
+            if (value.isBlank() || LINE_BREAK.matcher(value).find()) {
+                throw new IllegalArgumentException(field + " 必须是非空单行文本");
+            }
+            return value.strip();
         }
     }
 
@@ -454,7 +509,7 @@ public interface TaskStore {
      * @param sessionId 提出笔记的原 Session ID
      * @param candidate 供 Memory Curator 整理的候选，证据序号含原调用所在回复
      */
-    record MemoryNote(String toolCallId, String sessionId, MemoryItem candidate) {
+    record MemoryNote(String toolCallId, String sessionId, MemoryFact candidate) {
 
         /**
          * 保存候选笔记。
@@ -476,9 +531,12 @@ public interface TaskStore {
      * @param id rollout 请求的持久 ID
      * @param taskId 本次整理所属的 Task ID
      * @param range 供提炼使用的来源区间
+     * @param baselineVersion 规划分组时采用的不可变 Task 版本
+     * @param topicBudgetTokens 该版本主题清单的估算 token 上限
      * @param completed 该区间是否已通过发布事务纳入 Task
      */
-    record RolloutRequest(String id, String taskId, HistoryRange range, boolean completed) {
+    record RolloutRequest(String id, String taskId, HistoryRange range, long baselineVersion, int topicBudgetTokens,
+            boolean completed) {
 
         /**
          * 保存 rollout 请求。
@@ -486,12 +544,19 @@ public interface TaskStore {
          * @param id rollout 请求的持久 ID
          * @param taskId 本次整理所属的 Task ID
          * @param range 供提炼使用的来源区间
+         * @param baselineVersion 规划分组时采用的不可变 Task 版本
+         * @param topicBudgetTokens 该版本主题清单的估算 token 上限
          * @param completed 该区间是否已通过发布事务纳入 Task
+         * @throws IllegalArgumentException 基线版本无效或预算不足以容纳主题计数
          */
         public RolloutRequest {
             Objects.requireNonNull(id, "id");
             Objects.requireNonNull(taskId, "taskId");
             Objects.requireNonNull(range, "range");
+            if (baselineVersion < 1 || topicBudgetTokens < TaskMaintenanceSettings.MIN_TOPIC_BUDGET_TOKENS) {
+                throw new IllegalArgumentException(
+                        "rollout 登记需要正数版本，主题预算至少为 " + TaskMaintenanceSettings.MIN_TOPIC_BUDGET_TOKENS);
+            }
         }
     }
 
@@ -501,7 +566,7 @@ public interface TaskStore {
      * @param requestId 对应的原 rollout 请求 ID
      * @param items 候选结论、适用范围和证据
      */
-    record RolloutSummary(String requestId, List<MemoryItem> items) {
+    record RolloutSummary(String requestId, List<MemoryFact> items) {
 
         /**
          * 保存提炼结果。
@@ -573,12 +638,13 @@ public interface TaskStore {
      * @param kind 改动类型
      * @param topic 目标条目的主题
      * @param scope 目标条目的适用范围
+     * @param readWhen 新增或更新时给出的读取提示，移除时为空
      * @param text 新增或更新后的正文，移除时为空文本
      * @param evidenceSequences 支持结论或移除的依据
      * @param reason 改动说明，移除时必须非空
      * @param sourceMaterials 本次改动依据的材料标识，可以为空
      */
-    record MemoryEdit(Kind kind, String topic, Scope scope, String text, List<Long> evidenceSequences,
+    record MemoryEdit(Kind kind, String topic, Scope scope, String readWhen, String text, List<Long> evidenceSequences,
             String reason, List<String> sourceMaterials) {
 
         /**
@@ -587,6 +653,7 @@ public interface TaskStore {
          * @param kind 改动类型
          * @param topic 目标条目的主题
          * @param scope 目标条目的适用范围
+         * @param readWhen 新增或更新时给出的读取提示
          * @param text 新增或更新后的正文，移除时为空文本
          * @param evidenceSequences 支持结论或移除的依据
          * @param reason 改动说明
@@ -595,16 +662,13 @@ public interface TaskStore {
          */
         public MemoryEdit {
             Objects.requireNonNull(kind, "kind");
-            Objects.requireNonNull(topic, "topic");
+            topic = MemoryItem.directoryLine("topic", topic);
             Objects.requireNonNull(scope, "scope");
+            readWhen = kind == Kind.REMOVE ? "" : MemoryItem.directoryLine("readWhen", readWhen);
             Objects.requireNonNull(text, "text");
             Objects.requireNonNull(reason, "reason");
-            topic = topic.strip();
             evidenceSequences = List.copyOf(evidenceSequences);
             sourceMaterials = List.copyOf(sourceMaterials);
-            if (topic.isBlank()) {
-                throw new IllegalArgumentException("Memory edit topic cannot be blank");
-            }
             if (evidenceSequences.isEmpty()) {
                 throw new IllegalArgumentException("Memory edit requires evidence");
             }
@@ -632,14 +696,15 @@ public interface TaskStore {
          *
          * @param topic 新条目的主题
          * @param scope 新条目的适用范围
+         * @param readWhen 新增或更新时给出的读取提示
          * @param text 新条目正文
          * @param evidence 支持结论的证据
          * @param sourceMaterials 依据的材料标识
          * @return 新增改动
          */
-        public static MemoryEdit add(String topic, Scope scope, String text, List<Long> evidence,
+        public static MemoryEdit add(String topic, Scope scope, String readWhen, String text, List<Long> evidence,
                 List<String> sourceMaterials) {
-            return new MemoryEdit(Kind.ADD, topic, scope, text, evidence, "", sourceMaterials);
+            return new MemoryEdit(Kind.ADD, topic, scope, readWhen, text, evidence, "", sourceMaterials);
         }
 
         /**
@@ -647,14 +712,15 @@ public interface TaskStore {
          *
          * @param topic 目标条目的主题
          * @param scope 目标条目的适用范围
+         * @param readWhen 新增或更新时给出的读取提示
          * @param text 更新后的正文
          * @param evidence 支持结论的证据
          * @param sourceMaterials 依据的材料标识
          * @return 更新改动
          */
-        public static MemoryEdit update(String topic, Scope scope, String text, List<Long> evidence,
+        public static MemoryEdit update(String topic, Scope scope, String readWhen, String text, List<Long> evidence,
                 List<String> sourceMaterials) {
-            return new MemoryEdit(Kind.UPDATE, topic, scope, text, evidence, "", sourceMaterials);
+            return new MemoryEdit(Kind.UPDATE, topic, scope, readWhen, text, evidence, "", sourceMaterials);
         }
 
         /**
@@ -669,7 +735,7 @@ public interface TaskStore {
          */
         public static MemoryEdit remove(String topic, Scope scope, String reason, List<Long> evidence,
                 List<String> sourceMaterials) {
-            return new MemoryEdit(Kind.REMOVE, topic, scope, "", evidence, reason, sourceMaterials);
+            return new MemoryEdit(Kind.REMOVE, topic, scope, "", "", evidence, reason, sourceMaterials);
         }
 
         /** 改动类型。 */

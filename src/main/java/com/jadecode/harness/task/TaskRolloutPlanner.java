@@ -22,7 +22,7 @@ import java.util.Optional;
 
 /**
  * 把尚未登记的 Session 证据按完整 turn 划分为 rollout 分组。
- * 固定输入先预留 Task 定义、已有主题和提炼指令的窗口，再从旧到新装入 turn；
+ * 固定输入按该版本的 Task 定义、实际主题清单和提炼指令估算，再从旧到新装入 turn；
  * 下一个 turn 放不下时在当前 turn 末尾切分。长工具输出按片段计入估算。
  */
 final class TaskRolloutPlanner {

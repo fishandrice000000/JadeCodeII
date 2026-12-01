@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import com.jadecode.harness.model.ModelCalls;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.jadecode.harness.model.ContentBlock;
 import com.jadecode.harness.model.ContentBlock.TextBlock;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
@@ -25,6 +26,7 @@ import com.jadecode.harness.model.TokenUsage;
 import com.jadecode.harness.task.MemoryCurator.CurationContext;
 import com.jadecode.harness.task.MemoryCurator.CurationSubmission;
 import com.jadecode.harness.task.TaskMaintenanceSettings.CurationSettings;
+import com.jadecode.harness.task.TaskStore.MemoryFact;
 import com.jadecode.harness.task.TaskStore.MemoryItem;
 import com.jadecode.harness.task.TaskStore.MemoryNote;
 import com.jadecode.harness.task.TaskStore.Scope;
@@ -70,6 +72,90 @@ class StandardMemoryCuratorTest {
         assertEquals(2, adapter.inputs().size());
         assertFalse(textOf(adapter.inputs().get(0)).contains("唯一材料正文标记-XYZ"));
         assertTrue(textOf(adapter.inputs().get(1)).contains("唯一材料正文标记-XYZ"));
+    }
+
+    /**
+     * 整份候选按 Unicode 码点计算，跨作用域的增改删均计入最终总量；
+     * 字段缺失与超额回执均允许本轮立即修订并重新提交。
+     */
+    @Test
+    void correctsRejectedReadHintAndCombinedBodyBudget() {
+        Scope workspace = Scope.of(folder);
+        MemoryItem retained = new MemoryItem("长期规则", Scope.shared(), "修改事务时读", "😀".repeat(99_997), List.of(1L));
+        MemoryItem obsolete = new MemoryItem("旧待办", workspace, "继续原阶段时读", "旧", List.of(2L));
+        TaskSnapshot base = new TaskSnapshot("task-1", 1, 1, new TaskDefinition("计划", List.of()),
+                List.of(retained, obsolete), List.of());
+        TaskCuratorTools tools = new TaskCuratorTools(new CurationContext(base, List.of(), List.of()), settings());
+        ObjectNode arguments = JsonNodeFactory.instance.objectNode().put("baselineVersion", 1);
+        arguments.putArray("reviewedMaterials");
+        ArrayNode changes = arguments.putArray("changes");
+        ObjectNode update = changes.addObject().put("kind", "update").put("topic", retained.topic())
+                .put("scope", "shared").put("text", retained.text() + "新");
+        update.putArray("evidenceSequences").add(1);
+        ObjectNode remove = changes.addObject().put("kind", "remove").put("topic", obsolete.topic())
+                .put("scope", "workspace").put("workspace", folder.toString()).put("reason", "待办已关闭");
+        remove.putArray("evidenceSequences").add(2);
+        ObjectNode add = changes.addObject().put("kind", "add").put("topic", "测试状态").put("scope", "workspace")
+                .put("workspace", folder.toString()).put("readWhen", "复查验收时读").put("text", "已验收");
+        add.putArray("evidenceSequences").add(2);
+        ToolResult missing = tools
+                .execute(new ToolCallBlock("missing", TaskCuratorTools.SUBMIT_TASK_MEMORY, arguments));
+        assertEquals(ToolResult.Status.FAILURE, missing.status());
+        assertTrue(missing.output().contains("changes[0]"));
+        assertTrue(missing.output().contains("readWhen"));
+        update.put("readWhen", "检查异常恢复时读");
+        ToolResult excessive = tools.execute(new ToolCallBlock("over", TaskCuratorTools.SUBMIT_TASK_MEMORY, arguments));
+        assertEquals(ToolResult.Status.FAILURE, excessive.status());
+        assertTrue(excessive.output().contains("100001"));
+        assertTrue(excessive.output().contains("还需压减 1 "));
+        assertTrue(tools.submission().isEmpty());
+
+        add.put("text", "通过");
+        ToolResult accepted = tools.execute(new ToolCallBlock("fixed", TaskCuratorTools.SUBMIT_TASK_MEMORY, arguments));
+        assertEquals(ToolResult.Status.SUCCESS, accepted.status(), accepted.output());
+        var plan = TaskCurationValidator.validate(new CurationContext(base, List.of(), List.of()),
+                tools.submission().orElseThrow(), java.util.Set.of(), 0);
+        assertEquals(List.of("长期规则", "测试状态"), plan.memory().stream().map(MemoryItem::topic).toList());
+        assertEquals(100_000,
+                plan.memory().stream().mapToInt(item -> item.text().codePointCount(0, item.text().length())).sum());
+    }
+
+    /**
+     * 目录字段的交叉行输入会退回 Curator，同行内的多句提示及多行正文可按结构入库。
+     */
+    @Test
+    void requiresSingleLineDirectoryFieldsAndAllowsMultilineBody() {
+        String body = "失败后回滚。\n保留原版本记录。";
+        String hint = "检查事务时读。复查错误恢复时也读。";
+        ObjectNode args = JsonNodeFactory.instance.objectNode().put("baselineVersion", 1);
+        args.putArray("reviewedMaterials").add("note:note-1");
+        ObjectNode add = args.putArray("changes").addObject().put("kind", "add").put("topic", "回滚")
+                .put("scope", "shared").put("readWhen", hint).put("text", body);
+        add.putArray("evidenceSequences").add(1);
+        add.putArray("sourceMaterials").add("note:note-1");
+        TaskCuratorTools tools = new TaskCuratorTools(context(), settings());
+        tools.execute(readCall("read", "note:note-1"));
+        tools.promotePendingReads();
+        for (String separator : List.of("\r", "\n", "\r\n", "\u000B", "\f", "\u0085", "\u2028", "\u2029")) {
+            for (String field : List.of("topic", "readWhen")) {
+                String original = add.path(field).textValue();
+                add.put(field, original + separator);
+                ToolResult rejected = tools
+                        .execute(new ToolCallBlock("rejected", TaskCuratorTools.SUBMIT_TASK_MEMORY, args));
+                assertEquals(ToolResult.Status.FAILURE, rejected.status());
+                assertTrue(rejected.output().contains("changes[0]"));
+                assertTrue(rejected.output().contains(field));
+                assertTrue(tools.submission().isEmpty());
+                add.put(field, original);
+            }
+        }
+        assertThrows(IllegalArgumentException.class,
+                () -> new MemoryItem("回滚", Scope.shared(), "复查\u2028事务", body, List.of(1L)));
+        ToolResult accepted = tools.execute(new ToolCallBlock("fixed", TaskCuratorTools.SUBMIT_TASK_MEMORY, args));
+        assertEquals(ToolResult.Status.SUCCESS, accepted.status(), accepted.output());
+        var stored = TaskMemoryEditor.apply(List.of(), tools.submission().orElseThrow().edits()).getFirst();
+        assertEquals(hint, stored.readWhen());
+        assertEquals(body, stored.text());
     }
 
     /**
@@ -210,11 +296,12 @@ class StandardMemoryCuratorTest {
      * @return Curator 输入
      */
     private static CurationContext longContext() {
-        MemoryItem item = new MemoryItem("候选主题".repeat(25), Scope.shared(),
+        MemoryItem item = new MemoryItem("候选主题".repeat(25), Scope.shared(), "复查长材料时读",
                 "长正文😀继续读取".repeat(27), List.of(1L));
         TaskSnapshot base = new TaskSnapshot("task-1", 1, 1,
                 new TaskDefinition("较长的任务定义".repeat(20), List.of()), List.of(item), List.of());
-        return new CurationContext(base, List.of(), List.of(new MemoryNote("note-1", "session-1", item)));
+        return new CurationContext(base, List.of(), List.of(new MemoryNote("note-1", "session-1",
+                new MemoryFact(item.topic(), item.scope(), item.text(), item.evidenceSequences()))));
     }
 
     /**
@@ -260,7 +347,7 @@ class StandardMemoryCuratorTest {
         TaskSnapshot base = new TaskSnapshot("task-1", 1, 1, new TaskDefinition("测试目标", List.of()),
                 List.of(), List.of());
         MemoryNote note = new MemoryNote("note-1", "session-1",
-                new MemoryItem("笔记", Scope.shared(), "唯一材料正文标记-XYZ", List.of(1L)));
+                new MemoryFact("笔记", Scope.shared(), "唯一材料正文标记-XYZ", List.of(1L)));
         return new CurationContext(base, List.of(), List.of(note));
     }
 

@@ -8,6 +8,7 @@ import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.jadecode.harness.task.TaskStore.HistoryRange;
 import com.jadecode.harness.task.TaskStore.MemoryEdit;
+import com.jadecode.harness.task.TaskStore.MemoryFact;
 import com.jadecode.harness.task.TaskStore.MemoryItem;
 import com.jadecode.harness.task.TaskStore.Scope;
 import java.nio.file.Path;
@@ -68,69 +69,137 @@ final class TaskJson {
     }
 
     /**
-     * 写入语义记忆列表。
+     * 写入已发布的条目，包括同一版本的读取提示。
      *
-     * @param items 待写入的记忆
-     * @return JSON 数组文本
+     * @param items 待写入的已发布记忆
+     * @return 条目数组的 JSON 文本
      */
     static String writeMemory(List<MemoryItem> items) {
         ArrayNode array = NODES.arrayNode();
         for (MemoryItem item : items) {
             ObjectNode object = array.addObject();
-            object.put("topic", item.topic());
-            item.scope().workspace().ifPresentOrElse(workspace -> object.put("workspace", workspace.toString()),
-                    () -> object.putNull("workspace"));
-            object.put("text", item.text());
-            ArrayNode evidence = object.putArray("evidenceSequences");
-            for (Long sequence : item.evidenceSequences()) {
-                evidence.add(sequence);
-            }
+            writeFact(object, item.topic(), item.scope(), item.text(), item.evidenceSequences());
+            object.put("readWhen", item.readWhen());
         }
         return array.toString();
     }
 
     /**
-     * 读取语义记忆列表。
+     * 写入一个 rollout 的候选事实列表。
      *
-     * @param text JSON 数组文本
-     * @return 按原顺序读取的记忆
-     * @throws IllegalStateException 文本结构不合法
+     * @param items 候选事实
+     * @return 候选数组的 JSON 文本
+     */
+    static String writeFacts(List<MemoryFact> items) {
+        ArrayNode array = NODES.arrayNode();
+        for (MemoryFact item : items) {
+            writeFact(array.addObject(), item.topic(), item.scope(), item.text(), item.evidenceSequences());
+        }
+        return array.toString();
+    }
+
+    /**
+     * 填入记忆正文与证据对应的公共字段。
+     *
+     * @param object 目标 JSON 对象
+     * @param topic 主题
+     * @param scope 适用范围
+     * @param text 正文
+     * @param evidenceSequences 原始证据序号
+     */
+    private static void writeFact(ObjectNode object, String topic, Scope scope, String text,
+            List<Long> evidenceSequences) {
+        object.put("topic", topic);
+        scope.workspace().ifPresentOrElse(workspace -> object.put("workspace", workspace.toString()),
+                () -> object.putNull("workspace"));
+        object.put("text", text);
+        ArrayNode evidence = object.putArray("evidenceSequences");
+        for (Long sequence : evidenceSequences) {
+            evidence.add(sequence);
+        }
+    }
+
+    /**
+     * 读取按发布顺序保存的记忆和读取提示。
+     *
+     * @param text 条目数组的 JSON 文本
+     * @return 已发布记忆列表
+     * @throws IllegalStateException 数据不是合法的已发布记忆数组
      */
     static List<MemoryItem> readMemory(String text) {
+        List<MemoryItem> items = new ArrayList<>();
+        for (JsonNode element : memoryArray(text)) {
+            MemoryFact fact = readFact(element);
+            items.add(new MemoryItem(fact.topic(), fact.scope(), textField(element, "readWhen"), fact.text(),
+                    fact.evidenceSequences()));
+        }
+        return List.copyOf(items);
+    }
+
+    /**
+     * 读取一个 rollout 的候选事实。
+     *
+     * @param text 候选数组的 JSON 文本
+     * @return 按原顺序读取的事实
+     * @throws IllegalStateException 候选事实数组结构不合法
+     */
+    static List<MemoryFact> readFacts(String text) {
+        List<MemoryFact> facts = new ArrayList<>();
+        for (JsonNode element : memoryArray(text)) {
+            facts.add(readFact(element));
+        }
+        return List.copyOf(facts);
+    }
+
+    /**
+     * 解析存储记忆或候选事实的 JSON 数组。
+     *
+     * @param text 数据库中的 JSON 文本
+     * @return 可逐项读取的数组
+     * @throws IllegalStateException 字段不是 JSON 数组
+     */
+    private static JsonNode memoryArray(String text) {
         JsonNode node = read(text);
         if (!node.isArray()) {
             throw new IllegalStateException("Task 记忆不是数组");
         }
-        List<MemoryItem> items = new ArrayList<>();
-        for (JsonNode element : node) {
-            if (!element.isObject()) {
-                throw new IllegalStateException("Task 记忆含非对象项");
-            }
-            String topic = textField(element, "topic");
-            String content = textField(element, "text");
-            JsonNode workspaceNode = element.get("workspace");
-            Optional<Path> workspace;
-            if (workspaceNode == null || workspaceNode.isNull()) {
-                workspace = Optional.empty();
-            } else if (workspaceNode.isTextual()) {
-                workspace = Optional.of(Path.of(workspaceNode.asText()));
-            } else {
-                throw new IllegalStateException("Task 记忆的 Workspace 不是文本");
-            }
-            JsonNode evidenceNode = element.get("evidenceSequences");
-            if (evidenceNode == null || !evidenceNode.isArray()) {
-                throw new IllegalStateException("Task 记忆缺少证据序号数组");
-            }
-            List<Long> evidence = new ArrayList<>();
-            for (JsonNode sequence : evidenceNode) {
-                if (!sequence.isIntegralNumber() || !sequence.canConvertToLong()) {
-                    throw new IllegalStateException("Task 记忆的证据序号不是整数");
-                }
-                evidence.add(sequence.asLong());
-            }
-            items.add(new MemoryItem(topic, new Scope(workspace), content, evidence));
+        return node;
+    }
+
+    /**
+     * 从单个记忆对象还原主题、作用域、正文和证据。
+     *
+     * @param element 表示一条事实的 JSON 对象
+     * @return 已校验的事实
+     * @throws IllegalStateException 缺少必需字段或字段类型错误
+     */
+    private static MemoryFact readFact(JsonNode element) {
+        if (!element.isObject()) {
+            throw new IllegalStateException("Task 记忆含非对象项");
         }
-        return List.copyOf(items);
+        String topic = textField(element, "topic");
+        String content = textField(element, "text");
+        JsonNode workspaceNode = element.get("workspace");
+        Optional<Path> workspace;
+        if (workspaceNode == null || workspaceNode.isNull()) {
+            workspace = Optional.empty();
+        } else if (workspaceNode.isTextual()) {
+            workspace = Optional.of(Path.of(workspaceNode.asText()));
+        } else {
+            throw new IllegalStateException("Task 记忆的 Workspace 不是文本");
+        }
+        JsonNode evidenceNode = element.get("evidenceSequences");
+        if (evidenceNode == null || !evidenceNode.isArray()) {
+            throw new IllegalStateException("Task 记忆缺少证据序号数组");
+        }
+        List<Long> evidence = new ArrayList<>();
+        for (JsonNode sequence : evidenceNode) {
+            if (!sequence.isIntegralNumber() || !sequence.canConvertToLong()) {
+                throw new IllegalStateException("Task 记忆的证据序号不是整数");
+            }
+            evidence.add(sequence.asLong());
+        }
+        return new MemoryFact(topic, new Scope(workspace), content, evidence);
     }
 
     /**
@@ -151,6 +220,7 @@ final class TaskJson {
             object.put("topic", edit.topic());
             edit.scope().workspace().ifPresentOrElse(workspace -> object.put("workspace", workspace.toString()),
                     () -> object.putNull("workspace"));
+            object.put("readWhen", edit.readWhen());
             object.put("text", edit.text());
             ArrayNode evidence = object.putArray("evidenceSequences");
             for (Long sequence : edit.evidenceSequences()) {
@@ -223,7 +293,8 @@ final class TaskJson {
                 }
                 sources.add(source.asText());
             }
-            edits.add(new MemoryEdit(kind, topic, new Scope(workspace), content, evidence, reason, sources));
+            edits.add(new MemoryEdit(kind, topic, new Scope(workspace), textField(element, "readWhen"), content,
+                    evidence, reason, sources));
         }
         return List.copyOf(edits);
     }

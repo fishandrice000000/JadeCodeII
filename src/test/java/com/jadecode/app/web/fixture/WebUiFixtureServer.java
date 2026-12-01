@@ -435,7 +435,7 @@ public final class WebUiFixtureServer {
             TaskDefinition taskOneV2 = new TaskDefinition("接入支付", List.of("不修改支付网关协议"));
             TaskSnapshot oneV1 = new TaskSnapshot("task-1", 1, 1, taskOneV1, List.of(), List.of());
             TaskSnapshot oneV2 = new TaskSnapshot("task-1", 2, 2, taskOneV2,
-                    List.of(new MemoryItem("接口约定", Scope.shared(),
+                    List.of(new MemoryItem("接口约定", Scope.shared(), "核对公共接口时读",
                             "回调地址统一使用 /payments/callback", List.of(1L, 2L))),
                     List.of(new HistoryRange("session-1", 0, 4)));
             latestTasks.put("task-1", oneV2);
@@ -444,7 +444,7 @@ public final class WebUiFixtureServer {
                     new VersionChange(1, "创建 Task", List.of(), List.of(), List.of(), List.of(), true, true),
                     new VersionChange(2, "用户更新共享目标与约束",
                             List.of(new HistoryRange("session-1", 0, 4)), List.of("rollout-1"), List.of(),
-                            List.of(MemoryEdit.update("接口约定", Scope.shared(),
+                            List.of(MemoryEdit.update("接口约定", Scope.shared(), "核对公共接口时读",
                                     "回调地址统一使用 /payments/callback", List.of(1L, 2L),
                                     List.of("rollout:rollout-1"))),
                             true, true))));

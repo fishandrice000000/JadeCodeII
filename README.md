@@ -63,7 +63,9 @@ java -cp "target/classes:$(cat target/test-classpath.txt)" com.jadecode.app.Loca
 
 **Task 维护配置**
 
-Executor 在 Run 开始、重新装入上下文和压缩后刷新 Task 记忆。完整快照在生效的 Turn 中放到保留历史之后、本轮待处理消息之前。同一版本仍在有效历史中时按原位置复用，已提交请求的重试直接使用原输入快照。
+Executor 在 Run 开始、重新装入上下文和成功压缩后刷新 Task 目录。每份新请求只呈现一份目录，保留目标、硬约束、共享和当前 Workspace 的全部主题及读取提示。已知主题用 `read_task_memory(version, scope, topic)` 精读，未知主题可用 `task_memory_search(query)` 搜索同一目录版本。显式指定版本或 `scope=all` 可以搜索历史或其他 Workspace。搜索与精读回执按页保存，普通续轮保留原文，成功摘要覆盖后才折叠。已保存请求的重试使用原输入。
+
+Extractor 从一个历史区间提炼候选事实。Curator 在冻结的 Task 基线上搜索与新证据相关的条目，更新过时要求并归并重复内容。同一发布版本中，共享和所有 Workspace 的正文合计上限为 100,000 个 Unicode 码点；提交超额时会收到实际值及差额，可在本轮继续修订。
 
 | `taskMaintenance` 下的键 | 默认值 | 作用 |
 | --- | --- | --- |
@@ -71,7 +73,7 @@ Executor 在 Run 开始、重新装入上下文和压缩后刷新 Task 记忆。
 | `extractionInputWindowTokens` | 继承 `execution.inputWindowTokens` | 提炼输入 token 上限，按提炼输出预算计算有效窗口，约束历史分组和请求发送 |
 | `extractionOutputTokens` | 32768 | rollout 提炼请求的输出 token 上限 |
 | `extractionToolResultExcerptChars` | 16000 | 提炼输入中每条工具结果的正文片段字符数 |
-| `extractionExistingTopicBudgetTokens` | 8000 | 提炼输入为已有记忆主题预留的估算 token 数 |
+| `extractionExistingTopicBudgetTokens` | 16000 | 提炼时全部作用域主题清单的估算 token 上限，最小为 11。登记区间时固定版本和主题预算，按实际清单长度规划输入 |
 | `extractionMaxSummaryItems` | 50 | 每份 rollout 摘要最多保留的事实条数 |
 | `curationInputWindowTokens` | 继承 `execution.inputWindowTokens` | Curator 输入 token 上限，显式配置可独立取值，并按其输出预算计算有效窗口 |
 | `curationOutputTokens` | 32768 | Curator 单请求的输出 token 上限 |

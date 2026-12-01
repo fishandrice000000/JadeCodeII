@@ -36,6 +36,7 @@ import com.jadecode.harness.task.TaskMaintenanceSettings.CurationSettings;
 import com.jadecode.harness.task.TaskMaintenanceSettings.ExtractionSettings;
 import com.jadecode.harness.task.TaskStore.HistoryRange;
 import com.jadecode.harness.task.TaskStore.MemoryEdit;
+import com.jadecode.harness.task.TaskStore.MemoryFact;
 import com.jadecode.harness.task.TaskStore.MemoryItem;
 import com.jadecode.harness.task.TaskStore.NewTask;
 import com.jadecode.harness.task.TaskStore.Publication;
@@ -101,7 +102,7 @@ class StandardTaskMaintainerTest {
         try (Fixture fixture = new Fixture(folder)) {
             Seed seed = fixture.seedSession("session-a", 4, "第 ");
             List<RolloutRequest> requests = fixture.store().registerRolloutGroups(seed.session().id(),
-                    groups(seed.session().id(), 8));
+                    groups(seed.session().id(), 8), 1, 200);
             assertEquals(4, requests.size());
             FakeExtractor failing = new FakeExtractor(request -> {
                 if (request.range().afterEvidenceSequence() == 2) {
@@ -138,25 +139,26 @@ class StandardTaskMaintainerTest {
         try (Fixture fixture = new Fixture(folder)) {
             Seed older = fixture.seedSession("session-older", 1, "旧 ");
             RolloutRequest olderRequest = fixture.store().registerRolloutGroups(older.session().id(),
-                    List.of(new HistoryRange(older.session().id(), 0, 2))).getFirst();
+                    List.of(new HistoryRange(older.session().id(), 0, 2)), 1, 200).getFirst();
             Seed newer = fixture.seedSession("session-newer", older.session().taskId(), 1, "新 ");
             RolloutRequest newerRequest = fixture.store().registerRolloutGroups(newer.session().id(),
-                    List.of(new HistoryRange(newer.session().id(), 0, 4))).getFirst();
+                    List.of(new HistoryRange(newer.session().id(), 0, 4)), 1, 200).getFirst();
             long newerEvidence = newer.latestEvidence();
-            MemoryItem newerStatus = new MemoryItem("状态", Scope.shared(), "完成", List.of(newerEvidence));
-            fixture.store().saveRolloutSummary(newerRequest.id(), List.of(newerStatus));
+            MemoryItem newerStatus = new MemoryItem("状态", Scope.shared(), "核对进度时读", "完成", List.of(newerEvidence));
+            fixture.store().saveRolloutSummary(newerRequest.id(), List.of(new MemoryFact(newerStatus.topic(),
+                    newerStatus.scope(), newerStatus.text(), newerStatus.evidenceSequences())));
             fixture.store().publish(new Publication(older.session().taskId(), 1, List.of(newerStatus),
-                    List.of(MemoryEdit.add("状态", Scope.shared(), "完成", List.of(newerEvidence), List.of())),
+                    List.of(MemoryEdit.add("状态", Scope.shared(), "核对进度时读", "完成", List.of(newerEvidence), List.of())),
                     List.of(newerRequest.id()), List.of(), List.of(), "发布较新结论")).orElseThrow();
             FakeExtractor extractor = new FakeExtractor(request -> Optional.of(new RolloutSummary(request.id(),
-                    List.of(new MemoryItem("状态", Scope.shared(), "发送失败",
+                    List.of(new MemoryFact("状态", Scope.shared(), "发送失败",
                             List.of(request.range().throughEvidenceSequence())),
-                            new MemoryItem("排查", Scope.shared(), "测试环境必须固定发件人地址",
+                            new MemoryFact("排查", Scope.shared(), "测试环境必须固定发件人地址",
                                     List.of(request.range().throughEvidenceSequence()))))));
             FakeCurator curator = new FakeCurator(context -> {
                 String materialId = TaskMaterialIds.rollout(olderRequest.id());
                 return Optional.of(new CurationSubmission(context.base().version(),
-                        List.of(MemoryEdit.add("排查", Scope.shared(), "测试环境必须固定发件人地址",
+                        List.of(MemoryEdit.add("排查", Scope.shared(), "排查邮件发送时读", "测试环境必须固定发件人地址",
                                 List.of(olderRequest.range().throughEvidenceSequence()), List.of(materialId))),
                         List.of(materialId)));
             });
@@ -185,7 +187,7 @@ class StandardTaskMaintainerTest {
         try (Fixture fixture = new Fixture(folder)) {
             Seed seed = fixture.seedSession("session-a", 1, "第 ");
             fixture.store().registerRolloutGroups(seed.session().id(),
-                    List.of(new HistoryRange(seed.session().id(), 0, 2)));
+                    List.of(new HistoryRange(seed.session().id(), 0, 2)), 1, 200);
             CountDownLatch entered = new CountDownLatch(1);
             CountDownLatch release = new CountDownLatch(1);
             FakeExtractor extractor = new FakeExtractor(request -> Optional.of(summary(request, "进展")));
@@ -234,7 +236,7 @@ class StandardTaskMaintainerTest {
         try (Fixture fixture = new Fixture(folder)) {
             Seed seed = fixture.seedSession("session-a", 1, "第 ");
             fixture.store().registerRolloutGroups(seed.session().id(),
-                    List.of(new HistoryRange(seed.session().id(), 0, 2)));
+                    List.of(new HistoryRange(seed.session().id(), 0, 2)), 1, 200);
             CountDownLatch entered = new CountDownLatch(1);
             CountDownLatch release = new CountDownLatch(1);
             FakeExtractor extractor = new FakeExtractor(request -> Optional.of(summary(request, "进展")));
@@ -295,7 +297,7 @@ class StandardTaskMaintainerTest {
         try (Fixture fixture = new Fixture(folder)) {
             Seed seed = fixture.seedSession("session-a", 1, "第 ");
             RolloutRequest request = fixture.store().registerRolloutGroups(seed.session().id(),
-                    List.of(new HistoryRange(seed.session().id(), 0, 2))).getFirst();
+                    List.of(new HistoryRange(seed.session().id(), 0, 2)), 1, 200).getFirst();
             FakeExtractor extractor = new FakeExtractor(
                     ignored -> Optional.of(new RolloutSummary(request.id(), List.of())));
             StandardTaskMaintainer maintainer = fixture.maintainer(fixture.settings(100000), extractor,
@@ -317,7 +319,7 @@ class StandardTaskMaintainerTest {
             Seed first = fixture.seedSession("session-a", 1, "A ");
             Seed second = fixture.seedSession("session-b", first.session().taskId(), 1, "B ");
             FakeExtractor extractor = new FakeExtractor(request -> Optional.of(new RolloutSummary(request.id(),
-                    List.of(new MemoryItem("进展-" + request.range().sessionId(), Scope.shared(), "完成",
+                    List.of(new MemoryFact("进展-" + request.range().sessionId(), Scope.shared(), "完成",
                             List.of(request.range().throughEvidenceSequence()))))));
             StandardTaskMaintainer maintainer = fixture.maintainer(fixture.settings(100000), extractor,
                     defaultCurator(), Runnable::run);
@@ -334,53 +336,59 @@ class StandardTaskMaintainerTest {
     }
 
     /**
-     * 已发布主题增长后，已登记组仍按固定主题预算提炼并发布。
+     * 验证已登记区间在重启及新版定义发布后仍使用原版本和原主题预算。
+     *
+     * @throws Exception 建库、写入或重启后提炼失败
      */
     @Test
-    void existingTopicBudgetKeepsRegisteredGroupExtractable() throws Exception {
+    void registeredGroupsKeepTheirTopicVersionAndBudgetAfterReopen() throws Exception {
+        String taskId;
+        String expectedDirectory;
         try (Fixture fixture = new Fixture(folder)) {
             Seed seed = fixture.seedSession("session-a", 1, "第 ");
-            // 260 tokens 容纳包含事实条数上限的指令和裁剪后的主题，50 个完整主题会超出该窗口
-            TaskMaintenanceSettings settings = new TaskMaintenanceSettings(Duration.ofSeconds(2),
-                    new ExtractionSettings(1, 260, 4000, 30, 20, "提炼 Task 记忆。", options()),
-                    new CurationSettings(12, 3, 100_000, 0, 0, 0, "整理 Task 记忆。", options()));
-            FakeExtractor failing = new FakeExtractor(ignored -> Optional.empty());
-            fixture.maintainer(settings, failing, defaultCurator(), Runnable::run)
-                    .maintain(seed.session().taskId()).toCompletableFuture().get();
-            List<RolloutRequest> pending = fixture.store().readPendingMaintenance(seed.session().taskId())
-                    .requests();
-            assertEquals(1, pending.size());
-            String requestId = pending.getFirst().id();
-            TaskSnapshot base = fixture.store().findLatest(seed.session().taskId()).orElseThrow();
+            taskId = seed.session().taskId();
+            TaskSnapshot base = fixture.store().findLatest(taskId).orElseThrow();
             List<MemoryItem> topics = IntStream.range(0, 50)
-                    .mapToObj(index -> new MemoryItem("主题" + index, Scope.shared(), "内容" + index,
-                            List.of(1L)))
+                    .mapToObj(
+                            index -> new MemoryItem("主题" + index, Scope.shared(), "核对主题时读", "内容" + index, List.of(1L)))
                     .toList();
             List<MemoryEdit> edits = topics.stream()
-                    .map(topic -> MemoryEdit.add(topic.topic(), topic.scope(), topic.text(),
+                    .map(topic -> MemoryEdit.add(topic.topic(), topic.scope(), topic.readWhen(), topic.text(),
                             topic.evidenceSequences(), List.of()))
                     .toList();
-            fixture.store().publish(new Publication(seed.session().taskId(), base.version(), topics, edits,
-                    List.of(), List.of(), List.of(), "发布大量主题")).orElseThrow();
-            ObjectNode root = JsonNodeFactory.instance.objectNode();
-            ArrayNode items = root.putArray("items");
-            ObjectNode item = items.addObject();
-            item.put("topic", "新事实");
-            item.put("scope", "shared");
-            item.put("text", "完成");
-            item.putArray("evidenceSequences").add(2);
-            ToolCallBlock call = new ToolCallBlock("provider-record", TaskRolloutPrompts.RECORD_TOOL, root);
-            Success reply = new Success(new Message(Message.Role.ASSISTANT, List.of(call), Optional.empty()),
-                    TokenUsage.UNKNOWN, Optional.empty());
-            StandardTaskMemoryExtractor extractor = new StandardTaskMemoryExtractor(
-                    new ModelCalls(new ScriptedModelAdapter(Map.of("task-" + requestId, List.of(reply)), textReply()),
-                            fixture.database.modelAttemptStore()),
-                    settings.extraction());
-            TaskSnapshot snapshot = fixture.maintainer(settings, extractor, defaultCurator(), Runnable::run)
-                    .maintain(seed.session().taskId()).toCompletableFuture().get();
-            assertTrue(snapshot.memory().stream().anyMatch(entry -> entry.topic().equals("新事实")));
-            assertTrue(fixture.store().readPendingMaintenance(seed.session().taskId()).requests().isEmpty());
-            assertEquals(List.of(new HistoryRange(seed.session().id(), 0, 2)), snapshot.coveredHistory());
+            fixture.store().publish(new Publication(taskId, base.version(), topics, edits,
+                    List.of(), List.of(), List.of(), "登记前发布主题")).orElseThrow();
+            var settings = new TaskMaintenanceSettings(Duration.ZERO,
+                    new ExtractionSettings(1, 10_000, 4000, 30, 20, "提炼 Task 记忆。", options()),
+                    fixture.settings(10_000).curation());
+            fixture.maintainer(settings, new FakeExtractor(ignored -> Optional.empty()), defaultCurator(),
+                    Runnable::run)
+                    .maintain(taskId).toCompletableFuture().get();
+            RolloutRequest request = fixture.store().readPendingMaintenance(taskId).requests().getFirst();
+            assertEquals(2, request.baselineVersion());
+            assertEquals(30, request.topicBudgetTokens());
+            expectedDirectory = TaskRolloutPrompts.topics(topics, request.topicBudgetTokens());
+            assertFalse(expectedDirectory.contains("省略0）"));
+            fixture.store().updateDefinition(taskId, new TaskDefinition("登记之后才发布的定义", List.of()));
+        }
+        try (Fixture reopened = new Fixture(folder, true)) {
+            TaskMaintenanceSettings settings = reopened.settings(10_000);
+            ObjectNode empty = JsonNodeFactory.instance.objectNode();
+            empty.putArray("items");
+            var record = new ToolCallBlock("record", TaskRolloutPrompts.RECORD_TOOL, empty);
+            var extractor = new StandardTaskMemoryExtractor(new ModelCalls((request, attempt, updates) -> {
+                TextBlock text = (TextBlock) request.input().messages().getFirst().content().getFirst();
+                assertTrue(text.text().contains("Task " + taskId + " 版本 2\n"));
+                assertTrue(text.text().contains(expectedDirectory));
+                assertFalse(text.text().contains("登记之后才发布的定义"));
+                return new Success(new Message(Message.Role.ASSISTANT, List.of(record), Optional.empty()),
+                        TokenUsage.UNKNOWN, Optional.empty());
+            }, reopened.database.modelAttemptStore()), settings.extraction());
+            TaskSnapshot snapshot = reopened.maintainer(settings, extractor, defaultCurator(), Runnable::run)
+                    .maintain(taskId).toCompletableFuture().get();
+            assertEquals("登记之后才发布的定义", snapshot.definition().goal());
+            assertEquals(List.of(new HistoryRange("session-1", 0, 2)), snapshot.coveredHistory());
+            assertTrue(reopened.store().readPendingMaintenance(taskId).requests().isEmpty());
         }
     }
 
@@ -392,14 +400,14 @@ class StandardTaskMaintainerTest {
         try (Fixture fixture = new Fixture(folder)) {
             Seed first = fixture.seedSession("session-a", 1, "A ");
             RolloutRequest firstRequest = fixture.store().registerRolloutGroups(first.session().id(),
-                    List.of(new HistoryRange(first.session().id(), 0, 2))).getFirst();
+                    List.of(new HistoryRange(first.session().id(), 0, 2)), 1, 200).getFirst();
             Seed second = fixture.seedSession("session-b", first.session().taskId(), 1, "B ");
             AtomicInteger firstAttempts = new AtomicInteger();
             FakeExtractor extractor = new FakeExtractor(request -> {
                 if (request.id().equals(firstRequest.id())) {
                     if (firstAttempts.incrementAndGet() == 1) {
                         fixture.store().registerRolloutGroups(second.session().id(),
-                                List.of(new HistoryRange(second.session().id(), 0, 2)));
+                                List.of(new HistoryRange(second.session().id(), 0, 2)), 1, 200);
                         return Optional.empty();
                     }
                 }
@@ -435,7 +443,7 @@ class StandardTaskMaintainerTest {
         try (Fixture fixture = new Fixture(folder)) {
             Seed seed = fixture.seedSession("session-a", 1, "第 ");
             fixture.store().registerRolloutGroups(seed.session().id(),
-                    List.of(new HistoryRange(seed.session().id(), 0, 2)));
+                    List.of(new HistoryRange(seed.session().id(), 0, 2)), 1, 200);
             CountDownLatch entered = new CountDownLatch(1);
             CountDownLatch release = new CountDownLatch(1);
             AtomicInteger rounds = new AtomicInteger();
@@ -465,8 +473,8 @@ class StandardTaskMaintainerTest {
             assertSame(followOne, followTwo);
             Seed followUpSeed = fixture.seedSession("session-b", seed.session().taskId(), 1, "B ");
             RolloutRequest followUpRequest = fixture.store().registerRolloutGroups(followUpSeed.session().id(),
-                    List.of(new HistoryRange(followUpSeed.session().id(), 0, 2))).getFirst();
-            fixture.store().saveRolloutSummary(followUpRequest.id(), List.of(new MemoryItem("跟进",
+                    List.of(new HistoryRange(followUpSeed.session().id(), 0, 2)), 1, 200).getFirst();
+            fixture.store().saveRolloutSummary(followUpRequest.id(), List.of(new MemoryFact("跟进",
                     Scope.shared(), "完成", List.of(2L))));
             release.countDown();
             assertEquals(2, first.get(5, TimeUnit.SECONDS).version());
@@ -488,7 +496,7 @@ class StandardTaskMaintainerTest {
         try (Fixture fixture = new Fixture(folder)) {
             Seed seed = fixture.seedSession("session-a", 1, "第 ");
             fixture.store().registerRolloutGroups(seed.session().id(),
-                    List.of(new HistoryRange(seed.session().id(), 0, 2)));
+                    List.of(new HistoryRange(seed.session().id(), 0, 2)), 1, 200);
             FakeExtractor extractor = new FakeExtractor(request -> Optional.of(summary(request, "进展")));
             FakeCurator interrupted = new FakeCurator(ignored -> Optional.empty());
             TaskSnapshot beforeRestart = fixture.maintainer(fixture.settings(100000), extractor, interrupted,
@@ -538,15 +546,15 @@ class StandardTaskMaintainerTest {
         try (Fixture fixture = new Fixture(folder)) {
             Seed seed = fixture.seedSession("session-a", 1, "第 ");
             RolloutRequest request = fixture.store().registerRolloutGroups(seed.session().id(),
-                    List.of(new HistoryRange(seed.session().id(), 0, 2))).getFirst();
+                    List.of(new HistoryRange(seed.session().id(), 0, 2)), 1, 200).getFirst();
             FakeExtractor extractor = new FakeExtractor(
                     rollout -> Optional.of(new RolloutSummary(rollout.id(),
-                            List.of(new MemoryItem("后端状态", Scope.of(seed.session().workspace()), "通过",
+                            List.of(new MemoryFact("后端状态", Scope.of(seed.session().workspace()), "通过",
                                     List.of(rollout.range().throughEvidenceSequence()))))));
             String materialId = TaskMaterialIds.rollout(request.id());
             FakeCurator curator = new FakeCurator(context -> Optional.of(new CurationSubmission(
                     context.base().version(),
-                    List.of(MemoryEdit.add("共享结论", Scope.shared(), "适用于所有 Workspace", List.of(2L),
+                    List.of(MemoryEdit.add("共享结论", Scope.shared(), "核对共享规则时读", "适用于所有 Workspace", List.of(2L),
                             List.of(materialId))),
                     List.of(materialId))));
             TaskSnapshot snapshot = fixture.maintainer(fixture.settings(100000), extractor, curator,
@@ -571,7 +579,7 @@ class StandardTaskMaintainerTest {
             Seed seed = fixture.seedSession("source", 1, "结论 ");
             taskId = seed.session().taskId();
             RolloutRequest request = fixture.store().registerRolloutGroups(seed.session().id(),
-                    List.of(new HistoryRange(seed.session().id(), 0, 2))).getFirst();
+                    List.of(new HistoryRange(seed.session().id(), 0, 2)), 1, 200).getFirst();
             RolloutSummary summary = fixture.store().saveRolloutSummary(request.id(), List.of());
             TaskSnapshot base = fixture.store().findLatest(taskId).orElseThrow();
             CurationContext context = new CurationContext(base,
@@ -619,7 +627,7 @@ class StandardTaskMaintainerTest {
         try (Fixture fixture = new Fixture(folder)) {
             Seed seed = fixture.seedSession("session-a", 1, "第 ");
             RolloutRequest request = fixture.store().registerRolloutGroups(seed.session().id(),
-                    List.of(new HistoryRange(seed.session().id(), 0, 2))).getFirst();
+                    List.of(new HistoryRange(seed.session().id(), 0, 2)), 1, 200).getFirst();
             FakeExtractor extractor = new FakeExtractor(
                     ignored -> Optional.of(new RolloutSummary(request.id(), List.of())));
             TaskMaintenanceSettings settings = new TaskMaintenanceSettings(Duration.ofSeconds(2),
@@ -665,7 +673,7 @@ class StandardTaskMaintainerTest {
      * @return 摘要
      */
     private static RolloutSummary summary(RolloutRequest request, String prefix) {
-        return new RolloutSummary(request.id(), List.of(new MemoryItem(prefix + "-" + request.id(),
+        return new RolloutSummary(request.id(), List.of(new MemoryFact(prefix + "-" + request.id(),
                 Scope.shared(), "完成 " + request.range().throughEvidenceSequence(),
                 List.of(request.range().throughEvidenceSequence()))));
     }
@@ -682,20 +690,20 @@ class StandardTaskMaintainerTest {
         for (SummaryMaterial material : context.summaries()) {
             String materialId = TaskMaterialIds.rollout(material.request().id());
             reviewed.add(materialId);
-            for (MemoryItem item : material.summary().items()) {
+            for (MemoryFact item : material.summary().items()) {
                 if (contains(context.base().memory(), item)) {
                     continue;
                 }
-                edits.add(MemoryEdit.add(item.topic(), item.scope(), item.text(), item.evidenceSequences(),
+                edits.add(MemoryEdit.add(item.topic(), item.scope(), "核对此项进展时读", item.text(), item.evidenceSequences(),
                         List.of(materialId)));
             }
         }
         for (TaskStore.MemoryNote note : context.notes()) {
             String materialId = TaskMaterialIds.note(note.toolCallId());
             reviewed.add(materialId);
-            MemoryItem item = note.candidate();
+            MemoryFact item = note.candidate();
             if (!contains(context.base().memory(), item)) {
-                edits.add(MemoryEdit.add(item.topic(), item.scope(), item.text(), item.evidenceSequences(),
+                edits.add(MemoryEdit.add(item.topic(), item.scope(), "核对此项进展时读", item.text(), item.evidenceSequences(),
                         List.of(materialId)));
             }
         }
@@ -709,7 +717,7 @@ class StandardTaskMaintainerTest {
      * @param item 待检查条目
      * @return 已存在时为 true
      */
-    private static boolean contains(List<MemoryItem> memory, MemoryItem item) {
+    private static boolean contains(List<MemoryItem> memory, MemoryFact item) {
         return memory.stream()
                 .anyMatch(existing -> existing.topic().equals(item.topic())
                         && existing.scope().equals(item.scope()));
@@ -884,7 +892,7 @@ class StandardTaskMaintainerTest {
             String callId = "call-" + runId + "-t1-b0";
             ModelAttemptFixture.saveReply(database, new StoredModelReply("reply-" + runId + "-t1", requestId, message,
                     List.of(new ToolCall(callId, "reply-" + runId + "-t1", 0))), Optional.empty());
-            store.saveMemoryNote(callId, new MemoryItem("重复", Scope.of(workspace), "重复笔记", List.of()));
+            store.saveMemoryNote(callId, new MemoryFact("重复", Scope.of(workspace), "重复笔记", List.of()));
             executions.tryCompleteRun(runId);
             return new Seed(session, runId, store.readRolloutState(session.id()).latestEvidenceSequence());
         }

@@ -43,7 +43,7 @@ final class ModelJson {
      * 将展开后的完整模型输入序列化为 JSON 文本。
      *
      * @param input 已固定配置、指令、有序消息和工具定义的模型输入
-     * @param injection 本轮首次注入的 Task 快照位置，其他输入为空
+     * @param injection 本轮实际可见的 Task 目录位置，缺少目录时为空
      * @return 保留全部内容块顺序、对象结构和本轮注入标记的 JSON 文本
      */
     static String writeInput(ModelInput input, Optional<Injection> injection) {
@@ -55,8 +55,11 @@ final class ModelJson {
             messages.add(messageNode(message));
         }
         injection.ifPresent(value -> {
-            // 下标定位本轮新增的消息，读取有效历史时可跳过没有注入的 Turn。
-            root.put("taskInjectionIndex", value.messageIndex());
+            // 每个 Turn 记录自己看到的目录；新注入的 Turn 同时是后续重放的历史锚点。
+            root.put("taskDirectoryIndex", value.messageIndex());
+            if (value.firstUse()) {
+                root.put("taskInjectionIndex", value.messageIndex());
+            }
             ObjectNode message = (ObjectNode) messages.get(value.messageIndex());
             ObjectNode marker = message.putObject("taskInjection");
             marker.put("taskId", value.taskId());

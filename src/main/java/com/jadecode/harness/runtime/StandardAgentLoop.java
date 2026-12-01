@@ -32,6 +32,7 @@ import com.jadecode.harness.task.TaskMaintainer.WaitOutcome;
 import com.jadecode.harness.task.TaskMaintenanceSettings;
 import com.jadecode.harness.task.TaskMemoryText;
 import com.jadecode.harness.task.TaskTools;
+import com.jadecode.harness.task.TaskToolNames;
 import com.jadecode.harness.task.TaskStore.TaskSnapshot;
 import com.jadecode.harness.tool.Sandbox;
 import com.jadecode.harness.tool.Sandbox.CreationResult;
@@ -64,6 +65,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeoutException;
@@ -402,8 +404,12 @@ public final class StandardAgentLoop implements AgentLoop {
             store.recordInProcessToolAttempt(call.id());
             ToolResult result;
             try {
+                // 目录可能在工具执行前刷新或被摘要覆盖，默认搜索始终绑定发起调用的请求。
+                OptionalLong visibleVersion = TaskToolNames.TASK_MEMORY_SEARCH.equals(block.name())
+                        ? store.readTaskDirectoryVersion(reply.requestId())
+                        : OptionalLong.empty();
                 result = taskTools.execute(call.id(), block, execution,
-                        settings.contextLimits(execution.verificationId()).toolResultExcerptChars());
+                        settings.contextLimits(execution.verificationId()).toolResultExcerptChars(), visibleVersion);
             } catch (RuntimeException failure) {
                 result = new ToolResult(call.id(), ToolResult.Status.FAILURE,
                         "Task 工具执行失败: " + failure.getMessage(), ToolResult.Source.HARNESS, Optional.empty());

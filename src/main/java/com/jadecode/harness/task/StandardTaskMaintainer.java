@@ -337,9 +337,14 @@ public final class StandardTaskMaintainer implements TaskMaintainer {
             if (pending.isEmpty()) {
                 break;
             }
+            TaskSnapshot base = extraction.base();
             for (RolloutRequest request : pending) {
+                // 同批区间复用登记时选定的版本。重启或其他轮次发布后，从不可变快照回读。
+                if (base.version() != request.baselineVersion()) {
+                    base = store.findVersion(taskId, request.baselineVersion()).orElseThrow();
+                }
                 attempted.add(request.id());
-                summarize(request, extraction.base(), histories, reports);
+                summarize(request, base, histories, reports);
             }
         }
         MaintenanceBatch frozen = store.readPendingMaintenance(taskId);
@@ -409,7 +414,7 @@ public final class StandardTaskMaintainer implements TaskMaintainer {
      * 为一条请求提炼并保存摘要。提炼失败时保持请求待处理，同一次维护不再立即重试。
      *
      * @param request 待提炼请求
-     * @param base 本轮提炼使用的 Task 基线
+     * @param base 规划该区间时记录的不可变 Task 版本
      * @param histories 按 Session 缓存的完整历史
      * @param reports 按 Session 缓存的验收报告
      * @throws InterruptedException 提炼被中断
@@ -474,7 +479,8 @@ public final class StandardTaskMaintainer implements TaskMaintainer {
             List<HistoryRange> groups = TaskRolloutPlanner.plan(session.id(), full, base, session.workspace(),
                     reports, state, settings.extraction());
             if (!groups.isEmpty()) {
-                store.registerRolloutGroups(session.id(), groups);
+                store.registerRolloutGroups(session.id(), groups, base.version(),
+                        settings.extraction().existingTopicBudgetTokens());
             }
         }
     }

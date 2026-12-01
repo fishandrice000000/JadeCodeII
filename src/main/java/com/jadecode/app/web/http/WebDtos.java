@@ -102,10 +102,12 @@ public final class WebDtos {
      *
      * @param topic 记忆主题
      * @param scope 适用范围
+     * @param readWhen 本版本中提示何时读取正文的说明
      * @param text 记忆正文
      * @param evidenceSequences 支持结论的原始证据序号
      */
-    public record MemoryItemView(String topic, MemoryScopeView scope, String text, List<Long> evidenceSequences) {
+    public record MemoryItemView(String topic, MemoryScopeView scope, String readWhen, String text,
+            List<Long> evidenceSequences) {
     }
 
     /**
@@ -138,12 +140,14 @@ public final class WebDtos {
      * @param kind 改动类型
      * @param topic 目标条目主题
      * @param scope 目标条目适用范围
+     * @param readWhen 新增或更新后的读取提示，移除时为空
      * @param text 新增或更新后的正文，移除时为空
      * @param reason 移除理由，其他改动为空
      * @param evidenceSequences 支持结论或移除的证据序号
      * @param sourceMaterials 依据的材料标识
      */
-    public record MemoryEditView(String kind, String topic, MemoryScopeView scope, String text, String reason,
+    public record MemoryEditView(String kind, String topic, MemoryScopeView scope, String readWhen, String text,
+            String reason,
             List<Long> evidenceSequences, List<String> sourceMaterials) {
     }
 

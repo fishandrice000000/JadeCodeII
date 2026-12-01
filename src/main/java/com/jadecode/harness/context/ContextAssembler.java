@@ -47,7 +47,7 @@ public interface ContextAssembler {
      * @param systemInstructions 当前角色使用的指令
      * @param tools 本次请求可使用的工具定义
      * @param pendingMessages Executor 按会话顺序选择的待处理消息，Verifier 使用空列表
-     * @param taskMemory 当前选定的完整 Task 快照，尚未装入或独立验收时为空
+     * @param taskMemory 当前选定的 Task 目录，尚未装入或独立验收时为空
      * @param limits 窗口与工具结果片段的配置
      * @param verification 本次独立验收的受理资料，Executor 请求为空
      * @param executorGoal 本次输入已纳入的 Run 目标，Verifier 请求为空
@@ -100,7 +100,7 @@ public interface ContextAssembler {
      * @param includedMessageIds Executor 已纳入本次输入的待处理 Session 消息 ID，按受理顺序排列，Verifier 使用空列表
      * @param estimatedInputTokens 按所用模型估算的输入 token 数
      * @param windowStatus 输入与配置限制的关系
-     * @param taskInjection 本次新增的自动快照位置，复用历史或未注入时为空
+     * @param taskInjection 本轮实际可见的目录版本及位置，未装入时为空
      */
     record Assembly(ModelInput input, List<String> includedMessageIds, int estimatedInputTokens,
             WindowStatus windowStatus, Optional<Injection> taskInjection) {

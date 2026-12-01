@@ -10,6 +10,7 @@ import com.jadecode.harness.task.MemoryCurator.SummaryMaterial;
 import com.jadecode.harness.task.TaskCurationValidator.CurationPlan;
 import com.jadecode.harness.task.TaskStore.HistoryRange;
 import com.jadecode.harness.task.TaskStore.MemoryEdit;
+import com.jadecode.harness.task.TaskStore.MemoryFact;
 import com.jadecode.harness.task.TaskStore.MemoryItem;
 import com.jadecode.harness.task.TaskStore.RolloutRequest;
 import com.jadecode.harness.task.TaskStore.RolloutSummary;
@@ -39,7 +40,7 @@ class TaskCurationValidatorTest {
         CurationContext context = context();
         String material = TaskMaterialIds.rollout("rollout-a");
         CurationSubmission submission = new CurationSubmission(1,
-                List.of(MemoryEdit.add("共享结论", Scope.shared(), "适用于所有 Workspace", List.of(2L),
+                List.of(MemoryEdit.add("共享结论", Scope.shared(), "核对适用范围时读", "适用于所有 Workspace", List.of(2L),
                         List.of(material))),
                 List.of(material));
         IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
@@ -55,7 +56,8 @@ class TaskCurationValidatorTest {
         CurationContext context = context();
         String material = TaskMaterialIds.rollout("rollout-a");
         CurationSubmission submission = new CurationSubmission(1,
-                List.of(MemoryEdit.add("后端状态", Scope.of(workspaceA()), "通过", List.of(2L), List.of(material))),
+                List.of(MemoryEdit.add("后端状态", Scope.of(workspaceA()), "核对适用范围时读", "通过", List.of(2L),
+                        List.of(material))),
                 List.of(material));
         CurationPlan plan = TaskCurationValidator.validate(context, submission, Set.of(material), 0);
         assertEquals(1, plan.memory().size());
@@ -72,7 +74,7 @@ class TaskCurationValidatorTest {
         String first = TaskMaterialIds.rollout("rollout-a");
         String second = TaskMaterialIds.rollout("rollout-b");
         CurationSubmission submission = new CurationSubmission(1,
-                List.of(MemoryEdit.add("共同结论", Scope.shared(), "两个 Workspace 一致", List.of(2L, 4L),
+                List.of(MemoryEdit.add("共同结论", Scope.shared(), "核对适用范围时读", "两个 Workspace 一致", List.of(2L, 4L),
                         List.of(first, second))),
                 List.of(first, second));
         assertThrows(IllegalArgumentException.class,
@@ -85,17 +87,17 @@ class TaskCurationValidatorTest {
     @Test
     void rejectsSharedEditBackedByUnreferencedSharedMaterial() {
         Path workspace = workspaceA();
-        MemoryItem backend = new MemoryItem("后端状态", Scope.of(workspace), "后端需要固定发件人", List.of(2L));
+        MemoryItem backend = new MemoryItem("后端状态", Scope.of(workspace), "配置发件人时读", "后端需要固定发件人", List.of(2L));
         TaskSnapshot base = new TaskSnapshot("task-1", 1, 1, new TaskDefinition("测试目标", List.of()),
                 List.of(backend), List.of());
         RolloutRequest request = new RolloutRequest("rollout-a", "task-1",
-                new HistoryRange("session-a", 0, 2), false);
+                new HistoryRange("session-a", 0, 2), 1, 200, false);
         RolloutSummary summary = new RolloutSummary("rollout-a",
-                List.of(new MemoryItem("共享配置", Scope.shared(), "整个 Task 使用固定发件人", List.of(2L))));
+                List.of(new MemoryFact("共享配置", Scope.shared(), "整个 Task 使用固定发件人", List.of(2L))));
         CurationContext context = new CurationContext(base,
                 List.of(new SummaryMaterial(request, workspace, summary)), List.of());
         CurationSubmission submission = new CurationSubmission(1,
-                List.of(MemoryEdit.add("共享配置", Scope.shared(), "整个 Task 使用固定发件人", List.of(2L),
+                List.of(MemoryEdit.add("共享配置", Scope.shared(), "核对适用范围时读", "整个 Task 使用固定发件人", List.of(2L),
                         List.of())),
                 List.of());
         assertThrows(IllegalArgumentException.class,
@@ -110,7 +112,7 @@ class TaskCurationValidatorTest {
         CurationContext context = context();
         String material = TaskMaterialIds.rollout("rollout-a");
         CurationSubmission submission = new CurationSubmission(1,
-                List.of(MemoryEdit.add("共享事实", Scope.shared(), "适用于所有 Workspace", List.of(3L),
+                List.of(MemoryEdit.add("共享事实", Scope.shared(), "核对适用范围时读", "适用于所有 Workspace", List.of(3L),
                         List.of(material))),
                 List.of(material));
         CurationPlan plan = TaskCurationValidator.validate(context, submission, Set.of(material), 0);
@@ -125,7 +127,7 @@ class TaskCurationValidatorTest {
         CurationContext context = context();
         String material = TaskMaterialIds.rollout("rollout-a");
         CurationSubmission submission = new CurationSubmission(1,
-                List.of(MemoryEdit.add("重复", Scope.of(workspaceA()), "新增", List.of(2L), List.of(material)),
+                List.of(MemoryEdit.add("重复", Scope.of(workspaceA()), "核对适用范围时读", "新增", List.of(2L), List.of(material)),
                         MemoryEdit.remove("重复", Scope.of(workspaceA()), "移除", List.of(2L), List.of(material))),
                 List.of(material));
         assertThrows(IllegalArgumentException.class,
@@ -153,7 +155,8 @@ class TaskCurationValidatorTest {
         CurationContext context = context();
         String material = TaskMaterialIds.rollout("rollout-a");
         CurationSubmission submission = new CurationSubmission(1,
-                List.of(MemoryEdit.add("后端状态", Scope.of(workspaceA()), "通过", List.of(2L), List.of(material))),
+                List.of(MemoryEdit.add("后端状态", Scope.of(workspaceA()), "核对适用范围时读", "通过", List.of(2L),
+                        List.of(material))),
                 List.of());
         assertThrows(IllegalArgumentException.class,
                 () -> TaskCurationValidator.validate(context, submission, Set.of(material), 0));
@@ -182,14 +185,14 @@ class TaskCurationValidatorTest {
         TaskSnapshot base = new TaskSnapshot("task-1", 1, 1, new TaskDefinition("测试目标", List.of()),
                 List.of(), List.of());
         RolloutRequest firstRequest = new RolloutRequest("rollout-a", "task-1",
-                new HistoryRange("session-a", 0, 2), false);
+                new HistoryRange("session-a", 0, 2), 1, 200, false);
         RolloutSummary firstSummary = new RolloutSummary("rollout-a", List.of(
-                new MemoryItem("后端状态", Scope.of(workspaceA()), "通过", List.of(2L)),
-                new MemoryItem("共享事实", Scope.shared(), "适用于所有 Workspace", List.of(3L))));
+                new MemoryFact("后端状态", Scope.of(workspaceA()), "通过", List.of(2L)),
+                new MemoryFact("共享事实", Scope.shared(), "适用于所有 Workspace", List.of(3L))));
         RolloutRequest secondRequest = new RolloutRequest("rollout-b", "task-1",
-                new HistoryRange("session-b", 0, 4), false);
+                new HistoryRange("session-b", 0, 4), 1, 200, false);
         RolloutSummary secondSummary = new RolloutSummary("rollout-b",
-                List.of(new MemoryItem("前端状态", Scope.of(workspaceB()), "通过", List.of(4L))));
+                List.of(new MemoryFact("前端状态", Scope.of(workspaceB()), "通过", List.of(4L))));
         return new CurationContext(base,
                 List.of(new SummaryMaterial(firstRequest, workspaceA(), firstSummary),
                         new SummaryMaterial(secondRequest, workspaceB(), secondSummary)),

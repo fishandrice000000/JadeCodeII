@@ -2,8 +2,10 @@ package com.jadecode.harness.task;
 
 import com.jadecode.harness.task.MemoryCurator.CurationContext;
 import com.jadecode.harness.task.TaskStore.HistoryRange;
+import com.jadecode.harness.task.TaskStore.MemoryFact;
 import com.jadecode.harness.task.TaskStore.MemoryItem;
 import com.jadecode.harness.task.TaskStore.Scope;
+import java.nio.file.Path;
 import java.util.List;
 
 /** 生成 Memory Curator 的固定指令、本轮说明和材料格式化文本。 */
@@ -39,8 +41,15 @@ final class TaskCurationPrompts {
                 同一结论出现冲突时，核对适用范围和原始证据序号。序号越大表示证据越新，保留较新证据所支持的结论。
                 独立且有长期价值的排查事实可以另设主题。
 
+                # 维护当前有效的记忆
+                完成、纠正、撤回或替换发生时，用 task_memory_search 搜冻结基线的全部作用域。可查旧主题名、命令、测试名或文件名，
+                并用 read_task 精读命中。逐句替换各条目中的过时指令，清理对已删主题的引用，保留同一条里仍适用的规则。
+                合并重复结论，保留必要条件、例外、证据及复查线索。早期的事务原子性与回滚等约束只要仍适用就保留。
+                主题与读取提示各占一行。给每个新增或更新的条目写一句 readWhen 说明它解决什么问题。全 Task 各作用域的完整正文合计至多 100,000 个 Unicode 码点。
+                超额时压缩、归并或移除后重新提交，按原始证据与适用范围作决定。
+
                 # 形成改动
-                以 (topic, scope) 定位记忆条目。新增或更新要给出正文和至少一项证据，移除要说明理由并给出至少一项依据。
+                以 (topic, scope) 定位记忆条目。新增或更新要给出一句 readWhen 说明何时值得读、当前正文和至少一项证据，移除要说明理由并给出至少一项依据。
                 更新保持条目身份。改名或换作用域时，移除旧条目并新增目标条目。归并到已有条目时，更新目标并移除旧条目。
                 一次提交对同一身份只操作一次。已有条目仍然适用且无需更新时，留在基线即可。
 
@@ -94,6 +103,20 @@ final class TaskCurationPrompts {
      */
     static String memoryItem(int index, MemoryItem item) {
         return "#" + index + " topic=" + item.topic() + " scope=" + scopeLabel(item.scope()) + "\n"
+                + "  何时读取: " + item.readWhen() + "\n"
+                + "  " + item.text() + "\n"
+                + "  证据: " + evidenceLabel(item.evidenceSequences()) + "\n";
+    }
+
+    /**
+     * 向 Curator 展示尚待整理的事实和原始证据。
+     *
+     * @param index 材料内条目下标
+     * @param item 候选事实
+     * @return 包含事实作用域和内容的文本
+     */
+    static String fact(int index, MemoryFact item) {
+        return "#" + index + " topic=" + item.topic() + " scope=" + scopeLabel(item.scope()) + "\n"
                 + "  " + item.text() + "\n"
                 + "  证据: " + evidenceLabel(item.evidenceSequences()) + "\n";
     }
@@ -122,10 +145,10 @@ final class TaskCurationPrompts {
      * 格式化适用范围标签。
      *
      * @param scope 适用范围
-     * @return {@code shared} 或 {@code workspace:<路径>}
+     * @return 搜索和精读可直接使用的 {@code shared} 或规范化 Workspace 路径
      */
     static String scopeLabel(Scope scope) {
-        return scope.workspace().map(path -> "workspace:" + path).orElse("shared");
+        return scope.workspace().map(Path::toString).orElse("shared");
     }
 
     /**

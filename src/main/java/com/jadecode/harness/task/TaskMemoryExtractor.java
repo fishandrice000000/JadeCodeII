@@ -28,7 +28,7 @@ public interface TaskMemoryExtractor {
     /**
      * 表示一次提炼所需的已提交材料。
      *
-     * @param base 提炼开始时的 Task 已发布版本，用于复用已有主题和共享定义
+     * @param base 本批区间登记时使用的 Task 已发布版本，用于复用已有主题和共享定义
      * @param workspace 来源 Session 的 Workspace，用于确定默认适用范围
      * @param history 按请求区间读取的原始会话证据
      * @param reports 适用于该区间的已提交验收报告及证据序号
@@ -39,7 +39,7 @@ public interface TaskMemoryExtractor {
         /**
          * 保存一次提炼材料。
          *
-         * @param base 提炼开始时的 Task 已发布版本
+         * @param base 本批区间登记时使用的 Task 已发布版本
          * @param workspace 来源 Session 的 Workspace
          * @param history 区间内的原始会话证据
          * @param reports 区间内的验收报告

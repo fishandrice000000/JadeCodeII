@@ -1,5 +1,6 @@
 package com.jadecode.app;
 
+import com.jadecode.harness.task.TaskMaintenanceSettings;
 import java.util.Objects;
 import java.util.OptionalInt;
 
@@ -47,10 +48,14 @@ public record TaskMaintenanceConfig(int contextWaitSeconds, OptionalInt extracti
         if (contextWaitSeconds < 0) {
             throw new IllegalArgumentException("Task 等待时间不能为负数");
         }
+        if (extractionExistingTopicBudgetTokens < TaskMaintenanceSettings.MIN_TOPIC_BUDGET_TOKENS) {
+            throw new IllegalArgumentException(
+                    "extractionExistingTopicBudgetTokens 至少为 " + TaskMaintenanceSettings.MIN_TOPIC_BUDGET_TOKENS);
+        }
         if (extractionInputWindowTokens.orElse(1) < 1 || extractionOutputTokens < 1
-                || extractionToolResultExcerptChars < 1 || extractionExistingTopicBudgetTokens < 1
+                || extractionToolResultExcerptChars < 1
                 || extractionMaxSummaryItems < 1) {
-            throw new IllegalArgumentException("Task 提炼输入、输出、片段、主题和事实预算必须为正数");
+            throw new IllegalArgumentException("Task 提炼输入、输出、片段和事实预算必须为正数");
         }
         if (curationInputWindowTokens.orElse(1) < 1 || curationOutputTokens < 1 || curationTurnLimit < 1) {
             throw new IllegalArgumentException("Curator 输入、输出和 turn 上限必须为正数");
@@ -67,7 +72,7 @@ public record TaskMaintenanceConfig(int contextWaitSeconds, OptionalInt extracti
      * @return 可由启动配置覆盖的 Task 维护预算
      */
     public static TaskMaintenanceConfig defaults() {
-        return new TaskMaintenanceConfig(0, OptionalInt.empty(), 32_768, 16_000, 8_000, 50,
+        return new TaskMaintenanceConfig(0, OptionalInt.empty(), 32_768, 16_000, 16_000, 50,
                 OptionalInt.empty(), 32_768, 20, 0, 0, 0);
     }
 }

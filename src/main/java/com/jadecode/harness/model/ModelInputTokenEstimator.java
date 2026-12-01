@@ -77,6 +77,16 @@ public final class ModelInputTokenEstimator {
     }
 
     /**
+     * 按相同估算规则计算一段文本在指定 token 预算下可用的 UTF-16 单元数。
+     *
+     * @param tokens 估算 token 上限
+     * @return 文本可用的最大 UTF-16 长度
+     */
+    public static long textCapacity(int tokens) {
+        return (long) tokens * CHARS_PER_TOKEN;
+    }
+
+    /**
      * 读取一个内容块实际提供给模型的文本。
      *
      * @param block 消息中的内容块

@@ -12,11 +12,14 @@ public final class TaskToolNames {
     /** Executor 读取 Task 已发布内容的工具名。 */
     public static final String READ_TASK_MEMORY = "read_task_memory";
 
+    /** 搜索已发布 Task 版本中的条目。 */
+    public static final String TASK_MEMORY_SEARCH = "task_memory_search";
+
     /** Task 更新提醒在 Harness 输入中的固定前缀，提炼时跳过这类提醒。 */
     public static final String TASK_REMINDER_PREFIX = "Task 版本提醒:";
 
     /** 不进入 rollout 提炼的 harness 内部工具，避免 Task 记忆自反馈或重复引用。 */
-    public static final Set<String> INTERNAL_TOOL_NAMES = Set.of(MEMORY_NOTE, READ_TASK_MEMORY,
+    public static final Set<String> INTERNAL_TOOL_NAMES = Set.of(MEMORY_NOTE, READ_TASK_MEMORY, TASK_MEMORY_SEARCH,
             HarnessContextTools.COMPACT_CONTEXT, HarnessContextTools.READ_LOG);
 
     /** 工具类隐藏构造器。 */

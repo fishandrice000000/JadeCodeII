@@ -21,7 +21,9 @@ import com.jadecode.harness.task.TaskStore;
 import com.jadecode.harness.task.TaskStore.ExistingTask;
 import com.jadecode.harness.task.TaskStore.HistoryRange;
 import com.jadecode.harness.task.TaskStore.MemoryEdit;
+import com.jadecode.harness.task.TaskStore.MemoryFact;
 import com.jadecode.harness.task.TaskStore.MemoryItem;
+import com.jadecode.harness.task.TaskStore.MemoryNote;
 import com.jadecode.harness.task.TaskStore.NewTask;
 import com.jadecode.harness.task.TaskStore.Publication;
 import com.jadecode.harness.task.TaskStore.RolloutRequest;
@@ -82,6 +84,46 @@ class SqliteTaskStoreTest {
     }
 
     /**
+     * 超长记忆发布失败后保留候选材料，读取提示单独更新时产生新内容版本，旧版提示仍可精读。
+     *
+     * @throws Exception 创建测试工作区或数据库失败
+     */
+    @Test
+    void rejectedBudgetPreservesNoteAndCueUpdatePublishesANewContentVersion() throws Exception {
+        Seed seed = seedNoteTurn();
+        try (SqliteDatabase database = seed.database()) {
+            TaskStore store = database.taskStore();
+            Scope scope = Scope.of(seed.workspace());
+            String task = seed.session().taskId();
+            MemoryNote note = store.saveMemoryNote(seed.noteCallId(),
+                    new MemoryFact("回滚", scope, "撤销全部变更", List.of()));
+            List<Long> evidence = note.candidate().evidenceSequences();
+            List<String> sources = List.of("note:" + note.toolCallId());
+            String excessive = "😀".repeat(100_001);
+            MemoryItem tooLong = new MemoryItem("回滚", scope, "修改事务时读", excessive, evidence);
+            assertThrows(IllegalArgumentException.class, () -> store.publish(new Publication(task, 1,
+                    List.of(tooLong),
+                    List.of(MemoryEdit.add("回滚", scope, tooLong.readWhen(), excessive, evidence, sources)),
+                    List.of(), List.of(note.toolCallId()), List.of(), "提交超限正文")));
+            assertEquals(1, store.findLatest(task).orElseThrow().version());
+            assertEquals(List.of(note), store.readPendingMaintenance(task).notes());
+
+            MemoryItem original = new MemoryItem("回滚", scope, tooLong.readWhen(), "撤销全部变更", evidence);
+            store.publish(new Publication(task, 1, List.of(original),
+                    List.of(MemoryEdit.add("回滚", scope, original.readWhen(), original.text(), evidence, sources)),
+                    List.of(), List.of(note.toolCallId()), List.of(), "采用笔记")).orElseThrow();
+            MemoryItem revised = new MemoryItem("回滚", scope, "复查失败后的数据库时读", original.text(), evidence);
+            TaskSnapshot next = store.publish(new Publication(task, 2, List.of(revised),
+                    List.of(MemoryEdit.update("回滚", scope, revised.readWhen(), revised.text(), evidence, List.of())),
+                    List.of(), List.of(), List.of(), "更新读取提示")).orElseThrow();
+            assertEquals(3, next.contentVersion());
+            assertEquals(List.of(original), store.findVersion(task, 2).orElseThrow().memory());
+            assertEquals(List.of(revised), store.findLatest(task).orElseThrow().memory());
+            assertEquals(revised.readWhen(), store.readChanges(task).getLast().memoryEdits().getFirst().readWhen());
+        }
+    }
+
+    /**
      * Task 摘要按创建顺序返回当前版本，用户编辑后立即反映新版本。
      *
      * @throws Exception 创建工作目录失败
@@ -120,17 +162,17 @@ class SqliteTaskStoreTest {
         TaskStore store = seed.store();
         List<HistoryRange> groups = List.of(new HistoryRange(seed.session().id(), 0, 2),
                 new HistoryRange(seed.session().id(), 2, 4), new HistoryRange(seed.session().id(), 4, 6));
-        List<RolloutRequest> requests = store.registerRolloutGroups(seed.session().id(), groups);
+        List<RolloutRequest> requests = store.registerRolloutGroups(seed.session().id(), groups, 1, 200);
         assertEquals(3, requests.size());
-        assertEquals(requests, store.registerRolloutGroups(seed.session().id(), groups));
+        assertEquals(requests, store.registerRolloutGroups(seed.session().id(), groups, 1, 200));
         assertEquals(6, store.readRolloutState(seed.session().id()).registeredThrough());
         for (RolloutRequest request : requests) {
             store.saveRolloutSummary(request.id(), List.of());
         }
         // 中间组保持待处理时，发布首尾组形成覆盖缺口
-        MemoryItem item = new MemoryItem("进度", Scope.shared(), "首尾组已完成", List.of(2L, 6L));
+        MemoryItem item = new MemoryItem("进度", Scope.shared(), "检查当前进度时读", "首尾组已完成", List.of(2L, 6L));
         Optional<TaskSnapshot> published = store.publish(new Publication(seed.session().taskId(), 1,
-                List.of(item), List.of(MemoryEdit.add("进度", Scope.shared(), "首尾组已完成", List.of(2L, 6L),
+                List.of(item), List.of(MemoryEdit.add("进度", Scope.shared(), "检查当前进度时读", "首尾组已完成", List.of(2L, 6L),
                         List.of())),
                 List.of(requests.get(0).id(), requests.get(2).id()), List.of(), List.of(), "发布首尾组"));
         assertTrue(published.isPresent());
@@ -166,11 +208,11 @@ class SqliteTaskStoreTest {
         Seed seed = seedTextTurns(1, "已完成。");
         TaskStore store = seed.store();
         RolloutRequest request = store.registerRolloutGroups(seed.session().id(),
-                List.of(new HistoryRange(seed.session().id(), 0, 2))).getFirst();
+                List.of(new HistoryRange(seed.session().id(), 0, 2)), 1, 200).getFirst();
         store.saveRolloutSummary(request.id(), List.of());
-        MemoryItem item = new MemoryItem("进度", Scope.shared(), "完成", List.of(2L));
+        MemoryItem item = new MemoryItem("进度", Scope.shared(), "检查当前进度时读", "完成", List.of(2L));
         Publication publication = new Publication(seed.session().taskId(), 1, List.of(item),
-                List.of(MemoryEdit.add("进度", Scope.shared(), "完成", List.of(2L), List.of())),
+                List.of(MemoryEdit.add("进度", Scope.shared(), "检查当前进度时读", "完成", List.of(2L), List.of())),
                 List.of(request.id()), List.of(), List.of(), "发布");
         seed.database().armCommitInterceptor(() -> {
             throw new IllegalStateException("注入发布失败");
@@ -198,11 +240,11 @@ class SqliteTaskStoreTest {
         Seed seed = seedTextTurns(1, "已完成。");
         TaskStore store = seed.store();
         RolloutRequest request = store.registerRolloutGroups(seed.session().id(),
-                List.of(new HistoryRange(seed.session().id(), 0, 2))).getFirst();
+                List.of(new HistoryRange(seed.session().id(), 0, 2)), 1, 200).getFirst();
         store.saveRolloutSummary(request.id(), List.of());
-        MemoryItem item = new MemoryItem("进度", Scope.shared(), "完成", List.of(2L));
+        MemoryItem item = new MemoryItem("进度", Scope.shared(), "检查当前进度时读", "完成", List.of(2L));
         TaskSnapshot published = store.publish(new Publication(seed.session().taskId(), 1, List.of(item),
-                List.of(MemoryEdit.add("进度", Scope.shared(), "完成", List.of(2L), List.of())),
+                List.of(MemoryEdit.add("进度", Scope.shared(), "检查当前进度时读", "完成", List.of(2L), List.of())),
                 List.of(request.id()), List.of(), List.of(), "发布")).orElseThrow();
         TaskSnapshot edited = store.updateDefinition(seed.session().taskId(),
                 new TaskDefinition("新目标", List.of("新约束")));
@@ -227,14 +269,14 @@ class SqliteTaskStoreTest {
     void savesMemoryNotesIdempotentlyAndValidatesWorkspace() throws Exception {
         Seed seed = seedNoteTurn();
         TaskStore store = seed.store();
-        MemoryItem candidate = new MemoryItem("阻塞", Scope.of(seed.workspace()), "等待依赖", List.of());
+        MemoryFact candidate = new MemoryFact("阻塞", Scope.of(seed.workspace()), "等待依赖", List.of());
         TaskStore.MemoryNote note = store.saveMemoryNote(seed.noteCallId(), candidate);
         assertEquals(List.of(seed.noteReplySequence()), note.candidate().evidenceSequences());
         assertEquals(note, store.saveMemoryNote(seed.noteCallId(), candidate));
         assertThrows(IllegalStateException.class, () -> store.saveMemoryNote(seed.noteCallId(),
-                new MemoryItem("阻塞", Scope.of(seed.workspace()), "另一内容", List.of())));
+                new MemoryFact("阻塞", Scope.of(seed.workspace()), "另一内容", List.of())));
         assertThrows(IllegalArgumentException.class, () -> store.saveMemoryNote(seed.noteCallId(),
-                new MemoryItem("阻塞", Scope.of(folder.resolve("other")), "等待依赖", List.of())));
+                new MemoryFact("阻塞", Scope.of(folder.resolve("other")), "等待依赖", List.of())));
         assertEquals(1, store.readPendingMaintenance(seed.session().taskId()).notes().size());
         assertTrue(store.markNotesReviewed(seed.session().taskId(), 1, List.of(seed.noteCallId())));
         assertTrue(store.readPendingMaintenance(seed.session().taskId()).notes().isEmpty());
@@ -251,9 +293,11 @@ class SqliteTaskStoreTest {
         Seed seed = seedNoteTurn();
         TaskStore store = seed.store();
         TaskStore.MemoryNote note = store.saveMemoryNote(seed.noteCallId(),
-                new MemoryItem("阻塞", Scope.of(seed.workspace()), "等待依赖", List.of()));
+                new MemoryFact("阻塞", Scope.of(seed.workspace()), "等待依赖", List.of()));
         Optional<TaskSnapshot> published = store.publish(new Publication(seed.session().taskId(), 1,
-                List.of(note.candidate()), List.of(MemoryEdit.add("阻塞", Scope.of(seed.workspace()), "等待依赖",
+                List.of(new MemoryItem("阻塞", Scope.of(seed.workspace()), "检查依赖时读", "等待依赖",
+                        note.candidate().evidenceSequences())),
+                List.of(MemoryEdit.add("阻塞", Scope.of(seed.workspace()), "检查依赖时读", "等待依赖",
                         note.candidate().evidenceSequences(), List.of("note:" + note.toolCallId()))),
                 List.of(), List.of(note.toolCallId()), List.of(), "采用笔记"));
         assertTrue(published.isPresent());
@@ -272,7 +316,7 @@ class SqliteTaskStoreTest {
     void markNotesReviewedRequiresCurrentBaseline() throws Exception {
         Seed seed = seedNoteTurn();
         TaskStore store = seed.store();
-        store.saveMemoryNote(seed.noteCallId(), new MemoryItem("阻塞", Scope.of(seed.workspace()), "等待依赖", List.of()));
+        store.saveMemoryNote(seed.noteCallId(), new MemoryFact("阻塞", Scope.of(seed.workspace()), "等待依赖", List.of()));
         store.updateDefinition(seed.session().taskId(), new TaskDefinition("新目标", List.of()));
         assertFalse(store.markNotesReviewed(seed.session().taskId(), 1, List.of(seed.noteCallId())));
         assertEquals(1, store.readPendingMaintenance(seed.session().taskId()).notes().size());
@@ -291,13 +335,13 @@ class SqliteTaskStoreTest {
         Seed seed = seedTextTurns(1, "已完成。");
         TaskStore store = seed.store();
         RolloutRequest request = store.registerRolloutGroups(seed.session().id(),
-                List.of(new HistoryRange(seed.session().id(), 0, 2))).getFirst();
+                List.of(new HistoryRange(seed.session().id(), 0, 2)), 1, 200).getFirst();
         store.saveRolloutSummary(request.id(), List.of());
         assertEquals(1, store.readPendingMaintenance(seed.session().taskId()).summaries().size());
         assertEquals(List.of(), store.readPendingMaintenance(seed.session().taskId()).summaries().getFirst().items());
         assertEquals(List.of(), store.saveRolloutSummary(request.id(), List.of()).items());
         assertThrows(IllegalStateException.class, () -> store.saveRolloutSummary(request.id(),
-                List.of(new MemoryItem("状态", Scope.shared(), "完成", List.of(1L)))));
+                List.of(new MemoryFact("状态", Scope.shared(), "完成", List.of(1L)))));
         seed.database().close();
     }
 
@@ -311,14 +355,15 @@ class SqliteTaskStoreTest {
         Seed seed = seedTextTurns(1, "已完成。");
         TaskStore store = seed.store();
         RolloutRequest request = store.registerRolloutGroups(seed.session().id(),
-                List.of(new HistoryRange(seed.session().id(), 0, 2))).getFirst();
-        MemoryItem item = new MemoryItem("进度", Scope.shared(), "完成", List.of(2L));
+                List.of(new HistoryRange(seed.session().id(), 0, 2)), 1, 200).getFirst();
+        MemoryItem item = new MemoryItem("进度", Scope.shared(), "检查当前进度时读", "完成", List.of(2L));
         assertThrows(IllegalArgumentException.class, () -> store.publish(new Publication(seed.session().taskId(),
-                1, List.of(item), List.of(MemoryEdit.add("进度", Scope.shared(), "完成", List.of(2L), List.of())),
+                1, List.of(item),
+                List.of(MemoryEdit.add("进度", Scope.shared(), "检查当前进度时读", "完成", List.of(2L), List.of())),
                 List.of(request.id()), List.of(), List.of(), "无摘要发布")));
         store.saveRolloutSummary(request.id(), List.of());
         assertThrows(IllegalArgumentException.class, () -> store.publish(new Publication(seed.session().taskId(),
-                1, List.of(), List.of(MemoryEdit.add("进度", Scope.shared(), "完成", List.of(2L), List.of())),
+                1, List.of(), List.of(MemoryEdit.add("进度", Scope.shared(), "检查当前进度时读", "完成", List.of(2L), List.of())),
                 List.of(request.id()), List.of(), List.of(), "不一致发布")));
         assertEquals(1, store.findLatest(seed.session().taskId()).orElseThrow().version());
         seed.database().close();

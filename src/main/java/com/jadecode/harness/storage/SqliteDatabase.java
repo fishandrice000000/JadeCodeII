@@ -51,7 +51,7 @@ import java.util.concurrent.locks.ReentrantLock;
 public final class SqliteDatabase implements AutoCloseable {
 
     /** 当前 SQLite 表结构的版本，用于识别数据库是否属于当前版本。 */
-    private static final int SCHEMA_VERSION = 7;
+    private static final int SCHEMA_VERSION = 8;
 
     /** 将 Executor 和 Verifier 的 Turn 投影到会话历史所用的统一位置。 */
     static final String SESSION_TURNS = """
