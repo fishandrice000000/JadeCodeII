@@ -34,19 +34,25 @@ java -cp "target/classes:$(cat target/test-classpath.txt)" com.jadecode.app.Loca
 
 服务会打印实际回环地址。`stateDirectory` 下固定保存 `jadecodeii.db` 和 `verification-copies/`；重启使用同一目录。关闭使用 `Ctrl+C`，未结束的 run 保留断点供下次启动恢复。
 
+### 用 `/goal` 验收当前 Run
+
+在消息框或 Session 的消息 API 中发送 `/goal 实现 CLI 参数解析，并保留 --help 的既有输出`。命令正文支持多行，是本 Run 的验收目标。普通消息交给 Executor 执行或答复；有目标的 Run 在 Executor 完工后自动送验。Verifier 在可写副本中独立检查，退回报告交给同一 Run 的 Executor 修复，当前交付通过后才能完成。
+
+再次发送 `/goal` 会完整替换本 Run 的目标。验收期间修改目标时，已有 Verifier 按旧目标完成报告，结果只归档。Executor 在原 Run 中处理新目标，下一条完工回复生成新候选。时间线将每次送验和报告显示在对应完工回复下方。新 Run 从自己的目标开始。
+
 **执行配置**
 
 | `execution` 下的键 | 默认值 | 作用 |
 | --- | --- | --- |
 | `executorReplyLimit` | 160 | 新 run 的 Executor 完整回复数上限 |
 | `verifierReplyLimit` | 80 | 每次正式验收的 Verifier 完整回复数上限，受理时单独保存 |
-| `modelAttempts` | 3 | 单个逻辑模型请求的尝试次数上限，含首次。Executor、Verifier、交付判定、上下文摘要、Task 提炼和 Curator 共用该上限 |
+| `modelAttempts` | 3 | 单个逻辑模型请求的尝试次数上限，含首次。Executor、Verifier、上下文摘要、Task 提炼和 Curator 共用该上限 |
 | `inputWindowTokens` | 1048576 | 请求配置的输入 token 上限，实际窗口还受模型额度约束 |
 | `outputReservePercent` | 5 | 模型总窗口为输出预留的最低整数百分比，取值 0 至 99 |
 | `estimationMarginPercent` | 3 | 模型总窗口为输入估算误差预留的整数百分比，取值 0 至 99，与输出预留比例合计须小于 100 |
 | `compactionThresholdPercent` | 90 | 缺省压缩门限占模型总窗口的整数百分比，取值 1 至 100 |
 | `compactionThresholdTokens` | 由 `compactionThresholdPercent` 计算 | 显式填写时覆盖比例门限，实际值至多等于该角色的有效输入窗口 |
-| `maxOutputTokens` | 各键 32768 | 按 `executor`、`verifier` 和 `delivery` 设置单请求输出 token 上限 |
+| `maxOutputTokens` | 各键 32768 | 运行时使用 `executor`、`verifier` 设置角色单请求输出 token 上限，`delivery` 供独立交付判定器使用（当前未接入运行流程） |
 | `summaryOutputTokens` | 32768 | 每次上下文摘要请求的输出 token 上限 |
 | `toolResultExcerptChars` | 模型总上下文窗口 token 数的 1%，向下取整且至少为 1（当前为 10485 字符） | 工具结果正文片段和按需回读的回执字符额度，回执页头也占用额度 |
 | `retainedCompleteTurns` | 2 | 压缩时保留在摘要之外的最近完整 turn 数，0 表示允许压缩全部符合条件的完整 turn |

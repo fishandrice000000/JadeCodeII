@@ -1238,12 +1238,12 @@ function renderRunTimeline(timeline, items, run, requests) {
   const waits = new Map(state.history.taskWaits.filter((wait) => wait.runId === run.runId)
     .map((wait) => [wait.id, wait]));
   const verifications = new Map(state.history.verificationRequests.filter((entry) => entry.runId === run.runId)
-    .map((entry) => [entry.submissionToolCallId, entry]));
+    .map((entry) => [entry.executorFinalReplyId, entry]));
   const results = new Map(state.history.verificationResults.filter((entry) => entry.runId === run.runId)
     .map((entry) => [entry.verificationId, entry]));
   const appendVerification = (entry) => {
     timeline.append(renderVerificationRequest(entry));
-    verifications.delete(entry.submissionToolCallId);
+    verifications.delete(entry.executorFinalReplyId);
     const result = results.get(entry.verificationId);
     if (result) {
       timeline.append(renderVerificationResult(result));
@@ -1264,11 +1264,9 @@ function renderRunTimeline(timeline, items, run, requests) {
       }
     }
     timeline.append(renderTurn(turn));
-    for (const block of turn.reply?.reply.blocks || []) {
-      const verification = verifications.get(block.toolCallId);
-      if (verification) {
-        appendVerification(verification);
-      }
+    const verification = verifications.get(turn.reply?.reply.replyId);
+    if (verification) {
+      appendVerification(verification);
     }
   }
   for (const wait of waits.values()) {
@@ -1304,7 +1302,7 @@ function renderVerificationRequest(entry) {
   return el("div", {
     className: "muted small",
     dataset: { testid: "verification-requested", verificationId: entry.verificationId },
-    text: `请求验收已受理 · ${entry.deliveryGoal}`,
+    text: `已送验 · ${entry.goalMessageId} · ${entry.deliveryGoal}`,
   });
 }
 
@@ -1312,7 +1310,7 @@ function renderVerificationResult(entry) {
   return el("div", {
     className: "muted small",
     dataset: { testid: "verification-result", verificationId: entry.verificationId },
-    text: `验收${entry.passed ? "通过" : "未通过"} · ${entry.summary}`,
+    text: `验收${entry.passed ? "通过" : "未通过"}${entry.superseded ? "（已归档）" : ""} · ${entry.summary}`,
   });
 }
 
@@ -1607,14 +1605,17 @@ function renderReportsCard() {
     card.append(el("p", { className: "muted small", text: "当前 run 尚无验收报告。" }));
     return card;
   }
+  const results = new Map(state.history.verificationResults.map(result => [result.verificationId, result]));
   for (const evidence of state.reports) {
     const report = evidence.report;
+    const superseded = results.get(report.verificationId)?.superseded;
     const item = el("div", {
       className: "report",
       dataset: { testid: "report", verificationId: report.verificationId },
     }, [
       el("div", { className: "summary-line" }, [
-        badge(report.passed ? "通过" : "未通过", report.passed ? "success" : "failure"),
+        badge(report.passed ? "通过" : "未通过", superseded ? "neutral" : (report.passed ? "success" : "failure")),
+        superseded ? badge("已归档", "neutral") : null,
         el("span", { className: "muted small", text: `证据序号 ${evidence.sequence}` }),
       ]),
       el("div", { className: "message-body", text: report.summary }),

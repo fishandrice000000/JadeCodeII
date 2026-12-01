@@ -1,22 +1,5 @@
 {
   "requests": {
-    "delivery-run-1-t1": [
-      {
-        "reply": {
-          "content": [
-            {
-              "type": "toolCall",
-              "providerCallId": "provider-delivery-1",
-              "name": "record_delivery_decision",
-              "arguments": {
-                "requiresDelivery": false,
-                "reason": "真实服务页面验收"
-              }
-            }
-          ]
-        }
-      }
-    ],
     "mr-run-1-t1": [
       {
         "reply": {
@@ -45,23 +28,6 @@
         }
       }
     ],
-    "delivery-run-2-t1": [
-      {
-        "reply": {
-          "content": [
-            {
-              "type": "toolCall",
-              "providerCallId": "provider-delivery-2",
-              "name": "record_delivery_decision",
-              "arguments": {
-                "requiresDelivery": false,
-                "reason": "真实服务页面验收"
-              }
-            }
-          ]
-        }
-      }
-    ],
     "mr-run-2-t1": [
       {
         "reply": {
@@ -72,23 +38,6 @@
               "name": "shell",
               "arguments": {
                 "command": "sleep 8"
-              }
-            }
-          ]
-        }
-      }
-    ],
-    "delivery-run-3-t1": [
-      {
-        "reply": {
-          "content": [
-            {
-              "type": "toolCall",
-              "providerCallId": "provider-delivery-3",
-              "name": "record_delivery_decision",
-              "arguments": {
-                "requiresDelivery": false,
-                "reason": "真实服务页面验收"
               }
             }
           ]
@@ -130,6 +79,58 @@
             {
               "type": "text",
               "text": "后台执行完成"
+            }
+          ]
+        }
+      }
+    ],
+    "vr-verification-reply-run-1-t2-t1": [
+      {
+        "reply": {
+          "content": [
+            {
+              "type": "toolCall",
+              "providerCallId": "report-2",
+              "name": "submit_verification_report",
+              "arguments": {
+                "passed": false,
+                "summary": "缺少最终说明",
+                "evidence": [
+                  "固定模型的验收回执"
+                ]
+              }
+            }
+          ]
+        }
+      }
+    ],
+    "vr-verification-reply-run-1-t3-t1": [
+      {
+        "reply": {
+          "content": [
+            {
+              "type": "toolCall",
+              "providerCallId": "report-3",
+              "name": "submit_verification_report",
+              "arguments": {
+                "passed": true,
+                "summary": "审批测试已完整交付",
+                "evidence": [
+                  "固定模型的验收回执"
+                ]
+              }
+            }
+          ]
+        }
+      }
+    ],
+    "mr-run-1-t3": [
+      {
+        "reply": {
+          "content": [
+            {
+              "type": "text",
+              "text": "审批测试已完成，命令输出 approved。"
             }
           ]
         }
