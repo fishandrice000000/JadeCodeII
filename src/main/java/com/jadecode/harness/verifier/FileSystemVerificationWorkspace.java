@@ -1,6 +1,8 @@
 package com.jadecode.harness.verifier;
 
+import java.io.DataOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
@@ -9,6 +11,7 @@ import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.security.DigestOutputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
@@ -24,7 +27,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * 在 Workspace 之外的持久根目录中复制完整可写验收副本。
  * 副本保留符号链接、文件属性、未提交改动、`.git` 和已有构建产物；调用方显式排除 Harness 数据库及附属文件。
  * 每个副本目录写入归属标记，清理和残留清扫只删除标记与副本 ID 一致的目录。
- * 同一提交动作的准备和清理按副本 ID 串行，受理前中断留下的不完整目录会先删除再重新复制。
+ * 同一候选按副本 ID 串行准备和清理。重启时从已发布的完整副本，或与原摘要相同的 Workspace 恢复。
  */
 public final class FileSystemVerificationWorkspace implements VerificationWorkspace {
 
@@ -60,46 +63,122 @@ public final class FileSystemVerificationWorkspace implements VerificationWorksp
     }
 
     /**
-     * 从当前 Workspace 准备完整副本。已有同提交动作的残留目录先删除，再重新复制。
+     * 按持久化回复 ID 取得副本目录。
      *
-     * @param workspace Executor 当前使用的原 Workspace
-     * @param submissionToolCallId 尚未受理的提交验收动作 ID
-     * @return 已准备就绪的副本标识和路径
-     * @throws IOException 无法清理残留副本或完整复制工作目录
-     * @throws InterruptedException 复制期间执行线程被中断
+     * @param replyId 原完工回复 ID
+     * @return 稳定的副本 ID 和路径
      */
     @Override
-    public Copy prepare(Path workspace, String submissionToolCallId) throws IOException, InterruptedException {
-        Objects.requireNonNull(workspace, "workspace");
-        Objects.requireNonNull(submissionToolCallId, "submissionToolCallId");
-        Path source = workspace.toAbsolutePath().normalize();
+    public Copy location(String replyId) {
+        String copyId = copyIdFor(replyId);
+        return new Copy(copyId, root.resolve(copyId));
+    }
+
+    /**
+     * 按相对路径顺序记录复制范围内每个条目的类型和内容，跳过副本管理标记。
+     *
+     * @param directory 已停止写入的目录
+     * @return 内容的 SHA-256 摘要
+     * @throws IOException 无法读取候选目录或文件
+     * @throws InterruptedException 摘要计算期间线程被中断
+     */
+    @Override
+    public String contentDigest(Path directory) throws IOException, InterruptedException {
+        Path source = directory.toAbsolutePath().normalize();
         if (!Files.isDirectory(source)) {
-            throw new IOException("Workspace 不是目录: " + source);
+            throw new IOException("无法读取候选目录: " + source);
         }
-        if (root.startsWith(source)) {
-            throw new IllegalArgumentException("验收副本根必须位于 Workspace 之外: " + root);
+        MessageDigest digest = sha256();
+        try (DataOutputStream stream = new DataOutputStream(
+                new DigestOutputStream(OutputStream.nullOutputStream(), digest))) {
+            digestDirectory(source, source, stream);
         }
-        String copyId = copyIdFor(submissionToolCallId);
-        synchronized (monitor(copyId)) {
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    /**
+     * 对目录条目排序后写入摘要流。普通文件记录大小、执行位和字节，链接记录原始指向。
+     *
+     * @param source 生成相对路径使用的根目录
+     * @param directory 本层扫描目录
+     * @param stream 当前候选的摘要流
+     * @throws IOException 无法读取目录或文件
+     * @throws InterruptedException 用户中止或服务关闭导致线程被中断
+     */
+    private void digestDirectory(Path source, Path directory, DataOutputStream stream)
+            throws IOException, InterruptedException {
+        List<Path> ordered;
+        try (var paths = Files.list(directory)) {
+            ordered = paths.sorted().toList();
+        }
+        for (Path path : ordered) {
+            if (Thread.interrupted()) {
+                throw new InterruptedException("候选摘要计算被中断");
+            }
+            if (isExcluded(path) || path.equals(source.resolve(MARKER))) {
+                continue;
+            }
+            var attributes = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            if (attributes.isDirectory()) {
+                stream.writeByte('D');
+                stream.writeUTF(source.relativize(path).toString());
+                digestDirectory(source, path, stream);
+            } else if (attributes.isSymbolicLink()) {
+                stream.writeByte('L');
+                stream.writeUTF(source.relativize(path).toString());
+                stream.writeUTF(Files.readSymbolicLink(path).toString());
+            } else if (attributes.isRegularFile()) {
+                stream.writeByte('F');
+                stream.writeUTF(source.relativize(path).toString());
+                stream.writeBoolean(Files.isExecutable(path));
+                stream.writeLong(attributes.size());
+                try (var input = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
+                    input.transferTo(stream);
+                }
+            }
+        }
+    }
+
+    /**
+     * 复用已发布的完整候选，或向临时目录复制、核对摘要后发布。
+     *
+     * @param workspace 原工作目录
+     * @param copy 已登记的副本目录
+     * @param expectedDigest 已登记的内容摘要
+     * @return 完整副本是否对应期望的候选内容
+     * @throws IOException 无法准备目录或确认归属
+     * @throws InterruptedException 复制期间线程被中断
+     */
+    @Override
+    public boolean prepare(Path workspace, Copy copy, String expectedDigest) throws IOException, InterruptedException {
+        Path source = workspace.toAbsolutePath().normalize();
+        if (root.startsWith(source) || !root.equals(copy.directory().getParent())
+                || !copy.directory().getFileName().toString().equals(copy.id())) {
+            throw new IOException("验收副本目录非法: " + copy.directory());
+        }
+        synchronized (monitor(copy.id())) {
             Files.createDirectories(root);
-            Path target = root.resolve(copyId);
+            Path target = copy.directory();
             if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
-                removeOwnedCopy(target, copyId);
+                if (!Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS)
+                        || markerOwner(target).filter(copy.id()::equals).isEmpty()) {
+                    throw new IOException("无法核对副本归属: " + target);
+                }
+                return expectedDigest.equals(contentDigest(target));
             }
-            Path staging = root.resolve("." + copyId + ".tmp-" + stagingPrefix + "-" + UUID.randomUUID());
+            Path staging = root.resolve("." + copy.id() + ".tmp-" + stagingPrefix + "-" + UUID.randomUUID());
             try {
-                Files.createDirectories(staging);
-                writeMarker(staging, copyId, source);
+                Files.createDirectory(staging);
+                writeMarker(staging, copy.id(), source);
                 copyTree(source, staging);
+                if (!expectedDigest.equals(contentDigest(staging))) {
+                    return false;
+                }
                 moveIntoPlace(staging, target);
-            } catch (IOException | RuntimeException failure) {
+                return true;
+            } finally {
                 deleteRecursively(staging);
-                throw failure;
-            } catch (InterruptedException interrupted) {
-                deleteRecursively(staging);
-                throw interrupted;
             }
-            return new Copy(copyId, target);
         }
     }
 
@@ -200,18 +279,18 @@ public final class FileSystemVerificationWorkspace implements VerificationWorksp
     }
 
     /**
-     * 生成提交动作对应的稳定副本 ID。动作 ID 中不适合路径的字符会替换，并附加摘要避免碰撞。
+     * 生成完工回复对应的稳定副本 ID。回复 ID 中不适合路径的字符会替换，并附加摘要避免碰撞。
      *
-     * @param submissionToolCallId 提交验收动作 ID
+     * @param replyId 完工回复 ID
      * @return 稳定副本 ID
      */
-    public static String copyIdFor(String submissionToolCallId) {
-        Objects.requireNonNull(submissionToolCallId, "submissionToolCallId");
-        String safe = submissionToolCallId.replaceAll("[^A-Za-z0-9._-]", "_");
+    public static String copyIdFor(String replyId) {
+        Objects.requireNonNull(replyId, "replyId");
+        String safe = replyId.replaceAll("[^A-Za-z0-9._-]", "_");
         if (safe.length() > 72) {
             safe = safe.substring(0, 72);
         }
-        return "copy-" + safe + "-" + digest(submissionToolCallId).substring(0, 10);
+        return "copy-" + safe + "-" + digest(replyId).substring(0, 10);
     }
 
     /**
@@ -240,7 +319,8 @@ public final class FileSystemVerificationWorkspace implements VerificationWorksp
                 public FileVisitResult preVisitDirectory(Path directory, BasicFileAttributes attributes)
                         throws IOException {
                     checkInterrupted();
-                    if (!directory.equals(source) && isExcluded(directory)) {
+                    if (!directory.equals(source)
+                            && (isExcluded(directory) || directory.equals(source.resolve(MARKER)))) {
                         return FileVisitResult.SKIP_SUBTREE;
                     }
                     Path relative = source.relativize(directory);
@@ -251,7 +331,7 @@ public final class FileSystemVerificationWorkspace implements VerificationWorksp
                 @Override
                 public FileVisitResult visitFile(Path file, BasicFileAttributes attributes) throws IOException {
                     checkInterrupted();
-                    if (isExcluded(file) || MARKER.equals(file.getFileName().toString())) {
+                    if (isExcluded(file) || file.equals(source.resolve(MARKER))) {
                         return FileVisitResult.CONTINUE;
                     }
                     Path target = staging.resolve(source.relativize(file));
@@ -398,9 +478,17 @@ public final class FileSystemVerificationWorkspace implements VerificationWorksp
      * @return 十六进制摘要
      */
     private static String digest(String value) {
+        return HexFormat.of().formatHex(sha256().digest(value.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    /**
+     * 创建新的 SHA-256 摘要实例。
+     *
+     * @return 空的摘要状态
+     */
+    private static MessageDigest sha256() {
         try {
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
-                    .digest(value.getBytes(StandardCharsets.UTF_8)));
+            return MessageDigest.getInstance("SHA-256");
         } catch (NoSuchAlgorithmException impossible) {
             throw new IllegalStateException("运行环境缺少 SHA-256 算法", impossible);
         }

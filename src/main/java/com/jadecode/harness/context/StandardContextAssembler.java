@@ -90,8 +90,6 @@ public final class StandardContextAssembler implements ContextAssembler {
         Limits limits = request.limits();
         validateLimits(limits);
         String sessionId = request.execution().sessionId();
-        SessionHistory committed = history.readHistory(sessionId)
-                .orElseThrow(() -> new NoSuchElementException("Session " + sessionId));
         List<Message> messages = new ArrayList<>();
         List<ModelTurn> turns;
         Optional<ContextSummary> summary;
@@ -105,10 +103,11 @@ public final class StandardContextAssembler implements ContextAssembler {
                     || !request.execution().verificationId().orElseThrow().equals(verification.id())) {
                 throw new IllegalArgumentException("Verifier 请求与验收执行描述不一致");
             }
-            if (!request.pendingMessages().isEmpty() || request.taskMemory().isPresent()) {
+            if (!request.pendingMessages().isEmpty() || request.taskMemory().isPresent()
+                    || request.executorGoal().isPresent()) {
                 throw new IllegalArgumentException("Verifier 请求不能携带待处理会话消息或 Task 快照");
             }
-            messages.add(verificationTask(verification, committed));
+            messages.add(verificationTask(verification));
             summary = summaries.findLatest(sessionId, Optional.of(verification.id()));
             turns = history.readVerifierHistory(verification.id());
             includedByRequest = Map.of();
@@ -118,6 +117,11 @@ public final class StandardContextAssembler implements ContextAssembler {
             if (request.execution().verificationId().isPresent()) {
                 throw new IllegalArgumentException("Verifier 执行缺少正式验收资料");
             }
+            SessionHistory committed = history.readHistory(sessionId)
+                    .orElseThrow(() -> new NoSuchElementException("Session " + sessionId));
+            request.executorGoal().ifPresent(goal -> messages.add(new Message(Message.Role.USER,
+                    List.of(new TextBlock("当前 Run 的 /goal 原文:\n" + goal.body())),
+                    Optional.of(SessionMessage.Source.USER))));
             summary = summaries.findLatest(sessionId, Optional.empty());
             turns = committed.turns();
             includedByRequest = includedMessages(committed);
@@ -255,39 +259,14 @@ public final class StandardContextAssembler implements ContextAssembler {
     }
 
     /**
-     * 生成 Verifier 的固定验收任务消息，包含冻结要求、交付目标和验收条件。
-     * 该消息位于每次 Verifier 输入开头，不进入摘要覆盖范围，因此压缩后仍保留。
+     * 将候选固定的用户目标放在每次 Verifier 输入的开头，压缩仅覆盖后续验收历史。
      *
-     * @param verification 本次正式验收的受理资料
-     * @param committed 已提交的会话历史，用于按消息 ID 读取冻结要求正文
-     * @return 保留 Harness 来源的验收任务消息
-     * @throws NoSuchElementException 冻结的要求消息不存在
+     * @param verification 当前候选及其不可变目标
+     * @return 保存用户目标原文及其来源的消息
      */
-    private static Message verificationTask(VerificationRun verification, SessionHistory committed) {
-        Map<String, SessionMessage> byId = new LinkedHashMap<>();
-        for (HistoryReader.Evidence<SessionMessage> evidence : committed.messages()) {
-            byId.put(evidence.value().id(), evidence.value());
-        }
-        StringBuilder text = new StringBuilder();
-        text.append("验收任务 ").append(verification.id()).append('\n')
-                .append("交付目标:\n").append(verification.delivery().goal()).append('\n')
-                .append("验收条件:\n");
-        for (String criterion : verification.delivery().acceptanceCriteria()) {
-            text.append("- ").append(criterion).append('\n');
-        }
-        text.append("冻结的用户要求（按会话顺序）:\n");
-        for (String messageId : verification.requirementMessageIds()) {
-            SessionMessage message = byId.get(messageId);
-            if (message == null) {
-                throw new NoSuchElementException("要求消息不存在: " + messageId);
-            }
-            text.append("【消息 #").append(message.number()).append("】\n")
-                    .append(message.body()).append('\n');
-        }
-        text.append("请在验收副本中独立检查代码、Diff、构建和测试证据，"
-                + "并使用 submit_verification_report 提交结构化结论。");
-        return new Message(Message.Role.USER, List.of(new TextBlock(text.toString())),
-                Optional.of(SessionMessage.Source.HARNESS));
+    private static Message verificationTask(VerificationRun verification) {
+        return new Message(Message.Role.USER, List.of(new TextBlock(verification.goal())),
+                Optional.of(SessionMessage.Source.USER));
     }
 
     /**

@@ -15,14 +15,12 @@ import com.jadecode.harness.model.Message;
 import com.jadecode.harness.model.ModelAdapter;
 import com.jadecode.harness.model.ModelAdapter.Success;
 import com.jadecode.harness.model.ModelInput;
-import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.model.TokenUsage;
 import com.jadecode.harness.runtime.AgentLoop.Execution;
 import com.jadecode.harness.runtime.AgentRole;
 import com.jadecode.harness.session.Run;
 import com.jadecode.harness.session.Session;
 import com.jadecode.harness.session.SessionMessage;
-import com.jadecode.harness.storage.ExecutionStore.DeliveryJudgement;
 import com.jadecode.harness.storage.ExecutionStore.MessageReceipt;
 import com.jadecode.harness.tool.ToolResult;
 import com.jadecode.harness.verifier.VerificationCoordinator.CompletionDecision;
@@ -36,7 +34,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
- * 直接核对 SPEC 06 的冻结要求、验收期间待处理消息、交付代次和 Q130 带入边界。
+ * 直接核对 SPEC 06 的用户目标原文、验收期间待处理消息、目标版本和 Q130 带入边界。
  */
 class VerificationContractTest {
 
@@ -69,16 +67,13 @@ class VerificationContractTest {
         try (VerificationFixture fixture = new VerificationFixture(folder, Map.of())) {
             Session session = fixture.createSession();
             MessageReceipt first = (MessageReceipt) fixture.store()
-                    .acceptUserMessage(session.id(), "request-1", "实现 notes.txt。", 20);
+                    .acceptUserMessage(session.id(), "request-1", "/goal 实现 notes.txt。", 20);
             assertEquals(com.jadecode.harness.storage.ExecutionStore.StartResult.STARTED,
                     fixture.store().tryStartRun(first.runId()));
             fixture.write("notes.txt", "hello\n");
-            fixture.seedExecutorSubmission(first.runId(), List.of(first.messageId()), 1,
-                    "call-run-1-t1-b0", "交付 notes.txt");
-            VerificationRun verification = fixture.coordinator().submit(new VerificationCoordinator.Submission(
-                    first.runId(), "reply-run-1-t1", "call-run-1-t1-b0",
-                    new VerificationStore.Delivery("交付 notes.txt", List.of("测试通过"))))
-                    .verification().orElseThrow();
+            fixture.seedFinalReply(first.runId(), List.of(first.messageId()), 1, "Executor 自拟条件 EX_ONLY");
+            fixture.coordinator().checkCompletion(first.runId());
+            VerificationRun verification = fixture.verifications().findActive(first.runId()).orElseThrow();
 
             fixture.store().acceptUserMessage(session.id(), "request-2", "补充：还需要说明文档。", 20);
             List<SessionMessage> pending = fixture.store().readPendingExecutorMessages(first.runId());
@@ -94,10 +89,11 @@ class VerificationContractTest {
                     verifierExecution, fixture.settings().modelOptions().base(),
                     fixture.settings().verifierSystemInstructions(),
                     fixture.settings().toolCatalog(AgentRole.VERIFIER).definitions(), List.of(),
-                    Optional.empty(), fixture.settings().contextLimits(), Optional.of(verification)));
+                    Optional.empty(), fixture.settings().contextLimits(), Optional.of(verification), Optional.empty()));
             String verifierText = textOf(verifierAssembly.input());
             assertTrue(verifierText.contains("实现 notes.txt。"));
             assertFalse(verifierText.contains("说明文档"));
+            assertFalse(verifierText.contains("EX_ONLY"));
 
             String reportCall = "vcall-" + verification.id() + "-t1-b0";
             fixture.seedVerifierReport(first.runId(), verification.id(), 1, reportCall, true);
@@ -119,7 +115,8 @@ class VerificationContractTest {
                     executorExecution, fixture.settings().modelOptions().base(),
                     fixture.settings().executorSystemInstructions(),
                     fixture.settings().toolCatalog(AgentRole.EXECUTOR).definitions(), next,
-                    Optional.empty(), fixture.settings().contextLimits(), Optional.empty()));
+                    Optional.empty(), fixture.settings().contextLimits(), Optional.empty(),
+                    fixture.store().readRunGoal(first.runId())));
             String executorText = textOf(executorAssembly.input());
             assertTrue(executorText.contains("说明文档"));
             assertTrue(executorText.contains("验收报告 " + verification.id()));
@@ -129,55 +126,42 @@ class VerificationContractTest {
     }
 
     /**
-     * 通过后出现新的交付要求会递增交付代次并作废旧报告；咨询判定保持代次，旧报告仍可用。
-     */
-    @Test
-    void newDeliveryRequirementInvalidatesPassWhileConsultationReusesIt() {
-        assertCompletionAfterJudgement(true, CompletionDecision.SUBMISSION_REQUIRED);
-        assertCompletionAfterJudgement(false, CompletionDecision.READY);
-    }
-
-    /**
-     * 构造“通过但仍有补充”的状态，再按指定判定纳入补充并核对完成条件。
+     * 验收期间收到新目标，旧候选通过或退回都只留在旧验收历史，新回复按新目标重新送验。
      *
-     * @param newDeliveryRequired 补充是否要求新的交付
-     * @param expected 期望的完成判断
+     * @param passed 旧目标验收是否通过
+     * @throws Exception 测试目录、执行调度或数据库操作失败
      */
-    private void assertCompletionAfterJudgement(boolean newDeliveryRequired, CompletionDecision expected) {
-        Path caseFolder = folder.resolve(newDeliveryRequired ? "delivery" : "consultation");
-        try (VerificationFixture fixture = new VerificationFixture(caseFolder, Map.of())) {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = { true, false })
+    void changedGoalArchivesOldReportAndVerifiesTheNextReply(boolean passed) throws Exception {
+        try (VerificationFixture fixture = new VerificationFixture(folder, Map.of())) {
             Session session = fixture.createSession();
             MessageReceipt first = (MessageReceipt) fixture.store()
-                    .acceptUserMessage(session.id(), "request-1", "实现 notes.txt。", 20);
-            assertEquals(com.jadecode.harness.storage.ExecutionStore.StartResult.STARTED,
-                    fixture.store().tryStartRun(first.runId()));
-            fixture.write("notes.txt", "hello\n");
-            fixture.seedExecutorSubmission(first.runId(), List.of(first.messageId()), 1,
-                    "call-run-1-t1-b0", "交付 notes.txt");
-            VerificationRun verification = fixture.coordinator().submit(new VerificationCoordinator.Submission(
-                    first.runId(), "reply-run-1-t1", "call-run-1-t1-b0",
-                    new VerificationStore.Delivery("交付 notes.txt", List.of("测试通过"))))
-                    .verification().orElseThrow();
-            fixture.store().acceptUserMessage(session.id(), "request-2",
-                    newDeliveryRequired ? "再实现一个功能。" : "为什么这样实现？", 20);
-            String reportCall = "vcall-" + verification.id() + "-t1-b0";
-            fixture.seedVerifierReport(first.runId(), verification.id(), 1, reportCall, true);
-            fixture.verifications().commitReport(new VerificationReport(verification.id(), true, "验收通过",
-                    List.of("测试通过")),
-                    new ToolResult(reportCall, ToolResult.Status.SUCCESS, "报告已提交",
-                            ToolResult.Source.HARNESS, Optional.empty()));
-
-            List<SessionMessage> pending = fixture.store().readPendingExecutorMessages(first.runId());
-            List<String> pendingIds = pending.stream().map(SessionMessage::id).toList();
-            ModelInput input = new ModelInput(fixture.settings().modelOptions().base(), "固定输入", List.of(),
-                    List.of());
-            fixture.store().saveExecutorTurn(new ModelRequest("mr-run-1-t2", first.runId(),
-                    Optional.empty(), 2, input), pendingIds,
-                    Optional.of(new DeliveryJudgement(newDeliveryRequired, "测试判定", 1)), Optional.empty());
-            assertEquals(newDeliveryRequired ? 2 : 1, fixture.store().readDeliveryState(first.runId()).generation());
-            assertEquals(expected, fixture.coordinator().checkCompletion(first.runId()));
-        } catch (Exception failure) {
-            throw new AssertionError(failure);
+                    .acceptUserMessage(session.id(), "goal-one", "/goal 旧目标", 20);
+            String run = first.runId();
+            fixture.store().tryStartRun(run);
+            fixture.seedFinalReply(run, List.of(first.messageId()), 1, "已完工");
+            fixture.coordinator().checkCompletion(run);
+            VerificationRun old = fixture.verifications().findActive(run).orElseThrow();
+            MessageReceipt second = (MessageReceipt) fixture.store()
+                    .acceptUserMessage(session.id(), "goal-two", "/goal 新目标", 20);
+            String reportCall = "report-old";
+            fixture.seedVerifierReport(run, old.id(), 1, reportCall, passed);
+            VerificationReport report = new VerificationReport(old.id(), passed, "旧报告", List.of("旧证据"));
+            ToolResult result = new ToolResult(reportCall, ToolResult.Status.SUCCESS, "已记录",
+                    ToolResult.Source.HARNESS, Optional.empty());
+            var commit = fixture.verifications().commitReport(report, result);
+            assertEquals(Run.Status.RUNNING, commit.run().status());
+            assertEquals(Run.Phase.WORK, commit.run().phase().orElseThrow());
+            assertEquals(report, fixture.verifications().readReports(run).getFirst().value());
+            assertEquals(List.of(second.messageId()), fixture.store().readPendingExecutorMessages(run)
+                    .stream().map(SessionMessage::id).toList());
+            String replyId = fixture.seedFinalReply(run, List.of(second.messageId()), 2, "检查新目标后完工");
+            assertEquals(CompletionDecision.VERIFICATION_IN_PROGRESS, fixture.coordinator().checkCompletion(run));
+            VerificationRun current = fixture.verifications().findActive(run).orElseThrow();
+            assertEquals(replyId, current.executorFinalReplyId());
+            assertEquals(second.messageId(), current.goalMessageId());
+            assertEquals("新目标", current.goal());
         }
     }
 
@@ -223,16 +207,13 @@ class VerificationContractTest {
         try (VerificationFixture fixture = new VerificationFixture(folder, Map.of())) {
             Session session = fixture.createSession();
             MessageReceipt first = (MessageReceipt) fixture.store()
-                    .acceptUserMessage(session.id(), "request-1", "实现 notes.txt。", 20);
+                    .acceptUserMessage(session.id(), "request-1", "/goal 实现 notes.txt。", 20);
             assertEquals(com.jadecode.harness.storage.ExecutionStore.StartResult.STARTED,
                     fixture.store().tryStartRun(first.runId()));
             fixture.write("notes.txt", "hello\n");
-            fixture.seedExecutorSubmission(first.runId(), List.of(first.messageId()), 1,
-                    "call-run-1-t1-b0", "交付 notes.txt");
-            VerificationRun verification = fixture.coordinator().submit(new VerificationCoordinator.Submission(
-                    first.runId(), "reply-run-1-t1", "call-run-1-t1-b0",
-                    new VerificationStore.Delivery("交付 notes.txt", List.of("测试通过"))))
-                    .verification().orElseThrow();
+            fixture.seedFinalReply(first.runId(), List.of(first.messageId()), 1, "Executor 自拟条件 EX_ONLY");
+            fixture.coordinator().checkCompletion(first.runId());
+            VerificationRun verification = fixture.verifications().findActive(first.runId()).orElseThrow();
             runId = first.runId();
             verificationId = verification.id();
             verificationCopy = verification.copy().directory();
@@ -280,7 +261,9 @@ class VerificationContractTest {
             assertTrue(progress.reply().isPresent());
             List<Message> messages = progress.request().input().messages();
             assertEquals(2, messages.size());
-            assertTrue(((TextBlock) messages.getFirst().content().getFirst()).text().contains("测试通过"));
+            String task = ((TextBlock) messages.getFirst().content().getFirst()).text();
+            assertTrue(task.contains("实现 notes.txt。"));
+            assertFalse(task.contains("EX_ONLY"));
             assertEquals(Message.Role.USER, messages.get(1).role());
             assertEquals(Optional.of(SessionMessage.Source.HARNESS), messages.get(1).source());
             assertEquals("上下文摘要:\n验收摘要\n\n<read-files>\nnotes.txt\n</read-files>",

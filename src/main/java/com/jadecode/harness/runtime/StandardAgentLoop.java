@@ -19,13 +19,12 @@ import com.jadecode.harness.model.StoredModelReply;
 import com.jadecode.harness.session.Run;
 import com.jadecode.harness.session.SessionMessage;
 import com.jadecode.harness.storage.ExecutionStore;
-import com.jadecode.harness.storage.ExecutionStore.DeliveryJudgement;
 import com.jadecode.harness.storage.ExecutionStore.ModelProgress;
 import com.jadecode.harness.storage.ExecutionStore.RunProgress;
+import com.jadecode.harness.storage.ExecutionStore.RunGoal;
 import com.jadecode.harness.storage.ExecutionStore.ToolProgress;
 import com.jadecode.harness.storage.RunTimelineEvents.TaskContextWait;
 import com.jadecode.harness.storage.RunTimelineEvents.TaskWaitTrigger;
-import com.jadecode.harness.storage.HistoryReader;
 import com.jadecode.harness.task.TaskContextSnapshot;
 import com.jadecode.harness.task.TaskMaintainer;
 import com.jadecode.harness.task.TaskMaintainer.ContextRefresh;
@@ -50,10 +49,6 @@ import com.jadecode.harness.tool.ToolResult;
 import com.jadecode.harness.tool.ToolResultOutput;
 import com.jadecode.harness.tool.ToolRoute;
 import com.jadecode.harness.tool.ToolTimeoutPolicy;
-import com.jadecode.harness.verifier.StandardDeliveryRequirementJudge;
-import com.jadecode.harness.verifier.VerificationCoordinator;
-import com.jadecode.harness.verifier.VerificationCoordinator.Submission;
-import com.jadecode.harness.verifier.VerificationCoordinator.SubmissionResult;
 import com.jadecode.harness.verifier.VerificationStore;
 import com.jadecode.harness.verifier.VerificationStore.VerificationReport;
 import com.jadecode.harness.verifier.VerificationStore.VerificationRun;
@@ -138,12 +133,6 @@ public final class StandardAgentLoop implements AgentLoop {
     /** 提供验收历史、额度和报告提交。 */
     private final VerificationStore verifications;
 
-    /** 受理 Executor 的显式提交动作。 */
-    private final VerificationCoordinator coordinator;
-
-    /** 判断新用户消息是否要求交付。 */
-    private final StandardDeliveryRequirementJudge deliveryJudge;
-
     /** 按 Task 刷新和维护共享记忆。 */
     private final TaskMaintainer taskMaintainer;
 
@@ -174,9 +163,7 @@ public final class StandardAgentLoop implements AgentLoop {
      * @param timeoutPolicy 读取调用显式声明的执行时限
      * @param stopper 以有限退避确认环境停止
      * @param settings 循环使用的本地设置
-     * @param history 读取会话历史，用于交付判定
      * @param verifications 提供验收历史、额度和报告提交
-     * @param coordinator 受理 Executor 的显式提交动作
      * @param taskMaintainer 按 Task 刷新和维护共享记忆
      * @param taskTools 由 Harness 直接执行的 Task 读写工具
      * @param taskSettings Task 等待和提炼配置
@@ -186,7 +173,7 @@ public final class StandardAgentLoop implements AgentLoop {
             ContextAssembler assembler, ContextCompactor compactor, HarnessContextTools harnessTools,
             Sandbox sandbox, ToolAuthorizationPolicy policy, ToolRecovery toolRecovery,
             ToolTimeoutPolicy timeoutPolicy, EnvironmentStopper stopper, AgentRuntimeSettings settings,
-            HistoryReader history, VerificationStore verifications, VerificationCoordinator coordinator,
+            VerificationStore verifications,
             TaskMaintainer taskMaintainer, TaskTools taskTools, TaskMaintenanceSettings taskSettings,
             FaultHook faultHook) {
         this.store = Objects.requireNonNull(store, "store");
@@ -202,14 +189,10 @@ public final class StandardAgentLoop implements AgentLoop {
         this.stopper = Objects.requireNonNull(stopper, "stopper");
         this.settings = Objects.requireNonNull(settings, "settings");
         this.verifications = Objects.requireNonNull(verifications, "verifications");
-        this.coordinator = Objects.requireNonNull(coordinator, "coordinator");
         this.taskMaintainer = Objects.requireNonNull(taskMaintainer, "taskMaintainer");
         this.taskTools = Objects.requireNonNull(taskTools, "taskTools");
         this.taskSettings = Objects.requireNonNull(taskSettings, "taskSettings");
         this.faultHook = Objects.requireNonNull(faultHook, "faultHook");
-        this.deliveryJudge = new StandardDeliveryRequirementJudge(modelCalls,
-                Objects.requireNonNull(history, "history"),
-                settings);
     }
 
     /**
@@ -287,7 +270,7 @@ public final class StandardAgentLoop implements AgentLoop {
             }
             if (needNewRequest) {
                 if (committedReplyCount(execution) >= execution.replyLimit()) {
-                    return abortRun(runId, verification.isPresent()
+                    return abortRun(execution, verification.isPresent()
                             ? "Verifier 回复额度已用尽"
                             : "回复额度已用尽");
                 }
@@ -404,9 +387,6 @@ public final class StandardAgentLoop implements AgentLoop {
             return null;
         }
         ToolRoute route = entry.orElseThrow().route();
-        if (route == ToolRoute.SUBMIT_VERIFICATION) {
-            return handleSubmissionCall(execution, reply, call, block, active);
-        }
         if (route == ToolRoute.SUBMIT_VERIFICATION_REPORT) {
             return handleReportCall(execution, reply, call, block, active);
         }
@@ -458,53 +438,6 @@ public final class StandardAgentLoop implements AgentLoop {
         }
         Duration timeout = timeoutPolicy.explicitTimeout(block).orElse(settings.toolTimeout());
         return executeCall(execution, reply, call, block, networkTargets, true, timeout, onUpdate);
-    }
-
-    /**
-     * 处理 Executor 的显式提交验收动作。混合批次只保存单独提交提示；
-     * 独占批次先确认 Executor 环境停止，再解析交付目标并交由协调器准备副本和原子受理。
-     *
-     * @param execution 当前 Executor 执行描述
-     * @param reply 提交动作所属的完整模型回复
-     * @param call 提交动作的持久调用
-     * @param block 原调用块
-     * @param active 当前 run 的执行实例状态
-     * @return 验收已受理时为阶段切换，否则为空
-     * @throws InterruptedException 停止环境或准备副本时线程被中断
-     */
-    private StopReason handleSubmissionCall(Execution execution, StoredModelReply reply, ToolCall call,
-            ToolCallBlock block, ActiveExecution active) throws InterruptedException {
-        String runId = execution.runId();
-        if (reply.toolCalls().size() > 1) {
-            saveFailureIfAbsent(execution, block.name(), call.id(),
-                    "提交验收动作必须独占工具批次；请单独调用 " + VerificationTools.SUBMIT_VERIFICATION + "。");
-            return null;
-        }
-        VerificationStore.Delivery delivery;
-        try {
-            delivery = VerificationTools.parseDelivery(block);
-        } catch (IllegalArgumentException invalid) {
-            saveFailureIfAbsent(execution, block.name(), call.id(), "提交验收参数错误: " + invalid.getMessage());
-            return null;
-        }
-        if (!stopEnvironments(runId, active, true)) {
-            return StopReason.WAITING_FOR_SANDBOX_STOP;
-        }
-        clearStopWaiting(runId);
-        active.clearDefaultEnvironment();
-        executions.remove(executionKey(execution));
-        store.recordInProcessToolAttempt(call.id());
-        try {
-            SubmissionResult result = coordinator.submit(
-                    new Submission(runId, reply.id(), call.id(), delivery));
-            return result.verification().isPresent() ? StopReason.PHASE_CHANGED : null;
-        } catch (IOException failure) {
-            saveFailureIfAbsent(execution, block.name(), call.id(), "无法准备验收副本: " + failure.getMessage());
-            return null;
-        } catch (IllegalArgumentException | IllegalStateException failure) {
-            saveFailureIfAbsent(execution, block.name(), call.id(), "无法受理验收: " + failure.getMessage());
-            return null;
-        }
     }
 
     /**
@@ -730,7 +663,7 @@ public final class StandardAgentLoop implements AgentLoop {
         String reason = prepared.failure().orElseThrow();
         String runId = execution.runId();
         if (execution.verificationId().isEmpty()) {
-            return abortRun(runId, reason);
+            return abortRun(execution, reason);
         }
         if (!stopEnvironments(runId, active, true)) {
             return StopReason.WAITING_FOR_SANDBOX_STOP;
@@ -1126,7 +1059,7 @@ public final class StandardAgentLoop implements AgentLoop {
     /**
      * 组装并保存下一个模型请求的输入快照和消息关联。
      * Executor 把最终组装选出的 Task 注入位置与 Turn 一起提交。
-     * Executor 在首次纳入新用户消息前执行独立交付判定，并把结论与输入快照一起提交。
+     * Executor 按本轮实际纳入的消息选择当前 Run 目标，把目标版本与输入快照一起提交。
      * 输入达到压缩阈值或紧邻批次要求主动压缩时，先执行一轮压缩再重新组装；同一次组装最多触发一轮压缩。
      * 主动请求只检查紧邻的已完成批次，本次请求快照保存后触发范围随之退出。
      * 重新组装后仍超出模型窗口时记录原因并完成中止流程，把中止流程的实际结论交回调用方。
@@ -1164,10 +1097,9 @@ public final class StandardAgentLoop implements AgentLoop {
                 active.markReminded(reminder.orElseThrow().contentVersion());
             }
         }
-        Optional<DeliveryJudgement> judgement = execution.verificationId().isPresent()
-                ? Optional.empty()
-                : deliveryJudge.judge(execution, nextTurn, pending);
-        Assembly assembly = assemble(execution, pending, verification, active.taskMemory());
+        Optional<RunGoal> goal = verification.isPresent() ? Optional.empty()
+                : store.readExecutorInputGoal(runId, pending.stream().map(SessionMessage::id).toList());
+        Assembly assembly = assemble(execution, pending, verification, active.taskMemory(), goal);
         if (harnessTools.compactionRequested(execution)
                 || assembly.windowStatus() != WindowStatus.WITHIN_THRESHOLD) {
             // 主动请求只在紧邻批次后触发一次；端点仍按完整批次、保留数与窗口规则选择
@@ -1176,10 +1108,10 @@ public final class StandardAgentLoop implements AgentLoop {
                 // Compaction 成功提交后先补登记并装入最新 Task 快照，再重新组装
                 loadTaskContext(execution, active, nextTurn, TaskWaitTrigger.AFTER_COMPACTION);
             }
-            assembly = assemble(execution, pending, verification, active.taskMemory());
+            assembly = assemble(execution, pending, verification, active.taskMemory(), goal);
         }
         if (assembly.windowStatus() == WindowStatus.OVER_LIMIT) {
-            return Optional.of(abortRun(runId, "上下文超过模型窗口限制: 估算 "
+            return Optional.of(abortRun(execution, "上下文超过模型窗口限制: 估算 "
                     + assembly.estimatedInputTokens() + " tokens，窗口 "
                     + settings.contextLimits(execution.verificationId()).inputWindowTokens() + " tokens"));
         }
@@ -1188,7 +1120,7 @@ public final class StandardAgentLoop implements AgentLoop {
         if (execution.verificationId().isPresent()) {
             store.saveVerifierTurn(request);
         } else {
-            store.saveExecutorTurn(request, assembly.includedMessageIds(), judgement, assembly.taskInjection());
+            store.saveExecutorTurn(request, assembly.includedMessageIds(), goal, assembly.taskInjection());
         }
         return Optional.empty();
     }
@@ -1200,17 +1132,18 @@ public final class StandardAgentLoop implements AgentLoop {
      * @param pending 本次可纳入的待处理消息
      * @param verification 当前正式验收资料，Executor 请求为空
      * @param taskMemory Runtime 选定的完整 Task 快照，尚未装入或独立验收时为空
+     * @param goal 当前 Executor 输入实际可见的 Run 目标
      * @return 组装结果与窗口状态
      */
     private Assembly assemble(Execution execution, List<SessionMessage> pending,
-            Optional<VerificationRun> verification, Optional<TaskContextSnapshot> taskMemory) {
+            Optional<VerificationRun> verification, Optional<TaskContextSnapshot> taskMemory, Optional<RunGoal> goal) {
         String instructions = verification.isPresent()
                 ? settings.verifierSystemInstructions()
                 : settings.executorSystemInstructions();
         return assembler.assemble(new ContextAssembler.Request(execution,
                 settings.modelOptions().forRole(execution.sessionId(), execution.verificationId()),
                 instructions, execution.toolCatalog().definitions(), pending, taskMemory,
-                settings.contextLimits(execution.verificationId()), verification));
+                settings.contextLimits(execution.verificationId()), verification, goal));
     }
 
     /**
@@ -1324,7 +1257,7 @@ public final class StandardAgentLoop implements AgentLoop {
                 return new AttemptOutcome(Optional.empty(), Optional.of(completeAbort(runId)));
             }
             if (attemptNumber >= settings.modelRetryLimit()) {
-                return new AttemptOutcome(Optional.empty(), Optional.of(abortRun(runId,
+                return new AttemptOutcome(Optional.empty(), Optional.of(abortRun(execution,
                         "模型请求重试耗尽: " + request.id() + " 已尝试 " + attemptNumber + " 次")));
             }
             var completed = modelCalls.completeTurn(request, purpose,
@@ -1339,7 +1272,7 @@ public final class StandardAgentLoop implements AgentLoop {
             }
             Failure failure = (Failure) result;
             if (!failure.retryable()) {
-                return new AttemptOutcome(Optional.empty(), Optional.of(abortRun(runId,
+                return new AttemptOutcome(Optional.empty(), Optional.of(abortRun(execution,
                         "模型请求失败: " + failure.kind() + ": " + failure.message())));
             }
             // 可重试错误沿用原输入再尝试，期间新到达的消息留给下一次新的模型请求
@@ -1429,13 +1362,34 @@ public final class StandardAgentLoop implements AgentLoop {
     /**
      * 登记中止意图并完成中止流程，提交终态后释放执行资格。
      *
-     * @param runId 需要中止的 run ID
+     * @param execution 发生故障的工作或验收角色
      * @param reason 需要持久保存的中止原因
-     * @return 中止终态已提交
+     * @return 中止终态、等待停止，或旧验收已结束并返回工作阶段
      * @throws InterruptedException 停止环境时线程被中断
      */
-    private StopReason abortRun(String runId, String reason) throws InterruptedException {
-        store.recordAbortIntent(runId, reason);
+    private StopReason abortRun(Execution execution, String reason) throws InterruptedException {
+        String runId = execution.runId();
+        if (execution.verificationId().isPresent()) {
+            var current = verifications.findActive(runId)
+                    .filter(candidate -> execution.verificationId().orElseThrow().equals(candidate.id()));
+            if (current.isEmpty()) {
+                return StopReason.PHASE_CHANGED;
+            }
+            VerificationRun candidate = current.orElseThrow();
+            ActiveExecution active = Objects.requireNonNull(executions.get(executionKey(execution)));
+            if (!stopEnvironments(runId, active, true)) {
+                return StopReason.WAITING_FOR_SANDBOX_STOP;
+            }
+            boolean abort = verifications.failCandidate(runId, candidate.executorFinalReplyId(),
+                    candidate.goalMessageId(),
+                    candidate.goal(), reason);
+            if (!abort) {
+                executions.remove(executionKey(execution));
+                return StopReason.PHASE_CHANGED;
+            }
+        } else {
+            store.recordAbortIntent(runId, reason);
+        }
         return completeAbort(runId);
     }
 

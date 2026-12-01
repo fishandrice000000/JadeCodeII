@@ -76,7 +76,7 @@ class FirstReleaseFaultBaselineTest {
         Path workspace = workspace("model-reply");
         ObjectNode root = baseScript();
         ObjectNode requests = requests(root);
-        requests.set("delivery-run-1-t1", JSON.createArrayNode().add(decision(false)));
+
         requests.set("mr-run-1-t1", JSON.createArrayNode()
                 .add(writeAttempt("provider-write-1", "notes.txt", "hello\n"))
                 .add(writeAttempt("provider-write-2", "notes.txt", "hello\n")));
@@ -132,10 +132,10 @@ class FirstReleaseFaultBaselineTest {
         Path workspace = workspace("abort");
         ObjectNode root = baseScript();
         ObjectNode requests = requests(root);
-        requests.set("delivery-run-1-t1", JSON.createArrayNode().add(decision(false)));
+
         requests.set("mr-run-1-t1", JSON.createArrayNode().add(shellAttempt(
                 "provider-shell-1", "sleep 30", null)));
-        requests.set("delivery-run-2-t1", JSON.createArrayNode().add(decision(false)));
+
         requests.set("mr-run-2-t1", JSON.createArrayNode().add(text("排队完成")));
         Settings settings = settings("abort", workspace, writeScript(root, "abort"));
         String runId;
@@ -184,7 +184,7 @@ class FirstReleaseFaultBaselineTest {
         Path workspace = workspace("timeout");
         ObjectNode root = baseScript();
         ObjectNode requests = requests(root);
-        requests.set("delivery-run-1-t1", JSON.createArrayNode().add(decision(false)));
+
         requests.set("mr-run-1-t1", JSON.createArrayNode().add(shellAttempt("provider-timeout",
                 "(echo started > started.txt; sleep 5; echo late > late.txt) & sleep 10", 3)));
         requests.set("mr-run-1-t2", JSON.createArrayNode()
@@ -235,9 +235,9 @@ class FirstReleaseFaultBaselineTest {
         Path workspace = workspace("task");
         ObjectNode root = baseScript();
         ObjectNode requests = requests(root);
-        requests.set("delivery-run-1-t1", JSON.createArrayNode().add(decision(false)));
+
         requests.set("mr-run-1-t1", JSON.createArrayNode().add(text("第一次完成")));
-        requests.set("delivery-run-2-t1", JSON.createArrayNode().add(decision(false)));
+
         requests.set("mr-run-2-t1", JSON.createArrayNode().add(text("第二次完成")));
         addTaskMaintenance(requests, root);
         Settings settings = settings("task", workspace, writeScript(root, "task"));
@@ -277,18 +277,18 @@ class FirstReleaseFaultBaselineTest {
         Path workspace = workspace("verifier");
         ObjectNode root = baseScript();
         ObjectNode requests = requests(root);
-        requests.set("delivery-run-1-t1", JSON.createArrayNode().add(decision(true)));
+
         requests.set("mr-run-1-t1", JSON.createArrayNode()
                 .add(writeAttempt("provider-app", "app.txt", "ok\n")));
-        requests.set("mr-run-1-t2", JSON.createArrayNode().add(submissionAttempt("app.txt")));
-        requests.set("vr-verification-call-run-1-t2-b0-t1", JSON.createArrayNode()
+        requests.set("mr-run-1-t2", JSON.createArrayNode().add(text("app.txt 已完成")));
+        requests.set("vr-verification-reply-run-1-t2-t1", JSON.createArrayNode()
                 .add(toolAttempt("provider-verifier-read", "read_file",
                         JSON.createObjectNode().put("path", "app.txt"))));
-        requests.set("vr-verification-call-run-1-t2-b0-t2", JSON.createArrayNode()
+        requests.set("vr-verification-reply-run-1-t2-t2", JSON.createArrayNode()
                 .add(shellAttempt("provider-verifier-build", "echo verified > VERIFY_ARTIFACT.txt", null)));
-        requests.set("vr-verification-call-run-1-t2-b0-t3", JSON.createArrayNode()
+        requests.set("vr-verification-reply-run-1-t2-t3", JSON.createArrayNode()
                 .add(shellAttempt("provider-verifier-hold", "echo hold", null)));
-        requests.set("vr-verification-call-run-1-t2-b0-t4", JSON.createArrayNode()
+        requests.set("vr-verification-reply-run-1-t2-t4", JSON.createArrayNode()
                 .add(reportAttempt()));
         addTaskMaintenance(requests, root);
         Settings settings = settings("verifier", workspace, writeScript(root, "verifier"),
@@ -299,7 +299,7 @@ class FirstReleaseFaultBaselineTest {
             URI address = fixture.start(settings);
             String sessionId = createNewTaskSession(address, workspace);
             fixture.armCrash(CrashPoint.AFTER_VERIFIER_TOOL_START_BEFORE_RESULT_COMMIT);
-            String runId = submit(address, sessionId, "request-1", "提交验收");
+            String runId = submit(address, sessionId, "request-1", "/goal app.txt 包含 ok 和换行");
             FirstReleaseFixture.CrashHit hit = fixture.awaitCrash(Duration.ofSeconds(90));
             assertEquals(CrashPoint.AFTER_VERIFIER_TOOL_START_BEFORE_RESULT_COMMIT, hit.point());
             verificationId = scalarString(settings.databaseFile(),
@@ -325,7 +325,7 @@ class FirstReleaseFaultBaselineTest {
             assertFalse(Files.exists(workspace.resolve("VERIFY_ARTIFACT.txt")),
                     "验收产物应只出现在副本");
             JsonNode approval = awaitApproval(restarted, runId);
-            assertEquals("vcall-verification-call-run-1-t2-b0-t3-b0", approval.get("toolCallId").asText());
+            assertEquals("vcall-verification-reply-run-1-t2-t3-b0", approval.get("toolCallId").asText());
             assertEquals(quota, scalarInt(settings.databaseFile(),
                     "SELECT reply_limit FROM verifier_runs WHERE id = ?", verificationId));
             assertFalse(dockerRunning(oldContainer), "重启后旧 Verifier 容器应停止");
@@ -867,18 +867,6 @@ class FirstReleaseFaultBaselineTest {
     }
 
     /**
-     * 构造提交验收尝试。
-     *
-     * @param path 目标文件
-     * @return 尝试
-     */
-    private static ObjectNode submissionAttempt(String path) {
-        ObjectNode arguments = JSON.createObjectNode().put("goal", "交付 " + path);
-        arguments.putArray("acceptanceCriteria").add(path + " 存在且内容正确");
-        return attempt(JSON.createArrayNode().add(tool("provider-submit", "submit_verification", arguments)));
-    }
-
-    /**
      * 构造工具调用尝试。
      *
      * @param providerId 供应商 ID
@@ -915,19 +903,6 @@ class FirstReleaseFaultBaselineTest {
                 .put("name", name);
         block.set("arguments", arguments);
         return block;
-    }
-
-    /**
-     * 构造交付判定尝试。
-     *
-     * @param required 是否要求交付
-     * @return 尝试
-     */
-    private static ObjectNode decision(boolean required) {
-        ObjectNode block = JSON.createObjectNode().put("type", "toolCall").put("providerCallId", "provider-decision")
-                .put("name", "record_delivery_decision");
-        block.set("arguments", JSON.createObjectNode().put("requiresDelivery", required).put("reason", "固定判定"));
-        return attempt(JSON.createArrayNode().add(block));
     }
 
     /**

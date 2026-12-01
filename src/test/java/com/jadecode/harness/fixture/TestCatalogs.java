@@ -20,12 +20,10 @@ public final class TestCatalogs {
      * 创建 Executor 目录。
      *
      * @param tools 普通工具定义
-     * @return 含提交验收动作的 Executor 目录
+     * @return 按工作职责登记的 Executor 工具目录
      */
     public static ToolCatalog executor(List<ModelInput.ToolDefinition> tools) {
-        List<ToolCatalog.Entry> entries = ordinary(tools, false);
-        entries.add(new ToolCatalog.Entry(VerificationTools.submissionDefinition(), ToolRoute.SUBMIT_VERIFICATION));
-        return new ToolCatalog(entries);
+        return new ToolCatalog(ordinary(tools, false));
     }
 
     /**
@@ -51,7 +49,7 @@ public final class TestCatalogs {
     private static List<ToolCatalog.Entry> ordinary(List<ModelInput.ToolDefinition> tools, boolean verifier) {
         List<ToolCatalog.Entry> entries = new ArrayList<>();
         for (ModelInput.ToolDefinition tool : tools) {
-            if (VerificationTools.isSubmission(tool.name()) || VerificationTools.isReport(tool.name())) {
+            if (VerificationTools.isReport(tool.name())) {
                 continue;
             }
             if (verifier && ("write_file".equals(tool.name()) || "edit_file".equals(tool.name())

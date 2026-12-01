@@ -143,10 +143,11 @@ class SqliteContextSummaryStoreTest {
             String runId = fixture.startRun("开始工作。", 8).run().id();
             String sessionId = fixture.session().id();
             seedTextTurn(fixture, runId, 1);
+            fixture.store().acceptUserMessage(sessionId, "goal", "/goal 交付文件", 8);
             var pending = fixture.store().readPendingExecutorMessages(runId);
             fixture.store().saveExecutorTurn(new ModelRequest("mr-" + runId + "-t2", runId,
                     Optional.empty(), 2, emptyInput()), pending.stream().map(message -> message.id()).toList(),
-                    Optional.empty(), Optional.empty());
+                    fixture.store().readRunGoal(runId), Optional.empty());
             StorageStory.acceptVerification(fixture.database(), runId, "mr-" + runId + "-t2", folder.resolve("copy"));
             fixture.store().saveVerifierTurn(new ModelRequest("vr-1", runId, Optional.of("verification-1"),
                     1, emptyInput()));

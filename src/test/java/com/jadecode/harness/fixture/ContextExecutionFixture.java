@@ -211,11 +211,10 @@ public final class ContextExecutionFixture implements AutoCloseable {
                 "独立 Verifier。", Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(List.copyOf(tools)),
                         AgentRole.VERIFIER, TestCatalogs.verifier(List.copyOf(tools))));
         loop = new StandardAgentLoop(store, database.toolAuthorizationStore(),
-                new ModelCalls(new DeliveryDecisionAdapter(adapter), database.modelAttemptStore()),
+                new ModelCalls(adapter, database.modelAttemptStore()),
                 assembler, compactor,
                 harnessTools, sandbox, (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(),
-                codingTools, codingTools, stopper, settings, database.historyReader(),
-                database.verificationStore(), new NoVerificationCoordinator(), taskMaintainer, taskTools,
+                codingTools, codingTools, stopper, settings, database.verificationStore(), taskMaintainer, taskTools,
                 taskSettings, FaultHook.NONE);
     }
 
@@ -265,7 +264,7 @@ public final class ContextExecutionFixture implements AutoCloseable {
         return assembler.assemble(new ContextAssembler.Request(execution, settings.modelOptions().base(),
                 settings.executorSystemInstructions(),
                 settings.toolCatalog(AgentRole.EXECUTOR).definitions(), pending, Optional.empty(), probeLimits,
-                Optional.empty()));
+                Optional.empty(), Optional.empty()));
     }
 
     /**

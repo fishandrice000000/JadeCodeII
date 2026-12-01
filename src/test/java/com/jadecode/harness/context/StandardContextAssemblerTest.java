@@ -299,7 +299,7 @@ class StandardContextAssemblerTest {
         return fixture.assembler().assemble(new Request(execution, fixture.settings().modelOptions().base(),
                 fixture.settings().executorSystemInstructions(),
                 fixture.settings().toolCatalog(AgentRole.EXECUTOR).definitions(), pending,
-                Optional.empty(), limits, Optional.empty()));
+                Optional.empty(), limits, Optional.empty(), Optional.empty()));
     }
 
     /**
@@ -338,7 +338,7 @@ class StandardContextAssemblerTest {
             Assembly changed = fixture.assembler().assemble(new Request(run.execution(),
                     fixture.settings().modelOptions().base(), "另一套指令",
                     fixture.settings().toolCatalog(AgentRole.EXECUTOR).definitions(), List.of(),
-                    Optional.empty(), wide, Optional.empty()));
+                    Optional.empty(), wide, Optional.empty(), Optional.empty()));
             assertEquals(ModelInputTokenEstimator.estimateInput(changed.input()), changed.estimatedInputTokens());
             // 摘要替换历史前缀后同样重新估算整份输入
             assertTrue(fixture.summaries().publish(new ContextSummary(fixture.session().id(), Optional.empty(),

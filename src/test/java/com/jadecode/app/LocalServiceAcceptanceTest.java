@@ -1,6 +1,7 @@
 package com.jadecode.app;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -18,6 +19,7 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.DriverManager;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -107,6 +109,8 @@ class LocalServiceAcceptanceTest {
                 }
             }
             assertEquals(2, successfulWrites, "两次写入都应有成功 Worker 回执");
+            assertTrue(json(send(client, address, "GET", "/runs/" + runId + "/verification-reports", null, 200))
+                    .isEmpty());
             JsonNode run = json(send(client, address, "GET", "/runs/" + runId, null, 200));
             assertEquals("COMPLETED", run.get("status").asText());
         }
@@ -155,7 +159,7 @@ class LocalServiceAcceptanceTest {
             String sessionId = session.get("sessionId").asText();
             JsonNode accepted = json(send(HTTP, address, "POST", "/sessions/" + sessionId + "/messages",
                     """
-                            {"requestId":"request-1","body":"创建 app.txt 并提交验收。"}
+                            {"requestId":"request-1","body":"/goal 创建 app.txt，文件内容为 ok 加换行。"}
                             """, 202));
             String runId = accepted.get("runId").asText();
             awaitCompleted(HTTP, address, runId);
@@ -181,15 +185,24 @@ class LocalServiceAcceptanceTest {
                     submission.path("verificationId").asText());
             assertEquals(submission.path("verificationId").asText(), result.path("verificationId").asText());
             assertTrue(result.path("passed").asBoolean());
+            assertFalse(result.path("superseded").asBoolean());
+            assertEquals("reply-run-1-t2", submission.path("executorFinalReplyId").asText());
+            assertEquals(accepted.path("messageId").asText(), submission.path("goalMessageId").asText());
         }
         try (SqliteDatabase database = SqliteDatabase.open(settings.databaseFile())) {
             assertEquals(8, database.executionStore().findRun("run-1").orElseThrow().executorReplyLimit());
-            assertEquals(8, database.verificationStore().findBySubmission("call-run-1-t2-b0")
+            assertEquals(8, database.verificationStore().findByReply("reply-run-1-t2")
                     .orElseThrow().replyLimit());
             assertEquals(6144, database.executionStore().readTurnProgress("mr-run-1-t1")
                     .orElseThrow().request().input().options().maxOutputTokens());
-            assertEquals(4096, database.executionStore().readTurnProgress("vr-verification-call-run-1-t2-b0-t1")
+            assertEquals(4096, database.executionStore().readTurnProgress("vr-verification-reply-run-1-t2-t1")
                     .orElseThrow().request().input().options().maxOutputTokens());
+        }
+        try (var connection = DriverManager.getConnection("jdbc:sqlite:" + settings.databaseFile());
+                var query = connection.prepareStatement("SELECT COUNT(*) FROM model_attempts WHERE purpose='DELIVERY'");
+                var rows = query.executeQuery()) {
+            assertTrue(rows.next());
+            assertEquals(0, rows.getInt(1));
         }
     }
 
@@ -298,21 +311,16 @@ class LocalServiceAcceptanceTest {
     private static ObjectNode verificationScript() {
         ObjectNode root = JSON.createObjectNode();
         ObjectNode requests = root.putObject("requests");
-        requests.set("delivery-run-1-t1", JSON.createArrayNode().add(decision(true)));
+
         requests.set("mr-run-1-t1", JSON.createArrayNode()
                 .add(writeAttempt("provider-create", "app.txt", "ok\n")));
-        ArrayNode submission = JSON.createArrayNode();
-        ObjectNode submitCall = JSON.createObjectNode().put("type", "toolCall")
-                .put("providerCallId", "provider-submit").put("name", "submit_verification");
-        ObjectNode submitArguments = JSON.createObjectNode().put("goal", "交付 app.txt");
-        submitArguments.putArray("acceptanceCriteria").add("app.txt 存在且内容为 ok");
-        submitCall.set("arguments", submitArguments);
-        submission.add(submitCall);
-        requests.set("mr-run-1-t2", JSON.createArrayNode().add(attempt(submission)));
+        ArrayNode completed = JSON.createArrayNode();
+        completed.addObject().put("type", "text").put("text", "app.txt 已创建");
+        requests.set("mr-run-1-t2", JSON.createArrayNode().add(attempt(completed)));
         ArrayNode verifierRead = JSON.createArrayNode();
         verifierRead.add(tool("provider-verifier-read", "read_file",
                 JSON.createObjectNode().put("path", "app.txt")));
-        requests.set("vr-verification-call-run-1-t2-b0-t1", JSON.createArrayNode()
+        requests.set("vr-verification-reply-run-1-t2-t1", JSON.createArrayNode()
                 .add(attempt(verifierRead)));
         ArrayNode verifierReport = JSON.createArrayNode();
         ObjectNode report = JSON.createObjectNode().put("type", "toolCall")
@@ -322,7 +330,7 @@ class LocalServiceAcceptanceTest {
         reportArguments.putArray("evidence").add("read_file 返回 ok");
         report.set("arguments", reportArguments);
         verifierReport.add(report);
-        requests.set("vr-verification-call-run-1-t2-b0-t2", JSON.createArrayNode()
+        requests.set("vr-verification-reply-run-1-t2-t2", JSON.createArrayNode()
                 .add(attempt(verifierReport)));
         addTaskMaintenance(requests, root);
         return root;
@@ -366,21 +374,6 @@ class LocalServiceAcceptanceTest {
     }
 
     /**
-     * 构造交付判定尝试。
-     *
-     * @param required 是否要求交付
-     * @return 尝试对象
-     */
-    private static ObjectNode decision(boolean required) {
-        ArrayNode content = JSON.createArrayNode();
-        ObjectNode block = JSON.createObjectNode().put("type", "toolCall")
-                .put("providerCallId", "provider-decision").put("name", "record_delivery_decision");
-        block.set("arguments", JSON.createObjectNode().put("requiresDelivery", required).put("reason", "固定判定"));
-        content.add(block);
-        return attempt(content);
-    }
-
-    /**
      * 轮询 Task 最新版本。
      *
      * @param address 服务地址
@@ -408,14 +401,6 @@ class LocalServiceAcceptanceTest {
     private static ObjectNode script() {
         ObjectNode root = JSON.createObjectNode();
         ObjectNode requests = root.putObject("requests");
-        ArrayNode decisionBlocks = JSON.createArrayNode();
-        ObjectNode decision = JSON.createObjectNode().put("type", "toolCall")
-                .put("providerCallId", "provider-delivery").put("name", "record_delivery_decision");
-        ObjectNode decisionArguments = JSON.createObjectNode().put("requiresDelivery", false)
-                .put("reason", "仅验收文件写入");
-        decision.set("arguments", decisionArguments);
-        decisionBlocks.add(decision);
-        requests.set("delivery-run-1-t1", JSON.createArrayNode().add(attempt(decisionBlocks)));
         requests.set("mr-run-1-t1", JSON.createArrayNode()
                 .add(writeAttempt("provider-create", "notes.txt", "hello\n")));
         requests.set("mr-run-1-t2", JSON.createArrayNode()

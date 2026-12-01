@@ -269,11 +269,11 @@ class LocalServiceImageIdentityTest {
     private Path writeScript() throws Exception {
         ObjectNode root = JSON.createObjectNode();
         ObjectNode requests = root.putObject("requests");
-        requests.set("delivery-run-1-t1", JSON.createArrayNode().add(decision("provider-d1")));
+
         requests.set("mr-run-1-t1", JSON.createArrayNode().add(write("provider-write", "first.txt")));
         requests.set("mr-run-1-t2", JSON.createArrayNode().add(shell("provider-shell", "sleep 5")));
         requests.set("mr-run-1-t3", JSON.createArrayNode().add(text("旧 run 完成")));
-        requests.set("delivery-run-2-t1", JSON.createArrayNode().add(decision("provider-d2")));
+
         requests.set("mr-run-2-t1", JSON.createArrayNode().add(shell("provider-shell-2", "sleep 5")));
         requests.set("mr-run-2-t2", JSON.createArrayNode().add(text("新 run 完成")));
         Path script = folder.resolve("image-script.json");
@@ -507,19 +507,6 @@ class LocalServiceImageIdentityTest {
         } catch (Exception ignored) {
             Thread.currentThread().interrupt();
         }
-    }
-
-    /**
-     * 构造交付判定。
-     *
-     * @param providerId 供应商 ID
-     * @return 尝试
-     */
-    private static ObjectNode decision(String providerId) {
-        ObjectNode block = JSON.createObjectNode().put("type", "toolCall").put("providerCallId", providerId)
-                .put("name", "record_delivery_decision");
-        block.set("arguments", JSON.createObjectNode().put("requiresDelivery", false).put("reason", "镜像验收"));
-        return attempt(block);
     }
 
     /**

@@ -13,7 +13,7 @@ import java.util.Set;
 
 /**
  * 按角色装配正式服务的工具目录。
- * Executor 获得 Coding、Harness 上下文、Task 和提交验收工具；
+ * Executor 获得 Coding、Harness 上下文和 Task 工具；
  * Verifier 获得不包含结构化写入的 Coding 工具、Harness 上下文和报告工具。
  * 目录项同时决定模型可见定义和执行路径，避免展示与调用分派使用不同清单。
  */
@@ -42,13 +42,12 @@ public final class StandardToolCatalogs {
         addCoding(entries, coding.definitions(), false);
         addContext(entries, context.definitions());
         entries.addAll(tasks.entries());
-        entries.add(new ToolCatalog.Entry(VerificationTools.submissionDefinition(), ToolRoute.SUBMIT_VERIFICATION));
         return new ToolCatalog(entries);
     }
 
     /**
      * 创建 Verifier 的完整工具目录。
-     * Verifier 保留读取、搜索和 Shell，移除结构化写入；提交验收动作被报告动作替换。
+     * Verifier 保留读取、搜索和 Shell，移除结构化写入；可单独提交验收报告。
      *
      * @param coding 提供 Coding 工具定义和参数契约的工具集
      * @param context 提供 Harness 上下文工具定义的工具集

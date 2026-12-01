@@ -17,26 +17,49 @@ import java.util.Optional;
 public interface VerificationStore {
 
     /**
-     * 在验收副本准备完成后，原子保存验收记录、副本、提交动作的成功结果，并将原 run 切到验收阶段。
-     * 每次受理固定一份独立额度，额度以 Executor 获准的总额度为依据，数值与 Executor 额度区分。
-     * 同一提交动作重复受理时返回原验收。事务提交后 Runtime 才启动 Verifier。
+     * 核对当前工作阶段、用户目标和完工回复后，先登记副本的位置和内容摘要。
      *
-     * @param verification 当前提交的目标、要求来源、可用副本和已配置的 Verifier 额度
-     * @param submissionResult 与验收一同持久化的成功工具结果，对应原提交调用
-     * @return 已受理的验收记录
-     * @throws java.util.NoSuchElementException 原 run、提交调用或要求消息不存在
-     * @throws IllegalArgumentException 提交调用不属于该 run、不是独占批次，或要求来源不符合约定
-     * @throws IllegalStateException 当前 run 无法受理新验收，例如已有另一验收正在进行或已开始中止
+     * @param candidate 本次回复提出的候选
+     * @return 已登记的准备记录，收到新输入或开始中止时为空
      */
-    VerificationRun accept(VerificationRun verification, ToolResult submissionResult);
+    Optional<VerificationRun> beginPreparation(VerificationRun candidate);
 
     /**
-     * 读取某个独占提交动作原先受理的验收。
+     * 在完整副本就绪后再次核对候选，在同一事务正式受理并推进验收阶段。
      *
-     * @param toolCallId 提交验收动作的持久 ID
-     * @return 对应的验收，尚未完成受理时为空
+     * @param verificationId 准备好的候选对应的验收 ID
+     * @return 该验收已受理且仍在进行时为 true
      */
-    Optional<VerificationRun> findBySubmission(String toolCallId);
+    boolean acceptPrepared(String verificationId);
+
+    /**
+     * 结束仍在准备的候选，使 Executor 在新回复中重新确认交付。
+     *
+     * @param verificationId 原候选 ID
+     * @param reason 写给 Executor 的重新确认原因
+     */
+    void invalidatePreparation(String verificationId, String reason);
+
+    /**
+     * 按完工回复查找已经登记的候选。
+     *
+     * @param replyId 完工回复 ID
+     * @return 已登记的候选
+     */
+    Optional<VerificationRun> findByReply(String replyId);
+
+    /**
+     * 候选准备或验收因不可恢复的故障结束时，核对当前目标后登记中止意图。
+     * 已被新目标取代的验收结束后由原 Run 处理新目标。
+     *
+     * @param runId 原 Run
+     * @param replyId 产生候选的完工回复
+     * @param goalMessageId 候选依据的用户目标消息
+     * @param goal 用户目标原文
+     * @param reason 需要保存的故障或额度耗尽原因
+     * @return 原 Run 应执行中止收尾时为 true
+     */
+    boolean failCandidate(String runId, String replyId, String goalMessageId, String goal, String reason);
 
     /**
      * 读取原 run 当前仍在进行的验收，供崩溃后使用同一副本和同一角色断点恢复。
@@ -119,8 +142,8 @@ public interface VerificationStore {
 
     /**
      * 在同一事务提交报告、报告动作的工具结果，并推进原 run。
-     * 未通过时回到工作阶段。通过时在事务内检查待处理的用户补充，
-     * 有补充则回到工作阶段，否则提交完成并释放资格。
+     * 目标已更新时归档旧报告，回到工作阶段处理新目标。当前候选通过且无用户补充时完成 Run。
+     * 当前候选未通过或有待处理的用户补充时，保存给 Executor 的反馈并继续原 Run。
      * 同一次验收的相同报告重交时返回原提交结果。
      *
      * @param report 对当前正式验收及其交付目标作出的结论
@@ -134,7 +157,8 @@ public interface VerificationStore {
 
     /**
      * 保存 Harness 在已受理验收中发现的环境故障。调用方在确认旧执行已停止后提交。
-     * 同一事务保存失败报告、标记副本待清理、将原 run 切回工作阶段并通知 Executor。
+     * 同一事务保存失败报告、标记副本待清理，并将原 Run 切回工作阶段。
+     * 候选仍对应当前用户目标时，将故障报告送给 Executor。
      * 重复提交同一报告返回原报告记录。
      *
      * @param verificationId 正式验收 ID
@@ -156,74 +180,41 @@ public interface VerificationStore {
     List<Evidence<VerificationReport>> readReports(String runId);
 
     /**
-     * 描述此次提交的交付目标。
+     * 标识准备、受理与恢复共用的候选交付。
      *
-     * @param goal 提交时的交付目标
-     * @param acceptanceCriteria 可用于独立检查的验收条件
+     * @param id 验收 ID
+     * @param runId 原 Executor Run ID
+     * @param executorFinalReplyId 产生候选的完整回复 ID
+     * @param goalMessageId 该回复实际依据的用户目标消息 ID
+     * @param goal 用户目标原文
+     * @param contentDigest 候选内容的 SHA-256 摘要
+     * @param copy 独立验收副本
+     * @param replyLimit 本次 Verifier 额度
      */
-    record Delivery(String goal, List<String> acceptanceCriteria) {
-
+    record VerificationRun(String id, String runId, String executorFinalReplyId, String goalMessageId, String goal,
+            String contentDigest, Copy copy, int replyLimit) {
         /**
-         * 保存本次交付的目标和验收条件。
+         * 固定用户目标、候选回复和本次验收副本。
          *
-         * @param goal 提交时的交付目标
-         * @param acceptanceCriteria 可用于独立检查的验收条件
-         * @throws IllegalArgumentException 目标为空白或验收条件含空白项
-         */
-        public Delivery {
-            Objects.requireNonNull(goal, "goal");
-            acceptanceCriteria = List.copyOf(acceptanceCriteria);
-            if (goal.isBlank()) {
-                throw new IllegalArgumentException("Delivery goal cannot be blank");
-            }
-            for (String criterion : acceptanceCriteria) {
-                if (criterion == null || criterion.isBlank()) {
-                    throw new IllegalArgumentException("Acceptance criteria cannot contain blank entries");
-                }
-            }
-        }
-    }
-
-    /**
-     * 保存与某次正式受理绑定的资料，供独立验收及崩溃续接使用。
-     *
-     * @param id 正式验收的持久 ID
-     * @param runId 发起提交的原 run ID
-     * @param submissionToolCallId 原提交动作的持久 ID
-     * @param delivery 受理时确定的交付目标
-     * @param requirementMessageIds 受理时确定且按会话顺序排列的用户要求来源
-     * @param copy 用于此次验收的独立可写副本
-     * @param replyLimit 本次 Verifier 的完整模型回复额度
-     * @param deliveryGeneration 受理时 run 的交付代次
-     */
-    record VerificationRun(String id, String runId, String submissionToolCallId, Delivery delivery,
-            List<String> requirementMessageIds, Copy copy, int replyLimit, long deliveryGeneration) {
-
-        /**
-         * 保存一次正式验收的完整受理资料。
-         *
-         * @param id 正式验收的持久 ID
-         * @param runId 发起提交的原 run ID
-         * @param submissionToolCallId 原提交动作的持久 ID
-         * @param delivery 受理时确定的交付目标
-         * @param requirementMessageIds 受理时确定且按会话顺序排列的用户要求来源
-         * @param copy 用于此次验收的独立可写副本
-         * @param replyLimit 本次 Verifier 的完整模型回复额度
-         * @param deliveryGeneration 受理时 run 的交付代次
-         * @throws IllegalArgumentException 额度、代次或要求来源不合法
+         * @param id 验收 ID
+         * @param runId 原 Executor Run ID
+         * @param executorFinalReplyId 产生候选的完整回复 ID
+         * @param goalMessageId 该回复实际依据的用户目标消息 ID
+         * @param goal 用户目标原文
+         * @param contentDigest 候选内容的 SHA-256 摘要
+         * @param copy 独立验收副本
+         * @param replyLimit 本次 Verifier 额度
+         * @throws IllegalArgumentException 目标为空白或额度小于一
          */
         public VerificationRun {
-            Objects.requireNonNull(id, "id");
-            Objects.requireNonNull(runId, "runId");
-            Objects.requireNonNull(submissionToolCallId, "submissionToolCallId");
-            Objects.requireNonNull(delivery, "delivery");
-            Objects.requireNonNull(copy, "copy");
-            requirementMessageIds = List.copyOf(requirementMessageIds);
-            if (replyLimit < 1) {
-                throw new IllegalArgumentException("Verifier reply limit must be positive");
-            }
-            if (deliveryGeneration < 0) {
-                throw new IllegalArgumentException("Delivery generation cannot be negative");
+            Objects.requireNonNull(id);
+            Objects.requireNonNull(runId);
+            Objects.requireNonNull(executorFinalReplyId);
+            Objects.requireNonNull(goalMessageId);
+            Objects.requireNonNull(contentDigest);
+            Objects.requireNonNull(copy);
+            if (goal.isBlank() || replyLimit < 1) {
+                throw new IllegalArgumentException("目标须有正文，验收额度须大于零");
             }
         }
     }

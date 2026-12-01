@@ -264,6 +264,8 @@ public final class StandardAgentRuntime implements AgentRuntime {
                 if (stop != null) {
                     handleStopReason(runId, stop);
                 }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
             } catch (RuntimeException failure) {
                 LOGGER.log(Level.WARNING, "run 收尾处理失败: " + runId, failure);
             } finally {
@@ -411,7 +413,7 @@ public final class StandardAgentRuntime implements AgentRuntime {
      * @param runId 停止的 run ID
      * @param stop 本次推进停止的原因
      */
-    private void handleStopReason(String runId, StopReason stop) {
+    private void handleStopReason(String runId, StopReason stop) throws InterruptedException {
         switch (stop) {
             case FINAL_REPLY -> handleFinalReply(runId);
             case ABORTED -> {
@@ -451,11 +453,12 @@ public final class StandardAgentRuntime implements AgentRuntime {
 
     /**
      * 处理 Executor 的最终答复：核对完成条件后尝试提交完成，
-     * 待处理的用户补充由原 run 继续处理，需要提交验收时提示 Executor。
+     * 待处理的用户补充由原 run 继续处理，有目标时将完工回复绑定到独立验收。
      *
      * @param runId 给出最终答复的 run ID
+     * @throws InterruptedException 准备副本时线程被中断
      */
-    private void handleFinalReply(String runId) {
+    private void handleFinalReply(String runId) throws InterruptedException {
         switch (coordinator.checkCompletion(runId)) {
             case READY -> {
                 switch (store.tryCompleteRun(runId)) {
@@ -463,25 +466,14 @@ public final class StandardAgentRuntime implements AgentRuntime {
                         triggerTaskMaintenance(runId);
                         advanceQueue();
                     }
-                    case USER_MESSAGES_PENDING -> submitRunTask(runId);
+                    case USER_MESSAGES_PENDING, GOAL_REQUIRES_VERIFICATION -> submitRunTask(runId);
                     case ABORT_REQUESTED -> submitAbortCompletion(runId);
                     case NOT_RUNNING -> LOGGER.warning("完成提交遇到未启动的 run: " + runId);
                 }
             }
             case USER_MESSAGES_PENDING -> submitRunTask(runId);
-            case SUBMISSION_REQUIRED -> {
-                String reminder = "请调用 submit_verification 单独提交当前交付的验收。";
-                boolean pending = store.readPendingExecutorMessages(runId).stream()
-                        .anyMatch(message -> message.body().equals(reminder));
-                if (!pending) {
-                    // 同一提醒只保留一条待纳入记录，避免重复调度时不断累积
-                    store.appendHarnessMessage(runId, reminder);
-                }
-                submitRunTask(runId);
-            }
-            case VERIFICATION_IN_PROGRESS -> {
-                // 验收由 Verifier 推进；Executor 路径不应在此结束
-            }
+            case ABORT_REQUESTED -> submitAbortCompletion(runId);
+            case VERIFICATION_IN_PROGRESS -> submitRunTask(runId);
         }
     }
 

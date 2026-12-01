@@ -53,8 +53,6 @@ CREATE TABLE executor_runs (
     abort_intent TEXT,
     reply_limit INTEGER NOT NULL CHECK(reply_limit>0),
     authorization_mode TEXT NOT NULL CHECK(authorization_mode IN ('NORMAL','YOLO')),
-    delivery_required INTEGER NOT NULL DEFAULT 0 CHECK(delivery_required IN (0,1)),
-    delivery_generation INTEGER NOT NULL DEFAULT 0 CHECK(delivery_generation>=0),
     accepted_at INTEGER NOT NULL,
     started_at INTEGER,
     finished_at INTEGER,
@@ -71,26 +69,25 @@ CREATE TABLE verifier_runs (
     id TEXT PRIMARY KEY NOT NULL,
     session_id TEXT NOT NULL REFERENCES sessions(id),
     executor_run_id TEXT NOT NULL,
-    submission_tool_call_id TEXT NOT NULL UNIQUE REFERENCES agent_tool_calls(id),
+    executor_final_reply_id TEXT NOT NULL UNIQUE REFERENCES model_replies(id),
     delivery_goal TEXT NOT NULL,
-    acceptance_criteria TEXT NOT NULL,
-    requirement_message_ids TEXT NOT NULL,
-    delivery_generation INTEGER NOT NULL CHECK(delivery_generation>=0),
+    goal_message_id TEXT NOT NULL REFERENCES session_input_messages(id),
+    content_digest TEXT NOT NULL,
     copy_id TEXT NOT NULL,
     copy_path TEXT NOT NULL,
     copy_state TEXT NOT NULL CHECK(copy_state IN ('ACTIVE','PENDING_CLEANUP','CLEANED')),
     reply_limit INTEGER NOT NULL CHECK(reply_limit>0),
     created_order INTEGER NOT NULL,
-    status TEXT NOT NULL CHECK(status IN ('ACCEPTED','RUNNING','COMPLETED','ABORTED')),
+    status TEXT NOT NULL CHECK(status IN ('PREPARING','ACCEPTED','RUNNING','COMPLETED','ABORTED')),
     status_reason TEXT,
-    accepted_at INTEGER NOT NULL,
+    accepted_at INTEGER,
     started_at INTEGER,
     finished_at INTEGER,
     FOREIGN KEY(executor_run_id,session_id) REFERENCES executor_runs(id,session_id),
-    CHECK((status='ACCEPTED' AND started_at IS NULL AND finished_at IS NULL) OR (status='RUNNING' AND started_at IS NOT NULL AND finished_at IS NULL) OR (status='COMPLETED' AND finished_at IS NOT NULL) OR (status='ABORTED' AND finished_at IS NOT NULL))
+    CHECK((status='PREPARING' AND accepted_at IS NULL AND started_at IS NULL AND finished_at IS NULL) OR (status='ACCEPTED' AND accepted_at IS NOT NULL AND started_at IS NULL AND finished_at IS NULL) OR (status='RUNNING' AND accepted_at IS NOT NULL AND started_at IS NOT NULL AND finished_at IS NULL) OR (status='COMPLETED' AND accepted_at IS NOT NULL AND finished_at IS NOT NULL) OR (status='ABORTED' AND finished_at IS NOT NULL))
 );
 
-CREATE UNIQUE INDEX verifier_runs_one_in_flight ON verifier_runs(executor_run_id) WHERE status IN ('ACCEPTED','RUNNING');
+CREATE UNIQUE INDEX verifier_runs_one_in_flight ON verifier_runs(executor_run_id) WHERE status IN ('PREPARING','ACCEPTED','RUNNING');
 
 CREATE TABLE curator_runs (
     id TEXT PRIMARY KEY NOT NULL,
@@ -126,6 +123,7 @@ CREATE TABLE executor_turns (
     executor_run_id TEXT NOT NULL REFERENCES executor_runs(id),
     turn_no INTEGER NOT NULL CHECK(turn_no>0),
     input_snapshot TEXT NOT NULL,
+    goal_message_id TEXT REFERENCES session_input_messages(id),
     attempt_count INTEGER NOT NULL DEFAULT 0 CHECK(attempt_count>=0),
     created_at INTEGER NOT NULL,
     UNIQUE(executor_run_id,turn_no)
@@ -294,21 +292,21 @@ CREATE TABLE session_input_messages (
     message_no INTEGER NOT NULL CHECK(message_no>0),
     source TEXT NOT NULL CHECK(source IN ('USER','HARNESS')),
     body TEXT NOT NULL,
+    goal_revision INTEGER CHECK(goal_revision>0),
+    goal_body TEXT,
     client_request_id TEXT,
     evidence_sequence INTEGER NOT NULL UNIQUE,
     UNIQUE(session_id,message_no),
     FOREIGN KEY(original_executor_run_id,session_id) REFERENCES executor_runs(id,session_id),
-    CHECK((source='USER')=(client_request_id IS NOT NULL))
+    CHECK((source='USER')=(client_request_id IS NOT NULL)),
+    CHECK((goal_revision IS NULL)=(goal_body IS NULL)),
+    CHECK(goal_revision IS NULL OR source='USER')
 );
 
 CREATE UNIQUE INDEX session_input_messages_client_request ON session_input_messages(session_id,client_request_id) WHERE client_request_id IS NOT NULL;
 
-CREATE TABLE executor_delivery_decisions (
-    executor_turn_id TEXT PRIMARY KEY NOT NULL REFERENCES executor_turns(id),
-    required INTEGER NOT NULL CHECK(required IN (0,1)),
-    reason TEXT NOT NULL,
-    attempt_count INTEGER NOT NULL CHECK(attempt_count>=0)
-);
+CREATE UNIQUE INDEX session_input_messages_run_goal ON session_input_messages(original_executor_run_id,goal_revision)
+    WHERE goal_revision IS NOT NULL;
 
 CREATE TABLE verifier_reports (
     verifier_run_id TEXT PRIMARY KEY NOT NULL REFERENCES verifier_runs(id),

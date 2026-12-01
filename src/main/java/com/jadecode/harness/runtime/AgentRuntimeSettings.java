@@ -90,17 +90,11 @@ public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetry
         if (verifier == null) {
             throw new IllegalArgumentException("必须提供 Verifier 工具目录");
         }
-        if (!executor.hasRoute(ToolRoute.SUBMIT_VERIFICATION)) {
-            throw new IllegalArgumentException("Executor 工具目录必须登记提交验收动作");
-        }
         if (!verifier.hasRoute(ToolRoute.SUBMIT_VERIFICATION_REPORT)) {
             throw new IllegalArgumentException("Verifier 工具目录必须登记验收报告动作");
         }
         if (executor.hasRoute(ToolRoute.SUBMIT_VERIFICATION_REPORT)) {
             throw new IllegalArgumentException("Executor 工具目录不能登记验收报告动作");
-        }
-        if (verifier.hasRoute(ToolRoute.SUBMIT_VERIFICATION)) {
-            throw new IllegalArgumentException("Verifier 工具目录不能登记提交验收动作");
         }
         for (String taskTool : List.of(TaskToolNames.MEMORY_NOTE, TaskToolNames.READ_TASK_MEMORY)) {
             executor.find(taskTool).ifPresent(entry -> {

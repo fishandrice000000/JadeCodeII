@@ -3,6 +3,7 @@ package com.jadecode.harness.context;
 import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.runtime.AgentLoop.Execution;
 import com.jadecode.harness.session.SessionMessage;
+import com.jadecode.harness.storage.ExecutionStore.RunGoal;
 import com.jadecode.harness.task.TaskContextSnapshot;
 import com.jadecode.harness.task.TaskContextSnapshot.Injection;
 import com.jadecode.harness.verifier.VerificationStore.VerificationRun;
@@ -16,7 +17,7 @@ public interface ContextAssembler {
     /**
      * Executor 组装固定系统指令、最近已提交的摘要和摘要之后的会话 History。
      * History 按原 Turn 位置重放 Task 自动快照，需要注入新快照时放在本次纳入的消息之前。
-     * Verifier 依据验收 ID 读取正式验收记录，组装系统指令、提交时固定的交付目标和需求来源、该次验收的摘要与 History。
+     * Verifier 依据验收 ID 读取正式验收记录，组装系统指令、本次用户目标原文、该次验收的摘要与 History。
      * 消息按实际使用位置组装，保留用户和 Harness 文本各自的来源及助手回复的原始块顺序。
      *
      * <p>按原调用顺序组装模型可见的工具结果块，使用原调用块的供应商 ID 配对。结果正文说明执行失败、结果未知或未执行。
@@ -49,10 +50,12 @@ public interface ContextAssembler {
      * @param taskMemory 当前选定的完整 Task 快照，尚未装入或独立验收时为空
      * @param limits 窗口与工具结果片段的配置
      * @param verification 本次独立验收的受理资料，Executor 请求为空
+     * @param executorGoal 本次输入已纳入的 Run 目标，Verifier 请求为空
      */
     record Request(Execution execution, ModelInput.Options options, String systemInstructions,
             List<ModelInput.ToolDefinition> tools, List<SessionMessage> pendingMessages,
-            Optional<TaskContextSnapshot> taskMemory, Limits limits, Optional<VerificationRun> verification) {
+            Optional<TaskContextSnapshot> taskMemory, Limits limits, Optional<VerificationRun> verification,
+            Optional<RunGoal> executorGoal) {
 
         /**
          * 保存一次上下文组装请求。
@@ -65,6 +68,7 @@ public interface ContextAssembler {
          * @param taskMemory 当前选定的完整 Task 快照，尚未装入或独立验收时为空
          * @param limits 窗口与工具结果片段的配置
          * @param verification 本次独立验收的受理资料，Executor 请求为空
+         * @param executorGoal 本次输入已纳入的 Run 目标，Verifier 请求为空
          */
         public Request {
             Objects.requireNonNull(execution, "execution");
@@ -75,6 +79,7 @@ public interface ContextAssembler {
             Objects.requireNonNull(taskMemory, "taskMemory");
             Objects.requireNonNull(limits, "limits");
             Objects.requireNonNull(verification, "verification");
+            Objects.requireNonNull(executorGoal, "executorGoal");
         }
     }
 

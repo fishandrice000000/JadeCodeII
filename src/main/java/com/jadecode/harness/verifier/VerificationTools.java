@@ -6,20 +6,14 @@ import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
 import com.jadecode.harness.model.ModelInput;
-import com.jadecode.harness.verifier.VerificationStore.Delivery;
 import com.jadecode.harness.verifier.VerificationStore.VerificationReport;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
 /**
- * 定义并解析 Executor 提交验收和 Verifier 提交报告的 Harness 工具。
- * 两个动作都要求独占工具批次；这里的解析只核对参数形状，是否允许受理由协调器和存储决定。
+ * 定义 Verifier 提交报告时使用的工具，并解析其结论和证据。
  */
 public final class VerificationTools {
-
-    /** Executor 提交交付验收的工具名。 */
-    public static final String SUBMIT_VERIFICATION = "submit_verification";
 
     /** Verifier 提交结构化报告的工具名。 */
     public static final String SUBMIT_VERIFICATION_REPORT = "submit_verification_report";
@@ -29,12 +23,6 @@ public final class VerificationTools {
 
     /** 构造工具 Schema 使用的节点工厂。 */
     private static final JsonNodeFactory NODES = JsonNodeFactory.instance;
-
-    /** Executor 提交验收的工具定义。 */
-    private static final ModelInput.ToolDefinition SUBMISSION_DEFINITION = new ModelInput.ToolDefinition(
-            SUBMIT_VERIFICATION,
-            "提交当前交付进入独立验收。该动作必须独占工具批次；提供交付目标和可独立检查的验收条件",
-            deliverySchema());
 
     /** Verifier 提交验收报告的工具定义。 */
     private static final ModelInput.ToolDefinition REPORT_DEFINITION = new ModelInput.ToolDefinition(
@@ -49,31 +37,12 @@ public final class VerificationTools {
     }
 
     /**
-     * 返回 Executor 提交验收的工具定义。
-     *
-     * @return 提交动作的名称、用途和参数 Schema
-     */
-    public static ModelInput.ToolDefinition submissionDefinition() {
-        return SUBMISSION_DEFINITION;
-    }
-
-    /**
      * 返回 Verifier 提交报告的工具定义。
      *
      * @return 报告动作的名称、用途和参数 Schema
      */
     public static ModelInput.ToolDefinition reportDefinition() {
         return REPORT_DEFINITION;
-    }
-
-    /**
-     * 判断工具名是否为 Executor 的提交验收动作。
-     *
-     * @param toolName 模型回复中的工具名
-     * @return 是提交动作时为 true
-     */
-    public static boolean isSubmission(String toolName) {
-        return SUBMIT_VERIFICATION.equals(toolName);
     }
 
     /**
@@ -84,27 +53,6 @@ public final class VerificationTools {
      */
     public static boolean isReport(String toolName) {
         return SUBMIT_VERIFICATION_REPORT.equals(toolName);
-    }
-
-    /**
-     * 解析 Executor 提交验收的参数。
-     *
-     * @param block 原模型回复中的调用块
-     * @return 本次提交的交付目标和验收条件
-     * @throws IllegalArgumentException 工具名不符、参数缺失或验收条件为空
-     */
-    public static Delivery parseDelivery(ToolCallBlock block) {
-        Objects.requireNonNull(block, "block");
-        if (!isSubmission(block.name())) {
-            throw new IllegalArgumentException("不是提交验收动作: " + block.name());
-        }
-        ObjectNode arguments = block.arguments();
-        JsonNode goal = arguments.get("goal");
-        if (goal == null || !goal.isTextual() || goal.asText().isBlank()) {
-            throw new IllegalArgumentException("submit_verification 需要非空 goal");
-        }
-        List<String> criteria = stringList(arguments, "acceptanceCriteria");
-        return new Delivery(goal.asText(), criteria);
     }
 
     /**
@@ -132,55 +80,6 @@ public final class VerificationTools {
         }
         List<String> evidence = EVIDENCE.parse(arguments.get("evidence"));
         return new VerificationReport(verificationId, passed.asBoolean(), summary.asText(), evidence);
-    }
-
-    /**
-     * 读取字符串数组参数。
-     *
-     * @param arguments 调用参数
-     * @param field 字段名
-     * @return 保持原顺序的字符串列表，允许重复项
-     * @throws IllegalArgumentException 字段缺失、不是数组、含非字符串或空白项，或数组为空
-     */
-    private static List<String> stringList(ObjectNode arguments, String field) {
-        JsonNode node = arguments.get(field);
-        if (node == null || !node.isArray()) {
-            throw new IllegalArgumentException("submit 动作需要 string 数组类型的 " + field);
-        }
-        List<String> values = new ArrayList<>();
-        for (JsonNode item : node) {
-            if (item == null || !item.isTextual() || item.asText().isBlank()) {
-                throw new IllegalArgumentException(field + " 不能包含空白项");
-            }
-            values.add(item.asText());
-        }
-        if (values.isEmpty()) {
-            throw new IllegalArgumentException(field + " 不能为空");
-        }
-        return List.copyOf(values);
-    }
-
-    /**
-     * 构造提交验收的参数 Schema。
-     *
-     * @return 完整参数对象 Schema
-     */
-    private static ObjectNode deliverySchema() {
-        ObjectNode root = NODES.objectNode();
-        root.put("type", "object");
-        ObjectNode properties = root.putObject("properties");
-        ObjectNode goal = properties.putObject("goal");
-        goal.put("type", "string");
-        goal.put("description", "本次交付要达成的目标");
-        ObjectNode criteria = properties.putObject("acceptanceCriteria");
-        criteria.put("type", "array");
-        criteria.put("minItems", 1);
-        criteria.putObject("items").put("type", "string");
-        criteria.put("description", "可独立检查的验收条件列表");
-        ArrayNode required = root.putArray("required");
-        required.add("goal");
-        required.add("acceptanceCriteria");
-        return root;
     }
 
     /**

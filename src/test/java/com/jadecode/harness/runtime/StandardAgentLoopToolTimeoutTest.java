@@ -19,9 +19,7 @@ import com.jadecode.coding.tool.StandardCodingTools;
 import com.jadecode.harness.context.ContextAssembler.Limits;
 import com.jadecode.harness.context.ContextCompactor;
 import com.jadecode.harness.context.HarnessContextTools;
-import com.jadecode.harness.fixture.DeliveryDecisionAdapter;
 import com.jadecode.harness.fixture.LinearContextAssembler;
-import com.jadecode.harness.fixture.NoVerificationCoordinator;
 import com.jadecode.harness.fixture.TestCatalogs;
 import com.jadecode.harness.fixture.RecordingSandbox;
 import com.jadecode.harness.model.ContentBlock.TextBlock;
@@ -345,11 +343,11 @@ class StandardAgentLoopToolTimeoutTest {
                             TestCatalogs.verifier(tools.definitions())));
             ScriptedModelAdapter adapter = new ScriptedModelAdapter(script, textReply("默认回复"));
             loop = new StandardAgentLoop(store, authorizations,
-                    new ModelCalls(new DeliveryDecisionAdapter(adapter), database.modelAttemptStore()),
+                    new ModelCalls(adapter, database.modelAttemptStore()),
                     new LinearContextAssembler(database.historyReader()), unusedCompactor(),
                     new HarnessContextTools(database.historyReader()), sandbox,
                     new CodingToolAuthorizationPolicy(tools, preapproved), tools, tools, stopper, settings,
-                    database.historyReader(), database.verificationStore(), new NoVerificationCoordinator(),
+                    database.verificationStore(),
                     TaskTestSupport.maintainer(), TaskTestSupport.tools(database), TaskTestSupport.DEFAULT_SETTINGS,
                     FaultHook.NONE);
         }

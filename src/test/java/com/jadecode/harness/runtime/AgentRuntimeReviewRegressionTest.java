@@ -19,7 +19,6 @@ import com.jadecode.coding.tool.StandardCodingTools;
 import com.jadecode.harness.context.ContextAssembler.Limits;
 import com.jadecode.harness.context.ContextCompactor;
 import com.jadecode.harness.context.HarnessContextTools;
-import com.jadecode.harness.fixture.DeliveryDecisionAdapter;
 import com.jadecode.harness.fixture.LinearContextAssembler;
 import com.jadecode.harness.fixture.RecordingSandbox;
 import com.jadecode.harness.fixture.TestCatalogs;
@@ -501,11 +500,6 @@ class AgentRuntimeReviewRegressionTest {
                 }
 
                 @Override
-                public SubmissionResult submit(Submission submission) {
-                    throw new UnsupportedOperationException("本轮回归不覆盖验收提交");
-                }
-
-                @Override
                 public void cleanupEnded(String runId) {
                     // 没有验收副本
                 }
@@ -894,11 +888,6 @@ class AgentRuntimeReviewRegressionTest {
         }
 
         @Override
-        public SubmissionResult submit(Submission submission) {
-            throw new UnsupportedOperationException("本轮回归不覆盖验收提交");
-        }
-
-        @Override
         public void cleanupEnded(String runId) {
             // 没有验收副本
         }
@@ -1025,11 +1014,11 @@ class AgentRuntimeReviewRegressionTest {
                     Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(tools.definitions()), AgentRole.VERIFIER,
                             TestCatalogs.verifier(tools.definitions())));
             StandardAgentLoop standard = new StandardAgentLoop(store, authorizations,
-                    new ModelCalls(new DeliveryDecisionAdapter(adapter), database.modelAttemptStore()),
+                    new ModelCalls(adapter, database.modelAttemptStore()),
                     new LinearContextAssembler(database.historyReader()), unusedCompactor(),
                     new HarnessContextTools(database.historyReader()), sandbox,
                     new CodingToolAuthorizationPolicy(tools, preapproved), tools, tools, stopper, settings,
-                    database.historyReader(), database.verificationStore(), coordinator, TaskTestSupport.maintainer(),
+                    database.verificationStore(), TaskTestSupport.maintainer(),
                     TaskTestSupport.tools(database), TaskTestSupport.DEFAULT_SETTINGS, FaultHook.NONE);
             loop = behavior == null ? standard : behavior::run;
             runtime = new StandardAgentRuntime(store, authorizations, loop, stopper, coordinator,

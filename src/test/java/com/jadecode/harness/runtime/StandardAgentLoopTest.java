@@ -16,9 +16,7 @@ import com.jadecode.harness.context.ContextAssembler.Limits;
 import com.jadecode.coding.tool.StandardCodingTools;
 import com.jadecode.harness.context.ContextCompactor;
 import com.jadecode.harness.context.HarnessContextTools;
-import com.jadecode.harness.fixture.DeliveryDecisionAdapter;
 import com.jadecode.harness.fixture.LinearContextAssembler;
-import com.jadecode.harness.fixture.NoVerificationCoordinator;
 import com.jadecode.harness.fixture.TestCatalogs;
 import com.jadecode.harness.model.ContentBlock.TextBlock;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
@@ -208,8 +206,7 @@ class StandardAgentLoopTest {
                     new HarnessContextTools(fixture.database().historyReader()),
                     unusedSandbox,
                     (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(), fixture.tools(),
-                    fixture.tools(), fixture.stopper(), fixture.settings(), fixture.database().historyReader(),
-                    fixture.database().verificationStore(), new NoVerificationCoordinator(),
+                    fixture.tools(), fixture.stopper(), fixture.settings(), fixture.database().verificationStore(),
                     TaskTestSupport.maintainer(),
                     TaskTestSupport.tools(fixture.database()), TaskTestSupport.DEFAULT_SETTINGS, FaultHook.NONE);
             assertEquals(StopReason.ABORTED, loop.run(started.execution(), update -> {
@@ -465,12 +462,12 @@ class StandardAgentLoopTest {
                     wait -> {
                     });
             loop = new StandardAgentLoop(store, database.toolAuthorizationStore(),
-                    new ModelCalls(new DeliveryDecisionAdapter(adapter), database.modelAttemptStore()), assembler,
+                    new ModelCalls(adapter, database.modelAttemptStore()), assembler,
                     unusedCompactor(),
                     new HarnessContextTools(database.historyReader()), unusedSandbox,
                     (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(), tools, tools, stopper,
-                    settings, database.historyReader(), database.verificationStore(),
-                    new NoVerificationCoordinator(), TaskTestSupport.maintainer(), TaskTestSupport.tools(database),
+                    settings, database.verificationStore(), TaskTestSupport.maintainer(),
+                    TaskTestSupport.tools(database),
                     TaskTestSupport.DEFAULT_SETTINGS, FaultHook.NONE);
         }
 

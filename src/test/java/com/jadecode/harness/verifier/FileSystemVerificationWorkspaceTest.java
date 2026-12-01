@@ -1,6 +1,8 @@
 package com.jadecode.harness.verifier;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.jadecode.harness.verifier.VerificationWorkspace.Copy;
@@ -31,8 +33,11 @@ class FileSystemVerificationWorkspaceTest {
         Path root = folder.resolve("verifications");
         FileSystemVerificationWorkspace copies = new FileSystemVerificationWorkspace(root,
                 List.of(folder.resolve("store.db")));
-        Copy active = copies.prepare(workspace, "call-active");
-        Copy residual = copies.prepare(workspace, "call-residual");
+        Copy active = copies.location("reply-active");
+        Copy residual = copies.location("reply-residual");
+        String digest = copies.contentDigest(workspace);
+        assertTrue(copies.prepare(workspace, active, digest));
+        assertTrue(copies.prepare(workspace, residual, digest));
         Path unmarked = Files.createDirectories(root.resolve("unmarked"));
         Path mismatched = Files.createDirectories(root.resolve("mismatched"));
         Files.writeString(mismatched.resolve(FileSystemVerificationWorkspace.MARKER),
@@ -44,6 +49,54 @@ class FileSystemVerificationWorkspaceTest {
         assertFalse(Files.exists(residual.directory()));
         assertTrue(Files.isDirectory(unmarked));
         assertTrue(Files.isDirectory(mismatched));
+    }
+
+    /**
+     * 已发布的完整副本可按原摘要复用。未发布时内容变更会拒绝当前复制，旧候选不会指向新内容。
+     *
+     * @throws Exception 文件、摘要或复制操作失败
+     */
+    @Test
+    void resumesPublishedCopyAndDetectsChangedBytesBeforePublication() throws Exception {
+        Path workspace = workspace();
+        Path database = workspace.resolve("store.db");
+        Files.writeString(database, "数据库原状态");
+        FileSystemVerificationWorkspace copies = new FileSystemVerificationWorkspace(folder.resolve("copies"),
+                List.of(database));
+        Copy published = copies.location("final-one");
+        String digest = copies.contentDigest(workspace);
+        Files.writeString(database, "改变排除在外的数据库");
+        assertEquals(digest, copies.contentDigest(workspace));
+        assertTrue(copies.prepare(workspace, published, digest));
+        assertFalse(Files.exists(published.directory().resolve("store.db")));
+        assertEquals(digest, copies.contentDigest(published.directory()));
+
+        Files.writeString(workspace.resolve("notes.txt"), "retry\n");
+        assertNotEquals(digest, copies.contentDigest(workspace));
+        assertTrue(copies.prepare(workspace, published, digest));
+        assertEquals("hello\n", Files.readString(published.directory().resolve("notes.txt")));
+        Copy pending = copies.location("final-two");
+        assertFalse(copies.prepare(workspace, pending, digest));
+        assertFalse(Files.exists(pending.directory()));
+    }
+
+    /**
+     * 副本根的管理标记与项目子目录中的同名条目分属不同路径；子目录业务内容随候选参加摘要。
+     *
+     * @throws Exception 文件、摘要或复制操作失败
+     */
+    @Test
+    void includesNestedMarkerNamedDirectoryInCandidateContent() throws Exception {
+        Path workspace = workspace();
+        Path nested = Files
+                .createDirectories(workspace.resolve("module").resolve(FileSystemVerificationWorkspace.MARKER));
+        Files.writeString(nested.resolve("config"), "old");
+        FileSystemVerificationWorkspace copies = new FileSystemVerificationWorkspace(folder.resolve("copies"),
+                List.of());
+        String digest = copies.contentDigest(workspace);
+        Files.writeString(nested.resolve("config"), "new");
+        assertNotEquals(digest, copies.contentDigest(workspace));
+        assertFalse(copies.prepare(workspace, copies.location("outdated"), digest));
     }
 
     /**

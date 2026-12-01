@@ -3,24 +3,10 @@ package com.jadecode.harness.verifier;
 import com.jadecode.harness.runtime.AgentRuntimeSettings;
 import com.jadecode.harness.session.Run;
 import com.jadecode.harness.session.Session;
-import com.jadecode.harness.session.SessionMessage;
 import com.jadecode.harness.storage.ExecutionStore;
-import com.jadecode.harness.storage.ExecutionStore.DeliveryState;
 import com.jadecode.harness.storage.ExecutionStore.RunProgress;
-import com.jadecode.harness.storage.ExecutionStore.ToolProgress;
-import com.jadecode.harness.storage.HistoryReader;
-import com.jadecode.harness.storage.HistoryReader.Evidence;
-import com.jadecode.harness.storage.HistoryReader.ModelTurn;
-import com.jadecode.harness.storage.HistoryReader.SessionHistory;
-import com.jadecode.harness.tool.ToolResult;
-import com.jadecode.harness.verifier.VerificationStore.Delivery;
-import com.jadecode.harness.verifier.VerificationStore.VerificationReport;
 import com.jadecode.harness.verifier.VerificationStore.VerificationRun;
 import java.io.IOException;
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
@@ -29,10 +15,8 @@ import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /**
- * 判断交付完成条件、受理显式提交并维护验收副本的生命周期。
- * 提交动作独占批次后先确认 Executor 执行停止，再由 Runtime 调用本类准备副本并原子受理。
- * 完成条件同时核对用户补充、最新验收报告和当前交付代次；咨询判定不会清除尚未通过的交付要求。
- * 副本删除失败时保留待清理记录，启动恢复会继续处理。
+ * 在 Executor 停止后按用户目标绑定完工回复、准备独立副本并受理验收。
+ * 准备中的记录用于重启恢复，报告结束或中止后回收副本。
  */
 public final class StandardVerificationCoordinator implements VerificationCoordinator {
 
@@ -45,9 +29,6 @@ public final class StandardVerificationCoordinator implements VerificationCoordi
     /** 保存验收受理、报告和清理状态的验收存储。 */
     private final VerificationStore verifications;
 
-    /** 读取会话历史与工具结果。 */
-    private final HistoryReader history;
-
     /** 准备和清理验收副本。 */
     private final VerificationWorkspace workspace;
 
@@ -59,31 +40,31 @@ public final class StandardVerificationCoordinator implements VerificationCoordi
      *
      * @param store 提供 run、消息和工具断点的执行存储
      * @param verifications 保存验收记录、报告和清理状态的存储
-     * @param history 读取会话历史与工具结果
      * @param workspace 准备和清理验收副本
      * @param settings 提供 Verifier 额度计算
      */
     public StandardVerificationCoordinator(ExecutionStore store, VerificationStore verifications,
-            HistoryReader history, VerificationWorkspace workspace, AgentRuntimeSettings settings) {
+            VerificationWorkspace workspace, AgentRuntimeSettings settings) {
         this.store = Objects.requireNonNull(store, "store");
         this.verifications = Objects.requireNonNull(verifications, "verifications");
-        this.history = Objects.requireNonNull(history, "history");
         this.workspace = Objects.requireNonNull(workspace, "workspace");
         this.settings = Objects.requireNonNull(settings, "settings");
     }
 
     /**
-     * 检查 Executor 准备结束时是否可以完成。
+     * 核对当前目标、最新回复和待处理消息；候选准备前固定内容摘要，副本就绪后才切换阶段。
      *
-     * @param runId Executor 准备结束的 run ID
-     * @return 可以尝试完成或需要采取的下一步
-     * @throws NoSuchElementException run 不存在
+     * @param runId 完工回复所属 Run
+     * @return 收尾后需要推进的工作
+     * @throws NoSuchElementException Run 或 Session 不存在
+     * @throws InterruptedException 计算摘要、复制或清理期间线程被中断
      */
     @Override
-    public CompletionDecision checkCompletion(String runId) {
-        Objects.requireNonNull(runId, "runId");
-        RunProgress progress = store.findRun(runId)
-                .orElseThrow(() -> new NoSuchElementException("Run " + runId));
+    public CompletionDecision checkCompletion(String runId) throws InterruptedException {
+        RunProgress progress = store.findRun(runId).orElseThrow();
+        if (progress.abortIntentReason().isPresent()) {
+            return CompletionDecision.ABORT_REQUESTED;
+        }
         Run run = progress.run();
         if (run.status() != Run.Status.RUNNING) {
             return CompletionDecision.READY;
@@ -91,98 +72,46 @@ public final class StandardVerificationCoordinator implements VerificationCoordi
         if (verifications.findActive(runId).isPresent()) {
             return CompletionDecision.VERIFICATION_IN_PROGRESS;
         }
-        if (store.readPendingExecutorMessages(runId).stream()
-                .anyMatch(message -> message.source() == SessionMessage.Source.USER)) {
+        if (!store.readPendingExecutorMessages(runId).isEmpty()) {
             return CompletionDecision.USER_MESSAGES_PENDING;
         }
-        DeliveryState delivery = store.readDeliveryState(runId);
-        Optional<VerificationRun> latest = verifications.findLatest(runId);
-        if (latest.isEmpty()) {
-            return delivery.required() ? CompletionDecision.SUBMISSION_REQUIRED : CompletionDecision.READY;
-        }
-        VerificationRun verification = latest.orElseThrow();
-        Optional<VerificationReport> report = verifications.readReports(runId).stream()
-                .map(Evidence::value)
-                .filter(value -> value.verificationId().equals(verification.id()))
-                .findFirst();
-        if (report.isEmpty()) {
-            return CompletionDecision.SUBMISSION_REQUIRED;
-        }
-        if (report.orElseThrow().passed() && verification.deliveryGeneration() == delivery.generation()) {
+        var currentGoal = store.readRunGoal(runId);
+        if (currentGoal.isEmpty()) {
             return CompletionDecision.READY;
         }
-        return CompletionDecision.SUBMISSION_REQUIRED;
-    }
-
-    /**
-     * 处理已持久化回复中的提交验收动作。混入普通调用时只保存提示，独占批次时准备副本并原子受理。
-     * 受理时将配置的 Verifier 回复额度保存到本次验收，续接同一次提交时复用原记录。
-     *
-     * @param submission 原调用位置与提交时的交付目标
-     * @return 该提交动作的持久结果，以及正式受理后可运行的验收
-     * @throws NoSuchElementException run、模型回复或工具调用不存在
-     * @throws IllegalArgumentException 指定的调用与 run 或回复不匹配
-     * @throws IOException 无法准备验收副本
-     * @throws InterruptedException 副本准备期间执行线程被中断
-     */
-    @Override
-    public SubmissionResult submit(Submission submission) throws IOException, InterruptedException {
-        Objects.requireNonNull(submission, "submission");
-        List<ToolProgress> batch = store.readToolProgress(submission.replyId());
-        ToolProgress call = batch.stream()
-                .filter(progress -> progress.call().id().equals(submission.toolCallId()))
-                .findFirst()
-                .orElseThrow(() -> new IllegalArgumentException("提交调用不属于指定模型回复"));
-        Optional<VerificationRun> accepted = verifications.findBySubmission(submission.toolCallId());
-        if (accepted.isPresent()) {
-            VerificationRun verification = accepted.orElseThrow();
-            if (!verification.runId().equals(submission.runId())) {
-                throw new IllegalArgumentException("提交调用已被另一 run 的验收受理");
-            }
-            ToolResult original = call.result()
-                    .or(() -> history.readToolResult(submission.toolCallId()))
-                    .orElseThrow(() -> new IllegalStateException("已受理验收缺少提交工具结果"));
-            return new SubmissionResult(Optional.of(verification), original);
+        var turn = store.readLatestExecutorTurn(runId).orElseThrow();
+        if (turn.reply().isEmpty() || !turn.reply().orElseThrow().toolCalls().isEmpty()
+                || !store.readExecutorTurnGoal(turn.request().id()).equals(currentGoal)) {
+            return CompletionDecision.USER_MESSAGES_PENDING;
         }
-        if (call.result().isPresent()) {
-            return new SubmissionResult(Optional.empty(), call.result().orElseThrow());
-        }
-        if (batch.size() > 1) {
-            ToolResult hint = new ToolResult(submission.toolCallId(), ToolResult.Status.FAILURE,
-                    "提交验收动作必须独占工具批次；请单独调用 " + VerificationTools.SUBMIT_VERIFICATION + "。",
-                    ToolResult.Source.HARNESS, Optional.empty());
-            store.saveToolResult(hint);
-            return new SubmissionResult(Optional.empty(), hint);
-        }
-        RunProgress progress = store.findRun(submission.runId())
-                .orElseThrow(() -> new NoSuchElementException("Run " + submission.runId()));
-        Run run = progress.run();
-        if (run.status() != Run.Status.RUNNING || run.phase().orElse(null) != Run.Phase.WORK
-                || progress.abortIntentReason().isPresent()) {
-            throw new IllegalStateException("Run 当前不能受理验收: " + run.status() + " " + run.phase());
-        }
-        Session session = store.findSession(run.sessionId())
-                .orElseThrow(() -> new NoSuchElementException("Session " + run.sessionId()));
-        List<String> requirementMessageIds = requirementMessageIds(run.id(), run.sessionId());
-        VerificationWorkspace.Copy copy = workspace.prepare(session.workspace(), submission.toolCallId());
-        String verificationId = "verification-" + submission.toolCallId();
-        VerificationRun verification = new VerificationRun(verificationId, run.id(), submission.toolCallId(),
-                submission.delivery(), requirementMessageIds, copy,
-                settings.verifierReplyLimit(), 0);
-        ToolResult success = new ToolResult(submission.toolCallId(), ToolResult.Status.SUCCESS,
-                "验收已受理: " + verificationId + "。Verifier 已启动。", ToolResult.Source.HARNESS,
-                Optional.empty());
+        var goal = currentGoal.orElseThrow();
+        String replyId = turn.reply().orElseThrow().id();
+        Session session = store.findSession(run.sessionId()).orElseThrow();
         try {
-            VerificationRun acceptedVerification = verifications.accept(verification, success);
-            return new SubmissionResult(Optional.of(acceptedVerification), success);
-        } catch (IllegalStateException raced) {
-            Optional<VerificationRun> existing = verifications.findBySubmission(submission.toolCallId());
-            if (existing.isPresent()) {
-                ToolResult original = call.result().or(() -> history.readToolResult(submission.toolCallId()))
-                        .orElseThrow(() -> new IllegalStateException("已受理验收缺少提交工具结果", raced));
-                return new SubmissionResult(existing, original);
+            Optional<VerificationRun> candidate = verifications.findByReply(replyId);
+            if (candidate.isEmpty()) {
+                VerificationRun proposed = new VerificationRun("verification-" + replyId, runId, replyId,
+                        goal.messageId(), goal.body(), workspace.contentDigest(session.workspace()),
+                        workspace.location(replyId),
+                        settings.verifierReplyLimit());
+                candidate = verifications.beginPreparation(proposed);
             }
-            throw raced;
+            if (candidate.isEmpty()) {
+                return CompletionDecision.USER_MESSAGES_PENDING;
+            }
+            VerificationRun saved = candidate.orElseThrow();
+            if (!workspace.prepare(session.workspace(), saved.copy(), saved.contentDigest())) {
+                verifications.invalidatePreparation(saved.id(), "候选内容已变化，请检查当前 Workspace 后重新给出完工答复。");
+                cleanupPending();
+                return CompletionDecision.USER_MESSAGES_PENDING;
+            }
+            boolean accepted = verifications.acceptPrepared(saved.id());
+            cleanupPending();
+            return accepted ? CompletionDecision.VERIFICATION_IN_PROGRESS : CompletionDecision.USER_MESSAGES_PENDING;
+        } catch (IOException failure) {
+            boolean abort = verifications.failCandidate(runId, replyId, goal.messageId(), goal.body(),
+                    "无法准备验收副本: " + failure.getMessage());
+            return abort ? CompletionDecision.ABORT_REQUESTED : CompletionDecision.USER_MESSAGES_PENDING;
         }
     }
 
@@ -215,6 +144,13 @@ public final class StandardVerificationCoordinator implements VerificationCoordi
      */
     @Override
     public void recoverCleanup() throws InterruptedException {
+        // 中止事务可能已提交，而独立副本的清理还没有被调度。
+        for (VerificationRun candidate : verifications.listActive()) {
+            Run.Status status = store.findRun(candidate.runId()).orElseThrow().run().status();
+            if (status == Run.Status.ABORTED || status == Run.Status.COMPLETED) {
+                verifications.markActiveCleanupPending(candidate.runId());
+            }
+        }
         cleanupPending();
         Set<String> retained = verifications.listActive().stream()
                 .map(verification -> verification.copy().id())
@@ -242,34 +178,4 @@ public final class StandardVerificationCoordinator implements VerificationCoordi
         }
     }
 
-    /**
-     * 收集截至提交请求已实际纳入当前 Executor run 的用户消息。
-     * 结果按会话消息序号排列，排除受理时仍待处理的消息和旧 run 未被纳入的首条消息。
-     *
-     * @param runId 当前 Executor run ID
-     * @param sessionId 原 Session ID
-     * @return 冻结的用户要求消息 ID
-     * @throws NoSuchElementException 会话不存在
-     */
-    private List<String> requirementMessageIds(String runId, String sessionId) {
-        SessionHistory committed = history.readHistory(sessionId)
-                .orElseThrow(() -> new NoSuchElementException("Session " + sessionId));
-        Map<String, String> requestRun = new LinkedHashMap<>();
-        for (ModelTurn turn : committed.turns()) {
-            requestRun.put(turn.requestId(), turn.runId());
-        }
-        List<SessionMessage> requirements = new ArrayList<>();
-        for (Evidence<SessionMessage> evidence : committed.messages()) {
-            SessionMessage message = evidence.value();
-            if (message.source() != SessionMessage.Source.USER || message.includedModelRequestId().isEmpty()) {
-                continue;
-            }
-            String included = message.includedModelRequestId().orElseThrow();
-            if (runId.equals(requestRun.get(included))) {
-                requirements.add(message);
-            }
-        }
-        requirements.sort(java.util.Comparator.comparingLong(SessionMessage::number));
-        return requirements.stream().map(SessionMessage::id).toList();
-    }
 }

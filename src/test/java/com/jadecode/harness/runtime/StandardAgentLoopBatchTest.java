@@ -19,9 +19,7 @@ import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.jadecode.harness.context.ContextCompactor;
 import com.jadecode.harness.context.HarnessContextTools;
-import com.jadecode.harness.fixture.DeliveryDecisionAdapter;
 import com.jadecode.harness.fixture.LinearContextAssembler;
-import com.jadecode.harness.fixture.NoVerificationCoordinator;
 import com.jadecode.harness.fixture.RecordingSandbox;
 import com.jadecode.harness.fixture.TestCatalogs;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
@@ -705,11 +703,11 @@ class StandardAgentLoopBatchTest {
                     Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(tools.definitions()), AgentRole.VERIFIER,
                             TestCatalogs.verifier(tools.definitions())));
             loop = new StandardAgentLoop(store, database.toolAuthorizationStore(),
-                    new ModelCalls(new DeliveryDecisionAdapter(adapter), database.modelAttemptStore()),
+                    new ModelCalls(adapter, database.modelAttemptStore()),
                     new LinearContextAssembler(database.historyReader()), unusedCompactor(),
                     new HarnessContextTools(database.historyReader()), sandbox,
                     new CodingToolAuthorizationPolicy(tools, preapproved), tools, tools, stopper, settings,
-                    database.historyReader(), database.verificationStore(), new NoVerificationCoordinator(),
+                    database.verificationStore(),
                     TaskTestSupport.maintainer(), TaskTestSupport.tools(database), TaskTestSupport.DEFAULT_SETTINGS,
                     FaultHook.NONE);
         }

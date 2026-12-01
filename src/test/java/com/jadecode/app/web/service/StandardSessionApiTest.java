@@ -254,13 +254,27 @@ class StandardSessionApiTest {
         }
 
         @Override
-        public VerificationRun accept(VerificationRun verification,
-                com.jadecode.harness.tool.ToolResult submissionResult) {
+        public Optional<VerificationRun> beginPreparation(VerificationRun candidate) {
             throw new UnsupportedOperationException();
         }
 
         @Override
-        public Optional<VerificationRun> findBySubmission(String toolCallId) {
+        public boolean acceptPrepared(String verificationId) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean failCandidate(String runId, String replyId, String goalMessageId, String goal, String reason) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void invalidatePreparation(String verificationId, String reason) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public Optional<VerificationRun> findByReply(String replyId) {
             return Optional.empty();
         }
 

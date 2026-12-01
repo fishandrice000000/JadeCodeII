@@ -16,7 +16,6 @@ import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.jadecode.harness.context.ContextCompactor;
 import com.jadecode.harness.context.HarnessContextTools;
-import com.jadecode.harness.fixture.DeliveryDecisionAdapter;
 import com.jadecode.harness.fixture.LinearContextAssembler;
 import com.jadecode.harness.fixture.RecordingSandbox;
 import com.jadecode.harness.fixture.TestCatalogs;
@@ -534,11 +533,6 @@ class StandardAgentRuntimeTest {
         }
 
         @Override
-        public SubmissionResult submit(Submission submission) {
-            throw new UnsupportedOperationException("SPEC 04 不覆盖验收提交");
-        }
-
-        @Override
         public void cleanupEnded(String runId) {
             // 没有验收副本
         }
@@ -617,13 +611,13 @@ class StandardAgentRuntimeTest {
                     Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(tools.definitions()), AgentRole.VERIFIER,
                             TestCatalogs.verifier(tools.definitions())));
             StandardAgentLoop loop = new StandardAgentLoop(store, database.toolAuthorizationStore(),
-                    new ModelCalls(new DeliveryDecisionAdapter(new ScriptedModelAdapter(script, new Success(
+                    new ModelCalls(new ScriptedModelAdapter(script, new Success(
                             new Message(Message.Role.ASSISTANT, List.of(new TextBlock("已完成。")), Optional.empty()),
-                            TokenUsage.UNKNOWN, Optional.empty()))), database.modelAttemptStore()),
+                            TokenUsage.UNKNOWN, Optional.empty())), database.modelAttemptStore()),
                     new LinearContextAssembler(database.historyReader()), unusedCompactor(),
                     new HarnessContextTools(database.historyReader()), sandbox,
                     new CodingToolAuthorizationPolicy(tools, Map.of()), tools, tools, stopper, settings,
-                    database.historyReader(), database.verificationStore(), new ConstantCoordinator(),
+                    database.verificationStore(),
                     taskMaintainer, new TaskTools(database.taskStore(), taskMaintainer),
                     TaskTestSupport.DEFAULT_SETTINGS, FaultHook.NONE);
             runtime = new StandardAgentRuntime(store, database.toolAuthorizationStore(), loop, stopper,

@@ -121,7 +121,7 @@ class LocalServiceShutdownTest {
     private Path writeScript() throws Exception {
         ObjectNode root = JSON.createObjectNode();
         ObjectNode requests = root.putObject("requests");
-        requests.set("delivery-run-1-t1", JSON.createArrayNode().add(decision(false)));
+
         ArrayNode shell = JSON.createArrayNode();
         shell.add(tool("provider-shell", "shell", JSON.createObjectNode().put("command", "sleep 30")));
         requests.set("mr-run-1-t1", JSON.createArrayNode().add(attempt(shell)));
@@ -342,19 +342,6 @@ class LocalServiceShutdownTest {
                 .put("name", name);
         block.set("arguments", arguments);
         return block;
-    }
-
-    /**
-     * 构造交付判定。
-     *
-     * @param required 是否要求交付
-     * @return 尝试
-     */
-    private static ObjectNode decision(boolean required) {
-        ObjectNode block = JSON.createObjectNode().put("type", "toolCall").put("providerCallId", "provider-decision")
-                .put("name", "record_delivery_decision");
-        block.set("arguments", JSON.createObjectNode().put("requiresDelivery", required).put("reason", "固定判定"));
-        return attempt(JSON.createArrayNode().add(block));
     }
 
     /**

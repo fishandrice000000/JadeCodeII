@@ -44,7 +44,7 @@ class SqliteDatabaseTest {
     Path folder;
 
     /**
-     * 新建数据库直接包含交付状态列、Sandbox 验收归属列和验收查询索引。
+     * 新建数据库包含 Run 目标版本、Executor 输入目标归属、Sandbox 验收归属及查询索引。
      *
      * @throws Exception 建库或读取结构失败
      */
@@ -54,8 +54,10 @@ class SqliteDatabaseTest {
         try (SqliteDatabase database = SqliteDatabase.open(databaseFile)) {
             assertTrue(database.executionStore().listSessions().isEmpty());
         }
-        assertTrue(tableColumns(databaseFile, "executor_runs").containsAll(
-                Set.of("delivery_required", "delivery_generation")));
+        assertTrue(tableColumns(databaseFile, "session_input_messages").containsAll(
+                Set.of("goal_revision", "goal_body")));
+        assertTrue(tableColumns(databaseFile, "executor_turns").contains("goal_message_id"));
+        assertTrue(indexNames(databaseFile, "session_input_messages").contains("session_input_messages_run_goal"));
         assertTrue(tableColumns(databaseFile, "sandbox_registrations").contains("verifier_run_id"));
         assertTrue(indexNames(databaseFile, "sandbox_registrations").contains("sandbox_registrations_verifier"));
         assertTrue(tableColumns(databaseFile, "sessions").containsAll(
@@ -74,19 +76,27 @@ class SqliteDatabaseTest {
     }
 
     /**
-     * 拒绝打开旧结构数据库，保留其中所有原始记录。
+     * 拒绝打开未标版本的旧结构及上一版数据库，保留其中所有原始记录。
      *
+     * @param oldVersion 旧数据库记录的结构版本
      * @throws Exception 临时数据库创建或查询失败
      */
-    @Test
-    void rejectsPreviousSchemaWithoutChangingItsContents() throws Exception {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = { 0, 6 })
+    void rejectsPreviousSchemaWithoutChangingItsContents(int oldVersion) throws Exception {
         Path databaseFile = folder.resolve("old.db");
         try (Connection db = DriverManager.getConnection("jdbc:sqlite:" + databaseFile);
                 Statement statement = db.createStatement()) {
             statement.execute("CREATE TABLE runs (id TEXT PRIMARY KEY)");
             statement.execute("INSERT INTO runs VALUES ('original-run')");
+            statement.execute("PRAGMA user_version = " + oldVersion);
         }
-        assertThrows(IllegalStateException.class, () -> SqliteDatabase.open(databaseFile));
+        IllegalStateException failure = assertThrows(IllegalStateException.class,
+                () -> SqliteDatabase.open(databaseFile));
+        assertTrue(failure.getCause().getMessage().contains("版本"));
+        if (oldVersion > 0) {
+            assertTrue(failure.getCause().getMessage().contains("版本为 " + oldVersion + "，本服务需要版本 7"));
+        }
         try (Connection db = DriverManager.getConnection("jdbc:sqlite:" + databaseFile);
                 Statement statement = db.createStatement();
                 ResultSet rows = statement.executeQuery("SELECT id FROM runs")) {

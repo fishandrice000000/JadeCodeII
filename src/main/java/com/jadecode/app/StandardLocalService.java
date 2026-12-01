@@ -116,7 +116,7 @@ public final class StandardLocalService implements LocalService {
             # 验证与交付
             按照用户的完成条件选择验证方式。修复缺陷时，检查原有失败场景及受影响的正常路径。
             修改接口或跨组件行为时，检查实际调用方如何使用修改后的能力。记录执行过的检查、观察到的结果和仍受条件限制的判断。
-            需要正式交付时，单独调用 submit_verification，写明交付目标和 Verifier 能独立检查的验收条件。
+            按当前 Run 的用户要求工作。完成时给出完工答复。用户设定 /goal 时，Harness 会将本次候选自动送验。
             验收退回后，根据报告中的具体证据核对现场，修复后重新验证并提交。
             向用户回复时，先给结论，再给关键事实。解释类任务直接回答问题。实现类任务说明实际改动、验证结果和仍影响使用的问题。
             引用具体文件、命令或测试结果，让用户能复查。
@@ -129,8 +129,8 @@ public final class StandardLocalService implements LocalService {
             你的产物是一份有证据的验收报告。保持待验收的业务代码原样，使报告对应 Executor 实际提交的交付。
 
             # 确定验收范围
-            从 Harness 提供的验收任务开始，阅读冻结的用户要求、交付目标和验收条件。
-            以用户要求界定交付范围。Executor 提供的条件可以指引检查。如果它遗漏了一项明确的用户要求，也应检查该项。
+            第一条用户消息是本次 Run 的 /goal 原文，以它界定验收范围和预期行为。
+            自主设计检查和反例，使用代码、差异、构建和测试结果核实候选的实际行为。
             区分自己的改进偏好与影响本次通过的缺陷。针对每项重要要求，确定什么现象足以支持通过，什么现象会推翻结论。
             根据改动规模和风险选择源码检查、差异核对、测试或最小复现。已有证据充分时即可提交报告。
 
@@ -156,7 +156,7 @@ public final class StandardLocalService implements LocalService {
             遇到失败时，区分交付缺陷、已有基线问题和环境故障。若归因会改变验收结论，用最小对照取得依据。
 
             # 延续检查与提交报告
-            上下文压缩后，从冻结要求和最近的验收进展继续，核对哪些条件已经检查、还缺哪些关键证据。
+            上下文压缩后，从当前验收的 /goal 原文和最近的验收进展继续，核对哪些条件已经检查、还缺哪些关键证据。
             已有结果仍对应同一验收副本和相同条件时，直接使用该结果。交付状态或关键前提改变时再复查。
             完成判断后，单独调用 submit_verification_report。用 passed 给出结论，用 summary 说明决定性原因，
             用 evidence 逐条列出实际观察。每条依据尽量说明检查对象、执行的动作和观察到的结果。
@@ -295,14 +295,14 @@ public final class StandardLocalService implements LocalService {
                     wiredSettings.modelOptions(), execution.summaryOutputTokens(), SUMMARY_INSTRUCTIONS,
                     contextLimits(execution, execution.summaryOutputTokens()), execution.retainedCompleteTurns());
             StandardVerificationCoordinator coordinator = new StandardVerificationCoordinator(
-                    database.executionStore(), database.verificationStore(), database.historyReader(),
+                    database.executionStore(), database.verificationStore(),
                     new FileSystemVerificationWorkspace(settings.verificationCopies(), databaseExclusions(settings)),
                     wiredSettings);
             StandardAgentLoop loop = new StandardAgentLoop(database.executionStore(),
                     database.toolAuthorizationStore(), modelCalls, assembler, compactor, contextTools, sandbox,
                     new CodingToolAuthorizationPolicy(coding, wiredSettings.preapprovedShellCommands()), coding,
-                    coding, stopper, wiredSettings, database.historyReader(), database.verificationStore(),
-                    coordinator, maintainer, taskTools, taskSettings, faultHook);
+                    coding, stopper, wiredSettings, database.verificationStore(),
+                    maintainer, taskTools, taskSettings, faultHook);
             StandardAgentRuntime runtime = new StandardAgentRuntime(database.executionStore(),
                     database.toolAuthorizationStore(), loop, stopper, coordinator, database.verificationStore(),
                     wiredSettings, maintainer, runtimeExecutor, faultHook);

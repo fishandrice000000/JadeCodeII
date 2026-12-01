@@ -24,48 +24,40 @@ import org.junit.jupiter.api.Test;
 class AgentRuntimeSettingsTest {
 
     /**
-     * 必须同时提供 Executor 和 Verifier 目录，各自登记对应动作；缺失和角色错配在装配时拒绝。
+     * 装配检查两个角色的工具目录、Verifier 报告动作和 Task 工具的归属。
      */
     @Test
     void requiresBothRoleCatalogsAndOwnedActions() {
         ModelInput.ToolDefinition read = new ModelInput.ToolDefinition("read_file", "读取",
                 JsonNodeFactory.instance.objectNode());
-        ToolCatalog plainExecutor = new ToolCatalog(List.of(new ToolCatalog.Entry(read, ToolRoute.SANDBOX)));
-        ToolCatalog submit = TestCatalogs.executor(List.of(read));
+        ToolCatalog executor = TestCatalogs.executor(List.of(read));
         ToolCatalog plainVerifier = new ToolCatalog(List.of(new ToolCatalog.Entry(read, ToolRoute.SANDBOX)));
         ToolCatalog report = TestCatalogs.verifier(List.of(read));
         ToolCatalog reportOnExecutor = new ToolCatalog(List.of(new ToolCatalog.Entry(read,
                 ToolRoute.SUBMIT_VERIFICATION_REPORT)));
-        ToolCatalog submitOnVerifier = new ToolCatalog(List.of(new ToolCatalog.Entry(read,
-                ToolRoute.SUBMIT_VERIFICATION)));
         ModelInput.ToolDefinition task = new ModelInput.ToolDefinition(TaskToolNames.MEMORY_NOTE, "Task 工具",
                 JsonNodeFactory.instance.objectNode());
         ToolCatalog taskOnExecutor = TestCatalogs.executor(List.of(task));
         ToolCatalog taskWithWrongRoute = new ToolCatalog(List.of(
-                new ToolCatalog.Entry(task, ToolRoute.SANDBOX),
-                new ToolCatalog.Entry(VerificationTools.submissionDefinition(), ToolRoute.SUBMIT_VERIFICATION)));
+                new ToolCatalog.Entry(task, ToolRoute.SANDBOX)));
         ToolCatalog taskOnVerifier = new ToolCatalog(List.of(
                 new ToolCatalog.Entry(task, ToolRoute.TASK),
                 new ToolCatalog.Entry(VerificationTools.reportDefinition(), ToolRoute.SUBMIT_VERIFICATION_REPORT)));
 
-        assertDoesNotThrow(() -> settings(Map.of(AgentRole.EXECUTOR, submit, AgentRole.VERIFIER, report)));
+        assertDoesNotThrow(() -> settings(Map.of(AgentRole.EXECUTOR, executor, AgentRole.VERIFIER, report)));
         assertThrows(IllegalArgumentException.class,
-                () -> settings(Map.of(AgentRole.EXECUTOR, submit)));
+                () -> settings(Map.of(AgentRole.EXECUTOR, executor)));
         assertThrows(IllegalArgumentException.class,
                 () -> settings(Map.of(AgentRole.VERIFIER, report)));
         assertThrows(IllegalArgumentException.class,
-                () -> settings(Map.of(AgentRole.EXECUTOR, plainExecutor, AgentRole.VERIFIER, report)));
-        assertThrows(IllegalArgumentException.class,
-                () -> settings(Map.of(AgentRole.EXECUTOR, submit, AgentRole.VERIFIER, plainVerifier)));
+                () -> settings(Map.of(AgentRole.EXECUTOR, executor, AgentRole.VERIFIER, plainVerifier)));
         assertThrows(IllegalArgumentException.class,
                 () -> settings(Map.of(AgentRole.EXECUTOR, reportOnExecutor, AgentRole.VERIFIER, report)));
-        assertThrows(IllegalArgumentException.class,
-                () -> settings(Map.of(AgentRole.EXECUTOR, submit, AgentRole.VERIFIER, submitOnVerifier)));
         assertDoesNotThrow(() -> settings(Map.of(AgentRole.EXECUTOR, taskOnExecutor, AgentRole.VERIFIER, report)));
         assertThrows(IllegalArgumentException.class,
                 () -> settings(Map.of(AgentRole.EXECUTOR, taskWithWrongRoute, AgentRole.VERIFIER, report)));
         assertThrows(IllegalArgumentException.class,
-                () -> settings(Map.of(AgentRole.EXECUTOR, submit, AgentRole.VERIFIER, taskOnVerifier)));
+                () -> settings(Map.of(AgentRole.EXECUTOR, executor, AgentRole.VERIFIER, taskOnVerifier)));
     }
 
     /**

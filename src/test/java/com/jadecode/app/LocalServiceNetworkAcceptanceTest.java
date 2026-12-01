@@ -291,7 +291,7 @@ class LocalServiceNetworkAcceptanceTest {
     private Path writeScript(String targetA, String targetB) throws Exception {
         ObjectNode root = JSON.createObjectNode();
         ObjectNode requests = root.putObject("requests");
-        requests.set("delivery-run-1-t1", JSON.createArrayNode().add(decision()));
+
         requests.set("mr-run-1-t1", JSON.createArrayNode().add(shellAttempt("provider-offline",
                 "curl -sSf --max-time 5 https://" + targetA + "/hello || true", List.of())));
         requests.set("mr-run-1-t2", JSON.createArrayNode().add(shellAttempt("provider-network",
@@ -305,18 +305,6 @@ class LocalServiceNetworkAcceptanceTest {
         Path script = folder.resolve("network-script.json");
         Files.writeString(script, root.toPrettyString(), StandardCharsets.UTF_8);
         return script;
-    }
-
-    /**
-     * 构造交付判定。
-     *
-     * @return 尝试
-     */
-    private static ObjectNode decision() {
-        ObjectNode block = JSON.createObjectNode().put("type", "toolCall").put("providerCallId", "provider-decision")
-                .put("name", "record_delivery_decision");
-        block.set("arguments", JSON.createObjectNode().put("requiresDelivery", false).put("reason", "联网验收"));
-        return attempt(JSON.createArrayNode().add(block));
     }
 
     /**

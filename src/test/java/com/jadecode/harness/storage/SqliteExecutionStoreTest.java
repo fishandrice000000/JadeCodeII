@@ -28,6 +28,7 @@ import com.jadecode.harness.storage.ExecutionStore.CompletionResult;
 import com.jadecode.harness.storage.ExecutionStore.MessageAcceptance;
 import com.jadecode.harness.storage.ExecutionStore.MessageReceipt;
 import com.jadecode.harness.storage.ExecutionStore.RequestConflict;
+import com.jadecode.harness.storage.ExecutionStore.RunGoal;
 import com.jadecode.harness.storage.ExecutionStore.RunProgress;
 import com.jadecode.harness.storage.ExecutionStore.StartResult;
 import com.jadecode.harness.storage.ExecutionStore.ToolProgress;
@@ -96,6 +97,61 @@ class SqliteExecutionStoreTest {
             assertThrows(NoSuchElementException.class, () -> store.tryStartRun("run-missing"));
             // 会话列表按 ID 升序排列
             assertEquals(List.of(session.id(), idle.id()), store.listSessions().stream().map(Session::id).toList());
+        }
+    }
+
+    /**
+     * 核对目标命令的多行原文、重复请求、版本和输入绑定。读取消息后并发提交的新版本只进入下一次输入。
+     */
+    @Test
+    void bindsEachExecutorTurnToItsVisibleGoal() {
+        Path file = folder.resolve("store.db");
+        String runId;
+        RunGoal firstGoal;
+        RunGoal secondGoal;
+        try (SqliteDatabase database = SqliteDatabase.open(file)) {
+            SqliteExecutionStore store = database.executionStore();
+            String sessionId = TaskSessions.create(database, folder.resolve("workspace")).id();
+            assertThrows(IllegalArgumentException.class, () -> store.acceptUserMessage(sessionId, "empty", "/goal", 8));
+            assertThrows(IllegalArgumentException.class,
+                    () -> store.acceptUserMessage(sessionId, "empty", "/goal \n ", 8));
+            assertTrue(store.listQueuedRuns().isEmpty());
+            MessageReceipt plain = receipt(store.acceptUserMessage(sessionId, "plain", "/goalkeeper 普通消息", 8));
+            runId = plain.runId();
+            assertTrue(store.readRunGoal(runId).isEmpty());
+            String body = "  校验 CLI\n保留尾部换行\n";
+            String command = "/goal\r\n" + body;
+            MessageReceipt first = receipt(store.acceptUserMessage(sessionId, "goal-one", command, 8));
+            assertEquals(first, store.acceptUserMessage(sessionId, "goal-one", command, 8));
+            assertInstanceOf(RequestConflict.class, store.acceptUserMessage(sessionId, "goal-one", "/goal 新版", 8));
+            firstGoal = new RunGoal(first.messageId(), 1, body);
+            assertEquals(Optional.of(firstGoal), store.readRunGoal(runId));
+            List<String> firstBatch = store.readPendingExecutorMessages(runId).stream().map(SessionMessage::id)
+                    .toList();
+            assertEquals(List.of(plain.messageId(), first.messageId()), firstBatch);
+            assertEquals(StartResult.STARTED, store.tryStartRun(runId));
+
+            MessageReceipt second = receipt(store.acceptUserMessage(sessionId, "goal-two", "/goal 新版", 8));
+            secondGoal = new RunGoal(second.messageId(), 2, "新版");
+            assertEquals(Optional.of(secondGoal), store.readRunGoal(runId));
+            assertEquals(Optional.of(firstGoal), store.readExecutorInputGoal(runId, firstBatch));
+            ModelRequest request = StorageStory.request("first", runId, scenario);
+            assertThrows(IllegalArgumentException.class, () -> store.saveExecutorTurn(request, firstBatch,
+                    Optional.of(secondGoal), Optional.empty()));
+            store.saveExecutorTurn(request, firstBatch, Optional.of(firstGoal), Optional.empty());
+            assertEquals(CompletionResult.USER_MESSAGES_PENDING, store.tryCompleteRun(runId));
+            List<String> secondBatch = List.of(second.messageId());
+            assertEquals(Optional.of(secondGoal), store.readExecutorInputGoal(runId, secondBatch));
+            store.saveExecutorTurn(new ModelRequest("second", runId, Optional.empty(), 2, request.input()), secondBatch,
+                    Optional.of(secondGoal), Optional.empty());
+            assertEquals(Optional.of(secondGoal), store.readExecutorInputGoal(runId, List.of()));
+            assertEquals(CompletionResult.GOAL_REQUIRES_VERIFICATION, store.tryCompleteRun(runId));
+        }
+        try (SqliteDatabase reopened = SqliteDatabase.open(file)) {
+            SqliteExecutionStore store = reopened.executionStore();
+            assertEquals(Optional.of(secondGoal), store.readRunGoal(runId));
+            assertEquals(Optional.of(firstGoal), store.readExecutorTurnGoal("first"));
+            assertEquals(Optional.of(secondGoal), store.readExecutorTurnGoal("second"));
         }
     }
 
@@ -450,6 +506,8 @@ class SqliteExecutionStoreTest {
             String canceledRunId = canceledFirst.runId();
             MessageReceipt append = receipt(store.acceptUserMessage(session.id(), "request-2",
                     "排队中补充的要求。", 16));
+            MessageReceipt canceledGoal = receipt(store.acceptUserMessage(session.id(), "canceled-goal",
+                    "/goal 只验收旧 Run。", 16));
             assertEquals(canceledRunId, append.runId());
             store.recordAbortIntent(canceledRunId, "用户取消");
             store.commitAbortedRun(canceledRunId);
@@ -468,10 +526,15 @@ class SqliteExecutionStoreTest {
             assertEquals(StartResult.STARTED, store.tryStartRun(nextRunId));
             assertThrows(IllegalArgumentException.class, () -> store.saveExecutorTurn(request,
                     List.of(canceledFirst.messageId()), Optional.empty(), Optional.empty()));
+            assertThrows(IllegalArgumentException.class, () -> store.saveExecutorTurn(request,
+                    List.of(canceledGoal.messageId()), Optional.empty(), Optional.empty()));
             assertTrue(store.readTurnProgress("model-request-next").isEmpty());
             store.saveExecutorTurn(request, pending.stream().map(SessionMessage::id).toList(),
                     Optional.empty(), Optional.empty());
             assertTrue(store.readPendingExecutorMessages(nextRunId).isEmpty());
+            assertTrue(store.readRunGoal(nextRunId).isEmpty());
+            assertTrue(store.readExecutorTurnGoal(request.id()).isEmpty());
+            assertEquals(CompletionResult.COMPLETED, store.tryCompleteRun(nextRunId));
         }
     }
 
@@ -528,9 +591,14 @@ class SqliteExecutionStoreTest {
     void leavesPendingMessagesForExecutorAfterSavingVerifierRequest() {
         try (SqliteDatabase database = SqliteDatabase.open(folder.resolve("store.db"))) {
             SqliteExecutionStore store = database.executionStore();
-            String runId = runningRunWithCommittedRequest(database, store, folder.resolve("workspace"),
-                    "initial-request");
-            String sessionId = store.findRun(runId).orElseThrow().run().sessionId();
+            String sessionId = TaskSessions.create(database, folder.resolve("workspace")).id();
+            MessageReceipt first = receipt(store.acceptUserMessage(sessionId, "request-1", "/goal 检查改动", 8));
+            String runId = first.runId();
+            assertEquals(StartResult.STARTED, store.tryStartRun(runId));
+            var goal = store.readRunGoal(runId);
+            store.saveExecutorTurn(StorageStory.request("initial-request", runId, scenario), List.of(first.messageId()),
+                    goal, Optional.empty());
+            StorageStory.acceptVerification(database, runId, "initial-request", folder.resolve("copy"));
             String supplement = "附加一项交付要求。";
             MessageReceipt appended = receipt(store.acceptUserMessage(sessionId, "request-append", supplement, 8));
             ModelInput originalInput = scenario.modelProgress().request().input();
@@ -549,7 +617,6 @@ class SqliteExecutionStoreTest {
             assertTrue(store.readTurnProgress(executor.id()).isEmpty());
             assertTrue(store.readTurnProgress(verifier.id()).isEmpty());
 
-            StorageStory.acceptVerification(database, runId, "initial-request", folder.resolve("copy"));
             store.saveVerifierTurn(verifier);
             assertEquals(verifier, store.readTurnProgress(verifier.id()).orElseThrow().request());
             List<SessionMessage> pending = store.readPendingExecutorMessages(runId);
@@ -558,7 +625,7 @@ class SqliteExecutionStoreTest {
 
             database.verificationStore().commitEnvironmentFailure("verification-1", "需要修复", List.of());
             List<String> included = store.readPendingExecutorMessages(runId).stream().map(SessionMessage::id).toList();
-            store.saveExecutorTurn(executor, included, Optional.empty(), Optional.empty());
+            store.saveExecutorTurn(executor, included, goal, Optional.empty());
             assertTrue(store.readPendingExecutorMessages(runId).isEmpty());
             assertEquals(Optional.of(executor.id()), database.historyReader().readHistory(sessionId).orElseThrow()
                     .messages().getLast().value().includedModelRequestId());

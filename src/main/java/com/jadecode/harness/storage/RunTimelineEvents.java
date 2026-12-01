@@ -74,10 +74,12 @@ public record RunTimelineEvents(List<Run> runs, List<Evidence<SessionMessage>> m
      *
      * @param runId 提交交付的 run
      * @param verificationId 已受理的验收 ID
-     * @param submissionToolCallId Executor 发起验收的调用 ID
+     * @param executorFinalReplyId 产生候选交付的 Executor 完整回复 ID
+     * @param goalMessageId 本次验收采用的用户目标消息 ID
      * @param deliveryGoal 本次验收采用的交付目标
      */
-    public record VerificationRequested(String runId, String verificationId, String submissionToolCallId,
+    public record VerificationRequested(String runId, String verificationId, String executorFinalReplyId,
+            String goalMessageId,
             String deliveryGoal) {
     }
 
@@ -88,7 +90,9 @@ public record RunTimelineEvents(List<Run> runs, List<Evidence<SessionMessage>> m
      * @param verificationId 本报告对应的验收 ID
      * @param passed 本次验收是否通过
      * @param summary 报告中的结论摘要
+     * @param superseded 用户已替换目标或该候选已失效时为真，此时报告仅用于回放
      */
-    public record VerificationResult(String runId, String verificationId, boolean passed, String summary) {
+    public record VerificationResult(String runId, String verificationId, boolean passed, String summary,
+            boolean superseded) {
     }
 }

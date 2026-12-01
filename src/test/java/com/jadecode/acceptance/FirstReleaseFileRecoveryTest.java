@@ -114,7 +114,7 @@ class FirstReleaseFileRecoveryTest {
             Files.writeString(workspace.resolve("notes.txt"), "before\n");
             ObjectNode root = JSON.createObjectNode();
             ObjectNode requests = root.putObject("requests");
-            requests.set("delivery-run-1-t1", JSON.createArrayNode().add(decision(false)));
+
             ObjectNode args = JSON.createObjectNode().put("path", "notes.txt");
             args.putArray("edits").addObject().put("oldText", "before").put("newText", "after");
             requests.set("mr-run-1-t1", JSON.createArrayNode()
@@ -177,7 +177,7 @@ class FirstReleaseFileRecoveryTest {
         Files.writeString(workspace.resolve("notes.txt"), source);
         ObjectNode root = JSON.createObjectNode();
         ObjectNode requests = root.putObject("requests");
-        requests.set("delivery-run-1-t1", JSON.createArrayNode().add(decision(false)));
+
         ArrayNode blocks = JSON.createArrayNode().add(tool("provider-read", "read_file",
                 JSON.createObjectNode().put("path", "notes.txt")));
         requests.set("mr-run-1-t1", JSON.createArrayNode().add(attempt(blocks)));
@@ -211,7 +211,7 @@ class FirstReleaseFileRecoveryTest {
                         .flatMap(content -> java.util.stream.StreamSupport.stream(content.spliterator(), false))
                         .anyMatch(block -> block.path("content").asText().endsWith(output)));
                 assertEquals(List.of("read_file", "grep", "write_file", "edit_file", "shell", "read_log",
-                        "compact_context", "memory_note", "read_task_memory", "submit_verification"),
+                        "compact_context", "memory_note", "read_task_memory"),
                         snapshot.path("tools").findValuesAsText("name"));
             }
         }
@@ -232,7 +232,7 @@ class FirstReleaseFileRecoveryTest {
         String badField = "😀".repeat(250);
         ObjectNode root = JSON.createObjectNode();
         ObjectNode requests = root.putObject("requests");
-        requests.set("delivery-run-1-t1", JSON.createArrayNode().add(decision(false)));
+
         ArrayNode blocks = JSON.createArrayNode()
                 .add(tool("provider-file", "read_file", JSON.createObjectNode().put("path", badPath)))
                 .add(tool("provider-log", "read_log", JSON.createObjectNode().put("logId", "z".repeat(500))))
@@ -367,7 +367,7 @@ class FirstReleaseFileRecoveryTest {
     private Path writeScript(boolean twoCalls) throws Exception {
         ObjectNode root = JSON.createObjectNode();
         ObjectNode requests = root.putObject("requests");
-        requests.set("delivery-run-1-t1", JSON.createArrayNode().add(decision(false)));
+
         ArrayNode first = JSON.createArrayNode();
         ObjectNode write = tool("provider-write", "write_file",
                 JSON.createObjectNode().put("path", "notes.txt").put("content", "hello\n"));
@@ -621,21 +621,6 @@ class FirstReleaseFileRecoveryTest {
                 .put("name", name);
         block.set("arguments", arguments);
         return block;
-    }
-
-    /**
-     * 构造交付判定尝试。
-     *
-     * @param required 是否要求交付
-     * @return 尝试
-     */
-    private static ObjectNode decision(boolean required) {
-        ArrayNode content = JSON.createArrayNode();
-        ObjectNode block = JSON.createObjectNode().put("type", "toolCall").put("providerCallId", "provider-decision")
-                .put("name", "record_delivery_decision");
-        block.set("arguments", JSON.createObjectNode().put("requiresDelivery", required).put("reason", "固定判定"));
-        content.add(block);
-        return attempt(content);
     }
 
     /**

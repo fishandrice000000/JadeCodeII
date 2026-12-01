@@ -34,7 +34,6 @@ import com.jadecode.harness.runtime.StandardAgentRuntime;
 import com.jadecode.harness.runtime.WorkspaceExecution;
 import com.jadecode.harness.session.Run;
 import com.jadecode.harness.session.Session;
-import com.jadecode.harness.storage.ExecutionStore.DeliveryJudgement;
 import com.jadecode.harness.storage.ExecutionStore.MessageAcceptance;
 import com.jadecode.harness.storage.ExecutionStore.MessageReceipt;
 import com.jadecode.harness.storage.SqliteDatabase;
@@ -68,9 +67,6 @@ final class VerificationFixture implements AutoCloseable {
 
     /** 构造工具参数使用的节点工厂。 */
     private static final JsonNodeFactory NODES = JsonNodeFactory.instance;
-
-    /** 测试根目录。 */
-    private final Path folder;
 
     /** 测试使用的真实 SQLite 文件。 */
     private final Path databaseFile;
@@ -138,7 +134,6 @@ final class VerificationFixture implements AutoCloseable {
      * @param preapprovedCommands 原 Workspace 预授权的完整 Shell 命令
      */
     VerificationFixture(Path folder, Map<String, List<AttemptResult>> script, List<String> preapprovedCommands) {
-        this.folder = folder;
         this.databaseFile = folder.resolve("store.db");
         this.workspace = folder.resolve("workspace");
         this.copyRoot = folder.resolve("verifications");
@@ -171,7 +166,7 @@ final class VerificationFixture implements AutoCloseable {
                 new ExecutionModelOptions(
                         new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 512, Optional.empty()),
                         "test-database", ExecutionModelOptions.uniformOutputLimits(512)),
-                "在当前 Workspace 内处理用户请求。交付时调用 submit_verification。", limits, limits,
+                "在当前 Workspace 内处理用户请求。完工后直接答复。", limits, limits,
                 100_000, "test-image",
                 Map.of(workspace,
                         new WorkspaceExecution("test-image",
@@ -186,12 +181,12 @@ final class VerificationFixture implements AutoCloseable {
         this.copyWorkspace = new FileSystemVerificationWorkspace(copyRoot,
                 List.of(databaseFile, Path.of(databaseFile + "-wal"), Path.of(databaseFile + "-shm"),
                         Path.of(databaseFile + "-journal")));
-        this.coordinator = new StandardVerificationCoordinator(store, verifications, history, copyWorkspace, settings);
+        this.coordinator = new StandardVerificationCoordinator(store, verifications, copyWorkspace, settings);
         this.loop = new StandardAgentLoop(store, database.toolAuthorizationStore(),
                 new ModelCalls(adapter, database.modelAttemptStore()), assembler, compactor,
                 harness, sandbox, new CodingToolAuthorizationPolicy(coding, settings.preapprovedShellCommands()),
                 coding, coding, stopper,
-                settings, history, verifications, coordinator, TaskTestSupport.maintainer(),
+                settings, verifications, TaskTestSupport.maintainer(),
                 TaskTestSupport.tools(database),
                 TaskTestSupport.DEFAULT_SETTINGS, FaultHook.NONE);
         this.runtime = new StandardAgentRuntime(store, database.toolAuthorizationStore(), loop, stopper, coordinator,
@@ -273,60 +268,24 @@ final class VerificationFixture implements AutoCloseable {
     }
 
     /**
-     * 直接写入一个带提交动作的 Executor 轮次，供受理与恢复测试构造断点。
+     * 登记直接答复的 Executor 请求及其所见目标，构造完工恢复断点。
      *
-     * @param runId 目标 run ID
-     * @param messageIds 本次纳入的用户消息 ID
-     * @param turn 请求序号
-     * @param submissionCallId 提交动作 ID
-     * @param goal 交付目标
-     * @return 提交动作的模型回复 ID
+     * @param runId 用户 Run
+     * @param messageIds 实际纳入的消息 ID
+     * @param turn Executor 请求序号
+     * @param body 完工回复正文
+     * @return 已持久化的完整回复 ID
      */
-    String seedExecutorSubmission(String runId, List<String> messageIds, long turn, String submissionCallId,
-            String goal) {
-        return seedExecutorSubmission(runId, messageIds, turn, submissionCallId, goal, true);
-    }
-
-    /**
-     * 直接写入一个带提交动作的咨询 Executor 轮次，交付判定为不要求交付。
-     *
-     * @param runId 目标 run ID
-     * @param messageIds 本次纳入的用户消息 ID
-     * @param turn 请求序号
-     * @param submissionCallId 提交动作 ID
-     * @param goal 交付目标
-     * @return 提交动作的模型回复 ID
-     */
-    String seedConsultationSubmission(String runId, List<String> messageIds, long turn, String submissionCallId,
-            String goal) {
-        return seedExecutorSubmission(runId, messageIds, turn, submissionCallId, goal, false);
-    }
-
-    /**
-     * 直接写入一个带提交动作的 Executor 轮次，并按指定判定保存请求。
-     *
-     * @param runId 目标 run ID
-     * @param messageIds 本次纳入的用户消息 ID
-     * @param turn 请求序号
-     * @param submissionCallId 提交动作 ID
-     * @param goal 交付目标
-     * @param required 本批消息是否要求交付
-     * @return 提交动作的模型回复 ID
-     */
-    private String seedExecutorSubmission(String runId, List<String> messageIds, long turn,
-            String submissionCallId, String goal, boolean required) {
+    String seedFinalReply(String runId, List<String> messageIds, long turn, String body) {
         String requestId = "mr-" + runId + "-t" + turn;
+        var goal = store.readExecutorInputGoal(runId, messageIds);
         ModelInput input = new ModelInput(settings.modelOptions().base(), "固定输入", List.of(), List.of());
         store.saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), turn, input),
-                messageIds, Optional.of(new DeliveryJudgement(required, "测试交付要求", 1)), Optional.empty());
-        Message message = new Message(Message.Role.ASSISTANT,
-                List.of(new ToolCallBlock("provider-submit", VerificationTools.SUBMIT_VERIFICATION,
-                        deliveryArguments(goal))),
-                Optional.empty());
+                messageIds, goal, Optional.empty());
         String replyId = "reply-" + runId + "-t" + turn;
-        StoredModelReply reply = new StoredModelReply(replyId, requestId, message,
-                List.of(new ToolCall(submissionCallId, replyId, 0)));
-        ModelAttemptFixture.saveReply(database, reply, Optional.empty());
+        ModelAttemptFixture.saveReply(database, new StoredModelReply(replyId, requestId,
+                new Message(Message.Role.ASSISTANT, List.of(new TextBlock(body)), Optional.empty()), List.of()),
+                Optional.empty());
         return replyId;
     }
 
@@ -448,9 +407,12 @@ final class VerificationFixture implements AutoCloseable {
 
     @Override
     public void close() {
-        pool.shutdownNow();
+        pool.shutdown();
         try {
-            pool.awaitTermination(20, TimeUnit.SECONDS);
+            if (!pool.awaitTermination(2, TimeUnit.SECONDS)) {
+                pool.shutdownNow();
+                pool.awaitTermination(20, TimeUnit.SECONDS);
+            }
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
         }
@@ -464,26 +426,6 @@ final class VerificationFixture implements AutoCloseable {
                 TokenUsage.UNKNOWN, Optional.empty());
     }
 
-    static Success decision(boolean required) {
-        ObjectNode arguments = NODES.objectNode();
-        arguments.put("requiresDelivery", required);
-        arguments.put("reason", "测试判定");
-        return toolReply(StandardDeliveryRequirementJudge.DECISION_TOOL, arguments);
-    }
-
-    /**
-     * 构造同时包含判定工具调用和文本的回复，供验证纯文本不参与判定。
-     *
-     * @param arguments 判定工具参数
-     * @param text 附带的文本正文
-     * @return 同时含工具调用块和文本块的助手回复
-     */
-    static Success decisionWithText(ObjectNode arguments, String text) {
-        return new Success(new Message(Message.Role.ASSISTANT, List.of(
-                new ToolCallBlock("provider-decision", StandardDeliveryRequirementJudge.DECISION_TOOL, arguments),
-                new TextBlock(text)), Optional.empty()), TokenUsage.UNKNOWN, Optional.empty());
-    }
-
     static Success calls(ToolCallBlock... blocks) {
         return new Success(new Message(Message.Role.ASSISTANT, List.of(blocks), Optional.empty()),
                 TokenUsage.UNKNOWN, Optional.empty());
@@ -494,19 +436,8 @@ final class VerificationFixture implements AutoCloseable {
                 TokenUsage.UNKNOWN, Optional.empty());
     }
 
-    static Success submission(String goal) {
-        return toolReply(VerificationTools.SUBMIT_VERIFICATION, deliveryArguments(goal));
-    }
-
     static Success report(boolean passed) {
         return toolReply(VerificationTools.SUBMIT_VERIFICATION_REPORT, reportArguments(passed));
-    }
-
-    static ObjectNode deliveryArguments(String goal) {
-        ObjectNode arguments = NODES.objectNode();
-        arguments.put("goal", goal);
-        arguments.putArray("acceptanceCriteria").add("实现目标且测试通过");
-        return arguments;
     }
 
     static ObjectNode reportArguments(boolean passed) {

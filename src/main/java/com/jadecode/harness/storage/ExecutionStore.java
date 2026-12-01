@@ -50,6 +50,7 @@ public interface ExecutionStore extends FileEditIntentStore {
 
     /**
      * 在同一事务中按会话和客户端请求 ID 去重，确定 run 归属，并保存消息及回执。
+     * 以 /goal 命令提交的正文成为所属 run 的新目标版本，消息重放返回首次回执。
      * 空闲时创建排队的 run，并保存其受理顺序、Executor 回复额度和当时的 Session 授权模式。
      * 已有排队或进行中的 run 时向该 run 追加。
      * 同一请求 ID 和相同正文返回原回执，额度沿用原记录。该 ID 对应另一正文时返回冲突。
@@ -61,7 +62,7 @@ public interface ExecutionStore extends FileEditIntentStore {
      * @param executorReplyLimit 新建 run 时使用的正数回复额度
      * @return 已受理的回执或请求 ID 冲突
      * @throws NoSuchElementException 会话不存在
-     * @throws IllegalArgumentException 需要新建 run 且回复额度小于一
+     * @throws IllegalArgumentException 目标命令缺少正文，或需要新建 run 且回复额度小于一
      */
     MessageAcceptance acceptUserMessage(String sessionId, String requestId, String body, int executorReplyLimit);
 
@@ -78,7 +79,8 @@ public interface ExecutionStore extends FileEditIntentStore {
 
     /**
      * 按会话消息序号读取 Executor 下一次新模型请求可纳入的消息。
-     * 结果包含当前 run 待处理的消息。首个 Executor 请求还带入同一 Session 较早中止的 run 遗留的未处理用户追加消息。
+     * 结果包含当前 run 待处理的消息，以及同一 Session 较早中止的 run 遗留的普通用户追加消息。
+     * 指定目标的消息始终留在原 run。
      * 此操作返回候选记录。纳入关系由 {@link #saveExecutorTurn} 随输入快照提交。
      *
      * @param runId Executor 正在组装新模型请求的 run ID
@@ -129,7 +131,7 @@ public interface ExecutionStore extends FileEditIntentStore {
     /**
      * 在 Runtime 确认在途执行已结束后，将已有中止意图的 run 标记为 {@link Run.Status#ABORTED}，
      * 保存中止原因并在同一事务释放占用。排队 run 可直接提交中止。重复提交已中止 run 时返回原终态。
-     * 待处理的用户追加消息保留在原 run，供同一 Session 的下一 run 读取。
+     * 待处理的普通用户追加消息保留在原 run，供同一 Session 的下一 run 读取，目标修订留在原 run。
      *
      * @param runId 已登记中止意图的 run ID
      * @return 已提交的中止状态
@@ -139,7 +141,7 @@ public interface ExecutionStore extends FileEditIntentStore {
     Run commitAbortedRun(String runId);
 
     /**
-     * 在 Runtime 确认正常完成条件后，复核仍应由该 run 处理的用户补充和中止意图。
+     * 在 Runtime 确认正常完成条件后，复核用户补充、中止意图和 run 目标。已设目标的 run 等待验收放行。
      * 在同一事务提交 {@link Run.Status#COMPLETED} 并释放执行资格。先提交的用户补充留在原 run 处理，
      * 完成提交后到达的用户消息开启新 run。已完成的 run 重复提交时返回原完成结果。
      *
@@ -179,39 +181,46 @@ public interface ExecutionStore extends FileEditIntentStore {
     List<RunProgress> listRecoverableRuns();
 
     /**
-     * 在保存 Executor 输入快照和消息纳入关系时，一并提交本批新用户消息的交付判定。
-     * 判定为要求交付时推进 run 的交付代次；判定为咨询时不回退此前尚未完成的交付要求。
-     * 没有新用户消息或沿用已有判定时，交付参数为空。
+     * 保存 Executor 输入快照、该次输入可见的目标版本、实际纳入的消息和 Task 自动快照位置。
      *
      * @param request 带有输入快照及稳定位置的 Executor 请求，验收 ID 为空
      * @param includedMessageIds 本次纳入的待处理会话消息 ID，按会话消息序号排列
-     * @param judgement 本批新用户消息的交付判定，没有新用户消息时为空
+     * @param goal 根据本次纳入消息和此前已纳入消息确定的 run 目标，尚无目标时为空
      * @param taskInjection 与输入和消息关联一起提交的自动快照位置，本次未注入时为空
      * @throws NoSuchElementException 请求归属的 run 或指定消息不存在
-     * @throws IllegalArgumentException 请求带有验收 ID，消息、判定或自动注入的位置和归属不合法
+     * @throws IllegalArgumentException 请求带有验收 ID，消息、目标或自动注入的位置和归属不合法
      * @throws IllegalStateException run 未处于进行中、已登记中止意图、请求身份或位置已登记，或指定消息已纳入
      */
     void saveExecutorTurn(ModelRequest request, List<String> includedMessageIds,
-            Optional<DeliveryJudgement> judgement, Optional<Injection> taskInjection);
+            Optional<RunGoal> goal, Optional<Injection> taskInjection);
 
     /**
-     * 读取 run 当前累计的交付要求。
-     * 一旦某批新用户消息要求交付，要求持续到 run 终结；咨询判定只保持原状态。
-     * 每次出现新的交付要求时交付代次递增，用于判断已有通过报告是否仍覆盖当前交付。
+     * 读取 run 最后一次受理的目标。
      *
      * @param runId run ID
-     * @return 当前交付要求及代次
+     * @return 当前目标消息、版本和正文，尚未设置时为空
      * @throws NoSuchElementException run 不存在
      */
-    DeliveryState readDeliveryState(String runId);
+    Optional<RunGoal> readRunGoal(String runId);
 
     /**
-     * 读取某个 Executor 模型请求保存的交付判定。
+     * 读取本次 Executor 新输入可见的最新目标。已纳入的目标和本批消息中的目标参与选择。
      *
-     * @param modelRequestId Executor 模型请求 ID
-     * @return 已保存的交付判定，该请求没有新用户消息或尚未保存时为空
+     * @param runId 当前 run ID
+     * @param pendingMessageIds 本次准备纳入的待处理消息 ID
+     * @return 本次输入应使用的目标，尚无可见目标时为空
+     * @throws NoSuchElementException run 不存在
      */
-    Optional<DeliveryJudgement> readDeliveryJudgement(String modelRequestId);
+    Optional<RunGoal> readExecutorInputGoal(String runId, List<String> pendingMessageIds);
+
+    /**
+     * 按已持久化的 Executor 请求读取该次输入所用的目标。
+     *
+     * @param executorTurnId Executor 请求 ID
+     * @return 保存请求时绑定的目标，当时尚无目标时为空
+     * @throws NoSuchElementException Executor 请求不存在
+     */
+    Optional<RunGoal> readExecutorTurnGoal(String executorTurnId);
 
     /**
      * 在首次发送 Verifier 请求前保存展开后的完整输入和验收内的请求位置。
@@ -403,23 +412,27 @@ public interface ExecutionStore extends FileEditIntentStore {
     }
 
     /**
-     * 保存 run 当前累计的交付要求和交付代次。
+     * 保存用户在一个 run 内指定的一版验收目标。
      *
-     * @param required 当前 run 是否已经出现过要求交付的用户消息
-     * @param generation 当前交付代次，新的交付要求出现时递增
+     * @param messageId 指定目标的原始用户消息 ID
+     * @param revision 同一 run 内从一开始递增的版本
+     * @param body 去除命令及分隔符后的用户原文
      */
-    record DeliveryState(boolean required, long generation) {
+    record RunGoal(String messageId, long revision, String body) {
 
         /**
-         * 保存交付状态。
+         * 创建带原始消息标识的目标版本。
          *
-         * @param required 当前 run 是否已经出现过要求交付的用户消息
-         * @param generation 当前交付代次，新的交付要求出现时递增
-         * @throws IllegalArgumentException 交付代次为负数
+         * @param messageId 指定目标的原始用户消息 ID
+         * @param revision 同一 run 内从一开始递增的版本
+         * @param body 去除命令及分隔符后的用户原文
+         * @throws IllegalArgumentException 版本小于一或正文为空白
          */
-        public DeliveryState {
-            if (generation < 0) {
-                throw new IllegalArgumentException("Delivery generation cannot be negative");
+        public RunGoal {
+            Objects.requireNonNull(messageId, "messageId");
+            Objects.requireNonNull(body, "body");
+            if (revision < 1 || body.isBlank()) {
+                throw new IllegalArgumentException("目标版本必须为正数，正文必须包含非空白字符");
             }
         }
     }
@@ -453,6 +466,8 @@ public interface ExecutionStore extends FileEditIntentStore {
         COMPLETED,
         /** 有待处理的用户补充，由 Runtime 在该 run 继续处理。 */
         USER_MESSAGES_PENDING,
+        /** 已设定 run 目标，须由该目标的验收报告提交完成。 */
+        GOAL_REQUIRES_VERIFICATION,
         /** 已存在尚待处理的中止意图。 */
         ABORT_REQUESTED,
         /** run 尚未启动或已经中止。 */

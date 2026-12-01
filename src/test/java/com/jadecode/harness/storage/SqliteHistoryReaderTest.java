@@ -250,15 +250,15 @@ class SqliteHistoryReaderTest {
             SqliteExecutionStore store = database.executionStore();
             SqliteHistoryReader reader = database.historyReader();
             Session session = TaskSessions.create(database, folder.resolve("workspace"));
-            MessageReceipt first = receipt(store.acceptUserMessage(session.id(), "request-1", "实现并验收。", 8));
+            MessageReceipt first = receipt(store.acceptUserMessage(session.id(), "request-1", "/goal 实现并验收。", 8));
             String runId = first.runId();
             assertEquals(StartResult.STARTED, store.tryStartRun(runId));
             ModelRequest executor = StorageStory.request("executor-request", runId, scenario);
-            store.saveExecutorTurn(executor, List.of(first.messageId()), Optional.empty(), Optional.empty());
+            store.saveExecutorTurn(executor, List.of(first.messageId()), store.readRunGoal(runId), Optional.empty());
             StorageStory.acceptVerification(database, runId, executor.id(), folder.resolve("copy"));
             HistorySnapshot beforeVerification = reader.readSnapshot(session.id()).orElseThrow();
-            long lastExecutorEvidence = beforeVerification.timelineEvents().turns().getLast().results()
-                    .getLast().sequence();
+            long lastExecutorEvidence = beforeVerification.timelineEvents().turns().getLast().reply()
+                    .orElseThrow().sequence();
 
             ModelRequest verifier = new ModelRequest("verifier-request", runId, Optional.of("verification-1"), 1,
                     executor.input());

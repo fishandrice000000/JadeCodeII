@@ -151,7 +151,7 @@ public final class SqliteExecutionStore implements ExecutionStore {
     }
 
     /**
-     * 在同一事务中按会话和客户端请求 ID 去重，确定 run 归属并保存消息及回执。
+     * 按会话和客户端请求 ID 去重，在同一事务保存所属 run、原消息、用户指定的目标版本和回执。
      *
      * @param sessionId 接收消息的会话 ID
      * @param requestId 客户端分配的消息请求 ID
@@ -159,7 +159,7 @@ public final class SqliteExecutionStore implements ExecutionStore {
      * @param executorReplyLimit 新建 run 时使用的正数回复额度
      * @return 已受理的回执或请求 ID 冲突
      * @throws NoSuchElementException 会话不存在
-     * @throws IllegalArgumentException 需要新建 run 且回复额度小于一
+     * @throws IllegalArgumentException 目标命令缺少正文，或需要新建 run 且回复额度小于一
      */
     @Override
     public MessageAcceptance acceptUserMessage(String sessionId, String requestId, String body,
@@ -178,6 +178,7 @@ public final class SqliteExecutionStore implements ExecutionStore {
                 }
                 return new RequestConflict();
             }
+            Optional<String> goalBody = goalBody(body);
             Optional<Run> unfinished = db.findUnfinishedRun(jdbc, sessionId);
             String runId;
             Run createdRun = null;
@@ -195,6 +196,19 @@ public final class SqliteExecutionStore implements ExecutionStore {
             SessionMessage message = insertMessage(jdbc, messageId, sessionId, runId,
                     nextMessageNumber(jdbc, sessionId), SessionMessage.Source.USER, body, Optional.of(requestId),
                     Optional.empty(), evidenceSequence);
+            if (goalBody.isPresent()) {
+                try (PreparedStatement update = jdbc.prepareStatement("""
+                        UPDATE session_input_messages
+                        SET goal_revision = (SELECT coalesce(max(goal_revision), 0) + 1
+                            FROM session_input_messages WHERE original_executor_run_id = ?), goal_body = ?
+                        WHERE id = ?
+                        """)) {
+                    update.setString(1, runId);
+                    update.setString(2, goalBody.orElseThrow());
+                    update.setString(3, messageId);
+                    update.executeUpdate();
+                }
+            }
             long position = db.nextSessionCommitPosition(jdbc, sessionId);
             if (createdRun != null) {
                 db.appendSessionReplayEntry(jdbc, sessionId, position, CommitLogJson.RUN_KIND, runId,
@@ -204,6 +218,34 @@ public final class SqliteExecutionStore implements ExecutionStore {
                     CommitLogJson.writeMessageView(evidenceSequence, message));
             return new MessageReceipt(messageId, runId);
         });
+    }
+
+    /**
+     * 识别从消息开头独立出现的 /goal，移除命令和一个分隔空白，保留余下的多行正文。
+     *
+     * @param body 用户提交的完整消息
+     * @return 目标正文，普通消息返回空值
+     * @throws IllegalArgumentException 目标命令没有非空白正文
+     */
+    private static Optional<String> goalBody(String body) {
+        String command = "/goal";
+        if (!body.startsWith(command)) {
+            return Optional.empty();
+        }
+        int end = command.length();
+        if (body.length() == end) {
+            throw new IllegalArgumentException("/goal 需要目标正文");
+        }
+        if (!Character.isWhitespace(body.charAt(end))) {
+            return Optional.empty();
+        }
+        // CRLF 是一个换行分隔符，正文中其余换行和缩进原样保存。
+        int start = body.startsWith("\r\n", end) ? end + 2 : end + 1;
+        String goal = body.substring(start);
+        if (goal.isBlank()) {
+            throw new IllegalArgumentException("/goal 需要目标正文");
+        }
+        return Optional.of(goal);
     }
 
     /**
@@ -282,7 +324,7 @@ public final class SqliteExecutionStore implements ExecutionStore {
             try (PreparedStatement carried = jdbc.prepareStatement(
                     "SELECT m.* FROM session_input_messages m JOIN executor_runs r ON m.original_executor_run_id = r.id "
                             + "WHERE m.session_id = ? AND m.source = 'USER' "
-                            + "AND m.included_executor_turn_id IS NULL AND r.status = 'ABORTED' "
+                            + "AND m.goal_revision IS NULL AND m.included_executor_turn_id IS NULL AND r.status = 'ABORTED' "
                             + "AND m.original_executor_run_id <> ? AND m.message_no > (SELECT MIN(c.message_no) "
                             + "FROM session_input_messages c WHERE c.original_executor_run_id = m.original_executor_run_id) "
                             + "ORDER BY m.message_no")) {
@@ -301,8 +343,8 @@ public final class SqliteExecutionStore implements ExecutionStore {
 
     /**
      * 统计仍应由当前 run 处理的用户消息。
-     * 包含当前 run 尚未纳入的消息，以及同一 Session 较早中止 run 中按 Q130 带入的未处理追加消息；
-     * 旧 run 未被纳入的首条消息仍归旧 run，不阻塞当前 run 完成。
+     * 包含当前 run 尚未纳入的消息，以及同一 Session 较早中止 run 中按 Q130 带入的普通追加消息。
+     * 旧 run 的首条消息和目标修订保留原归属。
      *
      * @param jdbc 读取使用的连接
      * @param runId 当前 run ID
@@ -324,7 +366,7 @@ public final class SqliteExecutionStore implements ExecutionStore {
         try (PreparedStatement carried = jdbc.prepareStatement(
                 "SELECT COUNT(*) FROM session_input_messages m JOIN executor_runs r ON m.original_executor_run_id = r.id "
                         + "WHERE m.session_id = ? AND m.source = 'USER' "
-                        + "AND m.included_executor_turn_id IS NULL AND r.status = 'ABORTED' "
+                        + "AND m.goal_revision IS NULL AND m.included_executor_turn_id IS NULL AND r.status = 'ABORTED' "
                         + "AND m.original_executor_run_id <> ? AND m.message_no > (SELECT MIN(c.message_no) "
                         + "FROM session_input_messages c WHERE c.original_executor_run_id = m.original_executor_run_id)")) {
             carried.setString(1, sessionId);
@@ -497,7 +539,7 @@ public final class SqliteExecutionStore implements ExecutionStore {
     }
 
     /**
-     * 在 Runtime 确认正常完成条件后复核用户补充和中止意图，再提交完成终态。
+     * 在同一事务复核用户补充、中止意图及当前目标，只为已处理完消息的无目标 run 提交完成。
      *
      * @param runId 达到完成条件的 run ID
      * @return 已完成或当前无法结束的原因
@@ -521,6 +563,9 @@ public final class SqliteExecutionStore implements ExecutionStore {
             }
             if (pendingUserMessageCount(jdbc, runId, run.sessionId()) > 0) {
                 return CompletionResult.USER_MESSAGES_PENDING;
+            }
+            if (findGoal(jdbc, runId, Optional.empty()).isPresent()) {
+                return CompletionResult.GOAL_REQUIRES_VERIFICATION;
             }
             try (PreparedStatement update = jdbc.prepareStatement(
                     "UPDATE executor_runs SET status = 'COMPLETED', finished_at = ? WHERE id = ?")) {
@@ -602,22 +647,22 @@ public final class SqliteExecutionStore implements ExecutionStore {
     }
 
     /**
-     * 在同一事务保存 Executor 的完整输入、Task 自动快照位置、消息关联、交付判定和 Session 回放记录。
+     * 在同一事务保存 Executor 的完整输入、可见目标版本、Task 自动快照位置、消息关联和 Session 回放记录。
      *
      * @param request 带有输入快照及稳定位置的 Executor 请求，验收 ID 为空
      * @param includedMessageIds 本次纳入的待处理会话消息 ID，按会话消息序号排列
-     * @param judgement 本批新用户消息的交付判定，无新判定时为空
+     * @param goal 本批消息和此前实际纳入的消息所确定的目标，尚未设置时为空
      * @param taskInjection 自动快照在本次输入中的位置，没有新增快照时为空
      * @throws NoSuchElementException 请求归属的 run 或指定消息不存在
-     * @throws IllegalArgumentException 请求带有验收 ID，消息不满足纳入条件，或自动注入的归属、位置或消息形状不合法
+     * @throws IllegalArgumentException 请求带有验收 ID，消息或目标不满足纳入条件，或自动注入的归属、位置或消息形状不合法
      * @throws IllegalStateException run 未处于进行中、已登记中止意图、请求身份或位置已登记，或指定消息已纳入
      */
     @Override
     public void saveExecutorTurn(ModelRequest request, List<String> includedMessageIds,
-            Optional<DeliveryJudgement> judgement, Optional<Injection> taskInjection) {
+            Optional<RunGoal> goal, Optional<Injection> taskInjection) {
         Objects.requireNonNull(request, "request");
         Objects.requireNonNull(includedMessageIds, "includedMessageIds");
-        Objects.requireNonNull(judgement, "judgement");
+        Objects.requireNonNull(goal, "goal");
         Objects.requireNonNull(taskInjection, "taskInjection");
         if (request.verificationId().isPresent()) {
             throw new IllegalArgumentException("Executor 请求的验收 ID 必须为空");
@@ -643,7 +688,7 @@ public final class SqliteExecutionStore implements ExecutionStore {
                 }
                 if (!message.originalRunId().equals(request.runId())) {
                     boolean carried = message.source() == SessionMessage.Source.USER
-                            && abortedRun(jdbc, message.originalRunId()) && appendMessage(jdbc, message);
+                            && abortedRun(jdbc, message.originalRunId()) && carryableAppend(jdbc, message);
                     if (!carried) {
                         throw new IllegalArgumentException("消息不满足当前请求的纳入条件: " + messageId);
                     }
@@ -659,10 +704,10 @@ public final class SqliteExecutionStore implements ExecutionStore {
                 Session session = db.findSession(jdbc, sessionId).orElseThrow();
                 validateTaskContextInjection(jdbc, request, session, included.size(), taskInjection.orElseThrow());
             }
-            insertSessionTurn(jdbc, request, taskInjection);
-            if (judgement.isPresent()) {
-                saveDeliveryJudgement(db, jdbc, row, request.id(), judgement.orElseThrow());
+            if (!goal.equals(findGoal(jdbc, request.runId(), Optional.of(seen)))) {
+                throw new IllegalArgumentException("请求目标与本轮实际纳入消息不一致");
             }
+            insertSessionTurn(jdbc, request, taskInjection, goal);
             for (MessageRow messageRow : included) {
                 SessionMessage message = messageRow.message();
                 try (PreparedStatement update = jdbc.prepareStatement(
@@ -690,38 +735,6 @@ public final class SqliteExecutionStore implements ExecutionStore {
     }
 
     /**
-     * 在保存 Executor 请求的同一事务登记交付判定，并在要求交付时推进 run 的交付代次。
-     * 咨询判定保持原交付状态，新的交付要求使已有通过报告不再覆盖当前交付。
-     *
-     * @param db 提供共享设施的数据句柄
-     * @param jdbc 事务使用的连接
-     * @param row 请求所属 run 的持久化行
-     * @param modelRequestId 已保存的 Executor 模型请求 ID
-     * @param judgement 本批新用户消息的判定
-     * @throws SQLException 判定写入失败
-     */
-    private static void saveDeliveryJudgement(SqliteDatabase db, Connection jdbc, RunRow row,
-            String modelRequestId, DeliveryJudgement judgement) throws SQLException {
-        try (PreparedStatement insert = jdbc.prepareStatement(
-                "INSERT INTO executor_delivery_decisions(executor_turn_id, required, reason, attempt_count) "
-                        + "VALUES(?, ?, ?, ?)")) {
-            insert.setString(1, modelRequestId);
-            insert.setInt(2, judgement.required() ? 1 : 0);
-            insert.setString(3, judgement.reason());
-            insert.setInt(4, judgement.attemptCount());
-            insert.executeUpdate();
-        }
-        if (judgement.required()) {
-            try (PreparedStatement update = jdbc.prepareStatement(
-                    "UPDATE executor_runs SET delivery_required = 1, delivery_generation = delivery_generation + 1 "
-                            + "WHERE id = ?")) {
-                update.setString(1, row.run().id());
-                update.executeUpdate();
-            }
-        }
-    }
-
-    /**
      * 保存正式验收使用的完整输入和请求位置，供当前验收重试与恢复。
      *
      * @param request 带有验收 ID、稳定位置和输入快照的 Verifier 请求
@@ -738,7 +751,7 @@ public final class SqliteExecutionStore implements ExecutionStore {
         database.write(db -> {
             Connection jdbc = db.jdbc();
             RunRow row = requireWritableSessionTurn(db, jdbc, request);
-            insertSessionTurn(jdbc, request, Optional.empty());
+            insertSessionTurn(jdbc, request, Optional.empty(), Optional.empty());
             String sessionId = row.run().sessionId();
             db.appendSessionReplayEntry(jdbc, sessionId, db.nextSessionCommitPosition(jdbc, sessionId),
                     CommitLogJson.MODEL_TURN_KIND, request.id(),
@@ -856,49 +869,89 @@ public final class SqliteExecutionStore implements ExecutionStore {
     }
 
     /**
-     * 读取 run 当前累计的交付要求和交付代次。
+     * 读取当前 run 最后受理的用户目标。
      *
-     * @param runId run ID
-     * @return 当前交付状态
+     * @param runId 目标所属 run
+     * @return 当前目标，无目标时为空
      * @throws NoSuchElementException run 不存在
      */
     @Override
-    public DeliveryState readDeliveryState(String runId) {
-        Objects.requireNonNull(runId, "runId");
+    public Optional<RunGoal> readRunGoal(String runId) {
         return database.read(db -> {
-            try (PreparedStatement find = db.jdbc().prepareStatement(
-                    "SELECT delivery_required, delivery_generation FROM executor_runs WHERE id = ?")) {
-                find.setString(1, runId);
-                try (ResultSet rows = find.executeQuery()) {
-                    if (!rows.next()) {
-                        throw new NoSuchElementException("Run " + runId);
-                    }
-                    return new DeliveryState(rows.getInt("delivery_required") != 0,
-                            rows.getLong("delivery_generation"));
-                }
-            }
+            db.requireRunRow(db.jdbc(), runId);
+            return findGoal(db.jdbc(), runId, Optional.empty());
         });
     }
 
     /**
-     * 读取某个 Executor 模型请求保存的交付判定。
+     * 以本次读取的消息集合为界选择输入目标。组装期间新到达的消息保留给后续输入。
      *
-     * @param modelRequestId Executor 模型请求 ID
-     * @return 已保存的交付判定，该请求没有交付判定时为空
+     * @param runId 目标所属 run
+     * @param pendingMessageIds 本次准备纳入的待处理消息 ID
+     * @return 已纳入或即将纳入的最新目标，无可见目标时为空
+     * @throws NoSuchElementException run 不存在
      */
     @Override
-    public Optional<DeliveryJudgement> readDeliveryJudgement(String modelRequestId) {
-        Objects.requireNonNull(modelRequestId, "modelRequestId");
+    public Optional<RunGoal> readExecutorInputGoal(String runId, List<String> pendingMessageIds) {
+        Set<String> pending = Set.copyOf(pendingMessageIds);
         return database.read(db -> {
-            try (PreparedStatement find = db.jdbc().prepareStatement(
-                    "SELECT required, reason, attempt_count FROM executor_delivery_decisions WHERE executor_turn_id = ?")) {
-                find.setString(1, modelRequestId);
-                try (ResultSet rows = find.executeQuery()) {
-                    if (!rows.next()) {
-                        return Optional.<DeliveryJudgement>empty();
+            db.requireRunRow(db.jdbc(), runId);
+            return findGoal(db.jdbc(), runId, Optional.of(pending));
+        });
+    }
+
+    /**
+     * 按版本从新到旧选择 run 的目标；提供消息范围时只接纳历史已纳入或本批选中的目标。
+     *
+     * @param jdbc 当前事务的数据库连接
+     * @param runId 目标所属 run
+     * @param pending 本次可纳入的消息 ID，未提供范围时读取最新受理的目标
+     * @return 符合范围的最新目标，没有时为空
+     * @throws SQLException 查询目标消息失败
+     */
+    private static Optional<RunGoal> findGoal(Connection jdbc, String runId, Optional<Set<String>> pending)
+            throws SQLException {
+        try (PreparedStatement query = jdbc.prepareStatement("""
+                SELECT id, goal_revision, goal_body, included_executor_turn_id FROM session_input_messages
+                WHERE original_executor_run_id = ? AND goal_revision IS NOT NULL ORDER BY goal_revision DESC
+                """)) {
+            query.setString(1, runId);
+            try (ResultSet rows = query.executeQuery()) {
+                while (rows.next()) {
+                    String id = rows.getString("id");
+                    if (pending.isEmpty() || rows.getString("included_executor_turn_id") != null
+                            || pending.orElseThrow().contains(id)) {
+                        return Optional.of(new RunGoal(id, rows.getLong("goal_revision"), rows.getString("goal_body")));
                     }
-                    return Optional.of(new DeliveryJudgement(rows.getInt("required") != 0,
-                            rows.getString("reason"), rows.getInt("attempt_count")));
+                }
+                return Optional.empty();
+            }
+        }
+    }
+
+    /**
+     * 通过请求保存的消息 ID 还原其对应的目标版本及原文。
+     *
+     * @param executorTurnId Executor 请求 ID
+     * @return 请求保存时的目标，当时尚无目标则为空
+     * @throws NoSuchElementException Executor 请求不存在
+     */
+    @Override
+    public Optional<RunGoal> readExecutorTurnGoal(String executorTurnId) {
+        return database.read(db -> {
+            try (PreparedStatement query = db.jdbc().prepareStatement("""
+                    SELECT t.goal_message_id, m.goal_revision, m.goal_body
+                    FROM executor_turns t LEFT JOIN session_input_messages m ON m.id = t.goal_message_id
+                    WHERE t.id = ?
+                    """)) {
+                query.setString(1, executorTurnId);
+                try (ResultSet rows = query.executeQuery()) {
+                    if (!rows.next()) {
+                        throw new NoSuchElementException("Executor 请求 " + executorTurnId);
+                    }
+                    String id = rows.getString("goal_message_id");
+                    return id == null ? Optional.empty()
+                            : Optional.of(new RunGoal(id, rows.getLong("goal_revision"), rows.getString("goal_body")));
                 }
             }
         });
@@ -1700,19 +1753,24 @@ public final class SqliteExecutionStore implements ExecutionStore {
      * @param jdbc 写事务使用的连接
      * @param request 已校验的请求位置及完整输入
      * @param injection 本轮新注入的 Task 快照位置，Verifier 或未注入时为空
+     * @param goal Executor 输入绑定的 Run 目标，Verifier 或无目标时为空
      * @throws SQLException 请求无法写入
      */
-    private void insertSessionTurn(Connection jdbc, ModelRequest request, Optional<Injection> injection)
-            throws SQLException {
-        String owner = request.verificationId().isPresent() ? "verifier_run_id" : "executor_run_id";
-        try (PreparedStatement insert = jdbc.prepareStatement(
-                "INSERT INTO " + turnTable(request) + "(id, " + owner
-                        + ", turn_no, input_snapshot, created_at) VALUES(?, ?, ?, ?, ?)")) {
+    private void insertSessionTurn(Connection jdbc, ModelRequest request, Optional<Injection> injection,
+            Optional<RunGoal> goal) throws SQLException {
+        boolean executor = request.verificationId().isEmpty();
+        String sql = executor
+                ? "INSERT INTO executor_turns(id, executor_run_id, turn_no, input_snapshot, created_at, goal_message_id) VALUES(?, ?, ?, ?, ?, ?)"
+                : "INSERT INTO verifier_turns(id, verifier_run_id, turn_no, input_snapshot, created_at) VALUES(?, ?, ?, ?, ?)";
+        try (PreparedStatement insert = jdbc.prepareStatement(sql)) {
             insert.setString(1, request.id());
             insert.setString(2, request.verificationId().orElse(request.runId()));
             insert.setLong(3, request.turnNumber());
             insert.setString(4, ModelJson.writeInput(request.input(), injection));
             insert.setLong(5, System.currentTimeMillis());
+            if (executor) {
+                insert.setString(6, goal.map(RunGoal::messageId).orElse(null));
+            }
             insert.executeUpdate();
         }
     }
@@ -1749,16 +1807,6 @@ public final class SqliteExecutionStore implements ExecutionStore {
                 }
             }
         }
-    }
-
-    /**
-     * 根据请求归属选择会话执行的物理 Turn 表。
-     *
-     * @param request 已定位角色的模型请求
-     * @return Executor 或 Verifier 的 Turn 表名
-     */
-    private static String turnTable(ModelRequest request) {
-        return request.verificationId().isPresent() ? "verifier_turns" : "executor_turns";
     }
 
     /**
@@ -1805,22 +1853,24 @@ public final class SqliteExecutionStore implements ExecutionStore {
     }
 
     /**
-     * 判断消息是其原 run 的追加消息，而不是受理时创建该 run 的首条消息。
-     * 追加消息的会话消息序号大于原 run 内最早受理的消息，只有这类消息可以按 Q130 带入新 run。
+     * 核对消息是其原 run 内可按 Q130 带入下一 run 的普通追加。目标修订只在原 run 内生效。
      *
      * @param jdbc 读取使用的连接
      * @param message 待检查的会话消息
-     * @return 原 run 内存在受理更早的同归属消息时为 true
+     * @return 消息属于普通追加且原 run 内存在更早的消息时为 true
      * @throws SQLException 查询失败
      */
-    private boolean appendMessage(Connection jdbc, SessionMessage message) throws SQLException {
+    private boolean carryableAppend(Connection jdbc, SessionMessage message) throws SQLException {
         try (PreparedStatement count = jdbc.prepareStatement(
-                "SELECT COUNT(*) FROM session_input_messages WHERE original_executor_run_id = ? AND message_no < ?")) {
-            count.setString(1, message.originalRunId());
-            count.setLong(2, message.number());
+                """
+                        SELECT 1 FROM session_input_messages m
+                        WHERE m.id = ? AND m.goal_revision IS NULL AND EXISTS (
+                            SELECT 1 FROM session_input_messages p
+                            WHERE p.original_executor_run_id = m.original_executor_run_id AND p.message_no < m.message_no)
+                        """)) {
+            count.setString(1, message.id());
             try (ResultSet rows = count.executeQuery()) {
-                rows.next();
-                return rows.getLong(1) > 0;
+                return rows.next();
             }
         }
     }
