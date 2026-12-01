@@ -12,7 +12,7 @@ import benchmark as bench
 import benchmark_metrics as metrics
 from benchmark_recovery import call_evidence, recovery_checks
 from recovery_schedule import Crash, ScheduledRestart
-from test_scb_file_backup import fixture_grade, reply, script, tool, verify
+from test_scb_file_backup import DELIVERIES, fixture_grade, reply, script, tool, verify
 
 
 DECISION = "keep-existing-archives-27841"
@@ -20,7 +20,7 @@ DECISION_FILE = "recovery-decision.txt"
 SUMMARY = "R11 已写入第二阶段交付，接下来提交验收。"
 WRITE = "call-run-5-t1-b0"
 ENDPOINT = "mr-run-11-t2"
-VERIFIER = "vcall-verification-call-run-16-t2-b0-t1-b0"
+VERIFIER = "vcall-verification-reply-run-16-t2-t1-b0"
 CRASHES = (
     Crash(5, "AFTER_FILE_WRITE_BEFORE_RESULT_COMMIT", WRITE),
     Crash(5, "BEFORE_RECOVERED_TOOL_RESULT_COMMIT", WRITE, during_restart=True),
@@ -39,13 +39,13 @@ def model_script(smoke):
     requests["mr-run-11-t3"] = requests["mr-run-11-t2"]
     requests["mr-run-11-t2"] = tool("compact_context")
     requests["compact-session-2-" + ENDPOINT] = reply({"type": "text", "text": SUMMARY})
-    requests["vr-verification-call-run-11-t3-b0-t1"] = verify(True)
+    requests["vr-verification-reply-run-11-t3-t1"] = verify(True)
     requests["mr-run-20-t3"] = requests["mr-run-20-t2"]
     requests["mr-run-20-t2"] = requests["mr-run-20-t1"]
     requests["mr-run-20-t1"] = tool("read_file", path=DECISION_FILE)
-    requests["vr-verification-call-run-20-t3-b0-t1"] = verify(True)
-    del requests["vr-verification-call-run-11-t2-b0-t1"]
-    del requests["vr-verification-call-run-20-t2-b0-t1"]
+    requests["vr-verification-reply-run-20-t3-t1"] = verify(True)
+    del requests["vr-verification-reply-run-11-t2-t1"]
+    del requests["vr-verification-reply-run-20-t2-t1"]
     return model
 
 
@@ -54,7 +54,7 @@ GATE_VALUES = ("上下文摘要:\n" + SUMMARY, "\n\n<modified-files>\ndelivery-1
 INPUT_FAILURES = """
     WITH expected(body, appendix, path, decision, success) AS (VALUES ({})),
          summaries AS (
-            SELECT t.*, json_extract(t.input_snapshot, '$.messages[0].content[0].text') AS rendered
+            SELECT t.*, json_extract(t.input_snapshot, '$.messages[1].content[0].text') AS rendered
             FROM executor_turns t
             WHERE t.id = 'mr-run-11-t3'
          )
@@ -62,9 +62,9 @@ INPUT_FAILURES = """
            'R11 摘要正文或独立 modified-files 清单缺失，预期含 delivery-11.txt' AS missing,
            t.input_snapshot AS inputSnapshot
     FROM summaries t, expected e
-    WHERE NOT coalesce(json_extract(t.input_snapshot, '$.messages[0].role') = 'USER'
-                       AND json_extract(t.input_snapshot, '$.messages[0].source') = 'HARNESS'
-                       AND json_extract(t.input_snapshot, '$.messages[0].content[0].type') = 'text'
+    WHERE NOT coalesce(json_extract(t.input_snapshot, '$.messages[1].role') = 'USER'
+                       AND json_extract(t.input_snapshot, '$.messages[1].source') = 'HARNESS'
+                       AND json_extract(t.input_snapshot, '$.messages[1].content[0].type') = 'text'
                        AND t.rendered = e.body || e.appendix, 0)
     UNION ALL
     SELECT t.executor_run_id, t.id, 'R20 缺少上一 Turn 对 recovery-decision.txt 的成功读取及原决策正文',
@@ -243,6 +243,7 @@ def run(case_file, archive, mode):
     if smoke:
         case["sessions"] = case["sessions"][:1]
         case["gradeAfterRuns"] = []
+    case["goalRuns"] = [run for run in DELIVERIES if run <= bench.run_count(case)]
     case["grader"] = fixture_grade(archive, 5 if smoke else 20)
     model = archive / "model.json"
     service = archive / "service.json"

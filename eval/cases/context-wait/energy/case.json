@@ -29,6 +29,7 @@
     ]
   ],
   "gradeAfterRuns": [4, 8],
+  "goalRuns": [4, 8, 12],
   "requireVerification": true,
   "grader": {"kind": "command", "command": ["python3", "{caseDir}/../grade.py", "energy"]}
 }

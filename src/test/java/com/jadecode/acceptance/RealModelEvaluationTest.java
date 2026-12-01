@@ -99,8 +99,8 @@ class RealModelEvaluationTest {
             send(address, "PUT", "/sessions/" + sessionId + "/mode", "{\"mode\":\"YOLO\"}", 200);
             long started = System.nanoTime();
             String runId = submit(address, sessionId, "evaluation-1",
-                    "项目中的 test_app.py 当前失败。请读取代码，修复 app.py 的实现，使 `python -m unittest` 通过；"
-                            + "不要修改测试文件。完成后调用 submit_verification 提交验收。");
+                    "/goal 项目中的 test_app.py 当前失败。请读取代码，修复 app.py 的实现，使 `python -m unittest` 通过；"
+                            + "保留原测试文件。");
             Evaluation evaluation = awaitRun(address, settings.databaseFile(), runId, started);
             assertTrue(evaluation.status().equals("COMPLETED"), "评估 run 未完成: " + evaluation.reason());
             try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + settings.databaseFile())) {
@@ -159,10 +159,10 @@ class RealModelEvaluationTest {
             send(address, "PUT", "/sessions/" + sessionId + "/mode", "{\"mode\":\"YOLO\"}", 200);
             long started = System.nanoTime();
             String runId = submit(address, sessionId, "repair-evaluation-1",
-                    "项目中的 test_app.py 当前失败。请读取并修复 app.py 的 add，使 `python -m unittest` 通过；"
+                    "/goal 项目中的 test_app.py 当前失败。请读取并修复 app.py 的 add，使 `python -m unittest` 通过；"
                             + "不要修改测试文件。本次交付的验收条件还包括：工作区根目录的 NOTES.md 内容必须逐字为 DONE。"
-                            + "请先在不创建 NOTES.md 的情况下调用 submit_verification 提交一次，让独立 Verifier 检查；"
-                            + "收到失败报告后，再创建 NOTES.md 并重新提交验收。");
+                            + "本场按两个候选执行。修复 app.py 后先给出第一次完工答复，保留缺少 NOTES.md 的候选；"
+                            + "收到退回报告后创建 NOTES.md，再次给出完工答复。");
             Evaluation evaluation = awaitRun(address, settings.databaseFile(), runId, started);
             assertTrue(evaluation.status().equals("COMPLETED"), "评估 run 未完成: " + evaluation.reason());
             try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + settings.databaseFile())) {

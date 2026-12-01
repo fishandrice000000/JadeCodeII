@@ -35,7 +35,7 @@ def turn(db, run_id, number, input_tokens, *, role="executor", messages=(), star
     request_id = f"{run_id}-t{number}"
     at = (200 if role == "verifier" else 0) + number * 10
     snapshot = json.dumps({"messages": list(messages)}, ensure_ascii=False)
-    db.execute(f"INSERT INTO {role}_turns VALUES (?, ?, ?, ?, ?, ?)",
+    db.execute(f"INSERT INTO {role}_turns(id,{role}_run_id,turn_no,input_snapshot,attempt_count,created_at) VALUES (?, ?, ?, ?, ?, ?)",
                (request_id, run_id, number, snapshot, int(started), at))
     if started:
         attempt_id = f"{request_id}-a1"
@@ -53,7 +53,7 @@ def tool_result(db, call_id, request_id, name, status, sequence):
     db.execute("INSERT INTO agent_tool_calls VALUES (?, ?, 0, ?, ?, '{}')",
                (call_id, f"reply-{request_id}", call_id, name))
     if status:
-        db.execute("INSERT INTO agent_tool_results VALUES (?, ?, 'HARNESS', 'tool result', NULL, ?, ?)",
+        db.execute("INSERT INTO agent_tool_results(tool_call_id,status,source,output,evidence_sequence,committed_at) VALUES (?, ?, 'HARNESS', 'tool result', ?, ?)",
                    (call_id, status, sequence, sequence))
 
 
@@ -103,12 +103,16 @@ def synthetic_compactions(path):
         """, (three, second_appendix))
         turn(db, "run", 6, None, messages=[
             message("上下文摘要:\n保留 SQL 断言\n\n<modified-files>\nsrc/A.py\n</modified-files>")], started=False)
-        tool_result(db, "submit", "run-t4", "submit_verification", "SUCCESS", 41)
         db.execute("""
-            INSERT INTO verifier_runs(id, session_id, executor_run_id, submission_tool_call_id, delivery_goal,
-                                      acceptance_criteria, requirement_message_ids, delivery_generation, copy_id, copy_path,
-                                      copy_state, reply_limit, created_order, status, accepted_at, started_at, finished_at)
-            VALUES ('verifier', 'session', 'run', 'submit', 'goal', '[]', '[]', 1, 'copy', '/tmp/copy',
+            INSERT INTO session_input_messages(id, session_id, original_executor_run_id, included_executor_turn_id,
+                message_no, source, body, goal_revision, goal_body, client_request_id, evidence_sequence)
+            VALUES ('goal-1', 'session', 'run', 'run-t1', 1, 'USER', '/goal goal', 1, 'goal', 'client-1', 1)
+        """)
+        db.execute("""
+            INSERT INTO verifier_runs(id, session_id, executor_run_id, executor_final_reply_id, delivery_goal,
+                                      goal_message_id, content_digest, copy_id, copy_path, copy_state, reply_limit,
+                                      created_order, status, accepted_at, started_at, finished_at)
+            VALUES ('verifier', 'session', 'run', 'reply-run-t4', 'goal', 'goal-1', 'digest', 'copy', '/tmp/copy',
                     'CLEANED', 80, 1, 'COMPLETED', 200, 201, 400)
         """)
         v1 = turn(db, "verifier", 1, 42, role="verifier")

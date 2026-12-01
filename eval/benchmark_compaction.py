@@ -63,13 +63,14 @@ def install_capture(path):
 
 
 def read_turns(db, role, run_id):
-    # 组装器把摘要放在 Executor 的第一个消息，或 Verifier 验收题面之后。
-    message_index = 0 if role == "executor" else 1
+    # 绑定 /goal 的工作请求及所有验收请求都在目标消息之后放置摘要。
+    summary_path = ("CASE WHEN t.goal_message_id IS NULL THEN '$.messages[0]' ELSE '$.messages[1]' END"
+                    if role == "executor" else "'$.messages[1]'")
     return metrics.rows(db, f"""
         SELECT t.id AS requestId, t.turn_no AS turnNumber, t.created_at AS preparedAtMs,
                a.attempt_id AS firstAttemptId, a.started_at AS firstAttemptAtMs,
                m.id AS replyId, m.committed_at AS replyAtMs, m.input_tokens AS inputTokens,
-               json_extract(t.input_snapshot, '$.messages[{message_index}]') AS summaryCandidate
+               json_extract(t.input_snapshot, {summary_path}) AS summaryCandidate
         FROM {role}_turns t
         LEFT JOIN model_attempts a ON a.request_id = t.id AND a.purpose = ? AND a.attempt_no = 1
         LEFT JOIN model_replies m ON m.{role}_turn_id = t.id

@@ -263,8 +263,11 @@ def run_sessions(case, workspace, database, process, address, progress, seconds,
         if observer is not None:
             observer.sample("SESSION_START", process, True)
         for prompt_number, prompt in enumerate(prompts, start=1):
+            run_number = len(progress["runs"]) + 1
+            if run_number in case.get("goalRuns", []):
+                prompt = "/goal " + prompt
             receipt = {"trialId": progress["trialId"], "sessionId": session_id, "sessionNumber": index,
-                       "promptNumber": prompt_number, "runNumber": len(progress["runs"]) + 1,
+                       "promptNumber": prompt_number, "runNumber": run_number,
                        "requestId": str(uuid.uuid4()), "bodySha256": hashlib.sha256(prompt.encode()).hexdigest(),
                        "sentAtMs": observation.now_ms(), "attempts": 0}
             progress["messageReceipts"].append(receipt)
@@ -880,7 +883,8 @@ def read_case(path):
             grader["python"] = str(python)
         instance = swebench_instance(content, grader["instanceId"])
         case["baseCommit"] = instance["base_commit"]
-        case["sessions"] = [[instance["problem_statement"] + "\n\n完成修改后提交正式验收。"]]
+        case["sessions"] = [[instance["problem_statement"]]]
+        case["goalRuns"] = [1]
         case["requireVerification"] = True
     elif grader["kind"] == "command":
         command = grader["command"]
@@ -895,6 +899,11 @@ def read_case(path):
             or any(not isinstance(prompt, str) or not prompt.strip() for prompt in prompts)
             for prompts in sessions):
         raise ValueError("sessions 必须为非空的 Session 数组，每段包含非空的消息数组")
+    goal_runs = case.get("goalRuns", [])
+    if (not isinstance(goal_runs, list)
+            or any(type(run) is not int or not 1 <= run <= run_count(case) for run in goal_runs)
+            or goal_runs != sorted(set(goal_runs))):
+        raise ValueError("goalRuns 必须按升序列出需要设置 /goal 的不同 Run 序号")
     checkpoints = case.get("gradeAfterRuns", [])
     if (not isinstance(checkpoints, list)
             or any(type(run) is not int or not 1 <= run < run_count(case) for run in checkpoints)

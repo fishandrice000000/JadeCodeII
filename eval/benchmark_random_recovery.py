@@ -31,6 +31,8 @@ def preflight(case_path, batch, offline):
             or case["gradeAfterRuns"] != [5, 11, 15] or not case["gradeFinalOnlyOnCompletion"]
             or not case.get("requireVerification")):
         raise ValueError("需要已准备的 file_backup 正式题目及四阶段判分设置")
+    if case.get("goalRuns") != list(range(1, bench.run_count(case) + 1)):
+        raise ValueError("当前 file_backup 题目需要为 20 个 Run 逐轮发送 /goal，请用 prepare.py 在新目录生成 case")
     provenance = case["provenance"]
     if (bench.json_digest(case["sessions"]) != provenance["promptsSha256"]
             or case["baseCommit"] != provenance["starterCommit"]

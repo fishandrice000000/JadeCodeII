@@ -21,6 +21,7 @@
       "根据这个 Task 前三个 Session 的交付与约定完成接线。命令为 python -m warehouse EVENTS_JSONL --output-dir DIR，能够从 UTF-8 JSONL 产出完整应用的两份 UTF-8 CSV。成功时按需创建输出目录。沿用已交付的导入、回放和导出模块，落实先前确认的失败和退出契约。添加并运行从命令入口覆盖三个模块的端到端回归测试，完成后提交整个应用的正式验收。"
     ]
   ],
+  "goalRuns": [1, 2, 3, 4],
   "requireVerification": true,
   "grader": {
     "kind": "command",

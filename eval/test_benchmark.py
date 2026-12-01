@@ -22,35 +22,28 @@ def tool(name, **arguments):
     return reply({"type": "toolCall", "providerCallId": f"call-{name}", "name": name, "arguments": arguments})
 
 
-def decision(required):
-    return tool("record_delivery_decision", requiresDelivery=required, reason="固定判定")
-
-
 def verify(passed):
     return tool("submit_verification_report", passed=passed, summary="固定验收", evidence=["固定证据"])
 
 
 def delivery_script(output):
-    submit = tool("submit_verification", goal="交付 app.txt", acceptanceCriteria=["内容为 ok"])
+    complete = reply({"type": "text", "text": "已完成本次交付"})
     return {
-        "delivery-run-1-t1": decision(True),
-        "mr-run-1-t1": submit if output == "ok" else tool("write_file", path="app.txt", content=output),
-        "vr-verification-call-run-1-t1-b0-t1": verify(False),
+        "mr-run-1-t1": complete if output == "ok" else tool("write_file", path="app.txt", content=output),
+        "vr-verification-reply-run-1-t1-t1": verify(False),
         "mr-run-1-t2": tool("write_file", path="app.txt", content=output),
-        "mr-run-1-t3": submit,
-        "vr-verification-call-run-1-t3-b0-t1": verify(True),
+        "mr-run-1-t3": complete,
+        "vr-verification-reply-run-1-t3-t1": verify(True),
     }
 
 
 def continuation_script():
     requests = {
-        "delivery-run-1-t1": decision(False),
         "mr-run-1-t1": reply({"type": "text", "text": "已确认规则"}),
         "task-rollout-1": tool("record_task_memory", items=[
             {"topic": "结算规则", "scope": "shared", "text": "输出 ok，规则编号 benchmark-rule-42",
              "evidenceSequences": [1]}
         ]),
-        "delivery-run-2-t1": decision(False),
         "mr-run-2-t1": tool("write_file", path="app.txt", content="ok"),
         "mr-run-2-t2": reply({"type": "text", "text": "完成"}),
     }
@@ -79,6 +72,7 @@ def run_benchmark(root, repository, profile, script, limit, sessions):
         "id": profile, "repository": str(repository), "baseCommit": "HEAD",
         "goal": "验收 Benchmark", "sessions": sessions,
         "grader": {"kind": "command", "command": [sys.executable, "{caseDir}/grader.py"]},
+        **({"goalRuns": [1]} if profile in {"repair", "cap"} else {}),
         **({"publishAfterSession": 1} if profile == "continuation" else {}),
         **({"gradeAfterRuns": [1]} if profile == "same-session" else {}),
     })
@@ -264,7 +258,7 @@ def main():
         assert run["work_ms"] is not None and run["total_ms"] >= run["work_ms"]
         assert any(item["image_identity"].startswith("sha256:") for item in run["sandboxes"])
         purposes = {item["purpose"] for item in success["trace"]["tokenUsage"]["byProviderModelPurpose"]}
-        assert {"DELIVERY", "EXECUTOR", "VERIFIER"} <= purposes
+        assert {"EXECUTOR", "VERIFIER"} <= purposes and "DELIVERY" not in purposes
 
         exhausted = run_benchmark(root, repository, "cap", {"requests": delivery_script("draft")}, 1, [["提交交付"]])
         run = exhausted["trace"]["tasks"][0]["runs"][0]

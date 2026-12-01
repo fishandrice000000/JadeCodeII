@@ -273,6 +273,7 @@ def smoke(case_file, output):
     output.mkdir(mode=0o700, parents=True)
     case = bench.read_case(case_file)
     case["sessions"] = case["sessions"][:1]
+    case["goalRuns"] = [5]
     case["gradeAfterRuns"] = []
     case["grader"] = fixture_grade(output, final_run=5)
     model = script()

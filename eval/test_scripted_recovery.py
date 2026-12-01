@@ -83,7 +83,8 @@ class ScriptedRecoveryTest(unittest.TestCase):
             body, appendix, *_ = GATE_VALUES
             message = {"role": "USER", "source": "HARNESS",
                        "content": [{"type": "text", "text": body + "\n说明里提到 delivery-11.txt"}]}
-            snapshot = {"messages": [message]}
+            goal = {"role": "USER", "source": "USER", "content": [{"type": "text", "text": "本次目标"}]}
+            snapshot = {"messages": [goal, message]}
             db.execute("INSERT INTO executor_turns VALUES ('mr-run-11-t3','run-11',3,?)", (json.dumps(snapshot),))
             with self.assertRaisesRegex(sqlite3.IntegrityError, "缺少预期证据"):
                 db.execute("INSERT INTO model_attempts VALUES ('mr-run-11-t3')")

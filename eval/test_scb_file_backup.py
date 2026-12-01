@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import benchmark as bench
 import benchmark_metrics as metrics
-from test_benchmark import decision, reply, tool, verify
+from test_benchmark import reply, tool, verify
 
 
 DELIVERIES = (5, 11, 15, 16, 20)
@@ -23,7 +23,6 @@ def script(with_breakpoint=True, abort_at=None):
     requests = {}
     for number in range(1, 21):
         delivery = number in DELIVERIES
-        requests[f"delivery-run-{number}-t1"] = decision(delivery)
         if number == abort_at:
             continue
         if not delivery:
@@ -35,9 +34,8 @@ def script(with_breakpoint=True, abort_at=None):
                 requests[f"mr-run-{number}-t1"] = completed
             continue
         requests[f"mr-run-{number}-t1"] = tool("write_file", path=f"delivery-{number}.txt", content=f"R{number}\n")
-        requests[f"mr-run-{number}-t2"] = tool("submit_verification", goal=f"验证 R{number}",
-                                               acceptanceCriteria=[f"检查 delivery-{number}.txt"])
-        verifier = f"vr-verification-call-run-{number}-t2-b0-t"
+        requests[f"mr-run-{number}-t2"] = reply({"type": "text", "text": "已完成本次交付"})
+        verifier = f"vr-verification-reply-run-{number}-t2-t"
         if number == 16 and with_breakpoint:
             requests[verifier + "1"] = tool("read_file", path="delivery-16.txt")
             requests[verifier + "2"] = tool("shell", command="printf 'verified\\n' > verifier-only.txt")
@@ -83,12 +81,12 @@ def assert_trial(archive, result, complete=True):
         assert seen["exit_code"] == 0
         if len(runs) >= 5:
             initial_verifier = db.execute("""
-                SELECT input_snapshot FROM verifier_turns WHERE id='vr-verification-call-run-5-t2-b0-t1'
+                SELECT input_snapshot FROM verifier_turns WHERE id='vr-verification-reply-run-5-t2-t1'
             """).fetchone()[0]
             assert not any(text in initial_verifier for text in ("PACK_LOADED", "max_pack_bytes", "expected.jsonl"))
             published = db.execute("""
                 SELECT r.status, r.exit_code FROM agent_tool_results r JOIN agent_tool_calls c ON c.id = r.tool_call_id
-                WHERE c.id = 'vcall-verification-call-run-5-t2-b0-t1-b0'
+                WHERE c.id = 'vcall-verification-reply-run-5-t2-t1-b0'
             """).fetchone()
             assert published and published["status"] == "SUCCESS" and published["exit_code"] == 0
         if complete:
@@ -193,6 +191,7 @@ def fixed_trial(case, root, mode, *, with_breakpoint=True, abort_at=None, drop_r
 
 def check(case_file, root):
     case = bench.read_case(case_file)
+    case["goalRuns"] = list(DELIVERIES)
     case["grader"] = fixture_grade(root)
     bench.build_service(offline=True)
     fixed_trial(case, root, "natural", drop_receipts=True)

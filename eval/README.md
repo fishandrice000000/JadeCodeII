@@ -21,14 +21,15 @@ python3 eval/benchmark.py run \
 [四场批次入口](benchmark_random_recovery.py)串行执行同一份 `file_backup`。每场独立运行 1 Task、4 Session、20 Run，使用 384K 总窗口，并保留 R5、R11、R15 和最终官测。A1、A2 自然运行，B1 每次从 25–35 分钟抽取一个活跃间隔，B2 每次从 8–12 分钟抽取。时钟跨 Run 和 Session 延续，Run 之间、阶段判分和服务重启期间暂停。
 
 ```sh
-case=eval/local/file-backup-random-inputs-1129/case.json
+python3 eval/cases/scb-file-backup/prepare.py --output eval/local/file-backup-run-goals
+case=eval/local/file-backup-run-goals/case.json
 python3 eval/benchmark_random_recovery.py check --case "$case" --output eval/local/random-recovery-preflight
 python3 eval/benchmark_random_recovery.py run --offline --allow-real-model \
   --case "$case" --batch eval/results/file-backup-random-recovery
 python3 eval/benchmark_random_recovery.py report eval/results/file-backup-random-recovery
 ```
 
-本机示例使用 11 月 29 日已验收的 case。其他环境先准备 [题目与固定镜像](cases/scb-file-backup/README.md)，为 `check` 和 `run` 显式传入同一份 case。凭据从 `OPENCODE_GO_API_KEY` 或 `--credentials-service` 读取。每批使用新目录。驱动在 Linux 上用 PID 文件描述符，仅向本试次服务发送 `SIGKILL`，保留原 SQLite 和 Workspace，重启后继续观察原 Run。
+准备脚本为 20 个 Run 逐轮登记用户目标。请先准备 [题目与固定镜像](cases/scb-file-backup/README.md)，为 `check` 和 `run` 显式传入同一份 case。凭据从 `OPENCODE_GO_API_KEY` 或 `--credentials-service` 读取。每批使用新目录。驱动在 Linux 上用 PID 文件描述符，仅向本试次服务发送 `SIGKILL`，保留原 SQLite 和 Workspace，重启后继续观察原 Run。
 
 到期时遇到 SQLite 临时锁，驱动保留原到期时间，等锁释放后重新确认 Run 状态。试次回执记录种子、实际间隔、锁重试次数和触发延迟。每次退出归档进程、Workspace 差异、容器状态和 `before-restart.raw/` 中的 SQLite 原文件及配套日志。SQLite 在临时副本上完成回滚，产出可离线读取的 `before-restart.sqlite`。取证失败时仍尝试重启，并在试次结果保留取证错误。
 
@@ -95,7 +96,7 @@ python3 eval/benchmark_pi_comparison.py report "$batch"
 
 ### Verifier 固定补丁对照
 
-[回放入口](benchmark_verifier_replay.py)从 `file_backup` 的 A1、A3 归档提取 R20 的冻结用户原文、Executor 交付说明、历史模型输入和候选补丁。两份候选各运行两个模式、每个模式三次。再用最终官测全通过的参考补丁各运行一次，合计 14 场。参考补丁使用同一份 R20 用户原文和一份中性的交付说明。配对试次串行相邻执行，轮换先后顺序。
+[回放入口](benchmark_verifier_replay.py)以固定补丁对照两种验收输入。A1 和 A3 各有三对试次，最终官测 21/21 的参考补丁有一对，合计 14 场。`user-goal` 走生产组装路径，Verifier 每轮收到同一份用户目标与自己的验收历史。`executor-criteria` 只在实验驱动中为同一份输入增加历史 Executor 的交付说明和条件。参考补丁使用固定的中性交付说明。配对试次串行相邻执行，交替轮换先后顺序。
 
 ```sh
 case=eval/local/file-backup-random-inputs-1129/case.json
@@ -116,15 +117,15 @@ python3 -B eval/benchmark_verifier_replay.py report "$batch"
 
 `check` 按候选身份核对历史 Trace 与补丁的固定 SHA256，再提取 R20 验收材料。预检复核固定 Worker 和起始树，重新判分确认 A1、A3、参考补丁分别为 4/21、13/21、21/21。必要时可从 [参考程序判分入口](cases/scb-file-backup/check_grader.py)生成参考补丁。预检使用固定回复走完 14 场，实际执行正式验收、Worker 命令和报告提交。每次预检、正式批次各使用一个新目录，Java 编译在临时目录中执行。正式凭据从 `OPENCODE_GO_API_KEY` 或 `--credentials-service` 读取。
 
-每场从起始树加固定补丁重建 Workspace。固定回复负责提交交付，由正式服务准备验收副本、保存 Verifier 输入、执行工具并接收报告。两组 Worker 的验收副本均以只读方式挂载，探针和生成物可写入 `/tmp`，Python 编译缓存也重定向到此处。现行组从第一条请求收到原验收说明。独立组第一条请求只有同一份冻结用户原文和初判指令，工具列表为空。第二条请求带入已提交的初判与完整验收说明，开放相同工具。初判计入同一回复额度和用量。官测材料与历史验收报告留在模型可访问的 Workspace 之外。
+每场从起始树加固定补丁重建 Workspace。驱动将用户原文通过 `/goal` 提交，固定 Executor 仅给出一次普通完工答复。可在 `check` 时用 `--goal-file <UTF-8 文件>` 提供包含完整规格的用户目标，默认使用历史 R20 用户原文。两个组和三份补丁使用完全相同的目标字节。请从用户规格编写目标，预设缺陷、官测材料和历史报告保留在模型可访问范围之外。试次到首份报告为止，通过和退回都可构成有效判定。Executor 额度固定为一次完工，各次 Verifier 的额度沿用历史配置。
 
-每场保存 `candidate.diff`、`after.diff`、`trace.sqlite`、服务日志和结果。预检逐项核对补丁重建一致、正式验收消息的角色、来源和全部内容块（重新分配的编号除外）、独立初判完整输入，以及第二条请求保留了已提交的初判。服务在 Trace 内登记实际模型来源、批次与试次身份。汇总核对这些字段，从 Trace 复算报告、耗时与 Verifier 及其摘要请求的用量，保留未启动、未完成和证据无效的试次。固定回复批次以 `report --offline` 单独复算。
+Worker 的验收副本均以只读方式挂载，探针和 Python 编译缓存写入 `/tmp`。每场保存 `candidate.diff`、`after.diff`、`trace.sqlite`、服务日志和结果。预检与复算核对每次 Verifier 发送、重试的输入摘要、生产角色指令、工具、用户目标和对照消息，匹配已提交的独立验收历史及压缩摘要。工具输出单独从原始回执重建。报告保存核验轮数、尝试数与目标摘要，并从 Trace 复算用量。离线演练用 `report --offline` 汇总。
 
 Verifier 提交报告后，驱动另等最多 15 秒确认原验收副本记录为 `CLEANED`，再关闭服务。清理超时或服务先退出时，试次保留已提交报告、等待结果和 SQLite 中的清理状态。即使归档前收到迟到的 `CLEANED`，汇总仍展示已超时的报告，批次以非零状态退出。
 
-[证据反例检查](test_verifier_replay.py)使用通过预检的材料。它让真实 Worker 尝试修改验收副本，并复验历史 Trace 错配、初判和正式验收消息夹带提示、固定回复批次混入正式汇总，以及清理延后和超时。
+[证据反例检查](test_verifier_replay.py)使用通过预检的材料。它让真实 Worker 尝试修改验收副本，并复验历史 Trace 错配、首轮系统或目标内容被篡改、第二轮混入 Executor 条件、工具结果被篡改、同一 Verifier 请求重试时输入完全一致、固定回复批次混入正式汇总，以及清理延后和超时。
 
-人工复核可复制批次的 `reviews-template.json`，对已知问题填 `DETECTED`、`AMBIGUOUS` 或 `MISSED`，并写上可回查的依据。额外发现填入 `otherFindings`，使用 `CONFIRMED`、`FALSE_POSITIVE` 或 `UNRESOLVED`，每条含 `status` 与 `evidence`。用 `report "$batch" --reviews <文件>` 生成分组检出与误报统计。判定检出时要能复现触发输入和预期与实际的差异。
+人工复核可复制批次的 `reviews-template.json`，对已知问题填 `DETECTED`、`AMBIGUOUS` 或 `MISSED`，并写上可回查的依据。额外发现填入 `otherFindings`，使用 `CONFIRMED`、`FALSE_POSITIVE` 或 `UNRESOLVED`，每条含 `status` 与 `evidence`。用 `report "$batch" --reviews <文件>` 生成每组缺陷检出、歧义、漏检、明确误报及未决项统计。判定检出时要能复现触发输入和预期与实际的差异。
 
 ### 自定义题目
 
@@ -139,12 +140,13 @@ Verifier 提交报告后，驱动另等最多 15 秒确认原验收副本记录�
     ["按上一 Session 确认的规则实现跨日结算报表，完成后提交验收。"]
   ],
   "gradeAfterRuns": [2],
+  "goalRuns": [3],
   "requireVerification": true,
   "grader": {"kind": "command", "command": ["python3", "{caseDir}/grade.py"]}
 }
 ```
 
-`repository` 相对题目 JSON，`baseCommit` 在开始时解析并记录为完整提交。题面用 `sessions` 指定各 Session 的消息数组。可选的 `publishAfterSession` 在指定 Session 完成后等待证据发布，等待耗时写入 `publicationGate`。见 [结算续接题](cases/settlement-continuation/README.md)。
+`repository` 相对题目 JSON，`baseCommit` 在开始时解析并记录为完整提交。题面用 `sessions` 指定各 Session 的消息数组。`goal` 是 Task 的长期目标。可选的 `goalRuns` 按顺序列出设置 Run 目标的全局 Run 序号，从 1 开始计数。驱动将这些 Run 的原题面作为 `/goal` 正文发送。其他 Run 普通提交。`requireVerification` 在归档时检查末个 Run 通过正式验收。可选的 `publishAfterSession` 在指定 Session 完成后等待证据发布，等待耗时写入 `publicationGate`。见 [结算续接题](cases/settlement-continuation/README.md)。
 
 使用命令判分时，可用 `gradeAfterRuns` 指定需要保存补丁的中间 Run 序号。采集器在该 Run 终态后保存补丁，试次结束后再重放判分。独立判分命令在应用补丁后的干净起始树执行，`{caseDir}` 替换为题目 JSON 所在目录。本轮判分位置在环境变量 `JADECODEII_BENCHMARK_CHECKPOINT` 中提供，值为 Run 序号或 `final`。判分脚本以退出码 0 表示通过，1 表示测试失败，其他值表示判分出错。把评分脚本和独立测试放在 Agent Workspace 外。
 

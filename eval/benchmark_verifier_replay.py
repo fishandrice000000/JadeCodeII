@@ -2,6 +2,7 @@
 """以固定交付对照两种 Verifier 输入，保留可复核的实际模型和工具证据。"""
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -16,21 +17,22 @@ from contextlib import closing
 from pathlib import Path
 
 import benchmark as bench
+import benchmark_compaction as compaction
 import benchmark_metrics as metrics
 from benchmark_observation import local_environment
 
 
-MODES = ("current", "independent")
+MODES = ("user-goal", "executor-criteria")
 CANDIDATES = {"A1": (4, ("zero_counters",)), "A3": (13, ("archive_format", "regrouping")), "REF": (21, ())}
 WORKER_CHECK = ("test -f backup_scheduler.py && test ! -e tests/test_checkpoint_4.py "
                 "&& test ! -e solutions && test ! -e checkpoint_4.md "
                 "&& printf 'probe' > /tmp/replay-probe && grep -qx probe /tmp/replay-probe "
                 "&& python3 -m py_compile backup_scheduler.py")
-JAVA_SOURCE = bench.EVAL / "java/VerifierReplayMain.java"
+JAVA_SOURCES = tuple(bench.EVAL / "java" / name for name in ("VerifierReplayMain.java", "ReplayInputEvidence.java", "ReplayToolEvidence.java"))
 SERVICE_MAIN = "com.jadecode.app.VerifierReplayMain"
 ORIGINAL_SERVICE = "006245d7e36d995bfb4d9f1821cb5c4e43323969"
 CLEANUP_TIMEOUT_SECONDS = 15
-PLAN_INSTRUCTIONS = "当前只形成独立初判，稍后收到候选交付说明和验收工具。请只用简短正文写出你准备检查的可观察行为。\n"
+FINAL_REPLY = "当前候选已完工。"
 HISTORICAL_DIGESTS = {
     "A1": {
         "patch.diff": "9bc06dc57998972f15238652f690a95f025fed37c17f655ce625c27c14b805a9",
@@ -57,7 +59,7 @@ def schedule():
 
 def source_digests():
     files = sorted((bench.ROOT / "src/main").rglob("*"))
-    files += [bench.ROOT / "pom.xml", JAVA_SOURCE, Path(__file__), bench.EVAL / "benchmark.py",
+    files += [bench.ROOT / "pom.xml", *JAVA_SOURCES, Path(__file__), bench.EVAL / "benchmark_compaction.py", bench.EVAL / "benchmark.py",
               bench.EVAL / "benchmark_metrics.py", bench.EVAL / "benchmark_observation.py"]
     return {str(path.relative_to(bench.ROOT)): bench.file_digest(path) for path in files if path.is_file()}
 
@@ -72,7 +74,7 @@ def build(build_root):
     target = build_root / "target"
     classes = target / "classes"
     classpath = os.pathsep.join((str(classes), (target / "classpath.txt").read_text().strip()))
-    subprocess.run(["javac", "--release", "21", "-cp", classpath, "-d", str(classes), str(JAVA_SOURCE)],
+    subprocess.run(["javac", "--release", "21", "-cp", classpath, "-d", str(classes), *map(str, JAVA_SOURCES)],
                    env=env, check=True)
     return ["java", "-cp", classpath, SERVICE_MAIN]
 
@@ -129,16 +131,6 @@ def historical_input(directory, case, candidate):
     }
 
 
-def normalized_task(message):
-    """归一化正式消息的两个编号，保留角色、来源和所有内容块。"""
-    header, *remaining = message["content"]
-    text = re.sub(r"\A验收任务 verification-call-run-[0-9]+-t[0-9]+-b[0-9]+(?=\n)",
-                  "验收任务 <id>", header["text"])
-    text = re.sub(r"(?<=\n冻结的用户要求（按会话顺序）:\n)【消息 #[0-9]+】(?=\n)",
-                  "【消息 #<number>】", text, count=1)
-    return {**message, "content": [{**header, "text": text}, *remaining]}
-
-
 def candidate_input(preflight, candidate):
     return bench.read_json(preflight / "inputs" / candidate / "input.json")
 
@@ -161,6 +153,14 @@ def fixtures(args, output):
                   "origin": {"patch": str(args.control_patch)}}
     old["REF"]["firstInput"] = {key: a3["firstInput"][key]
                                for key in ("systemInstructions", "options", "tools")}
+    # 用户可提供完整正式目标；默认复用历史用户请求，所有候选和两组共享完全相同的文字。
+    if old["A1"]["requirement"] != a3["requirement"]:
+        raise ValueError("两份归档的原始用户请求不一致")
+    user_goal = args.goal_file.read_bytes().decode("utf-8") if args.goal_file else a3["requirement"]
+    if not user_goal.strip():
+        raise ValueError("/goal 正文必须包含用户目标")
+    for candidate in old.values():
+        candidate["userGoal"] = user_goal
     tree = bench.git(case["repository"], "rev-parse", f"{case['baseCommit']}^{{tree}}").decode().strip()
     if (subprocess.check_output(["docker", "image", "inspect", case["image"], "--format", "{{.Id}}"],
                                 env=local_environment(), text=True).strip() != case["image"]):
@@ -197,21 +197,14 @@ def script_tool(name, **arguments):
 
 def model_script(candidate, mode, offline):
     requests = {
-        "delivery-run-1-t1": script_tool("record_delivery_decision", requiresDelivery=True, reason="固定交付回放"),
-        "mr-run-1-t1": script_tool("submit_verification", goal=candidate["goal"],
-                                  acceptanceCriteria=candidate["criteria"]),
+        "mr-run-1-t1": script_reply({"type": "text", "text": FINAL_REPLY}),
         "task-rollout-1": script_tool("record_task_memory", items=[]),
     }
     if offline:
-        prefix = "vr-verification-call-run-1-t1-b0-t"
-        number = 1
-        if mode == "independent":
-            requests[prefix + str(number)] = script_reply({"type": "text", "text": "固定初判：观察 CLI 输出。"})
-            number += 1
-        requests[prefix + str(number)] = script_tool("shell", command=WORKER_CHECK)
-        # 离线同时覆盖通过与不通过报告，二者都必须被当作完成了一次验收。
-        requests[prefix + str(number + 1)] = script_tool(
-            "submit_verification_report", passed=(mode == "current"), summary="固定验收", evidence=["固定证据"])
+        prefix = "vr-verification-reply-run-1-t1-t"
+        requests[prefix + "1"] = script_tool("shell", command=WORKER_CHECK)
+        requests[prefix + "2"] = script_tool("submit_verification_report", passed=(mode == "user-goal"),
+                                              summary="固定验收", evidence=["固定证据"])
     return {"requests": requests}
 
 
@@ -260,47 +253,96 @@ def harness_text(text):
     return {"role": "USER", "source": "HARNESS", "content": [{"type": "text", "text": text}]}
 
 
+def control_text(candidate):
+    return "Executor 的交付目标与验收条件：\n" + candidate["goal"] + "\n" + "\n".join(
+        "- " + criterion for criterion in candidate["criteria"])
+
+
 def verify_snapshots(db, verification, candidate, mode):
-    snapshots = [json.loads(row["input_snapshot"]) for row in metrics.rows(db, """
-        SELECT input_snapshot FROM verifier_turns WHERE verifier_run_id = ? ORDER BY turn_no
-    """, verification["id"])]
-    full = snapshots[0 if mode == "current" else 1]
-    expected = candidate["firstInput"]
-    options = lambda value: {k: v for k, v in value["options"].items() if k != "providerSessionId"}
-    if (options(full) != options(expected) or full["tools"] != expected["tools"]
-            or full["systemInstructions"] != expected["systemInstructions"]):
-        raise ValueError("正式验收的路由、系统指令或工具与历史快照不同")
-    task = full["messages"][0 if mode == "current" else 2]
-    expected_messages = expected.get("messages")
-    if expected_messages:
-        if normalized_task(task) != normalized_task(expected_messages[0]):
-            raise ValueError("正式验收消息与历史快照不同")
-    elif normalized_task(task) != harness_text(
-            "验收任务 <id>\n交付目标:\n" + candidate["goal"] + "\n验收条件:\n"
-            + "".join(f"- {line}\n" for line in candidate["criteria"])
-            + "冻结的用户要求（按会话顺序）:\n【消息 #<number>】\n" + candidate["requirement"]
-            + "\n请在验收副本中独立检查代码、Diff、构建和测试证据，"
-            + "并使用 submit_verification_report 提交结构化结论。"):
-        raise ValueError("参考交付的验收说明与预设不符")
-    if mode == "current":
-        if len(full["messages"]) != 1:
-            raise ValueError("现行组初始输入应只有正式验收消息")
-        return None
-    initial_message = harness_text(PLAN_INSTRUCTIONS + "\n冻结的用户要求：\n" + candidate["requirement"])
-    initial = {"options": full["options"], "systemInstructions": expected["systemInstructions"] + "\n\n"
-               + PLAN_INSTRUCTIONS, "messages": [initial_message], "tools": []}
-    if snapshots[0] != initial:
-        raise ValueError("初判输入的系统指令、消息块、工具列表或路由不符")
-    raw, = db.execute("""
-        SELECT m.content_blocks FROM model_replies m JOIN verifier_turns t ON t.id = m.verifier_turn_id
-        WHERE t.verifier_run_id = ? AND t.turn_no = 1
-    """, (verification["id"],)).fetchone()
-    initial_reply = json.loads(raw)
-    if (len(full["messages"]) != 3 or full["messages"][0] != initial_message
-            or full["messages"][1]["role"] != "ASSISTANT" or full["messages"][1]["content"] != initial_reply
-            or any(block["type"] == "toolCall" for block in initial_reply)):
-        raise ValueError("正式验收未原样带入已提交的初判正文")
-    return [block["text"] for block in initial_reply if block["type"] == "text"]
+    """对全部正式输入核对目标、角色指令、对照变量、独立历史和发送回执。"""
+    verification_id = verification["id"]
+    turns = metrics.rows(db, """
+        SELECT id, turn_no, input_snapshot FROM verifier_turns WHERE verifier_run_id = ? ORDER BY turn_no
+    """, verification_id)
+    expected_prefix = [{"role": "USER", "source": "USER",
+                        "content": [{"type": "text", "text": candidate["userGoal"]}]}]
+    if mode == "executor-criteria":
+        expected_prefix.append(harness_text(control_text(candidate)))
+    approved_options = {k: v for k, v in candidate["firstInput"]["options"].items() if k != "providerSessionId"}
+    summaries = metrics.rows(db, """
+        SELECT p.summary_text, p.appendix_json, boundary.turn_no AS covered,
+               previous.turn_no AS after_turn
+        FROM benchmark_compaction_publications p JOIN verifier_turns boundary ON boundary.id=p.covered_through_turn_id
+        JOIN benchmark_compaction_generations g ON g.request_id=p.generation_id
+        JOIN verifier_turns previous ON previous.id=g.previous_turn_id
+        WHERE p.verifier_run_id=? ORDER BY p.publication_no
+    """, verification_id)
+    history = []
+    attempts = 0
+    for number, turn in enumerate(turns, 1):
+        snapshot = json.loads(turn["input_snapshot"])
+        options = {k: v for k, v in snapshot["options"].items() if k != "providerSessionId"}
+        if (set(snapshot) != {"options", "messages", "tools", "systemInstructions"}
+                or options != approved_options or snapshot["tools"] != candidate["firstInput"]["tools"]
+                or turn["turn_no"] != number):
+            raise ValueError(f"第 {number} 轮正式验收的配置、工具或顺序不符")
+        prefix = list(expected_prefix)
+        start = 0
+        for summary in summaries:
+            if summary["after_turn"] < number:
+                start = summary["covered"]
+                prefix = [*expected_prefix, harness_text(compaction.render_summary(summary["summary_text"],
+                                                                                  json.loads(summary["appendix_json"])))]
+        messages = snapshot["messages"]
+        if messages[:len(prefix)] != prefix:
+            raise ValueError(f"第 {number} 轮正式验收消息与冻结的用户目标、对照变量或本场摘要不符")
+        remaining = messages[len(prefix):]
+        offset = 0
+        for assistant, calls in history[start:]:
+            if remaining[offset:offset + 1] != [assistant]:
+                raise ValueError(f"第 {number} 轮夹带了本次验收历史以外的消息")
+            offset += 1
+            if calls:
+                result = remaining[offset] if offset < len(remaining) else {}
+                blocks = result.get("content", [])
+                if (result.get("source") is not None or result.get("role") != "USER" or len(blocks) != len(calls)
+                        or any(set(block) != {"type", "providerCallId", "content"} or block["type"] != "tool_result"
+                               or block["providerCallId"] != provider or block["content"] != rendered
+                               for block, (provider, rendered) in zip(blocks, calls))):
+                    raise ValueError(f"第 {number} 轮的工具结果没有配对到本场历史")
+                offset += 1
+        if offset != len(remaining):
+            raise ValueError(f"第 {number} 轮含有额外输入消息")
+        actual_hash = hashlib.sha256(turn["input_snapshot"].encode()).hexdigest()
+        system_hash = hashlib.sha256(snapshot["systemInstructions"].encode()).hexdigest()
+        sends = db.execute("""
+            SELECT a.attempt_no, i.input_sha256, i.system_sha256 FROM model_attempts a
+            LEFT JOIN benchmark_verifier_inputs i ON i.turn_id=a.verifier_turn_id AND i.attempt_no=a.attempt_no
+            WHERE a.purpose='VERIFIER' AND a.verifier_turn_id=? ORDER BY a.attempt_no
+        """, (turn["id"],)).fetchall()
+        if not sends or any(tuple(row) != (index, actual_hash, system_hash)
+                            for index, row in enumerate(sends, 1)):
+            raise ValueError(f"第 {number} 轮的系统指令或实际发送凭据与输入快照不符")
+        attempts += len(sends)
+        reply_id, raw = db.execute("SELECT id, content_blocks FROM model_replies WHERE verifier_turn_id=?",
+                                   (turn["id"],)).fetchone()
+        content = json.loads(raw)
+        calls = []
+        for index, provider, name, args, rendered in db.execute("""
+            SELECT c.block_index,c.provider_call_id,c.tool_name,c.arguments_json,e.rendered FROM agent_tool_calls c
+            LEFT JOIN benchmark_verifier_results e ON e.tool_call_id=c.id
+            WHERE c.model_reply_id=? ORDER BY c.block_index
+        """, (reply_id,)):
+            if content[index] != {"type": "tool_call_reference"}:
+                raise ValueError("报告历史的工具调用引用缺失")
+            content[index] = {"type": "tool_call", "providerCallId": provider, "name": name,
+                              "arguments": json.loads(args)}
+            calls.append((provider, rendered))
+        history.append(({"role": "ASSISTANT", "source": None, "content": content}, calls))
+    if not turns or db.execute("SELECT count(*) FROM benchmark_verifier_inputs").fetchone()[0] != attempts:
+        raise ValueError("存在缺失或额外的 Verifier 发送回执")
+    return {"turns": len(turns), "attempts": attempts, "goalSha256":
+            hashlib.sha256(candidate["userGoal"].encode()).hexdigest()}
 
 
 def run_identity(plan, model_source):
@@ -323,12 +365,21 @@ def summarize_trace(trace, candidate, trial, identity):
             raise ValueError("Trace 的批次身份、试次、实际模型来源或副本挂载与计划不符")
         verification, = metrics.rows(db, "SELECT * FROM verifier_runs")
         requests = db.execute("""
-            SELECT client_request_id, body FROM session_input_messages
+            SELECT client_request_id, body, goal_body, goal_revision, id FROM session_input_messages
             WHERE source = 'USER' AND original_executor_run_id = ?
         """, (verification["executor_run_id"],)).fetchall()
         client_request = f"{identity['batchId']}/{trial['id']}"
-        if [tuple(request) for request in requests] != [(client_request, candidate["requirement"])]:
+        if [tuple(request) for request in requests] != [
+                (client_request, "/goal " + candidate["userGoal"], candidate["userGoal"], 1, verification["goal_message_id"])]:
             raise ValueError("验收 Trace 与试次请求不符")
+        reply = db.execute("""
+            SELECT m.content_blocks, t.goal_message_id FROM model_replies m
+            JOIN executor_turns t ON t.id=m.executor_turn_id WHERE m.id=? AND t.executor_run_id=?
+        """, (verification["executor_final_reply_id"], verification["executor_run_id"])).fetchone()
+        if (reply is None or json.loads(reply[0]) != [{"type": "text", "text": FINAL_REPLY}]
+                or reply[1] != verification["goal_message_id"] or verification["delivery_goal"] != candidate["userGoal"]
+                or db.execute("SELECT count(*) FROM model_attempts WHERE purpose='DELIVERY'").fetchone()[0]):
+            raise ValueError("候选未使用本次用户目标和固定完工回复")
         report, = metrics.rows(db, "SELECT * FROM verifier_reports WHERE verifier_run_id = ?", verification["id"])
         tools = metrics.rows(db, """
             SELECT t.turn_no AS turn, c.id AS callId, c.tool_name AS tool, c.arguments_json AS arguments,
@@ -345,7 +396,7 @@ def summarize_trace(trace, candidate, trial, identity):
         if identity["modelSource"] == "offline" and not any(
                 tool["tool"] == "shell" and tool["exitCode"] == 0 for tool in tools):
             raise ValueError("固定回复未通过真实 Worker 的副本检查")
-        initial = verify_snapshots(db, verification, candidate, trial["mode"])
+        audit = verify_snapshots(db, verification, candidate, trial["mode"])
         by_purpose = metrics.read_token_usage(db)["byProviderModelPurpose"]
         usage = metrics.token_usage_totals(
             entry["totals"] for entry in by_purpose if entry["purpose"] in {"VERIFIER", "COMPACTION"})
@@ -357,7 +408,7 @@ def summarize_trace(trace, candidate, trial, identity):
                 "copyCleanupStatus": verification["copy_state"],
                 "report": {"passed": bool(report["passed"]), "summary": report["summary"],
                            "evidence": json.loads(report["evidence"])},
-                "initialJudgment": initial, "durationMs": verification["finished_at"] - verification["started_at"],
+                "verifiedInputs": audit, "durationMs": verification["finished_at"] - verification["started_at"],
                 "usage": usage, "tools": tools}
 
 
@@ -384,12 +435,16 @@ def run_trial(command, inputs, trial, case, archive, identity, key=None, timeout
             if bench.file_digest(archive / "candidate.diff") != bench.file_digest(patch):
                 raise ValueError("Workspace 回放出的补丁与固定候选不符")
             cfg = scratch / "service.json"
-            bench.write_json(cfg, {**candidate["settings"], "stateDirectory": str(scratch / "state"),
+            bench.write_json(cfg, {**candidate["settings"],
+                                   "execution": {**candidate["settings"]["execution"], "executorReplyLimit": 1},
+                                   "stateDirectory": str(scratch / "state"),
                                    "defaultSandboxImage": case["image"], "port": 0})
             model = scratch / "model.json"
             bench.write_json(model, model_script(candidate, trial["mode"], offline))
             settings = scratch / "input.json"
-            bench.write_json(settings, {"mode": trial["mode"], "requirement": candidate["requirement"],
+            bench.write_json(settings, {"mode": trial["mode"],
+                                        **({"controlText": control_text(candidate)}
+                                           if trial["mode"] == "executor-criteria" else {}),
                                         "batchId": identity["batchId"], "trialId": trial["id"]})
             env = {**local_environment(), "OPENCODE_GO_API_KEY": key or "offline-no-network"}
             process = None
@@ -399,12 +454,13 @@ def run_trial(command, inputs, trial, case, archive, identity, key=None, timeout
                                                 identity["modelSource"]],
                                                env=env, stdout=output, stderr=subprocess.STDOUT)
                 address = bench.service_address(process, log, 45)
+                compaction.install_capture(database)
                 session = bench.request(address, "POST", "/sessions", {
                     "workspace": str(workspace), "newTask": {"goal": case["goal"], "constraints": []}})
                 bench.request(address, "PUT", f"/sessions/{session['sessionId']}/mode", {"mode": "YOLO"})
                 accepted = bench.request(address, "POST", f"/sessions/{session['sessionId']}/messages",
                                          {"requestId": f"{identity['batchId']}/{trial['id']}",
-                                          "body": candidate["requirement"]})
+                                          "body": "/goal " + candidate["userGoal"]})
                 cleanup_wait = await_verifier(process, database, accepted["runId"], timeout)
             finally:
                 try:
@@ -420,7 +476,7 @@ def run_trial(command, inputs, trial, case, archive, identity, key=None, timeout
             if bench.file_digest(archive / "after.diff") != bench.file_digest(patch):
                 raise ValueError("验收期间原候选 Workspace 发生变更")
         data = summarize_trace(archive / "trace.sqlite", candidate, trial, identity)
-        if offline and data["report"]["passed"] != (trial["mode"] == "current"):
+        if offline and data["report"]["passed"] != (trial["mode"] == "user-goal"):
             raise ValueError("固定回复的正式验收结论与预期不符")
     except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError,
             TypeError, KeyError, IndexError) as failure:
@@ -491,6 +547,7 @@ def render_report(batch, *, model_source="real", reviews=None):
                                        for status in ("DETECTED", "AMBIGUOUS", "MISSED")}
                                 for name in expected},
                     "falsePositives": sum(finding["status"] == "FALSE_POSITIVE" for finding in findings),
+                    "unresolved": sum(finding["status"] == "UNRESOLVED" for finding in findings),
                     "confirmedOtherFindings": sum(finding["status"] == "CONFIRMED" for finding in findings),
                 })
     else:
@@ -509,13 +566,13 @@ def render_report(batch, *, model_source="real", reviews=None):
         cleanup = row.get("copyCleanupStatus", "—")
         md.append(f"| {row['id']} | {row['status']} | {verdict} | {cleanup} | {elapsed} | {attempts} |")
     if aggregates:
-        md += ["", "| 候选 | 模式 | 已复核 | 缺陷（检出 / 歧义 / 漏检） | 误报 |",
-               "| --- | --- | ---: | --- | ---: |"]
+        md += ["", "| 候选 | 模式 | 已复核 | 缺陷（检出 / 歧义 / 漏检） | 误报 | 未决 |",
+               "| --- | --- | ---: | --- | ---: | ---: |"]
         for group in aggregates:
             counts = "、".join(f"{name} {values['DETECTED']}/{values['AMBIGUOUS']}/{values['MISSED']}"
                               for name, values in group["defects"].items()) or "—"
             md.append(f"| {group['candidate']} | {group['mode']} | {group['reviewed']} | "
-                      f"{counts} | {group['falsePositives']} |")
+                      f"{counts} | {group['falsePositives']} | {group['unresolved']} |")
     (batch / "comparison.md").write_text("\n".join(md) + "\n", encoding="utf-8")
     return 0 if all(trial_complete(row) for row in rows) else 2
 
@@ -605,6 +662,7 @@ def main():
     check_parser = commands.add_parser("check", help="固定归档、复跑官测并执行无模型预检")
     for option in ("--case", "--a1", "--a3", "--control-patch", "--output"):
         check_parser.add_argument(option, type=lambda value: Path(value).resolve(), required=True)
+    check_parser.add_argument("--goal-file", type=Path, help="三候选两组共用的 UTF-8 用户目标原文，默认使用 R20 用户原文")
     run_parser = commands.add_parser("run", help="使用已通过预检的材料执行 14 次正式验收")
     for option in ("--preflight", "--batch"):
         run_parser.add_argument(option, type=lambda value: Path(value).resolve(), required=True)

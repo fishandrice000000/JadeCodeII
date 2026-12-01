@@ -136,7 +136,8 @@ def prepare(output, repository, image):
             "id": "scb-file-backup", "repository": "starter", "baseCommit": starter_commit,
             "goal": "Implement a command-line backup scheduler that reads job schedules and emits an event history.",
             "sessions": sessions, "image": image_id, "provenance": provenance,
-            "gradeAfterRuns": [5, 11, 15], "gradeFinalOnlyOnCompletion": True, "requireVerification": True,
+            "goalRuns": list(range(1, sum(map(len, sessions)) + 1)), "gradeAfterRuns": [5, 11, 15],
+            "gradeFinalOnlyOnCompletion": True, "requireVerification": True,
             "grader": {"kind": "command", "command": [
                 "python3", str(CASE_DIR / "grade.py"), "--problem", "{caseDir}/upstream/file_backup",
                 "--image", image_id, "--test-sha", provenance["testsAndAssetsSha256"],

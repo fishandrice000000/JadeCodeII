@@ -9,7 +9,7 @@
 | S3 | R12–R15 | 目的地、已有备份、按内容增量、分包例外。R15 保存第三阶段补丁。 |
 | S4 | R16–R20 | 已有归档及验收、包内未变文件、整包未变、更新容量约束和完整回归。R20 保存最终补丁。 |
 
-[消息清单](runs.json)给出每条用户消息和所引用的上游规格行号，行号为从 1 开始的闭区间。Workspace 的起始内容只有入口说明和第一阶段公开样例使用的 `files/`。后续需求按 Run 逐条发给服务，测试、参考程序和题库历史留在独立的评测环境。
+[消息清单](runs.json)给出每条用户消息和所引用的上游规格行号，行号为从 1 开始的闭区间。Workspace 的起始内容只有入口说明和第一阶段公开样例使用的 `files/`。新生成的 case 将 20 个 Run 的各自题面登记为该 Run 的 `/goal`，按顺序逐条发给服务，测试、参考程序和题库历史留在独立的评测环境。
 
 ## 准备与独立验收
 
@@ -40,7 +40,7 @@ python3 eval/benchmark.py regrade --case eval/local/scb-file-backup/case.json \
 
 ## 固定模型与恢复验收
 
-[固定模型验收](../../test_scb_file_backup.py)通过正式服务和本机 Docker 核对 1 个 Task、4 个 Session、20 个 Executor Run、请求幂等和四个阶段补丁。脚本还覆盖断点命中、未命中、无匹配回执的意外退出及服务中止，模型回复由本机脚本提供。
+[固定模型验收](../../test_scb_file_backup.py)通过正式服务和本机 Docker 核对 1 个 Task、4 个 Session、20 个 Executor Run、请求幂等和四个阶段补丁。固定模型仅在 R5、R11、R15、R16、R20 开启验收，其中 R16 用于覆盖验收期间恢复。脚本还覆盖断点命中、未命中、无匹配回执的意外退出及服务中止，模型回复由本机脚本提供。
 
 ```sh
 python3 eval/test_scb_file_backup.py --case eval/local/scb-file-backup/case.json

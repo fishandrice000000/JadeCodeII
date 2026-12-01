@@ -16,6 +16,7 @@
       "按此 Task 前两轮确认的最新规则实现结算日报。保留 ledger.importer.read_events、ledger.report.build_report 和 ledger.export.render_csv 的现有 API。添加回归测试并运行，完成后提交正式验收。"
     ]
   ],
+  "goalRuns": [3],
   "requireVerification": true,
   "grader": {"kind": "command", "command": ["python3", "{caseDir}/grader/grade.py"]}
 }
