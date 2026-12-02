@@ -29,6 +29,7 @@ import com.jadecode.harness.task.StandardTaskMemoryExtractor;
 import com.jadecode.harness.task.TaskMaintenanceSettings;
 import com.jadecode.harness.task.TaskMaintenanceSettings.CurationSettings;
 import com.jadecode.harness.task.TaskMaintenanceSettings.ExtractionSettings;
+import com.jadecode.harness.task.TaskMaintainer;
 import com.jadecode.harness.task.TaskTools;
 import com.jadecode.harness.tool.DockerSandbox;
 import com.jadecode.harness.tool.Sandbox.CacheMount;
@@ -178,6 +179,9 @@ public final class StandardLocalService implements LocalService {
     /** 同步接收故障边界的处理器。 */
     private final FaultHook faultHook;
 
+    /** 为 Executor 的自动目录和按需读取装配同一个视图，后台整理仍由原维护器执行。 */
+    private final UnaryOperator<TaskMaintainer> executorMemoryView;
+
     /** 服务是否已经成功启动。 */
     private boolean started;
 
@@ -212,7 +216,18 @@ public final class StandardLocalService implements LocalService {
      * @param faultHook 故障边界处理器，正式服务使用 {@link FaultHook#NONE}
      */
     public StandardLocalService(FaultHook faultHook) {
+        this(faultHook, UnaryOperator.identity());
+    }
+
+    /**
+     * 装配同步故障处理器和 Executor 读取 Task 快照的入口。服务启动及后台发布使用真实维护器。
+     *
+     * @param faultHook 同步故障边界处理器
+     * @param executorMemoryView 根据真实维护器创建 Executor 的目录、版本查询和精读视图
+     */
+    StandardLocalService(FaultHook faultHook, UnaryOperator<TaskMaintainer> executorMemoryView) {
         this.faultHook = Objects.requireNonNull(faultHook, "faultHook");
+        this.executorMemoryView = Objects.requireNonNull(executorMemoryView, "executorMemoryView");
     }
 
     /**
@@ -273,7 +288,8 @@ public final class StandardLocalService implements LocalService {
                     settings.taskMaintenance());
             ModelCalls modelCalls = new ModelCalls(decorateModel.apply(model.adapter()), database.modelAttemptStore());
             StandardTaskMaintainer maintainer = taskMaintainer(database, modelCalls, taskSettings);
-            TaskTools taskTools = new TaskTools(database.taskStore(), maintainer);
+            TaskMaintainer executorMemory = executorMemoryView.apply(maintainer);
+            TaskTools taskTools = new TaskTools(database.taskStore(), executorMemory);
             ToolCatalog executorCatalog = StandardToolCatalogs.executor(coding, contextTools, taskTools);
             ToolCatalog verifierCatalog = StandardToolCatalogs.verifier(coding, contextTools);
             AgentRuntimeSettings wiredSettings = runtimeSettings(settings, model, database.databaseId(), workspaces,
@@ -295,7 +311,7 @@ public final class StandardLocalService implements LocalService {
                     database.toolAuthorizationStore(), modelCalls, assembler, compactor, contextTools, sandbox,
                     new CodingToolAuthorizationPolicy(coding, wiredSettings.preapprovedShellCommands()), coding,
                     coding, stopper, wiredSettings, database.verificationStore(),
-                    maintainer, taskTools, taskSettings, faultHook);
+                    executorMemory, taskTools, taskSettings, faultHook);
             StandardAgentRuntime runtime = new StandardAgentRuntime(database.executionStore(),
                     database.toolAuthorizationStore(), loop, stopper, coordinator, database.verificationStore(),
                     wiredSettings, maintainer, runtimeExecutor, faultHook);

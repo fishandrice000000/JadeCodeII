@@ -536,7 +536,8 @@ def reconcile_run_progress(archive, result, case, workspace, baseline, index):
 
 
 def run_trial(args, case, batch, *, trial_id=None, prepare_trace=None, fault_factory=None, check_run=None,
-              prepare_workspace=None, finish_runs=None, on_terminal=None, service_main=None):
+              prepare_workspace=None, finish_runs=None, on_terminal=None, service_main=None,
+              create_workspace=start_workspace, service_args=()):
     archive = batch / (trial_id or uuid.uuid4().hex)
     archive.mkdir(mode=0o700)
     scratch = Path(tempfile.mkdtemp(prefix="jadecodeii-benchmark-"))
@@ -593,7 +594,7 @@ def run_trial(args, case, batch, *, trial_id=None, prepare_trace=None, fault_fac
             process = subprocess.Popen(
                 java(service_main or EVAL / "java/BenchmarkServiceMain.java", args.service, service_config,
                      case["repository"], workspace, case.get("image", ""), str(args.allow_real_model).lower(),
-                     fault_dir, str(resume).lower()),
+                     fault_dir, str(resume).lower(), *service_args),
                 cwd=ROOT, stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
         generation = {"pid": process.pid, "startedAtMs": observation.now_ms(), "log": generation_log.name}
         manifest["serviceGenerations"].append(generation)
@@ -634,7 +635,7 @@ def run_trial(args, case, batch, *, trial_id=None, prepare_trace=None, fault_fac
     try:
         manifest["jadecodeCommit"] = git(ROOT, "rev-parse", "HEAD").decode().strip()
         manifest["jadecodeWorktreeDirty"] = bool(git(ROOT, "status", "--porcelain"))
-        baseline = start_workspace(case["repository"], case["baseCommit"], workspace)
+        baseline = create_workspace(case["repository"], case["baseCommit"], workspace)
         manifest["workspaceBaseCommit"] = baseline
         if prepare_workspace is not None:
             result["taskId"] = prepare_workspace(workspace, database)

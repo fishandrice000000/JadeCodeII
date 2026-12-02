@@ -18,3 +18,35 @@ python3 eval/cases/inventory-replay/prepare.py
 [独立判分器](grader/grade.py)在应用最终补丁后的干净起始树上调用 `python -m warehouse`。六组检查覆盖延迟修订、撤销、独立来源与幂等回放、调拨和 CSV、坏行与输出保护、空输入。判分器随评估端保管，Agent Workspace 只取起始仓库。
 
 归档保留每段的 Run 和 Verifier 记录。最终通过要求经过第四段正式验收并通过独立判分。分析时逐段核对模块验收，使用 Trace 查看 Session 2–4 的实际等待、采用的 Task 版本和首个模型输入。
+
+## 跨 Session 接手对照
+
+正式批次从六个独立的 S1 开始。每条轨迹在 S2、S3、S4 开始前冻结已完成 Run 的 SQLite 库及完整 Workspace，包含 Git、未提交和忽略的文件。两个分支各自新建 Session，使用同一 Task、相同起点、原始阶段题面和工具。每个分支有独立数据库标识和容器名。盲标 x、y 与处理组的对应关系在预检时固定，判分容器只接收待测代码和阶段。
+
+| 处理组 | 新 Session 的 Executor | 接手后 |
+| --- | --- | --- |
+| 已发布记忆 | 按正常流程接收短目录，可按需搜索和精读。 | 完成本段就作为下一段的共同起点。 |
+| 空记忆 | 目录保留目标、约束和真实版本，当前及历史版本的记忆条目均不可见。 | 保留本段候选、回执和独立评分。 |
+
+两组都可检查源码、Git、已有测试和文档，后台整理均正常运行。正式场沿用生产的记忆可用时机。即使首轮目录内容为空，或者 Executor 自行从代码找回约定，该场照常计入。已发布记忆组若中止，之后的阶段登记为未到达。满额共 42 个 Run、18 对接手，其中 S4 有 6 对。每波两条轨迹，同时最多 4 个服务。该设计比较同一起点的一次接手，后续共同起点始终来自已发布记忆组。
+
+### 设施预检
+
+从项目根目录运行下列命令。Worker 使用 Python 3.12 和当前沙箱二进制。准备过基础镜像的主机可直接复用本机的 `jadecodeii-sandbox:dev`。默认参考补丁取自本机第 02 批库存题正确交付，也可用 `--reference` 指定相同起始树上的参考补丁。
+
+```sh
+python3 -B eval/cases/inventory-replay/prepare.py
+mvn -o -q -DskipTests test-compile dependency:build-classpath -Dmdep.outputFile=target/benchmark-classpath.txt
+docker build --pull=false --network none -t jadecodeii-inventory-handoff:local - < scripts/Dockerfile.eval-python
+python3 -B eval/cases/inventory-replay/handoff.py prepare --batch eval/results/27-inventory-session-handoff
+```
+
+预检仅使用本地固定模型，运行两条完整轨迹。固定夹具等待探针经真实提炼和整理流程发布，随后验证实际请求中的目录、默认搜索、指定版本精读及旧版本搜索。S4 首次提交会破坏已有报表，Verifier 退回后再提交正确版本。第一次送验和返修后的完整文件树都在 Verifier 执行工具前封存，并与 Harness 的受理摘要逐一核对。
+
+[阶段判分器](grader/handoff_grade.py)对每个候选和最终工作区补丁分别在干净起始树上运行。S1 检查导入与物理行号，S2 联合导入、修订、调拨和拒绝，S3 检查 CSV 排序、转义与回放接线。S4 沿用原有 6 项 CLI 检查。主判据要求坏行返回 2、报告第 3 行且保住已有输出，同时延迟修订所致的余额不足调拨返回 0、库存不变并写出正确拒绝记录。预检另用正确参考、覆盖旧文件和业务拒绝返回错误码三个补丁校准这两个判据。
+
+### 正式入口与证据
+
+[批次驱动](handoff.py)将题面、Worker 镜像 ID、源码、编译产物、模型模板及分组冻结在 `plan.json`。预检通过后生成 `ready.json`，逐项记录固定场及评分回执的摘要。重复执行 `prepare` 可复核已就绪批次。正式启动须使用相同批次的 `run --batch <目录> --allow-real-model`，并提供 OpenCode Go 凭据。批次锁防止重复并发启动，未确认受理的目录会保留现场。
+
+每个分支的 `trace.sqlite` 保留实际请求、工具调用与结果。`receipt.json` 保存首轮输入核对、查询回执在哪一轮可见、每一份候选及最终判分。首次全项合格候选对应的耗时从用户请求受理计到该候选送验受理。用量按角色列出未缓存输入、缓存读写、输出及缺失尝试，扣除断点已经存在的尝试。完整工具回执可用于复核 Executor 通过何种途径找回先前约定。设施生成原始证据和独立评分，正式组间结论另行分析。
