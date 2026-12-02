@@ -117,7 +117,7 @@ def assert_trial(archive, result, complete=True):
         assert report["memory"]["taskVersions"][0]["version"] == 1
     settings = bench.read_json(archive / "manifest.json")["effectiveServiceConfig"]
     assert settings["execution"]["executorReplyLimit"] == 160 and settings["execution"]["verifierReplyLimit"] == 80
-    assert settings["taskMaintenance"]["contextWaitSeconds"] == 0 and settings["taskMaintenance"]["curationTurnLimit"] == 20
+    assert settings["taskMaintenance"]["contextWaitSeconds"] == 0 and settings["taskMaintenance"]["curationTurnLimit"] == 30
 
 
 def fixed_trial(case, root, mode, *, with_breakpoint=True, abort_at=None, drop_receipts=False, unexpected=False):

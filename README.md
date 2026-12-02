@@ -81,7 +81,7 @@ Extractor 从冻结的历史区间提炼事实。Curator 首轮收到 Task 目�
 | `extractionMaxSummaryItems` | 50 | 每份 rollout 摘要最多保留的事实条数 |
 | `curationInputWindowTokens` | 继承 `execution.inputWindowTokens` | Curator 输入 token 上限，显式配置可独立取值，并按其输出预算计算有效窗口 |
 | `curationOutputTokens` | 32768 | Curator 单请求的输出 token 上限 |
-| `curationTurnLimit` | 20 | Curator 每轮可处理的完整模型回复数，单个 turn 的重试沿用 `execution.modelAttempts` |
+| `curationTurnLimit` | 30 | Curator 每轮可处理的完整模型回复数，单个 turn 的重试沿用 `execution.modelAttempts` |
 | `curationToolCallLimit` | 0 | 每轮整理的工具调用数上限，提交调用也计入，0 表示无额外上限 |
 | `curationReadChars` | 0 | 每次材料读取、条目精读或搜索回执的字符上限，包含续读或截断说明，0 表示无额外上限 |
 | `curationMaxEdits` | 0 | 相对冻结基线允许提交的净改动条数，0 表示无额外上限 |

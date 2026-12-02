@@ -17,7 +17,6 @@
   },
   "taskMaintenance": {
     "contextWaitSeconds": 60,
-    "curationTurnLimit": 12,
     "extractionOutputTokens": 32768,
     "curationOutputTokens": 32768
   },

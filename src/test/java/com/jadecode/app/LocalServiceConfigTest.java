@@ -79,7 +79,7 @@ class LocalServiceConfigTest {
         assertEquals(160, loaded.execution().executorReplyLimit());
         assertEquals(80, loaded.execution().verifierReplyLimit());
         assertEquals(0, loaded.taskMaintenance().contextWaitSeconds());
-        assertEquals(20, loaded.taskMaintenance().curationTurnLimit());
+        assertEquals(30, loaded.taskMaintenance().curationTurnLimit());
         DeepSeekModel model = (DeepSeekModel) loaded.modelSource();
         assertEquals(Provider.OPENCODE_GO, model.provider());
         assertEquals("high", model.reasoningEffort().orElseThrow());
@@ -127,7 +127,7 @@ class LocalServiceConfigTest {
         assertEquals(0, settings.execution().estimationMarginPercent());
         assertEquals(100, settings.execution().compactionThresholdPercent());
         assertEquals(new TaskMaintenanceConfig(0, OptionalInt.empty(), 32_768, 16_000, 16_000, 50,
-                OptionalInt.empty(), 3000, 20, 0, 0, 9), settings.taskMaintenance());
+                OptionalInt.empty(), 3000, 30, 0, 0, 9), settings.taskMaintenance());
         LocalServiceConfig.write(config, settings);
         String written = Files.readString(config);
         assertFalse(written.contains("extractionInputWindowTokens"));

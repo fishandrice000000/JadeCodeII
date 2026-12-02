@@ -67,12 +67,12 @@ public record TaskMaintenanceConfig(int contextWaitSeconds, OptionalInt extracti
 
     /**
      * 提供 Task 维护的服务默认值。
-     * Executor 直接读取已发布版本，Curator 每次整理最多提交 20 条完整回复。
+     * Executor 直接读取已发布版本，Curator 每次整理最多提交 30 条完整回复。
      *
      * @return 可由启动配置覆盖的 Task 维护预算
      */
     public static TaskMaintenanceConfig defaults() {
         return new TaskMaintenanceConfig(0, OptionalInt.empty(), 32_768, 16_000, 16_000, 50,
-                OptionalInt.empty(), 32_768, 20, 0, 0, 0);
+                OptionalInt.empty(), 32_768, 30, 0, 0, 0);
     }
 }
