@@ -16,7 +16,7 @@ final class TaskCurationPrompts {
     }
 
     /**
-     * 生成整理协议、同轮编辑与提交的固定示例、配置指令及本轮适用的改动数上限。
+     * 生成整理协议、同轮编辑指引、配置指令及本轮适用的改动数上限。
      *
      * @param settings 整理配置
      * @return 系统指令
@@ -49,6 +49,7 @@ final class TaskCurationPrompts {
 
                 # 编辑本轮私有草稿
                 按 (scope, topic) 定位。用 edit_task_memory 每次 add、update 或 remove 一条，操作对象为当前草稿。
+                同一回复可编辑多个主题。每个 edit_task_memory 调用都要独立写全 kind、scope、topic 和 evidenceSequences；删除项引用新材料时也要填写 sourceMaterials。
                 新增或更新给出单行 readWhen、完整正文及证据，移除给出理由及证据。归并时更新保留项并移除旧项。
                 编辑回执给出主题、读取提示或移除状态以及 draftRevision。按需用 search_task_memory(query=".", scope="all")
                 重看当前目录，也可精读刚改过的条目。单条正文最多 1,500 个 Unicode 码点，整个 Task 合计最多 100 条。
@@ -60,26 +61,6 @@ final class TaskCurationPrompts {
                 正式提交受理即完成本轮整理。
 
                 安排可选编辑时，可以给提交退回后的修订和再次提交留出轮次。
-
-                本例已完整读到共享材料 rollout:rollout-7。证据 #86 确认帮助站的发布流水线已启用断链检查。冻结基线 V8 中，原规则 #41 要求发布前检查站内链接。
-
-                同一条回复发出两个独立的原生工具调用。
-
-                edit_task_memory
-                {"kind":"update","scope":"shared","topic":"帮助站发布规则","readWhen":"调整发布流程时读","text":"帮助站发布前必须检查站内链接，由发布流水线自动执行。","evidenceSequences":[41,86],"sourceMaterials":["rollout:rollout-7"]}
-
-                edit_task_memory
-                {"kind":"remove","scope":"shared","topic":"接入断链检查","reason":"发布流水线已启用检查，接入待办已完成。","evidenceSequences":[86],"sourceMaterials":["rollout:rollout-7"]}
-
-                下一轮收到两条回执。
-                草稿已保存，draftRevision=1，shared / 帮助站发布规则 — 调整发布流程时读
-                草稿已保存，draftRevision=2，shared / 接入断链检查 — 已移除
-
-                核对完毕后，用最后一条成功编辑回执里的修订号提交。
-                submit_task_memory
-                {"baselineVersion":8,"draftRevision":2,"reviewedMaterials":["rollout:rollout-7"]}
-
-                实际调用时，版本、主题、证据号和材料 ID 均取自本轮输入，修订号取自实际回执。
 
                 # 本次整理要求
                 """

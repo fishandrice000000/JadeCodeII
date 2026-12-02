@@ -6,7 +6,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.jadecode.harness.model.ModelCalls;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.jadecode.harness.model.ContentBlock;
@@ -328,64 +327,118 @@ class StandardMemoryCuratorTest {
     }
 
     /**
-     * 把系统示例中的三个原生参数原样交给工具，核对成功回执和删除项分别漏写字段、来源时的失败阶段。
+     * 通过固定模型的实际请求核对短提示。同轮更新成功、删除缺少主题时，只修正删除项，再用成功回执的修订号提交。
      *
-     * @throws Exception 示例不是有效的 JSON
+     * @throws Exception 模型调用被中断或临时数据库无法打开
      */
     @Test
-    void executablePromptExampleSuppliesEachEditsTopicAndMaterial() throws Exception {
-        String source = "rollout:rollout-7";
-        var shared = Scope.shared();
-        var base = new TaskSnapshot("task-1", 8, 8, new TaskDefinition("维护帮助站", List.of()), List.of(
-                new MemoryItem("帮助站发布规则", shared, "发布时读", "必须检查站内链接", List.of(41L)),
-                new MemoryItem("接入断链检查", shared, "部署时读", "需要接入检查", List.of(42L))), List.of());
-        var request = new TaskStore.RolloutRequest("rollout-7", "task-1",
-                new TaskStore.HistoryRange("session-1", 42, 86), 8, 16_000, false);
-        var summary = new TaskStore.RolloutSummary("rollout-7",
-                List.of(new MemoryFact("检查已接入", shared, "流水线已启用断链检查", List.of(86L))));
-        var context = new CurationContext(base, List.of(new SummaryMaterial(request, folder, summary)), List.of());
-        String prompt = TaskCurationPrompts.systemInstructions(settings());
-        assertTrue(prompt.contains("安排可选编辑时，可以给提交退回后的修订和再次提交留出轮次。"));
-        var parser = new ObjectMapper();
-        var matcher = Pattern.compile("(?m)^(edit_task_memory|submit_task_memory)\n(\\{.*\\})$").matcher(prompt);
-        List<ToolCallBlock> calls = new ArrayList<>();
-        while (matcher.find()) {
-            calls.add(new ToolCallBlock("example-" + calls.size(), matcher.group(1),
-                    parser.readValue(matcher.group(2), ObjectNode.class)));
+    void repairsOnlyTheFailedEditAndSubmitsTheReceiptedRevision() throws Exception {
+        try (SqliteDatabase database = SqliteDatabase.open(folder.resolve("curator.db"))) {
+            var context = publishedHelpSiteContext(database);
+            String source = "rollout:rollout-7";
+            ObjectNode update = JsonNodeFactory.instance.objectNode().put("kind", "update").put("scope", "shared")
+                    .put("topic", "帮助站发布规则").put("readWhen", "发布时读").put("text", "流水线在发布前自动检查站内链接");
+            update.putArray("evidenceSequences").add(41).add(86);
+            update.putArray("sourceMaterials").add(source);
+            ObjectNode remove = JsonNodeFactory.instance.objectNode().put("kind", "remove").put("scope", "shared")
+                    .put("reason", "流水线已经启用检查");
+            remove.putArray("evidenceSequences").add(86);
+            remove.putArray("sourceMaterials").add(source);
+            ModelAdapter model = (request, attempt, updates) -> {
+                var input = request.input();
+                if (request.turnNumber() == 1) {
+                    String prompt = input.systemInstructions();
+                    assertTrue(prompt.contains("每个 edit_task_memory 调用都要独立写全 kind、scope、topic 和 evidenceSequences"));
+                    assertTrue(prompt.contains("删除项引用新材料时也要填写 sourceMaterials"));
+                    assertTrue(prompt.contains("安排可选编辑时，可以给提交退回后的修订和再次提交留出轮次。"));
+                    assertFalse(prompt.contains("rollout:rollout-7"));
+                    return reply(readCall("material", source));
+                }
+                var receipts = input.messages().stream().flatMap(message -> message.content().stream())
+                        .filter(ToolResultContent.class::isInstance).map(ToolResultContent.class::cast).toList();
+                if (request.turnNumber() == 2) {
+                    assertEquals("material", receipts.getLast().providerCallId());
+                    assertTrue(receipts.getLast().content().contains("流水线已启用断链检查"));
+                    return reply(new ToolCallBlock("updated", TaskCuratorTools.EDIT_TASK_MEMORY, update),
+                            new ToolCallBlock("missing-topic", TaskCuratorTools.EDIT_TASK_MEMORY, remove));
+                }
+                if (request.turnNumber() == 3) {
+                    assertEquals(new ToolResultContent("updated", "草稿已保存，draftRevision=1，shared / 帮助站发布规则 — 发布时读"),
+                            receipts.get(1));
+                    assertEquals(new ToolResultContent("missing-topic", "失败: edit_task_memory 缺少 topic"),
+                            receipts.getLast());
+                    return reply(new ToolCallBlock("fixed", TaskCuratorTools.EDIT_TASK_MEMORY,
+                            remove.deepCopy().put("topic", "接入断链检查")));
+                }
+                assertEquals(4, request.turnNumber());
+                assertEquals(List.of("material", "updated", "missing-topic", "fixed"),
+                        receipts.stream().map(ToolResultContent::providerCallId).toList());
+                Matcher saved = Pattern.compile("草稿已保存，draftRevision=(\\d+)，shared / 接入断链检查 — 已移除")
+                        .matcher(receipts.getLast().content());
+                assertTrue(saved.matches(), receipts.getLast().content());
+                long revision = Long.parseLong(saved.group(1));
+                assertEquals(2, revision);
+                ObjectNode submit = submitCall("final", source).arguments()
+                        .put("baselineVersion", context.base().version()).put("draftRevision", revision);
+                return reply(new ToolCallBlock("final", TaskCuratorTools.SUBMIT_TASK_MEMORY, submit));
+            };
+            var curator = new StandardMemoryCurator(new ModelCalls(model, database.modelAttemptStore()), settings(),
+                    database.curatorRunStore());
+            var submission = curator.curate(context).orElseThrow();
+            assertEquals(List.of(source), submission.reviewedMaterials());
+            assertEquals(List.of("帮助站发布规则", "接入断链检查"),
+                    submission.edits().stream().map(TaskStore.MemoryEdit::topic).toList());
+            assertEquals(List.of(new MemoryItem("帮助站发布规则", Scope.shared(), "发布时读",
+                    update.path("text").textValue(), List.of(41L, 86L))),
+                    TaskMemoryEditor.apply(context.base().memory(), submission.edits()));
         }
-        assertEquals(List.of("edit_task_memory", "edit_task_memory", "submit_task_memory"),
-                calls.stream().map(ToolCallBlock::name).toList());
+    }
 
-        var tools = new TaskCuratorTools(context, settings());
-        tools.execute(readCall("material", source));
-        tools.promotePendingReads();
-        ToolResult updated = tools.execute(calls.getFirst());
-        assertEquals(ToolResult.Status.SUCCESS, updated.status());
-        assertTrue(prompt.contains(updated.output()));
-        var revisionOne = tools.draft();
-        var remove = calls.get(1);
-        var incomplete = remove.arguments().deepCopy();
-        incomplete.remove("topic");
-        ToolResult missingTopic = tools.execute(new ToolCallBlock("missing-topic", remove.name(), incomplete));
-        assertEquals(ToolResult.Status.FAILURE, missingTopic.status());
-        assertTrue(missingTopic.output().contains("topic"));
-        assertEquals(revisionOne, tools.draft());
+    /** 审阅清单包含来源材料时，删除项自身漏掉来源仍会在正式提交时收到主题和缺乏依据的证据号。 */
+    @Test
+    void requiresTheRemovalToAttributeItsNewEvidenceAtSubmission() {
+        try (SqliteDatabase database = SqliteDatabase.open(folder.resolve("curator.db"))) {
+            var context = publishedHelpSiteContext(database);
+            String source = "rollout:rollout-7";
+            var tools = new TaskCuratorTools(context, settings());
+            tools.execute(readCall("material", source));
+            tools.promotePendingReads();
+            var remove = JsonNodeFactory.instance.objectNode().put("kind", "remove").put("scope", "shared")
+                    .put("topic", "接入断链检查").put("reason", "检查已启用");
+            remove.putArray("evidenceSequences").add(86);
+            assertEquals(ToolResult.Status.SUCCESS,
+                    tools.execute(new ToolCallBlock("remove", TaskCuratorTools.EDIT_TASK_MEMORY, remove)).status());
+            ObjectNode submit = submitCall("submit", source).arguments()
+                    .put("baselineVersion", context.base().version()).put("draftRevision", tools.draft().revision());
+            ToolResult rejected = tools
+                    .execute(new ToolCallBlock("submit", TaskCuratorTools.SUBMIT_TASK_MEMORY, submit));
+            assertEquals(ToolResult.Status.FAILURE, rejected.status());
+            assertTrue(rejected.output().contains("接入断链检查"));
+            assertTrue(rejected.output().contains("86"));
+        }
+    }
 
-        incomplete = remove.arguments().deepCopy();
-        incomplete.remove("sourceMaterials");
-        assertEquals(ToolResult.Status.SUCCESS,
-                tools.execute(new ToolCallBlock("missing-source", remove.name(), incomplete)).status());
-        ToolResult missingSource = tools.execute(calls.getLast());
-        assertEquals(ToolResult.Status.FAILURE, missingSource.status());
-        assertTrue(missingSource.output().contains("接入断链检查"));
-        assertTrue(missingSource.output().contains("86"));
-
-        tools.restore(revisionOne, tools.readProgress());
-        ToolResult removed = tools.execute(remove);
-        assertEquals(ToolResult.Status.SUCCESS, removed.status());
-        assertTrue(prompt.contains(removed.output()));
-        assertEquals(ToolResult.Status.SUCCESS, tools.execute(calls.getLast()).status());
-        assertEquals(List.of(source), tools.submission().orElseThrow().reviewedMaterials());
+    /**
+     * 在测试库中建立帮助站基线版本，提供新证据来自 rollout 材料的发布规则与旧待办。
+     *
+     * @param database 测试 SQLite 存储
+     * @return 含已发布基线和一份待整理材料的上下文
+     */
+    private CurationContext publishedHelpSiteContext(SqliteDatabase database) {
+        var session = TaskSessions.create(database, folder.resolve("workspace"),
+                new TaskDefinition("维护帮助站", List.of()));
+        var shared = Scope.shared();
+        var items = List.of(new MemoryItem("帮助站发布规则", shared, "发布时读", "必须检查站内链接", List.of(41L)),
+                new MemoryItem("接入断链检查", shared, "部署时读", "需要接入检查", List.of(42L)));
+        var edits = items.stream().map(item -> TaskStore.MemoryEdit.add(item.topic(), item.scope(), item.readWhen(),
+                item.text(), item.evidenceSequences(), List.of())).toList();
+        var base = database.taskStore().publish(new TaskStore.Publication(session.taskId(), 1, items, edits,
+                List.of(), List.of(), List.of(), "建立帮助站基线")).orElseThrow();
+        var request = new TaskStore.RolloutRequest("rollout-7", base.taskId(),
+                new TaskStore.HistoryRange(session.id(), 42, 86), base.version(), 16_000, false);
+        var summary = new TaskStore.RolloutSummary(request.id(),
+                List.of(new MemoryFact("检查已接入", shared, "流水线已启用断链检查", List.of(86L))));
+        return new CurationContext(base, List.of(new SummaryMaterial(request, folder, summary)), List.of());
     }
 
     /**
