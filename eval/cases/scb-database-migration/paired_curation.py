@@ -1,6 +1,7 @@
 """Compare production Curators on the same archived 98-item baseline and frozen extraction."""
 
 import argparse
+import hashlib
 import json
 import os
 import sqlite3
@@ -11,8 +12,14 @@ from pathlib import Path
 import curation_probe as probe
 from prepare_case import bench
 
-COMMITS = {"81bdf8e6fe06dc5306e643df938b2d8bd7a02978": 8,
-           "ad0506d6b765a33414088414c4cdd73566bebd3f": 9}
+CURATOR_30_COMMIT = "4873d5cab94cc365ad713a0d4bf1fdd7ac2331b9"
+# Registered production revision -> (SQLite schema, expected frozen Curator turn limit).
+COMMITS = {"81bdf8e6fe06dc5306e643df938b2d8bd7a02978": (8, 20),
+           "ad0506d6b765a33414088414c4cdd73566bebd3f": (9, 20),
+           CURATOR_30_COMMIT: (9, 30)}
+# Canonical SQLite settings from the original scripted and real controls, excluding only turnLimit.
+SETTINGS_PINS = {"scripted": "43f61beca2d299dab02319095e382a7cf65ff0cecb0fb10e2c9f847f11dc067d",
+                 "real": "588f6a785b67baea85e8952279fc2201769bc04c5d45ba2ddaaa0c335d9bc794"}
 MATERIAL_DB = (bench.ROOT / "eval/results/19-scb-database-migration-task-memory-1202-044512"
                / "curation/state/jadecodeii.db")
 MATERIAL_DB_PIN = "a5098f64bbe7b0cb5c288ad4147bc44c87cd5f12288af2851c4d9daddeecbe15"
@@ -29,7 +36,7 @@ def runtime_version(runtime):
     compiled = runtime / "target/classes/sqlite-schema.sql"
     probe.checked(compiled.is_file() and compiled.read_bytes() == (runtime / schema_file).read_bytes(),
                   "Compile the pinned runtime before starting the trial")
-    return commit, COMMITS[commit]
+    return commit, COMMITS[commit][0]
 
 
 def load_material(source, workspace):
@@ -47,16 +54,40 @@ def load_material(source, workspace):
     return items
 
 
+def frozen_settings(db, fixture, mode):
+    schema, = db.execute("PRAGMA user_version").fetchone()
+    commit = fixture["serviceCommit"]
+    probe.checked(commit in COMMITS and mode in SETTINGS_PINS and fixture["mode"] == mode,
+                  "Unregistered paired Curator revision or model mode")
+    expected_schema, expected_limit = COMMITS[commit]
+    probe.checked(expected_schema == schema == fixture["sqliteSchema"], "Curator schema and service revision differ")
+    runs = db.execute("SELECT task_id,base_version,reply_limit,settings_snapshot FROM curator_runs").fetchall()
+    probe.checked(len(runs) == 1 and runs[0][:2] == ("task-1", 36), "Curator archive must contain its original run")
+    _, _, reply_limit, raw_settings = runs[0]
+    settings = json.loads(raw_settings)
+    probe.checked(reply_limit == expected_limit == settings.pop("turnLimit", None),
+                  "Frozen Curator reply limit differs from the registered service revision")
+    data = json.dumps(settings, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    digest = hashlib.sha256(data).hexdigest()
+    probe.checked(digest == SETTINGS_PINS[mode], "Frozen Curator settings differ from the matched control")
+    workspace, = db.execute("SELECT workspace_path FROM sessions WHERE id='session-5'").fetchone()
+    scopes = {item["scope"] for item in fixture["derivation"] if item["scope"] != "shared"}
+    probe.checked(scopes == {workspace}, "Frozen Curator run and fixture belong to different workspaces")
+    if commit == CURATOR_30_COMMIT:
+        probe.checked(fixture.get("curatorTurnLimit") == expected_limit, "Missing or wrong fixture turn limit")
+    return {"serviceCommit": commit, "curatorTurnLimit": reply_limit, "otherSettingsSha256": digest}
+
+
 def read_result(output, mode):
     fixture = bench.read_json(output / "fixture.json")
     database = output / "state/jadecodeii.db"
     with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-        schema, = db.execute("pragma user_version").fetchone()
+        settings = frozen_settings(db, fixture, mode)
     probe.checked(fixture["materialSourceSha256"] == MATERIAL_DB_PIN and fixture["materialSha256"] == MATERIAL_PIN
-                  and fixture["baselineSha256"] == probe.BASELINE_PIN and fixture["profileSha256"] == probe.PROFILE_SHA256
-                  and COMMITS.get(fixture["serviceCommit"]) == schema == fixture["sqliteSchema"],
+                  and fixture["baselineSha256"] == probe.BASELINE_PIN and fixture["profileSha256"] == probe.PROFILE_SHA256,
                   "Fixture receipt is not bound to the paired Curator baseline")
     result = probe.report(output, database, mode, frozen_material_sha=MATERIAL_PIN)
+    result.update(settings)
     probe.checked(result["curatorTerminal"] and result["modelAttempts"], "No completed production Curator trial")
     expected = ("opencode-go", "deepseek-v4.1-flash") if mode == "real" else ("scripted", "scripted-model")
     probe.checked(all((x["provider"], x["model"]) == expected and x["purpose"] == "CURATOR"
@@ -83,7 +114,8 @@ def run(runtime, output, real):
             db.execute("INSERT INTO task_rollout_summaries(request_id,items) VALUES ('rollout-36',?)",
                        (json.dumps(material, ensure_ascii=False),))
             db.commit()
-        receipt.update(serviceCommit=commit, sqliteSchema=schema, baselineSha256=probe.BASELINE_PIN,
+        receipt.update(serviceCommit=commit, sqliteSchema=schema, curatorTurnLimit=COMMITS[commit][1],
+                       baselineSha256=probe.BASELINE_PIN,
                        materialSha256=MATERIAL_PIN, materialSourceSha256=MATERIAL_DB_PIN,
                        profileSha256=probe.PROFILE_SHA256, mode=mode)
         bench.write_json(output / "fixture.json", receipt)
