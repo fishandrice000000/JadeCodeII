@@ -66,3 +66,15 @@ python3 -B "$suite/pilot.py" jade-only --scripted --historical "$history" \
 python3 -B "$suite/memory_report.py" --trial "$batch/long/J2" --baseline "$history/J1" \
   --output "$batch/comparison-replay.json"
 ```
+
+## Spec 12 的 Curator 配对短场
+
+[配对入口](paired_curation.py)给两个独立检出的正式服务使用同一份 98 条记忆、12 条已归档的真实提取材料和旧试次的模型配置。v8 固定为 `81bdf8e`，v9 固定为 `ad0506d`。分别在两个检出中运行上面的 Maven 编译命令。在当前评测仓库运行下列命令，设置 `old_runtime`、`new_runtime` 为对应检出路径，`batch` 为新的归档位置。
+
+```sh
+python3 -B "$suite/paired_curation.py" --runtime-root "$old_runtime" --output "$batch/C-old-1" --allow-real-model
+python3 -B "$suite/paired_curation.py" --runtime-root "$new_runtime" --output "$batch/C-new-1" --allow-real-model
+python3 -B "$suite/curator_pair_report.py" --old "$batch/C-old-1" --new "$batch/C-new-1" --output "$batch/pair-1.json"
+```
+
+省略 `--allow-real-model` 可运行固定模型演练，对应报告使用 `--scripted`。第二对使用独立归档。真实试次逐场检查完整发布记忆中的旧待办、仍有效的约束及原始证据。报告按 SQLite 模型尝试计量，保留缺失用量和退回情况。Executor 复用 E1 的召回入口并使用新版服务检出。

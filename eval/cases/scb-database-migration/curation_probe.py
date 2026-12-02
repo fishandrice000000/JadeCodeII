@@ -71,14 +71,15 @@ def copy_records(db, table, predicate, expressions=None):
     db.execute(f"INSERT INTO main.{table} ({columns}) SELECT {values} FROM old.{table} WHERE {predicate}")
 
 
-def seed(database, source, workspace):
+def seed(database, source, workspace, *, runtime=ROOT, schema=9):
     checked(bench.file_digest(source) == SOURCE_SHA256, "J1 归档 SHA256 不匹配")
     database.parent.mkdir()
     with closing(sqlite3.connect(database, uri=True)) as db:
         db.row_factory = sqlite3.Row
         db.execute("ATTACH DATABASE ? AS old", (source.resolve().as_uri() + "?mode=ro",))
-        db.executescript((ROOT / "src/main/resources/sqlite-schema.sql").read_text())
-        db.execute("pragma user_version=9")
+        db.executescript((runtime / "src/main/resources/sqlite-schema.sql").read_text())
+        checked(schema in (8, 9), "C1 仅支持 v8 或 v9 状态库")
+        db.execute(f"pragma user_version={schema}")
         base = dict(db.execute("SELECT * FROM old.task_versions WHERE task_id='task-1' AND version=36").fetchone())
         original = json.loads(base["memory"])
         items, changes = derive(select_memory(original, workspace))
@@ -126,7 +127,7 @@ def seed(database, source, workspace):
             "retainedTopics": len(items), "derivation": changes, "retainedTextCodePoints": sum(len(x["text"]) for x in items)}, items
 
 
-def scripted(items, workspace, incomplete):
+def scripted(items, workspace, incomplete, schema=9):
     by_name = {item["topic"]: item for item in items}
     facts = [{"topic": "validate 测试和文档收尾", "scope": "workspace",
               "text": "新增 ValidateCommandTestCase 并更新依赖用例，README.md 编辑成功，全量 308 例通过，验收通过。",
@@ -149,26 +150,34 @@ def scripted(items, workspace, incomplete):
                         "text": dependency["text"].replace("，其测试与 README 收尾仍待完成", ""),
                         "evidenceSequences": [*dependency["evidenceSequences"], 3017, 3031],
                         "sourceMaterials": [MATERIAL]})
-    steps = [tool("read_material", materialId=MATERIAL),
-             tool("search_task_memory", query=f"{PENDING}|测试与 README 收尾|还没有对应测试类", scope="all"),
-             reply(*({"type": "toolCall", "providerCallId": f"read-{item['topic']}", "name": "read_task_memory",
-                      "arguments": {"version": 36, "scope": item["workspace"] or "shared", "topic": item["topic"]}}
-                     for item in items if item["topic"] in {PENDING, TESTS, SPEC, "migration-dependencies-spec"})),
-             *(tool("edit_task_memory", **change) for change in changes),
-             tool("submit_task_memory", baselineVersion=36, draftRevision=len(changes), reviewedMaterials=[MATERIAL])]
+    if schema == 8:
+        for change in changes:
+            if change["scope"] != "shared":
+                change.update(scope="workspace", workspace=str(workspace))
+        steps = [tool("read_material", materialId=MATERIAL),
+                 tool("read_task", version=36, scope="shared", topic=SPEC),
+                 tool("submit_task_memory", baselineVersion=36, changes=changes, reviewedMaterials=[MATERIAL])]
+    else:
+        steps = [tool("read_material", materialId=MATERIAL),
+                 tool("search_task_memory", query=f"{PENDING}|测试与 README 收尾|还没有对应测试类", scope="all"),
+                 reply(*({"type": "toolCall", "providerCallId": f"read-{item['topic']}", "name": "read_task_memory",
+                          "arguments": {"version": 36, "scope": item["workspace"] or "shared", "topic": item["topic"]}}
+                         for item in items if item["topic"] in {PENDING, TESTS, SPEC, "migration-dependencies-spec"})),
+                 *(tool("edit_task_memory", **change) for change in changes),
+                 tool("submit_task_memory", baselineVersion=36, draftRevision=len(changes), reviewedMaterials=[MATERIAL])]
     return {"requests": {"task-rollout-36": tool("record_task_memory", items=facts)},
             "curator": [{"taskId": "task-1", "turn": n, "attempts": result}
                         for n, result in enumerate(steps, 1)]}
 
 
-def config(output, profile, mode, items, incomplete):
+def config(output, profile, mode, items, incomplete, schema=9):
     model = profile["model"]
     checked(model == {"type": "deepseek", "provider": "opencode-go", "reasoningEffort": "high"},
             "C1 需要无凭据的 J1 OpenCode Go high 模板")
     selected = model
     if mode == "scripted":
         script = output / "fixed-model.json"
-        bench.write_json(script, scripted(items, output / "workspace", incomplete))
+        bench.write_json(script, scripted(items, output / "workspace", incomplete, schema))
         selected = {"type": "scripted", "scriptFile": str(script)}
     path = output / "service.json"
     bench.write_json(path, dict(profile, model=selected, stateDirectory=str(output / "state"), port=0))
@@ -251,7 +260,7 @@ def visible_in_next_input(call, next_input):
     return False
 
 
-def report(output, database, mode):
+def report(output, database, mode, *, frozen_material_sha=None):
     with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
         requests = [dict(row) for row in db.execute("""SELECT a.purpose,a.request_id,a.attempt_no,
@@ -269,7 +278,9 @@ def report(output, database, mode):
              submission_snapshot,{revision},publication_status,status,status_reason,publication_reason,published_version
              FROM curator_runs""")]
         extractor_records = sorted((output / "inputs").glob("extractor-*.json"))
-        checked(len(extractor_records) == sum(x["purpose"] == "ROLLOUT" for x in requests) > 0,
+        rollout_attempts = sum(x["purpose"] == "ROLLOUT" for x in requests)
+        checked((rollout_attempts == 0) == (frozen_material_sha is not None)
+                and len(extractor_records) == rollout_attempts,
                 "Extractor 尝试数与发送边界不一致")
         workspace, = db.execute("SELECT workspace_path FROM sessions WHERE id='session-5'").fetchone()
         provider = "scripted" if mode == "scripted" else "opencode-go"
@@ -284,10 +295,13 @@ def report(output, database, mode):
             seen = set(map(int, re.findall(r"\[#(\d+)\]", text)))
             checked(set(EVIDENCE) <= seen and min(seen) > 2963 and max(seen) == 3122,
                     "生产 Extractor 实际输入的完成证据或区间不符")
-        checked(len(set(frozen_inputs)) == 1, "Extractor 重试注入的系统指令或历史发生变化")
+        checked(len(set(frozen_inputs)) == (0 if frozen_material_sha else 1), "Extractor 重试注入的系统指令或历史发生变化")
         checked(all(r["provider"] == provider for r in requests), "存在不同路由的辅助请求")
         summary = db.execute("SELECT items FROM task_rollout_summaries WHERE request_id='rollout-36'").fetchone()
         material = json.loads(summary[0]) if summary else None
+        if frozen_material_sha:
+            baseline_pin = BASELINE_PIN
+            checked(fixture_digest(material, workspace) == frozen_material_sha, "冻结提炼材料与归档不一致")
         checked(len(curators) <= 1, "发生额外整理，无法归属单轮结果")
         if curators:
             frozen = json.loads(curators[0]["frozen_materials"])
@@ -347,6 +361,26 @@ def report(output, database, mode):
                                 "共享规格是否保留只校验、不改库等有效约束？"]}
 
 
+def execute_service(runtime, output, template, database, mode, timeout):
+    classes = output / "driver-classes"
+    classes.mkdir()
+    classpath = os.pathsep.join([str(runtime / "target/classes"), str(runtime / "target/test-classes"),
+                                (runtime / "target/benchmark-classpath.txt").read_text().strip()])
+    subprocess.run(["javac", "-cp", classpath, "-d", str(classes),
+                    str(runtime / "eval/java/DatabaseMigrationCurationProbe.java")],
+                   check=True, env=bench.observation.local_environment())
+    command = ["java", "-cp", os.pathsep.join([str(classes), classpath]),
+               "com.jadecode.app.DatabaseMigrationCurationProbe", str(template), mode, str(output / "inputs")]
+    with (output / "service.log").open("xb") as log:
+        process = subprocess.Popen(command, cwd=runtime, stdout=log, stderr=subprocess.STDOUT,
+                                   env=None if mode == "real" else bench.observation.local_environment())
+        try:
+            await_result(process, database, timeout)
+        finally:
+            if process.poll() is None:
+                bench.stop_service(process)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=J1 / "J1/trace.sqlite")
@@ -375,7 +409,6 @@ def main():
     database = output / "state/jadecodeii.db"
     mode = "real" if args.allow_real_model else "scripted"
     result = {"mode": mode, "infraComplete": False}
-    process = None
     try:
         seed_receipt, before = seed(database, args.source, workspace)
         bench.write_json(output / "fixture.json", seed_receipt)
@@ -383,22 +416,7 @@ def main():
         checked(bench.file_digest(args.profile) == PROFILE_SHA256, "J1 的有效配置摘要不匹配")
         profile = json.loads(args.profile.read_text())
         template = config(output, profile, mode, before, args.incomplete_script)
-        classes = output / "driver-classes"
-        classes.mkdir()
-        classpath = bench.java()[2]
-        subprocess.run(["javac", "-cp", classpath, "-d", str(classes),
-                        str(ROOT / "eval/java/DatabaseMigrationCurationProbe.java")],
-                       check=True, env=bench.observation.local_environment())
-        command = ["java", "-cp", os.pathsep.join([str(classes), classpath]),
-                   "com.jadecode.app.DatabaseMigrationCurationProbe", str(template), mode, str(output / "inputs")]
-        with (output / "service.log").open("xb") as log:
-            process = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
-                                       env=None if args.allow_real_model else bench.observation.local_environment())
-            try:
-                await_result(process, database, args.timeout_seconds)
-            finally:
-                if process.poll() is None:
-                    bench.stop_service(process)
+        execute_service(ROOT, output, template, database, mode, args.timeout_seconds)
         result.update(report(output, database, mode), infraComplete=True)
         with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
             raw = db.execute("SELECT memory FROM task_versions WHERE task_id='task-1' AND version=?",
@@ -407,7 +425,7 @@ def main():
         return 0 if mode == "real" or result["scriptedCriteriaMet"] else 2
     except Exception as exc:
         result["error"] = f"{type(exc).__name__}: {exc}"
-        if process is not None and not result["infraComplete"]:
+        if (output / "inputs").exists() and not result["infraComplete"]:
             try:
                 result.update(report(output, database, mode))
             except Exception as evidence_error:
