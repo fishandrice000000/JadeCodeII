@@ -537,7 +537,7 @@ def reconcile_run_progress(archive, result, case, workspace, baseline, index):
 
 def run_trial(args, case, batch, *, trial_id=None, prepare_trace=None, fault_factory=None, check_run=None,
               prepare_workspace=None, finish_runs=None, on_terminal=None, service_main=None,
-              create_workspace=start_workspace, service_args=()):
+              create_workspace=start_workspace, service_args=(), dispose_scratch=shutil.rmtree):
     archive = batch / (trial_id or uuid.uuid4().hex)
     archive.mkdir(mode=0o700)
     scratch = Path(tempfile.mkdtemp(prefix="jadecodeii-benchmark-"))
@@ -758,7 +758,7 @@ def run_trial(args, case, batch, *, trial_id=None, prepare_trace=None, fault_fac
         if not cleanup_failed and not grading_error and not retain_evidence:
             scratch_started = time.monotonic()
             try:
-                shutil.rmtree(scratch)
+                dispose_scratch(scratch)
             except OSError as failure:
                 record_error(result, "cleanup", failure)
                 cleanup_failed = True

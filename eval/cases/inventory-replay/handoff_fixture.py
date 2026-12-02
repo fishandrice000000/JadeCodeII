@@ -58,6 +58,8 @@ def fixed_material(batch, case, reference, profile):
         submitted = invalid_cli(source, "overwrite") if stage == 4 else source
         turns.append(tool("edit_file", path="warehouse/"+FILE[stage],
                           edits=[{"oldText": starters[stage], "newText": submitted}]))
+        if stage == 1:
+            turns.append(tool("shell", command="mkdir -p __pycache__/fixed-handoff && touch __pycache__/fixed-handoff/marker"))
         turns.append(done)
         first = len(turns)
         requests[f"vr-verification-reply-run-{stage}-t{first}-t1"] = verify(stage != 4)

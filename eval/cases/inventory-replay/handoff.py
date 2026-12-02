@@ -12,8 +12,8 @@ import time
 from contextlib import closing
 from types import SimpleNamespace
 
-from handoff_store import (HERE, EVAL, bench, check, checkpoint, metrics, receipt,
-                           restore_database, restore_tree)
+from handoff_store import (HERE, EVAL, bench, check, checkpoint, dispose_scratch, metrics, receipt,
+                           restore_database, restore_tree, resume_cleanup)
 import handoff_fixture as fixture
 
 PROFILE = EVAL / "profiles/opencode-go-file-backup-high.json"
@@ -109,8 +109,9 @@ def trial(directory, case, stage, parent, mode, profile, real):
                                parallel_cases=4, run_timeout=None, startup_timeout=90, grade_timeout=240,
                                observe=0, allow_real_model=real, restart_at_r16=False)
         result = bench.run_trial(args, case, out.parent, trial_id=out.name, create_workspace=tree,
-                                 prepare_workspace=prepare, on_terminal=terminal, service_args=(arm_config,))
-    check(not result["errors"], f"{out} 设施错误 {result['errors']}")
+                                 prepare_workspace=prepare, on_terminal=terminal, service_args=(arm_config,),
+                                 dispose_scratch=lambda scratch: dispose_scratch(scratch, case["image"]))
+    resume_cleanup(out, case, result)
     audit = receipt(out, case, parent, mode, result)
     audit["origin"] = bench.read_json(seed_file)
     bench.write_json(out/"receipt.json", audit)
@@ -183,6 +184,9 @@ def check_fixed(out, matrix, tracks):
         check(tracks[name]["reachedS4"], "固定演练未到达 S4")
         seed = bench.read_json(out/name/"s1/receipt.json")
         check(all(seed["final"]["checks"].values()) and len(seed["candidates"]) == 1, "固定 S1 交付无效")
+        marker = out/name/"s1/checkpoint/workspace/__pycache__/fixed-handoff/marker"
+        check(marker.is_file() and not Path(seed["origin"]["workspace"]).parent.exists(),
+              "固定 S1 未覆盖容器创建目录及归档后的清理")
         for stage in range(2, 5):
             for side, mode in row[str(stage)].items():
                 r = bench.read_json(out/name/f"s{stage}-{side}"/"receipt.json")

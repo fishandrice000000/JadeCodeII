@@ -52,3 +52,5 @@ python3 -B eval/cases/inventory-replay/handoff.py prepare --batch eval/results/2
 每个分支的 `trace.sqlite` 保留实际请求、工具调用与结果。`receipt.json` 保存首轮输入核对、查询回执在哪一轮可见、每一份候选及最终判分。首次全项合格候选对应的耗时从用户请求受理计到该候选送验受理。用量按角色列出未缓存输入、缓存读写、输出及缺失尝试，扣除断点已经存在的尝试。完整工具回执可用于复核 Executor 通过何种途径找回先前约定。设施生成原始证据和独立评分，正式组间结论另行分析。
 
 `long-report.json` 的阶段评分按本次请求受理的 Run ID 关联 Verifier。该通用报告的 Session 清单、Run 进展与用量覆盖整份 Trace，配对成本使用本分支 `receipt.json` 的增量。
+
+服务退出、工作区快照和判分已归档后，驱动清理试次的临时工作区。遇到宿主权限不足时，用同一个 Python 镜像清理容器生成的文件。若已归档的旧试次仅因这项清理失败中断，重启批次会补做清理，保留原终态结果并继续下一个 Session。

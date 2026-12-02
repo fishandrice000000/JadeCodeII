@@ -81,6 +81,49 @@ def restore_database(parent, workspace, database):
     return task[0]
 
 
+def dispose_scratch(scratch, image):
+    """容器停止并归档后，清理试次私有目录和其中由容器创建的文件。"""
+    check(scratch.parent == Path(tempfile.gettempdir()).resolve()
+          and scratch.name.startswith("jadecodeii-benchmark-") and not scratch.is_symlink(),
+          "清理范围需要是本试次的临时目录")
+    try:
+        shutil.rmtree(scratch)
+        return
+    except PermissionError:
+        workspace = scratch / "workspace"
+        check(workspace.is_dir() and not workspace.is_symlink(), "清理范围需要是本试次的临时 Workspace")
+    try:
+        subprocess.run(["docker", "run", "--rm", "--network", "none", "--read-only", "--user", "0:0",
+                        "--mount", f"type=bind,src={workspace},dst=/cleanup",
+                        "--entrypoint", "/usr/bin/find", image, "-P", "/cleanup", "-mindepth", "1", "-delete"],
+                       check=True, timeout=60, capture_output=True, text=True, env=bench.observation.local_environment())
+    except subprocess.SubprocessError as error:
+        raise OSError(f"清理试次 Workspace 内的容器文件失败 {workspace}") from error
+    shutil.rmtree(scratch)
+
+
+def resume_cleanup(path, case, result):
+    """为已确认终态且仅宿主删除失败的旧试次补做清理，保留原始结果。"""
+    errors = result["errors"]
+    if not errors:
+        return
+    check(all(e["stage"] == "cleanup" and e["type"] == "PermissionError" for e in errors),
+          f"{path} 设施错误 {errors}")
+    recovery = path / "cleanup-recovery.json"
+    if recovery.is_file():
+        return
+    origin = bench.read_json(path / "origin.json")
+    scratch = Path(result["retainedWorkDirectory"])
+    check(Path(origin["workspace"]) == scratch / "workspace" and (path/"trace.sqlite").is_file()
+          and len(result["runs"]) == 1 and result["runs"][0]["status"] in bench.TERMINAL,
+          "无法确认旧试次终态与保留的工作目录")
+    generations = bench.read_json(path/"manifest.json")["serviceGenerations"]
+    check(all(g.get("exitedAtMs") for g in generations), "还有服务正在使用旧试次目录")
+    if scratch.exists():
+        dispose_scratch(scratch, case["image"])
+    bench.write_json(recovery, {"status": "CLEANED", "originalErrors": errors, "directory": str(scratch)})
+
+
 def candidate_patch(case, tree, destination):
     # 使用外部 Git 对象库和索引，使计算补丁不会改变封存候选（完整摘要包含 .git）。
     with tempfile.TemporaryDirectory() as temp:
