@@ -97,7 +97,7 @@ public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetry
             throw new IllegalArgumentException("Executor 工具目录不能登记验收报告动作");
         }
         for (String taskTool : List.of(TaskToolNames.MEMORY_NOTE, TaskToolNames.READ_TASK_MEMORY,
-                TaskToolNames.TASK_MEMORY_SEARCH)) {
+                TaskToolNames.SEARCH_TASK_MEMORY)) {
             executor.find(taskTool).ifPresent(entry -> {
                 if (entry.route() != ToolRoute.TASK) {
                     throw new IllegalArgumentException("Executor Task 工具必须使用 TASK 执行路径: " + taskTool);

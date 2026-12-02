@@ -39,7 +39,7 @@ public final class StandardContextAssembler implements ContextAssembler {
     /** Executor 解释自动快照的固定指令，适用范围和证据规则遵循 Q108。 */
     private static final String TASK_CONTEXT_INSTRUCTIONS = """
             【Harness Task 自动快照】给出选定版本的目标、约束、共享及当前 Workspace 的主题目录。
-            遇到读取提示所述情形时按版本、作用域和主题读正文。未知主题名时用 task_memory_search 搜索。
+            遇到读取提示所述情形时按版本、作用域和主题读正文。未知主题名时用 search_task_memory 搜索。
             主动读过的正文按其版本和作用域解释。内容更新提醒给出可主动查询的新版本。
             Task、Context Summary 和近期 History 冲突时，先判断证据对当前交付和 Workspace 的适用范围，
             再采用最新且直接相关的证据。证据不足时核对现场。共享目标与约束遵循用户明确设定的适用范围。""";

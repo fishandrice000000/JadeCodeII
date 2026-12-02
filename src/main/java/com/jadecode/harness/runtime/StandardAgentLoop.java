@@ -405,7 +405,7 @@ public final class StandardAgentLoop implements AgentLoop {
             ToolResult result;
             try {
                 // 目录可能在工具执行前刷新或被摘要覆盖，默认搜索始终绑定发起调用的请求。
-                OptionalLong visibleVersion = TaskToolNames.TASK_MEMORY_SEARCH.equals(block.name())
+                OptionalLong visibleVersion = TaskToolNames.SEARCH_TASK_MEMORY.equals(block.name())
                         ? store.readTaskDirectoryVersion(reply.requestId())
                         : OptionalLong.empty();
                 result = taskTools.execute(call.id(), block, execution,

@@ -18,7 +18,7 @@ class RecallReceiptTest(unittest.TestCase):
 
     def test_match_requires_provider_call_id_arguments_status_and_body(self):
         self.assertTrue(visible_receipt(self.messages, self.call))
-        mutations = [(0, "arguments", {"version": 1}), (0, "name", "task_memory_search"),
+        mutations = [(0, "arguments", {"version": 1}), (0, "name", "search_task_memory"),
                      (1, "providerCallId", "other"), (1, "content", self.call["output"]),
                      (1, "content", "状态: FAILURE（来源: HARNESS）\nfrozen body")]
         for index, key, value in mutations:

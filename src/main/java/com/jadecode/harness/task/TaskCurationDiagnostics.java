@@ -20,20 +20,19 @@ interface TaskCurationDiagnostics {
     /**
      * 指出某项改动引用了基线和已声明来源都无法支持的证据，提示核对或续读来源材料。
      *
-     * @param changeIndex 从零起算的 changes 数组下标
+     * @param target 草稿中的作用域和主题
      * @param unsupportedSequences 未通过当前改动归属校验的具体证据序号
      * @param sourceMaterials 此项改动实际声明的来源材料标识
      * @return 包含字段位置、无效序号和已声明来源的失败说明
      */
-    String unsupportedEvidence(int changeIndex, List<Long> unsupportedSequences, List<String> sourceMaterials);
+    String unsupportedEvidence(String target, List<Long> unsupportedSequences, List<String> sourceMaterials);
 
     /**
-     * 指出更新或移除操作的基线目标缺失，提示用 read_task 核对条目身份。
+     * 指出更新或移除操作的基线目标缺失，提示用 read_task_memory 核对条目身份。
      *
-     * @param changeIndex 从零起算的 changes 数组下标
      * @param topic 用于定位的主题
      * @param scope 用于定位的共享或 Workspace 作用域
      * @return 包含目标身份和查询入口的失败说明
      */
-    String missingTarget(int changeIndex, String topic, Scope scope);
+    String missingTarget(String topic, Scope scope);
 }

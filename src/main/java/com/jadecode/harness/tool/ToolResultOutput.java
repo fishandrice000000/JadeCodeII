@@ -15,7 +15,7 @@ public final class ToolResultOutput {
      */
     public static boolean isBoundedRead(String name) {
         return switch (name) {
-            case "read_file", "read_log", "read_task_memory", "task_memory_search", "grep" -> true;
+            case "read_file", "read_log", "read_task_memory", "search_task_memory", "grep" -> true;
             default -> false;
         };
     }

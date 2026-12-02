@@ -81,7 +81,7 @@ public final class ToolContracts {
             case "boolean" -> value.isBoolean();
             case "integer" -> value.isIntegralNumber() && value.canConvertToLong()
                     && value.longValue() >= schema.path("minimum").asLong(Long.MIN_VALUE)
-                    && (location.endsWith(".version") || value.canConvertToInt());
+                    && (schema.path("format").asText().equals("int64") || value.canConvertToInt());
             default -> throw new IllegalStateException("未支持的工具契约类型: " + type);
         };
         if (!valid) {

@@ -55,9 +55,10 @@ public interface CuratorRunStore {
      * @param runId 整理轮 ID
      * @param result 此次调用的最终结果
      * @param progress 执行工具后的材料阅读进度
+     * @param edited 本次编辑受理后的草稿，其他调用为空
      * @param submission 此调用接受的提交，普通读取工具为空
      */
-    void saveToolResult(String runId, ToolResult result, ReadProgress progress,
+    void saveToolResult(String runId, ToolResult result, ReadProgress progress, Optional<TaskMemoryDraft> edited,
             Optional<CurationSubmission> submission);
 
     /**
@@ -73,13 +74,14 @@ public interface CuratorRunStore {
      *
      * @param runId 整理轮 ID
      * @param settings 本轮冻结的配置
+     * @param draft 冻结基线上的私有草稿
      * @param readProgress 本轮已提交的阅读进度
      * @param lastTurn 最近一条固定请求及已提交回复，尚无请求时为空
      * @param lastResults 最近回复下已经提交的工具结果，按调用 ID 索引
      * @param toolCalls 已提交结果的工具调用总数
      * @param submission 已接受且待发布的整理提交
      */
-    record Checkpoint(String runId, CurationSettings settings, ReadProgress readProgress,
+    record Checkpoint(String runId, CurationSettings settings, TaskMemoryDraft draft, ReadProgress readProgress,
             Optional<ModelProgress> lastTurn, Map<String, ToolResult> lastResults, int toolCalls,
             Optional<CurationSubmission> submission) {
     }

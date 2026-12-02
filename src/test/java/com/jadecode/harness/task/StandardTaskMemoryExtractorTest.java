@@ -178,7 +178,7 @@ class StandardTaskMemoryExtractorTest {
         var edit = new ToolCallBlock("e", "edit_file", editArgs);
         var pending = new ToolCallBlock("p", "write_file",
                 nodes.objectNode().put("path", "C").put("content", "pending"));
-        var search = new ToolCallBlock("s", "task_memory_search",
+        var search = new ToolCallBlock("s", "search_task_memory",
                 nodes.objectNode().put("query", "hidden-search-term"));
         var reply = new StoredModelReply("r", "mr", new Message(Message.Role.ASSISTANT,
                 List.of(write, edit, pending, search), Optional.empty()),

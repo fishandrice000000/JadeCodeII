@@ -24,28 +24,27 @@ final class StandardTaskCurationDiagnostics implements TaskCurationDiagnostics {
     /**
      * 提示核对改动引用的证据及来源。
      *
-     * @param changeIndex 改动下标
+     * @param target 草稿中的作用域和主题
      * @param unsupportedSequences 无法支持的证据序号
      * @param sourceMaterials 原改动引用的材料
      * @return 含字段路径及对应查询入口的说明
      */
     @Override
-    public String unsupportedEvidence(int changeIndex, List<Long> unsupportedSequences, List<String> sourceMaterials) {
-        return "changes[" + changeIndex + "].evidenceSequences 引用了未呈现的证据 " + unsupportedSequences
-                + "，sourceMaterials=" + sourceMaterials + "。请用 read_task 核对基线，或用 read_material 核对材料。";
+    public String unsupportedEvidence(String target, List<Long> unsupportedSequences, List<String> sourceMaterials) {
+        return target + " 的 evidenceSequences 引用了未呈现的证据 " + unsupportedSequences
+                + "，sourceMaterials=" + sourceMaterials + "。请用 read_task_memory 核对基线，或用 read_material 核对材料。";
     }
 
     /**
      * 提示按完整作用域核对更新或移除的目标。
      *
-     * @param changeIndex 改动下标
      * @param topic 目标条目的主题
      * @param scope 目标条目的作用域
      * @return 指明目标和基线读取入口的说明
      */
     @Override
-    public String missingTarget(int changeIndex, String topic, Scope scope) {
-        return "changes[" + changeIndex + "] 的记忆条目不存在，topic=" + topic + "，scope="
-                + scope.workspace().map(Object::toString).orElse("shared") + "。请用 read_task 核对基线目标。";
+    public String missingTarget(String topic, Scope scope) {
+        return "记忆条目不存在，topic=" + topic + "，scope="
+                + scope.workspace().map(Object::toString).orElse("shared") + "。请用 read_task_memory 核对基线目标。";
     }
 }

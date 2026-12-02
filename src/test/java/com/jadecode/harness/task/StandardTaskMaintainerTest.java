@@ -599,7 +599,7 @@ class StandardTaskMaintainerTest {
                     factory.objectNode().put("materialId", material));
             var arguments = factory.objectNode().put("baselineVersion", base.version());
             arguments.putArray("reviewedMaterials").add(material);
-            arguments.putArray("changes");
+            arguments.put("draftRevision", 0);
             var submit = new ToolCallBlock("submit", TaskCuratorTools.SUBMIT_TASK_MEMORY, arguments);
             var curator = new StandardMemoryCurator(new ModelCalls((modelRequest, attempt, updates) -> {
                 runId.set(modelRequest.runId());
@@ -666,7 +666,7 @@ class StandardTaskMaintainerTest {
                 } else {
                     var arguments = JsonNodeFactory.instance.objectNode().put("baselineVersion", resuming ? 1 : 2);
                     arguments.putArray("reviewedMaterials").add(material);
-                    arguments.putArray("changes");
+                    arguments.put("draftRevision", 0);
                     block = new ToolCallBlock("submit", TaskCuratorTools.SUBMIT_TASK_MEMORY, arguments);
                 }
                 return new Success(new Message(Message.Role.ASSISTANT, List.of(block), Optional.empty()),
@@ -718,7 +718,7 @@ class StandardTaskMaintainerTest {
         try (Fixture reopened = new Fixture(folder, true)) {
             FakeExtractor extractor = new FakeExtractor(
                     ignored -> Optional.of(new RolloutSummary(request.id(), List.of())));
-            ToolCallBlock call = new ToolCallBlock("provider-read", TaskCuratorTools.READ_TASK,
+            ToolCallBlock call = new ToolCallBlock("provider-read", TaskCuratorTools.LIST_MATERIALS,
                     JsonNodeFactory.instance.objectNode());
             Success readReply = new Success(new Message(Message.Role.ASSISTANT, List.of(call), Optional.empty()),
                     TokenUsage.UNKNOWN, Optional.empty());

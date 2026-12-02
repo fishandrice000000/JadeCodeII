@@ -14,13 +14,13 @@ class InputAuditTest(unittest.TestCase):
         self.directory = ("【Harness Task 自动快照】\nTask t 版本 3（内容版本 2）\n共享目标:\nMigrate\n共享约束:\n（无）\n"
                           "当前 Workspace (/w):\n- [atomic] on rollback\n共享记忆:\n（无）\n"
                           "按本目录版本调用 read_task_memory(version, scope, topic) 读取正文和证据。"
-                          "scope 填 shared 或 Workspace 绝对路径。可用 task_memory_search(query) 搜索正文。\n"
+                          "scope 填 shared 或 Workspace 绝对路径。可用 search_task_memory(query) 搜索正文。\n"
                           "【Harness Task 自动快照结束】")
         self.message = {"role": "USER", "source": "HARNESS", "taskInjection": {"taskId": "t", "version": 3},
                         "content": [{"type": "text", "text": self.directory}]}
 
     def audit(self, messages, index=0):
-        return input_counts({"messages": messages, "taskDirectoryIndex": index}, 8, "run", "turn",
+        return input_counts({"messages": messages, "taskDirectoryIndex": index}, 9, "run", "turn",
                             self.versions, "/w")
 
     def test_directory_and_matched_tool_receipt_only(self):
@@ -43,6 +43,16 @@ class InputAuditTest(unittest.TestCase):
         bad = copy.deepcopy(self.message)
         bad["taskInjection"]["version"] = 2
         self.assertTrue(self.audit([bad])["violations"])
+
+    def test_historical_v8_directory_and_search_receipt(self):
+        directory = copy.deepcopy(self.message)
+        directory["content"][0]["text"] = self.directory.replace("search_task_memory", "task_memory_search")
+        calls = {"content": [{"type": "tool_call", "name": "task_memory_search", "providerCallId": "q"}]}
+        results = {"content": [{"type": "tool_result", "providerCallId": "q", "content": "旧条目"}]}
+        audit = input_counts({"messages": [directory, calls, results], "taskDirectoryIndex": 0}, 8,
+                            "run", "turn", self.versions, "/w")
+        self.assertFalse(audit["violations"])
+        self.assertEqual({"task_memory_search": 3}, audit["recallReceiptCharsInInput"])
 
     def test_historical_v7_full_snapshots_preserve_repetition(self):
         snapshot = {"messages": [self.message, self.message]}

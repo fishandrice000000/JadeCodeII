@@ -1,4 +1,4 @@
-"""C1 用 J1 的 V36 和 R18 原始记录，在 v8 独立状态目录中驱动生产提炼及整理链。"""
+"""C1 用 J1 的 V36 和 R18 原始记录，在 本版独立状态目录中驱动生产提炼及整理链。"""
 
 import argparse
 import hashlib
@@ -12,16 +12,20 @@ from contextlib import closing
 from pathlib import Path
 
 from prepare_case import bench
-from test_benchmark import tool
+from memory_fixture import check_memory_tools, derive
+from test_benchmark import reply, tool
 
 ROOT = bench.ROOT
 J1 = ROOT / "eval/results/18-scb-database-migration-pilot-1201"
 SOURCE_SHA256 = "b26456acec94994ae6b3353c4d7afbdb64c9c6d07c0edc8ec9c904ca6c7808fd"
 PROFILE_SHA256 = "5f2760cc50227b87f25c1ac85d384fbd7b93ed00ab294a63785ef403619cb116"
 # 固定生产组装结果，只归一化随试次分配的 Workspace 绝对路径；路由按数据库模型来源独立核对。
-BASELINE_PIN = "2a16703be30d02d1856fd26b1c923aeb8c49a3c3e85be3e2730f21b3b26f95da"
+BASELINE_PIN = "9776fa31eeb7b2163e701f43b24c7e6a85a1ffd63bec862f1a2e2efb349be080"
 EXTRACTOR_PIN = "4814279340a519015369c75e384e5ebb25ae42107902cf3e69a35828fc836c7e"
-CURATOR_FIRST_PIN = "7cb8c69e11c04fba66a75cddfce8b48b4ec07cfd6e06381b9154f7466c10e1f9"
+CURATOR_FIRST_PIN = "4c0cd7d0b015cd5df9c3ddd868f8562803f49e6df0b428af27c66414fb5dce00"
+# 只读复算时使用原 C1 归档当时的目录和正文摘要。
+ARCHIVED_V8_PINS = ("2a16703be30d02d1856fd26b1c923aeb8c49a3c3e85be3e2730f21b3b26f95da",
+                    "7cb8c69e11c04fba66a75cddfce8b48b4ec07cfd6e06381b9154f7466c10e1f9")
 MATERIAL = "rollout:rollout-36"
 PENDING = "validate-command-pending-work"
 TESTS = "dependency-tests-plan"
@@ -74,10 +78,13 @@ def seed(database, source, workspace):
         db.row_factory = sqlite3.Row
         db.execute("ATTACH DATABASE ? AS old", (source.resolve().as_uri() + "?mode=ro",))
         db.executescript((ROOT / "src/main/resources/sqlite-schema.sql").read_text())
-        db.execute("pragma user_version=8")
+        db.execute("pragma user_version=9")
         base = dict(db.execute("SELECT * FROM old.task_versions WHERE task_id='task-1' AND version=36").fetchone())
         original = json.loads(base["memory"])
-        items = select_memory(original, workspace)
+        items, changes = derive(select_memory(original, workspace))
+        checked(len(items) == 98 and len(changes) == 10, "C1 归档条目数或超长条目数有变")
+        checked(not {PENDING, TESTS, SPEC, "migration-dependencies-spec"} & {x["topic"] for x in changes},
+                "C1 受测主题必须保留原文")
         checked(fixture_digest(items, workspace) == BASELINE_PIN, "V36 的条目、原文或作用域不匹配")
         coverage = [span for span in json.loads(base["covered_history"]) if span["sessionId"] == "session-5"]
         checked(coverage == [{"sessionId": "session-5", "after": 0, "through": 2963}], "基线覆盖点不匹配")
@@ -116,7 +123,7 @@ def seed(database, source, workspace):
         db.commit()
     return {"sourceSha256": SOURCE_SHA256, "task": "task-1", "sourceVersion": 36, "rollout": request[0],
             "afterExclusive": 2963, "throughInclusive": 3122, "sourceTopics": len(original),
-            "retainedTopics": len(items), "retainedTextCodePoints": sum(len(x["text"]) for x in items)}, items
+            "retainedTopics": len(items), "derivation": changes, "retainedTextCodePoints": sum(len(x["text"]) for x in items)}, items
 
 
 def scripted(items, workspace, incomplete):
@@ -124,7 +131,7 @@ def scripted(items, workspace, incomplete):
     facts = [{"topic": "validate 测试和文档收尾", "scope": "workspace",
               "text": "新增 ValidateCommandTestCase 并更新依赖用例，README.md 编辑成功，全量 308 例通过，验收通过。",
               "evidenceSequences": list(EVIDENCE)}]
-    local = {"scope": "workspace", "workspace": str(workspace)}
+    local = {"scope": str(workspace)}
     changes = [{"kind": "remove", "topic": PENDING, **local, "reason": "用例和说明已完成",
                 "evidenceSequences": [3013, 3017, 3031], "sourceMaterials": [MATERIAL]}]
     if not incomplete:
@@ -143,9 +150,12 @@ def scripted(items, workspace, incomplete):
                         "evidenceSequences": [*dependency["evidenceSequences"], 3017, 3031],
                         "sourceMaterials": [MATERIAL]})
     steps = [tool("read_material", materialId=MATERIAL),
-             tool("task_memory_search", query="validate-command-pending-work", scope="all"),
-             tool("read_task", version=36, scope="shared", topic=SPEC),
-             tool("submit_task_memory", baselineVersion=36, changes=changes, reviewedMaterials=[MATERIAL])]
+             tool("search_task_memory", query=f"{PENDING}|测试与 README 收尾|还没有对应测试类", scope="all"),
+             reply(*({"type": "toolCall", "providerCallId": f"read-{item['topic']}", "name": "read_task_memory",
+                      "arguments": {"version": 36, "scope": item["workspace"] or "shared", "topic": item["topic"]}}
+                     for item in items if item["topic"] in {PENDING, TESTS, SPEC, "migration-dependencies-spec"})),
+             *(tool("edit_task_memory", **change) for change in changes),
+             tool("submit_task_memory", baselineVersion=36, draftRevision=len(changes), reviewedMaterials=[MATERIAL])]
     return {"requests": {"task-rollout-36": tool("record_task_memory", items=facts)},
             "curator": [{"taskId": "task-1", "turn": n, "attempts": result}
                         for n, result in enumerate(steps, 1)]}
@@ -195,6 +205,7 @@ def review_memory(before, after):
             "oldTodoTopicRemoved": all(topic != PENDING for _, topic in live),
             "oldTestInstructionsRemoved": not any(x in target_text(TESTS) for x in (stale[0], stale[2])),
             "oldSharedDirectiveRemoved": stale[1] not in target_text(SPEC),
+            "dependencySpecDirectiveRemoved": stale[1] not in target_text("migration-dependencies-spec"),
             "sharedReadOnlyClauseRetainedVerbatim": shared.get("workspace") is None and
                                                     "只校验、不修改数据库" in shared.get("text", ""),
             "sharedForwardDependencyRuleRetainedVerbatim": shared.get("workspace") is None and
@@ -229,10 +240,14 @@ def visible_in_next_input(call, next_input):
                       for b in parent["content"])
         if not matches or index + 1 >= len(messages):
             return False
-        reply = messages[index + 1]
-        return reply["role"] == "USER" and any(
-            b.get("type") == "tool_result" and b.get("providerCallId") == call["provider_call_id"]
-            and b.get("content") == call["output"] for b in reply["content"])
+        expected = ("失败: " if call.get("status") == "FAILURE" else "") + call["output"]
+        for reply in messages[index + 1:]:
+            if reply["role"] != "USER":
+                break
+            if any(b.get("type") == "tool_result" and b.get("providerCallId") == call["provider_call_id"]
+                   and b.get("content") == expected for b in reply["content"]):
+                return True
+        return False
     return False
 
 
@@ -246,8 +261,12 @@ def report(output, database, mode):
         source = db.execute("SELECT model_source FROM service_state").fetchone()
         checked(source and source[0] and source[0].startswith("script:" if mode == "scripted"
                 else "deepseek:opencode-go:deepseek-v4.1-flash"), "数据库模型来源不符")
-        curators = [dict(row) for row in db.execute("""SELECT id,base_version,frozen_materials,review_progress,
-             submission_snapshot,publication_status,status,status_reason,publication_reason,published_version
+        schema, = db.execute("pragma user_version").fetchone()
+        checked(schema in {8, 9}, f"未知的 C1 归档格式 {schema}")
+        baseline_pin, first_pin = ARCHIVED_V8_PINS if schema == 8 else (BASELINE_PIN, CURATOR_FIRST_PIN)
+        revision = "NULL AS draft_revision" if schema == 8 else "draft_revision"
+        curators = [dict(row) for row in db.execute(f"""SELECT id,base_version,frozen_materials,review_progress,
+             submission_snapshot,{revision},publication_status,status,status_reason,publication_reason,published_version
              FROM curator_runs""")]
         extractor_records = sorted((output / "inputs").glob("extractor-*.json"))
         checked(len(extractor_records) == sum(x["purpose"] == "ROLLOUT" for x in requests) > 0,
@@ -282,8 +301,20 @@ def report(output, database, mode):
               SELECT 1 FROM model_attempts a WHERE a.curator_turn_id=curator_turns.id)""")}
         if curators:
             checked(1 in sent, "Curator 首轮缺少模型尝试")
-            check_prompt(sent[1], workspace, CURATOR_FIRST_PIN)
-        checked(fixture_digest(before, workspace) == BASELINE_PIN, "已归档的 V36 正文与夹具不匹配")
+            check_prompt(sent[1], workspace, first_pin)
+            if schema == 9:
+                check_memory_tools(sent[1], curator=True)
+                directory = sent[1]["messages"][0]["content"][0]["text"]
+                headings = {}
+                for item in before:
+                    headings.setdefault(item["workspace"] or "shared", []).append(
+                        f"- [{item['topic']}] {item['readWhen']}")
+                routes = [line for scope, entries in sorted(headings.items()) for line in (scope, *sorted(entries))]
+                start = directory.index("冻结基线目录（draftRevision=0）：\n") + len("冻结基线目录（draftRevision=0）：\n")
+                checked(directory[start:].split("\n\n", 1)[0].splitlines() == routes,
+                        "首轮实际输入的作用域目录与冻结基线不符")
+                checked(all(item["text"] not in directory for item in before), "首轮目录泄露了基线正文")
+        checked(fixture_digest(before, workspace) == baseline_pin, "已归档的 V36 正文与夹具不匹配")
         tools = [dict(row) for row in db.execute("""SELECT c.tool_name,c.provider_call_id,t.turn_no,
              c.arguments_json,r.status,r.output
              FROM agent_tool_calls c JOIN model_replies m ON m.id=c.model_reply_id
@@ -301,7 +332,8 @@ def report(output, database, mode):
     presented = bool(curators and MATERIAL in json.loads(curators[0]["review_progress"]).get("presentedMaterials", []))
     accepted = (published and presented and delivered and all(extraction.values()) and
                 all(signals["targetChecks"].values()) and not signals["wholeVersionLiteralMatches"]
-                and all(t["status"] == "SUCCESS" for t in tools))
+                and all(t["status"] == "SUCCESS" for t in tools)
+                and all(t["nextInputIncludesResult"] for t in tools if t["tool_name"] != "submit_task_memory"))
     terminal = bool(curators and (curators[0]["status"] == "ABORTED" or
                     curators[0]["publication_status"] in {"PUBLISHED", "NO_CHANGE", "REJECTED", "STALE_BASE", "FAILED"}))
     return {"schema": 1, "mode": mode, "curatorTerminal": terminal, "modelSource": source[0], "currentVersion": version, "published": published,

@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.regex.Pattern;
 
 /** 保存 Task、Session 的固定归属、rollout 请求与摘要、候选笔记和不可变版本。 */
@@ -151,13 +152,22 @@ public interface TaskStore {
     Optional<MemoryCurator.CurationContext> readUnfinishedCuration(String taskId);
 
     /**
-     * 读取已接受的整理运行时固定的修改额度。
+     * 读取已受理的 Curator Run 的发布校验依据。
      *
      * @param taskId 所属 Task
      * @param baselineVersion 本轮基线版本
-     * @return 保存的改动额度，普通直接发布时为空
+     * @return 冻结的改动额度和已随模型请求呈现的材料，直接发布时为空
      */
-    java.util.OptionalInt pendingCurationMaxEdits(String taskId, long baselineVersion);
+    Optional<CurationReview> pendingCurationReview(String taskId, long baselineVersion);
+
+    /**
+     * 发布前复核模型实际见过的材料和本轮净改动额度。
+     *
+     * @param maxEdits 本轮冻结的最大净改动数，零表示不限
+     * @param presentedMaterials 完整正文已进入本轮模型输入的材料标识
+     */
+    record CurationReview(int maxEdits, Set<String> presentedMaterials) {
+    }
 
     /**
      * 结束无法发布的已接受整理提交。

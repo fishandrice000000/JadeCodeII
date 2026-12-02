@@ -37,6 +37,9 @@ class CurationEvidenceTest(unittest.TestCase):
         result = {"type": "tool_result", "providerCallId": "call", "content": "完成材料"}
         snapshot = {"messages": [{"role": "ASSISTANT", "content": [tool]}, {"role": "USER", "content": [result]}]}
         self.assertTrue(visible_in_next_input(call, snapshot))
+        snapshot["messages"].insert(1, {"role": "USER", "content": [
+            {"type": "tool_result", "providerCallId": "other-call", "content": "同批的另一份回执"}]})
+        self.assertTrue(visible_in_next_input(call, snapshot))
         tool["arguments"]["materialId"] = "rollout:rollout-35"
         self.assertFalse(visible_in_next_input(call, snapshot))
         tool["arguments"]["materialId"] = "rollout:rollout-36"

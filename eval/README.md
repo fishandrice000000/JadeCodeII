@@ -6,7 +6,7 @@
 
 长程稳定性实测使用 [SlopCodeBench 备份调度题](cases/scb-file-backup/README.md)。
 
-[SQLite 迁移工具长程对照](cases/scb-database-migration/README.md)在新题上分别运行一场 JadeCode II 和 Pi，复核二十条需求、五次阶段官测、自然退回的候选补丁及整场 token 消耗。
+[SQLite 迁移工具长程对照](cases/scb-database-migration/README.md)在新题上分别运行一场 JadeCode II 和 Pi，复核二十条需求、五次阶段官测、自然退回的候选补丁及整场 token 消耗。 同一目录的 E1 与 C1 固定模型入口验收按主题召回、跨条目清理和发布回执。
 
 [Task 记忆短目录与按需召回评测](cases/scb-database-migration/README.md#task-记忆短目录与按需召回)复用同题历史 J1。两个短场分别观察 Executor 能否找回并使用早期决定、Curator 能否清理跨条目的过时指令。独立的 JadeCode II 长场记录二十个 Run 的交付、实际输入和最后一轮记忆整理开销。
 

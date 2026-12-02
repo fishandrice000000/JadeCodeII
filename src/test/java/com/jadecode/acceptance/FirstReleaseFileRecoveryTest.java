@@ -211,7 +211,7 @@ class FirstReleaseFileRecoveryTest {
                         .flatMap(content -> java.util.stream.StreamSupport.stream(content.spliterator(), false))
                         .anyMatch(block -> block.path("content").asText().endsWith(output)));
                 assertEquals(List.of("read_file", "grep", "write_file", "edit_file", "shell", "read_log",
-                        "compact_context", "memory_note", "read_task_memory", "task_memory_search"),
+                        "compact_context", "memory_note", "read_task_memory", "search_task_memory"),
                         snapshot.path("tools").findValuesAsText("name"));
             }
         }
@@ -236,7 +236,8 @@ class FirstReleaseFileRecoveryTest {
         ArrayNode blocks = JSON.createArrayNode()
                 .add(tool("provider-file", "read_file", JSON.createObjectNode().put("path", badPath)))
                 .add(tool("provider-log", "read_log", JSON.createObjectNode().put("logId", "z".repeat(500))))
-                .add(tool("provider-task", "read_task_memory", JSON.createObjectNode().put(badField, "x")))
+                .add(tool("provider-task", "read_task_memory", JSON.createObjectNode().put("version", 1)
+                        .put("scope", "shared").put("topic", "规则").put(badField, "x")))
                 .add(tool("provider-grep", "grep", JSON.createObjectNode().put("pattern", "x").put("path", badPath)))
                 .add(tool("provider-rejected", "read_file",
                         JSON.createObjectNode().put("path", "sample.txt").put(badField, "x")))
@@ -650,7 +651,7 @@ class FirstReleaseFileRecoveryTest {
                 .put("name", "submit_task_memory");
         ObjectNode submitArguments = JSON.createObjectNode().put("baselineVersion", 1);
         submitArguments.putArray("reviewedMaterials").add("rollout:rollout-1");
-        submitArguments.putArray("changes");
+        submitArguments.put("draftRevision", 0);
         submitCall.set("arguments", submitArguments);
         submitContent.add(submitCall);
         submit.set("attempts", JSON.createArrayNode().add(attempt(submitContent)));

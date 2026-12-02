@@ -94,6 +94,8 @@ CREATE TABLE curator_runs (
     task_id TEXT NOT NULL REFERENCES tasks(id),
     base_version INTEGER NOT NULL,
     frozen_materials TEXT NOT NULL,
+    draft_revision INTEGER NOT NULL DEFAULT 0 CHECK(draft_revision>=0),
+    draft_edits TEXT NOT NULL DEFAULT '[]',
     settings_snapshot TEXT NOT NULL,
     review_progress TEXT NOT NULL DEFAULT '{}',
     reply_limit INTEGER NOT NULL CHECK(reply_limit>0),

@@ -63,9 +63,13 @@ java -cp "target/classes:$(cat target/test-classpath.txt)" com.jadecode.app.Loca
 
 **Task 维护配置**
 
-Executor 在 Run 开始、重新装入上下文和成功压缩后刷新 Task 目录。每份新请求只呈现一份目录，保留目标、硬约束、共享和当前 Workspace 的全部主题及读取提示。已知主题用 `read_task_memory(version, scope, topic)` 精读，未知主题可用 `task_memory_search(query)` 搜索同一目录版本。显式指定版本或 `scope=all` 可以搜索历史或其他 Workspace。搜索与精读回执按页保存，普通续轮保留原文，成功摘要覆盖后才折叠。已保存请求的重试使用原输入。
+Executor 在 Run 开始、重新装入上下文和成功压缩后刷新 Task 目录。每份请求只呈现一份目录，含目标、硬约束、共享和当前 Workspace 的主题与读取提示。知道主题时，直接用 `read_task_memory(version, scope, topic)` 读取正文和证据，历史版本也可按原主题定位。普通续轮保留已有回执，已保存请求的重试复用原输入。
 
-Extractor 从一个历史区间提炼候选事实。Curator 在冻结的 Task 基线上搜索与新证据相关的条目，更新过时要求并归并重复内容。同一发布版本中，共享和所有 Workspace 的正文合计上限为 100,000 个 Unicode 码点；提交超额时会收到实际值及差额，可在本轮继续修订。
+两个角色都用 `search_task_memory(query, scope?, version?)` 按 rg 默认正则逐行搜索 topic、readWhen 和正文。运行本地服务的宿主机需要能从 PATH 调用 `rg`。Executor 默认查发起调用的请求所见版本和目录范围，可指定历史版本或用 `scope=all` 查其他 Workspace。回执按作用域列出完整命中条目的主题和读取提示。超限时显示命中数和已显示数，可缩小表达式或限定作用域。
+
+Extractor 从冻结的历史区间提炼事实。Curator 首轮收到 Task 目标、硬约束、冻结版本、各 Session 覆盖区间及全部作用域的短目录。它按需精读旧主题，用 `list_materials`、`read_material` 审阅材料，逐条用 `edit_task_memory` 增删改。之后的搜索与精读反映本轮私有草稿，`search_task_memory(query=".", scope="all")` 可重看最新目录。每次受理编辑与回执在同一 SQLite 事务落盘，重启后按原修订继续。
+
+`submit_task_memory(baselineVersion, draftRevision, reviewedMaterials)` 提交已保存的草稿。发布候选在所有作用域合计最多 **100 条**，每条正文最多 **1,500 个 Unicode 码点**。草稿可以暂时超额。退回回执指出问题主题、实际长度和超出量，或还需减少的条数。Curator 修正相关条目后重新提交修订号。Harness 复核已进入模型输入的材料与证据，按最终候选一次发布。
 
 | `taskMaintenance` 下的键 | 默认值 | 作用 |
 | --- | --- | --- |
@@ -79,8 +83,8 @@ Extractor 从一个历史区间提炼候选事实。Curator 在冻结的 Task �
 | `curationOutputTokens` | 32768 | Curator 单请求的输出 token 上限 |
 | `curationTurnLimit` | 20 | Curator 每轮可处理的完整模型回复数，单个 turn 的重试沿用 `execution.modelAttempts` |
 | `curationToolCallLimit` | 0 | 每轮整理的工具调用数上限，提交调用也计入，0 表示无额外上限 |
-| `curationReadChars` | 0 | 单次成功读取回执的字符上限，含续读提示，0 表示无额外上限 |
-| `curationMaxEdits` | 0 | 单次整理提交的最大记忆改动条数，0 表示无额外上限 |
+| `curationReadChars` | 0 | 每次材料读取、条目精读或搜索回执的字符上限，包含续读或截断说明，0 表示无额外上限 |
+| `curationMaxEdits` | 0 | 相对冻结基线允许提交的净改动条数，0 表示无额外上限 |
 
 `execution.maxOutputTokens` 是按请求用途填写的 JSON 对象，省略的键各自使用默认值。计算有效输入窗口时，从模型总窗口中扣除输出预留和估算余量。输出预留取 `outputReservePercent` 算出的 token 数与该类请求输出上限两者中较大的值。估算余量按 `estimationMarginPercent` 计算，两项预留均向上取整。服务重启后，新组装的请求使用当前配置，重试已保存的请求时沿用原输入快照。
 

@@ -55,7 +55,7 @@ public final class TestCatalogs {
             if (verifier && ("write_file".equals(tool.name()) || "edit_file".equals(tool.name())
                     || TaskToolNames.MEMORY_NOTE.equals(tool.name())
                     || TaskToolNames.READ_TASK_MEMORY.equals(tool.name())
-                    || TaskToolNames.TASK_MEMORY_SEARCH.equals(tool.name()))) {
+                    || TaskToolNames.SEARCH_TASK_MEMORY.equals(tool.name()))) {
                 continue;
             }
             ToolRoute route = HarnessContextTools.READ_LOG.equals(tool.name())

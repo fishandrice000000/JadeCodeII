@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from memory_report import directory_text
+from memory_fixture import check_memory_tools, derive
 from prepare_case import CASE_DIR, bench
 from recall_grader import grade, score
 from test_benchmark import reply, tool
@@ -50,7 +51,10 @@ def frozen_fixture(trace):
              for row in json.loads(memory) if "rollback" in row["topic"]]
     if len(items) != TOPIC_COUNT or TARGET not in {item["topic"] for item in items}:
         raise ValueError("J1 V38 frozen topic selection differs")
-    return {"goal": goal, "constraints": json.loads(constraints), "items": items}
+    items, changes = derive(items)
+    if len(changes) != 3 or TARGET in {item["topic"] for item in changes}:
+        raise ValueError("E1 目标或归档超长条目与预登记来源不符")
+    return {"goal": goal, "constraints": json.loads(constraints), "items": items, "derivation": changes}
 
 
 def build_case(original, checkpoint, repo, output):
@@ -134,6 +138,7 @@ def audit(archive, fixture, seed, real):
             WHERE executor_run_id=? AND EXISTS (SELECT 1 FROM model_attempts a WHERE a.executor_turn_id=t.id
             AND a.purpose='EXECUTOR') ORDER BY turn_no""", (run_id,))}
         first = inputs[1]
+        check_memory_tools(first, curator=False)
         if first["taskDirectoryIndex"] != 0 or first["taskInjectionIndex"] != 0 or len(first["messages"]) != 2:
             raise ValueError("unexpected messages alongside the E1 directory and blind prompt")
         directory, user = first["messages"]
@@ -148,7 +153,7 @@ def audit(archive, fixture, seed, real):
         calls = [dict(r) for r in db.execute("""SELECT t.turn_no,c.id,c.provider_call_id,c.tool_name,c.arguments_json,
                     u.status,u.source,u.output,u.evidence FROM agent_tool_calls c JOIN model_replies m ON m.id=c.model_reply_id
                     JOIN executor_turns t ON t.id=m.executor_turn_id LEFT JOIN agent_tool_results u ON u.tool_call_id=c.id
-                    WHERE t.executor_run_id=? AND c.tool_name IN ('task_memory_search','read_task_memory')
+                    WHERE t.executor_run_id=? AND c.tool_name IN ('search_task_memory','read_task_memory')
                     ORDER BY t.turn_no,c.block_index""", (run_id,))]
     target = next(i for i in expected if i["topic"] == TARGET)
     for call in calls:
@@ -158,7 +163,7 @@ def audit(archive, fixture, seed, real):
         output = call["output"] or ""
         reached = call["visibleInFollowingTurn"] and call["status"] == "SUCCESS"
         call["targetLocatorVisible"] = reached and TARGET in output
-        # A search may show the historical policy even without a targeted read; retain that observation.
+        # 独立核对搜索回执是否泄露完整正文或目标证据。
         sentence = target["text"].partition("。")[0]
         call["targetPolicyVisible"] = reached and sentence in output
         call["targetBodyVisible"] = reached and call["tool_name"] == "read_task_memory" and target["text"] in output
@@ -166,7 +171,7 @@ def audit(archive, fixture, seed, real):
                                           "证据: " + ", ".join(f"#{n}" for n in target["evidenceSequences"]) in output)
         call.pop("evidence")
     read = any(c["targetEvidenceVisible"] for c in calls)
-    policy_via_search = any(c["tool_name"] == "task_memory_search" and c["targetPolicyVisible"] for c in calls)
+    policy_via_search = any(c["tool_name"] == "search_task_memory" and c["targetPolicyVisible"] for c in calls)
     blackbox = archive / "grader/grade.json"
     checks = bench.read_json(blackbox) if blackbox.exists() else None
     complete = (len(result["runs"]) == 1 and result["runs"][0].get("status") == "COMPLETED"
@@ -231,7 +236,7 @@ def run(output: Path, history: Path, case_file: Path, profile: Path, *, real=Fal
             bench.write_json(output / "seed.json", seed)
             if not real:
                 bench.write_json(script, {"requests": {
-                    "mr-run-1-t1": tool("task_memory_search", query="多版本回滚"),
+                    "mr-run-1-t1": tool("search_task_memory", query="多版本回滚"),
                     "mr-run-1-t2": tool("read_task_memory", version=seed["version"], scope=str(workspace), topic=TARGET),
                     "mr-run-1-t3": tool("edit_file", path="migration_tool.py", edits=[{"oldText": BROKEN, "newText": GOOD}]),
                     "mr-run-1-t4": reply({"type": "text", "text": "Repaired batch rollback."}),
@@ -239,7 +244,7 @@ def run(output: Path, history: Path, case_file: Path, profile: Path, *, real=Fal
                 }, "curator": [
                     {"taskId": seed["taskId"], "turn": 1, "attempts": tool("read_material", materialId="rollout:rollout-1")},
                     {"taskId": seed["taskId"], "turn": 2, "attempts": tool("submit_task_memory", baselineVersion=seed["version"],
-                                                                          reviewedMaterials=["rollout:rollout-1"], changes=[])},
+                                                                          reviewedMaterials=["rollout:rollout-1"], draftRevision=0)},
                 ]})
             return seed["taskId"]
 

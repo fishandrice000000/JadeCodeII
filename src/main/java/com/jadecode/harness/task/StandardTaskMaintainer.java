@@ -11,6 +11,7 @@ import com.jadecode.harness.task.MemoryCurator.CurationSubmission;
 import com.jadecode.harness.task.MemoryCurator.SummaryMaterial;
 import com.jadecode.harness.task.TaskCurationValidator.CurationPlan;
 import com.jadecode.harness.task.TaskMemoryExtractor.RolloutContext;
+import com.jadecode.harness.task.TaskStore.CurationReview;
 import com.jadecode.harness.task.TaskStore.HistoryRange;
 import com.jadecode.harness.task.TaskStore.MaintenanceBatch;
 import com.jadecode.harness.task.TaskStore.MemoryEdit;
@@ -393,8 +394,10 @@ public final class StandardTaskMaintainer implements TaskMaintainer {
         }
         CurationPlan plan;
         try {
-            plan = TaskCurationValidator.validate(context, submission.orElseThrow(), null,
-                    store.pendingCurationMaxEdits(taskId, baseVersion).orElse(settings.curation().maxEdits()));
+            Optional<CurationReview> review = store.pendingCurationReview(taskId, baseVersion);
+            plan = TaskCurationValidator.validate(context, submission.orElseThrow(),
+                    review.map(CurationReview::presentedMaterials).orElse(null),
+                    review.map(CurationReview::maxEdits).orElse(settings.curation().maxEdits()));
         } catch (IllegalArgumentException invalid) {
             store.endCurationPublication(taskId, baseVersion, TaskStore.CurationPublicationOutcome.REJECTED,
                     invalid.getMessage());

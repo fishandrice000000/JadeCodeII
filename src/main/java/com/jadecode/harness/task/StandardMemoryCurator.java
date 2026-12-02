@@ -70,7 +70,7 @@ public final class StandardMemoryCurator implements MemoryCurator {
         CurationSettings budget = checkpoint.settings();
         String runId = checkpoint.runId();
         TaskCuratorTools tools = new TaskCuratorTools(context, budget);
-        tools.restore(checkpoint.readProgress());
+        tools.restore(checkpoint.draft(), checkpoint.readProgress());
         Optional<ModelProgress> lastTurn = checkpoint.lastTurn();
         List<Message> messages = new ArrayList<>(lastTurn
                 .map(progress -> progress.request().input().messages())
@@ -132,11 +132,15 @@ public final class StandardMemoryCurator implements MemoryCurator {
                         return abort(runId, "Memory Curator 工具调用额度耗尽");
                     }
                     runs.recordToolAttempt(runId, call.id());
+                    long previousRevision = tools.draft().revision();
                     ToolResult executed = tools.execute(block);
                     result = new ToolResult(call.id(), executed.status(), executed.output(), executed.source(),
                             executed.evidence());
                     Optional<CurationSubmission> submission = tools.submission();
-                    runs.saveToolResult(runId, result, tools.readProgress(), submission);
+                    Optional<TaskMemoryDraft> edited = tools.draft().revision() == previousRevision
+                            ? Optional.empty()
+                            : Optional.of(tools.draft());
+                    runs.saveToolResult(runId, result, tools.readProgress(), edited, submission);
                     toolCalls++;
                     if (submission.isPresent()) {
                         return submission;

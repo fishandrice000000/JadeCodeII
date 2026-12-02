@@ -71,9 +71,9 @@ class TaskMemoryContextTest {
      * @throws Exception 测试 Run 推进失败
      */
     @Test
-    void contextLoadsSharedAndCurrentWorkspaceWhileToolReadsAll() throws Exception {
+    void contextLoadsLocalDirectoryAndDirectReadCanSelectAnotherWorkspace() throws Exception {
         Map<String, List<AttemptResult>> script = Map.of(
-                "mr-run-1-t1", List.of(toolCallReply(TaskToolNames.READ_TASK_MEMORY)),
+                "mr-run-1-t1", List.of(readReply(2, folder.resolve("other-workspace").toString(), "其他")),
                 "mr-run-1-t2", List.of(textReply("完成")));
         try (ContextExecutionFixture fixture = fixture(new ScriptedModelAdapter(script, textReply("默认")))) {
             ContextExecutionFixture.StartedRun started = fixture.startRun("开始。", 8);
@@ -112,7 +112,7 @@ class TaskMemoryContextTest {
     @Test
     void reusesSameDirectoryAndReplacesOnlyOldDirectoryOnVersionChange() throws Exception {
         ScriptedModelAdapter adapter = new ScriptedModelAdapter(Map.of(
-                "mr-run-2-t1", List.of(toolCallReply(TaskToolNames.READ_TASK_MEMORY))), textReply("完成"));
+                "mr-run-2-t1", List.of(readReply(2, "shared", "共享"))), textReply("完成"));
         try (ContextExecutionFixture fixture = fixture(adapter)) {
             var first = fixture.startRun("第一个要求", 8);
             Session session = first.session();
@@ -170,7 +170,7 @@ class TaskMemoryContextTest {
     @Test
     void loadsCoverageOnlyVersionAtNextRunDespiteToolRead() throws Exception {
         ScriptedModelAdapter script = new ScriptedModelAdapter(Map.of(
-                "mr-run-1-t1", List.of(toolCallReply(TaskToolNames.READ_TASK_MEMORY))), textReply("完成"));
+                "mr-run-1-t1", List.of(readReply(3, "shared", "共享"))), textReply("完成"));
         try (ContextExecutionFixture fixture = fixture(script)) {
             var first = fixture.startRun("开始", 8);
             Session session = first.session();
@@ -211,8 +211,8 @@ class TaskMemoryContextTest {
             fixture.configureTask(new StoreMaintainer(store, fixture.database().executionStore()),
                     TaskTestSupport.DEFAULT_SETTINGS);
             Map<String, List<AttemptResult>> script = Map.of(
-                    "mr-run-1-t1", List.of(toolCallReply(TaskToolNames.READ_TASK_MEMORY)),
-                    "mr-run-1-t2", List.of(toolCallReply(TaskToolNames.READ_TASK_MEMORY)),
+                    "mr-run-1-t1", List.of(readReply(2, "shared", "共享")),
+                    "mr-run-1-t2", List.of(readReply(2, "shared", "共享")),
                     "mr-run-1-t3", List.of(textReply("完成")));
             ModelAdapter publishing = new PublishingAdapter(new ScriptedModelAdapter(script, textReply("默认")),
                     List.of(() -> {
@@ -451,12 +451,12 @@ class TaskMemoryContextTest {
      */
     @Test
     void searchUsesPersistedDirectoryAndRetainsItsPageUntilCovered() throws Exception {
-        var searchCall = new ToolCallBlock("search", TaskToolNames.TASK_MEMORY_SEARCH,
+        var searchCall = new ToolCallBlock("search", TaskToolNames.SEARCH_TASK_MEMORY,
                 JsonNodeFactory.instance.objectNode().put("query", "共享"));
         var searchReply = new Success(new Message(Message.Role.ASSISTANT, List.of(searchCall), Optional.empty()),
                 TokenUsage.UNKNOWN, Optional.empty());
         var script = new ScriptedModelAdapter(Map.of(
-                "mr-run-1-t1", List.of(toolCallReply(TaskToolNames.READ_TASK_MEMORY)),
+                "mr-run-1-t1", List.of(readReply(2, "shared", "共享")),
                 "mr-run-1-t2", List.of(searchReply)), textReply("完成"));
         try (ContextExecutionFixture fixture = fixture(script)) {
             var first = fixture.startRun("查看规则", 8);
@@ -471,7 +471,7 @@ class TaskMemoryContextTest {
             var result = fixture.history().readToolResult("call-run-1-t2-b0").orElseThrow();
             assertEquals(ToolResult.Status.SUCCESS, result.status());
             assertTrue(result.output().contains("版本 2"), result.output());
-            assertTrue(result.output().contains("read_task_memory("), result.output());
+            assertTrue(result.output().contains("- [共享] 核对共享规则时读"), result.output());
             ModelInput observed = savedInput(fixture, "mr-run-1-t3");
             Message page = observed.messages().stream().filter(message -> message.content().stream().anyMatch(
                     block -> block instanceof ToolResultContent content && content.content().contains(result.output())))
@@ -513,7 +513,7 @@ class TaskMemoryContextTest {
                     Optional.empty()));
             assertTrue(fixture.store().readTurnProgress("mr-run-1-t2").isEmpty());
             fixture.reopen(new ScriptedModelAdapter(Map.of(
-                    "mr-run-1-t2", List.of(toolCallReply(TaskToolNames.READ_TASK_MEMORY))), textReply("完成")));
+                    "mr-run-1-t2", List.of(readReply(2, "shared", "共享"))), textReply("完成")));
             AtomicInteger refreshes = new AtomicInteger();
             fixture.configureTask(new StoreMaintainer(fixture.database().taskStore(), fixture.store()) {
 
@@ -756,6 +756,22 @@ class TaskMemoryContextTest {
     private static Success textReply(String text) {
         return new Success(new Message(Message.Role.ASSISTANT, List.of(new TextBlock(text)), Optional.empty()),
                 TokenUsage.UNKNOWN, Optional.empty());
+    }
+
+    /**
+     * 构造已知主题的精读请求。
+     *
+     * @param version 读取的已发布版本
+     * @param scope 目标作用域
+     * @param topic 完整主题
+     * @return 固定模型的工具调用回复
+     */
+    private static Success readReply(long version, String scope, String topic) {
+        var args = JsonNodeFactory.instance.objectNode().put("version", version).put("scope", scope).put("topic",
+                topic);
+        return new Success(new Message(Message.Role.ASSISTANT,
+                List.of(new ToolCallBlock("read", TaskToolNames.READ_TASK_MEMORY, args)),
+                Optional.empty()), TokenUsage.UNKNOWN, Optional.empty());
     }
 
     /**

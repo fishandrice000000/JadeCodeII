@@ -62,6 +62,7 @@ class SqliteDatabaseTest {
         assertTrue(indexNames(databaseFile, "sandbox_registrations").contains("sandbox_registrations_verifier"));
         assertTrue(tableColumns(databaseFile, "sessions").containsAll(
                 Set.of("task_id", "rollout_registered_through")));
+        assertTrue(tableColumns(databaseFile, "curator_runs").containsAll(Set.of("draft_revision", "draft_edits")));
         assertTrue(tableColumns(databaseFile, "tasks").containsAll(
                 Set.of("current_version", "created_order")));
         assertTrue(tableColumns(databaseFile, "task_versions").containsAll(
@@ -83,7 +84,7 @@ class SqliteDatabaseTest {
      * @throws Exception 临时数据库创建或查询失败
      */
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(ints = { 0, 7 })
+    @org.junit.jupiter.params.provider.ValueSource(ints = { 0, 8 })
     void rejectsPreviousSchemaWithoutChangingItsContents(int oldVersion) throws Exception {
         Path databaseFile = folder.resolve("old.db");
         try (Connection db = DriverManager.getConnection("jdbc:sqlite:" + databaseFile);
@@ -96,7 +97,7 @@ class SqliteDatabaseTest {
                 () -> SqliteDatabase.open(databaseFile));
         assertTrue(failure.getCause().getMessage().contains("版本"));
         if (oldVersion > 0) {
-            assertTrue(failure.getCause().getMessage().contains("版本为 " + oldVersion + "，本服务需要版本 8"));
+            assertTrue(failure.getCause().getMessage().contains("版本为 " + oldVersion + "，本服务需要版本 9"));
         }
         try (Connection db = DriverManager.getConnection("jdbc:sqlite:" + databaseFile);
                 Statement statement = db.createStatement();

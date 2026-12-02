@@ -18,14 +18,10 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
-import java.util.regex.Pattern;
 import org.junit.jupiter.api.Test;
 
-/** 在两个真实主题构造的冻结基线上复核搜索范围、游标和精读行为。 */
+/** 在两个真实主题构造的冻结基线上复核正则搜索、目录截断和精读行为。 */
 class TaskMemorySearchTest {
-
-    /** 从工具给出的可复制续读调用取出游标。 */
-    private static final Pattern CURSOR = Pattern.compile("\"cursor\":\"([^\"]+)\"");
 
     /** 测试中用于核对字面命中的原待办主题。 */
     private static final String PENDING = "validate-command-pending-work";
@@ -44,23 +40,23 @@ class TaskMemorySearchTest {
         TaskCuratorTools before = curator(36, List.of(todo, local, shared), 2_000);
         TaskCuratorTools after = curator(38, List.of(local, shared), 2_000);
         ObjectNode query = JsonNodeFactory.instance.objectNode().put("query", PENDING);
-        String old = successful(before, TaskToolNames.TASK_MEMORY_SEARCH, query);
-        assertEquals(3, old.lines().filter(line -> line.contains("read_task(")).count());
-        assertTrue(old.indexOf("主题：") < old.indexOf("正文："));
-        String current = successful(after, TaskToolNames.TASK_MEMORY_SEARCH, query);
-        assertEquals(2, current.lines().filter(line -> line.contains("read_task(")).count());
-        assertTrue(current.contains("\"scope\":\"/project\""));
-        assertTrue(current.contains("\"scope\":\"shared\""));
-        String detail = successful(after, TaskCuratorTools.READ_TASK, JsonNodeFactory.instance.objectNode()
+        String old = successful(before, TaskToolNames.SEARCH_TASK_MEMORY, query);
+        assertEquals(3, old.lines().filter(line -> line.startsWith("- [")).count());
+        assertFalse(old.contains("还没有对应测试类"));
+        String current = successful(after, TaskToolNames.SEARCH_TASK_MEMORY, query);
+        assertEquals(2, current.lines().filter(line -> line.startsWith("- [")).count());
+        assertTrue(current.contains("\n/project\n"));
+        assertTrue(current.contains("\nshared\n"));
+        String detail = successful(after, TaskToolNames.READ_TASK_MEMORY, JsonNodeFactory.instance.objectNode()
                 .put("version", 38).put("scope", "shared").put("topic", shared.topic()));
         assertTrue(detail.contains("只校验，不修改数据库"));
         assertTrue(after.presentedMaterials().isEmpty());
         assertEquals(ToolResult.Status.FAILURE, after.execute(new ToolCallBlock("other-version",
-                TaskToolNames.TASK_MEMORY_SEARCH, query.deepCopy().put("version", 36))).status());
+                TaskToolNames.SEARCH_TASK_MEMORY, query.deepCopy().put("version", 36))).status());
         assertEquals(ToolResult.Status.FAILURE, after.execute(new ToolCallBlock("bad-scope",
-                TaskToolNames.TASK_MEMORY_SEARCH, query.deepCopy().put("scope", "workspace"))).status());
+                TaskToolNames.SEARCH_TASK_MEMORY, query.deepCopy().put("scope", "workspace"))).status());
         assertEquals(ToolResult.Status.FAILURE, after.execute(new ToolCallBlock("bad-cursor",
-                TaskToolNames.TASK_MEMORY_SEARCH, JsonNodeFactory.instance.objectNode().put("cursor", "bnVsbA")))
+                TaskToolNames.SEARCH_TASK_MEMORY, JsonNodeFactory.instance.objectNode().put("cursor", "bnVsbA")))
                 .status());
     }
 
@@ -71,53 +67,62 @@ class TaskMemorySearchTest {
     void boundsDiagnosticsForMissingScopesAndTopics() {
         TaskCuratorTools tools = curator(36, List.of(), 80);
         String longText = "😀".repeat(100);
-        ObjectNode search = JsonNodeFactory.instance.objectNode().put("scope", "/" + longText).put("query", "x");
-        ToolResult scopeFailure = tools.execute(new ToolCallBlock("scope", TaskToolNames.TASK_MEMORY_SEARCH, search));
+        ObjectNode search = JsonNodeFactory.instance.objectNode().put("scope", longText).put("query", "x");
+        ToolResult scopeFailure = tools.execute(new ToolCallBlock("scope", TaskToolNames.SEARCH_TASK_MEMORY, search));
         assertEquals(ToolResult.Status.FAILURE, scopeFailure.status());
         assertTrue(scopeFailure.output().startsWith("scope"));
         assertTrue(scopeFailure.output().length() <= 80);
-        ObjectNode read = JsonNodeFactory.instance.objectNode().put("scope", "shared").put("topic", longText);
-        ToolResult topicFailure = tools.execute(new ToolCallBlock("topic", TaskCuratorTools.READ_TASK, read));
+        ObjectNode read = JsonNodeFactory.instance.objectNode().put("version", 36).put("scope", "shared").put("topic",
+                longText);
+        ToolResult topicFailure = tools.execute(new ToolCallBlock("topic", TaskToolNames.READ_TASK_MEMORY, read));
         assertEquals(ToolResult.Status.FAILURE, topicFailure.status());
         assertTrue(topicFailure.output().contains("topic"));
         assertTrue(topicFailure.output().length() <= 80);
     }
 
-    /**
-     * 跨页查询使用同一组参数，排序按完整主题、部分主题、读取提示、正文排列，每条命中只出现一次。
-     */
+    /** 相同主题跨作用域分别返回，正文多行与多字段的重复命中在条目内合并。 */
     @Test
-    void returnsCompleteRankedHitsAndRejectsConflictingCursors() {
+    void matchesRipgrepSyntaxAndReturnsOnlyRoutes() {
+        MemoryItem local = new MemoryItem("feature", Scope.of(Path.of("/w")), "读取规则", "前言\nBUG-42\nBUG-42",
+                List.of(1L));
+        MemoryItem shared = new MemoryItem("feature", Scope.shared(), "BUG-24", "BUG-24", List.of(2L));
+        var tools = curator(5, List.of(local, shared), 0);
+        String output = successful(tools, TaskToolNames.SEARCH_TASK_MEMORY, JsonNodeFactory.instance.objectNode()
+                .put("query", "(?i)^(bug|fix)-[0-9]{2}$"));
+        assertEquals(List.of("/w", "- [feature] 读取规则", "shared", "- [feature] BUG-24"),
+                output.lines().skip(1).toList());
+        assertFalse(output.contains("BUG-42"));
+        assertTrue(successful(tools, TaskToolNames.SEARCH_TASK_MEMORY,
+                JsonNodeFactory.instance.objectNode().put("query", " ")).contains("无匹配"));
+        for (String invalid : List.of("", "(", "(?=BUG)", "(x)\\1")) {
+            var call = new ToolCallBlock("invalid", TaskToolNames.SEARCH_TASK_MEMORY,
+                    JsonNodeFactory.instance.objectNode().put("query", invalid));
+            assertEquals(ToolResult.Status.FAILURE, tools.execute(call).status());
+        }
+        assertTrue(successful(tools, TaskToolNames.SEARCH_TASK_MEMORY,
+                JsonNodeFactory.instance.objectNode().put("query", "^absent$")).contains("无匹配"));
+    }
+
+    /** 超过五十个命中也可一次返回，截断时保留完整行并给出准确的已显示数。 */
+    @Test
+    void fitsAllHitsOrCountsCompleteRowsWithinReceipt() {
         List<MemoryItem> memory = new ArrayList<>();
-        memory.add(new MemoryItem("fix", Scope.shared(), "fix 时读取", "fix", List.of(1L)));
-        memory.add(new MemoryItem("fix-mode", Scope.shared(), "查看设置时读", "fix", List.of(2L)));
-        memory.add(new MemoryItem("cue", Scope.shared(), "执行 fix 时读", "fix", List.of(3L)));
-        for (int index = 0; index < 25; index++) {
-            memory.add(new MemoryItem("entry-" + index, Scope.shared(), "检查时读", "正文 fix。", List.of(4L)));
+        for (int index = 0; index < 82; index++) {
+            memory.add(new MemoryItem("topic-" + index, Scope.shared(), "读取时机😀", "私有正文", List.of(4L)));
         }
-        TaskCuratorTools tools = curator(36, memory, 480);
-        ObjectNode args = JsonNodeFactory.instance.objectNode().put("query", "fix");
-        List<String> matches = new ArrayList<>();
-        for (int pages = 0; pages <= memory.size(); pages++) {
-            String page = successful(tools, TaskToolNames.TASK_MEMORY_SEARCH, args);
-            assertTrue(page.length() <= 480);
-            matches.addAll(page.lines().filter(line -> line.stripLeading().startsWith("read_task(")).toList());
-            var token = CURSOR.matcher(page);
-            if (!token.find()) {
-                break;
-            }
-            args = JsonNodeFactory.instance.objectNode().put("cursor", token.group(1));
-            assertEquals(ToolResult.Status.FAILURE, tools.execute(new ToolCallBlock("conflict",
-                    TaskToolNames.TASK_MEMORY_SEARCH, args.deepCopy().put("query", "different"))).status());
-            assertEquals(ToolResult.Status.FAILURE, tools.execute(new ToolCallBlock("wrong-tool",
-                    TaskCuratorTools.READ_TASK, args)).status());
-        }
-        assertEquals(memory.size(), matches.size());
-        assertEquals(memory.size(), matches.stream().distinct().count());
-        assertTrue(matches.get(0).contains("\"topic\":\"fix\""));
-        assertTrue(matches.get(1).contains("\"topic\":\"fix-mode\""));
-        assertTrue(matches.get(2).contains("\"topic\":\"cue\""));
-        assertFalse(matches.get(3).contains("\"topic\":\"fix"));
+        ObjectNode args = JsonNodeFactory.instance.objectNode().put("query", "私有正文");
+        String full = successful(curator(36, memory, 0), TaskToolNames.SEARCH_TASK_MEMORY, args);
+        assertEquals(82, full.lines().filter(line -> line.startsWith("- [")).count());
+        assertEquals(full, successful(curator(36, memory, full.length()), TaskToolNames.SEARCH_TASK_MEMORY, args));
+        String partial = successful(curator(36, memory, 480), TaskToolNames.SEARCH_TASK_MEMORY, args);
+        var rows = partial.lines().filter(line -> line.startsWith("- [")).toList();
+        assertTrue(partial.length() <= 480);
+        assertTrue(!rows.isEmpty() && rows.size() < 82);
+        assertTrue(rows.stream().allMatch(line -> line.endsWith("] 读取时机😀")));
+        assertTrue(partial.contains("共命中 82 条，已显示 " + rows.size() + " 条。"));
+        assertFalse(partial.contains("cursor"));
+        String notice = "结果已截断，共命中 82 条，已显示 0 条。可缩小搜索表达式或限定 scope。";
+        assertEquals(notice, successful(curator(36, memory, notice.length()), TaskToolNames.SEARCH_TASK_MEMORY, args));
     }
 
     /**

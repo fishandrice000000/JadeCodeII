@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.jadecode.harness.FaultHook.CrashPoint;
 import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.model.StoredModelReply;
 import com.jadecode.harness.storage.ExecutionStore.ModelProgress;
@@ -12,6 +13,8 @@ import com.jadecode.harness.task.CuratorRunStore;
 import com.jadecode.harness.task.MemoryCurator.CurationContext;
 import com.jadecode.harness.task.MemoryCurator.CurationSubmission;
 import com.jadecode.harness.task.TaskMaintenanceSettings.CurationSettings;
+import com.jadecode.harness.task.TaskMemoryDraft;
+import com.jadecode.harness.task.TaskStore.CurationReview;
 import com.jadecode.harness.tool.ToolResult;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -77,6 +80,8 @@ public final class SqliteCuratorRunStore implements CuratorRunStore {
                             db.findToolResult(jdbc, call.id()).ifPresent(result -> results.put(call.id(), result));
                         }
                         return new Checkpoint(runId, readSettings(rows.getString("settings_snapshot")),
+                                new TaskMemoryDraft(rows.getLong("draft_revision"),
+                                        TaskJson.readEdits(rows.getString("draft_edits"))),
                                 JSON.readValue(rows.getString("review_progress"), ReadProgress.class), turn,
                                 results, countResults(jdbc, runId),
                                 submission == null ? Optional.empty() : Optional.of(readSubmission(submission)));
@@ -103,7 +108,8 @@ public final class SqliteCuratorRunStore implements CuratorRunStore {
                 insert.executeUpdate();
             }
             append(jdbc, runId, "run", runId, JSON.createObjectNode().put("status", "RUNNING").toString());
-            return new Checkpoint(runId, settings, progress, Optional.empty(), Map.of(), 0, Optional.empty());
+            return new Checkpoint(runId, settings, TaskMemoryDraft.EMPTY, progress, Optional.empty(), Map.of(), 0,
+                    Optional.empty());
         });
     }
 
@@ -178,10 +184,11 @@ public final class SqliteCuratorRunStore implements CuratorRunStore {
      * @param runId 整理轮 ID
      * @param result 工具回执
      * @param progress 工具返回后的阅读进度
+     * @param edited 本次工具受理的草稿修订，普通读取和正式提交为空
      * @param submission 本次接受的整理提交
      */
     @Override
-    public void saveToolResult(String runId, ToolResult result, ReadProgress progress,
+    public void saveToolResult(String runId, ToolResult result, ReadProgress progress, Optional<TaskMemoryDraft> edited,
             Optional<CurationSubmission> submission) {
         database.write(db -> {
             Connection jdbc = db.jdbc();
@@ -194,6 +201,22 @@ public final class SqliteCuratorRunStore implements CuratorRunStore {
             append(jdbc, runId, position, createdAt, "model_turn", callTurn.id(),
                     CommitLogJson.writeResultTurnView(runId, 1, Optional.empty(), callTurn.id(),
                             callTurn.number(), List.of(new Evidence<>(evidence, result))));
+            if (edited.isPresent()) {
+                TaskMemoryDraft draft = edited.orElseThrow();
+                // 草稿、修订号和此调用的回执同成同败。旧修订不能覆盖新草稿。
+                try (PreparedStatement update = jdbc.prepareStatement(
+                        "UPDATE curator_runs SET draft_revision=?, draft_edits=? "
+                                + "WHERE id=? AND draft_revision=? AND status='RUNNING'")) {
+                    update.setLong(1, draft.revision());
+                    update.setString(2, TaskJson.writeEdits(draft.edits()));
+                    update.setString(3, runId);
+                    update.setLong(4, draft.revision() - 1);
+                    if (update.executeUpdate() != 1) {
+                        throw new SQLException("Curator 草稿修订冲突 " + runId);
+                    }
+                }
+                db.reachFault(CrashPoint.BEFORE_CURATOR_DRAFT_COMMIT, result.toolCallId());
+            }
             if (submission.isPresent()) {
                 String snapshot = writeSubmission(submission.orElseThrow());
                 try (PreparedStatement update = jdbc.prepareStatement(
@@ -216,6 +239,9 @@ public final class SqliteCuratorRunStore implements CuratorRunStore {
             }
             return null;
         });
+        if (edited.isPresent()) {
+            database.reachFault(CrashPoint.AFTER_CURATOR_DRAFT_COMMIT, result.toolCallId());
+        }
     }
 
     /**
@@ -326,14 +352,20 @@ public final class SqliteCuratorRunStore implements CuratorRunStore {
     }
 
     /**
-     * 读取固定设置中的改动额度供发布校验使用。
+     * 恢复发布时使用的冻结额度和模型已见材料。
      *
-     * @param json 本轮配置
-     * @return 已冻结的改动额度
-     * @throws SQLException 设置无法解析
+     * @param settings 本轮冻结配置
+     * @param progress 持久化的阅读进度
+     * @return 供本轮提交复核的材料与额度
+     * @throws SQLException 设置或阅读进度无法解析
      */
-    static int readMaxEdits(String json) throws SQLException {
-        return readSettings(json).maxEdits();
+    static CurationReview readReview(String settings, String progress) throws SQLException {
+        try {
+            return new CurationReview(readSettings(settings).maxEdits(),
+                    JSON.readValue(progress, ReadProgress.class).presentedMaterials());
+        } catch (JsonProcessingException failure) {
+            throw new SQLException("无法读取 Curator 已呈现材料", failure);
+        }
     }
 
     /**

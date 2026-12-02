@@ -98,7 +98,7 @@ public final class TaskMemorySmokeMain {
                 } else if (request.turnNumber() == 2) {
                     var args = JSON.createObjectNode().put("baselineVersion", row.getLong(1));
                     args.set("reviewedMaterials", JSON.valueToTree(ids));
-                    args.putArray("changes");
+                    args.put("draftRevision", 0);
                     calls.add(new ToolCallBlock("submit", "submit_task_memory", args));
                 } else {
                     throw new IllegalStateException("固定整理未在两轮内完成 " + request.id());

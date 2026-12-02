@@ -44,7 +44,7 @@ def continuation_script():
             {"topic": "结算规则", "scope": "shared", "text": "输出 ok，规则编号 benchmark-rule-42",
              "evidenceSequences": [1]}
         ]),
-        "mr-run-2-t1": tool("task_memory_search", query="结算"),
+        "mr-run-2-t1": tool("search_task_memory", query="结算"),
         "mr-run-2-t2": tool("read_task_memory", version=2, scope="shared", topic="结算规则"),
         "mr-run-2-t3": tool("write_file", path="app.txt", content="ok"),
         "mr-run-2-t4": reply({"type": "text", "text": "完成"}),
@@ -52,11 +52,10 @@ def continuation_script():
     curator = [
         {"taskId": "task-1", "turn": 1, "attempts": tool("read_material", materialId="rollout:rollout-1")},
         {"taskId": "task-1", "turn": 2, "attempts": tool(
-            "submit_task_memory", baselineVersion=1, reviewedMaterials=["rollout:rollout-1"], changes=[
-                {"kind": "add", "topic": "结算规则", "scope": "shared", "readWhen": "写交付输出前查看",
-                 "text": "输出 ok，规则编号 benchmark-rule-42", "evidenceSequences": [1],
-                 "sourceMaterials": ["rollout:rollout-1"]}
-            ])},
+            "edit_task_memory", kind="add", topic="结算规则", scope="shared", readWhen="写交付输出前查看",
+            text="输出 ok，规则编号 benchmark-rule-42", evidenceSequences=[1], sourceMaterials=["rollout:rollout-1"])},
+        {"taskId": "task-1", "turn": 3, "attempts": tool(
+            "submit_task_memory", baselineVersion=1, draftRevision=1, reviewedMaterials=["rollout:rollout-1"])},
     ]
     return {"requests": requests, "curator": curator}
 
@@ -109,7 +108,7 @@ def run_benchmark(root, repository, profile, script, limit, sessions):
             assert "写交付输出前查看" in first_input and "benchmark-rule-42" not in first_input
             reads = result["trace"]["tasks"][0]["runs"][1]["tool_readbacks"]
             assert [(entry["tool_name"], entry["status"]) for entry in reads] == [
-                ("task_memory_search", "SUCCESS"), ("read_task_memory", "SUCCESS")]
+                ("search_task_memory", "SUCCESS"), ("read_task_memory", "SUCCESS")]
             after_read = db.execute("""
                 SELECT input_snapshot FROM executor_turns WHERE executor_run_id = 'run-2' AND turn_no = 3
             """).fetchone()[0]
@@ -283,7 +282,7 @@ def main():
         assert continuation["taskObservation"]["status"] == "COVERED"
         assert len(task["runs"]) == 2
         assert task["runs"][1]["task_waits"][0]["taskVersionUsed"] >= 2
-        assert any(run["publication_status"] == "PUBLISHED" and run["model"]["replies"] == 2
+        assert any(run["publication_status"] == "PUBLISHED" and run["model"]["replies"] == 3
                    for run in task["curations"])
         purposes = {item["purpose"] for item in continuation["trace"]["tokenUsage"]["byProviderModelPurpose"]}
         assert {"ROLLOUT", "CURATOR"} <= purposes

@@ -371,7 +371,7 @@ class LocalServiceShutdownTest {
                 .put("providerCallId", "provider-submit").put("name", "submit_task_memory");
         ObjectNode submitArguments = JSON.createObjectNode().put("baselineVersion", 1);
         submitArguments.putArray("reviewedMaterials").add("rollout:rollout-1");
-        submitArguments.putArray("changes");
+        submitArguments.put("draftRevision", 0);
         submitCall.set("arguments", submitArguments);
         submitContent.add(submitCall);
         submit.set("attempts", JSON.createArrayNode().add(attempt(submitContent)));

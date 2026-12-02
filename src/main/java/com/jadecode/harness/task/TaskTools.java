@@ -24,7 +24,7 @@ import java.util.OptionalLong;
 /**
  * 由 Harness 直接执行的 Task 工具。
  * {@code memory_note} 保存候选记忆，默认限定到当前 Workspace，也可显式选择共享范围；
- * {@code read_task_memory} 与 {@code task_memory_search} 按固定版本返回正文或命中。
+ * {@code read_task_memory} 与 {@code search_task_memory} 按固定版本返回正文或命中。
  * 工具失败以 {@link ToolResult.Status#FAILURE} 交付，不中断同批其他调用。
  */
 public final class TaskTools {
@@ -39,7 +39,7 @@ public final class TaskTools {
                             + "Harness 按原 Tool Call 溯源并去重，候选由 Task Maintainer 合并。",
                     memoryNoteSchema()),
             ToolContracts.definition(TaskToolNames.READ_TASK_MEMORY),
-            ToolContracts.definition(TaskToolNames.TASK_MEMORY_SEARCH));
+            ToolContracts.definition(TaskToolNames.SEARCH_TASK_MEMORY));
 
     /** 保存候选笔记和 Task 快照。 */
     private final TaskStore store;
@@ -99,7 +99,7 @@ public final class TaskTools {
             return saveNote(toolCallId, block, execution);
         }
         if (TaskToolNames.READ_TASK_MEMORY.equals(block.name())
-                || TaskToolNames.TASK_MEMORY_SEARCH.equals(block.name())) {
+                || TaskToolNames.SEARCH_TASK_MEMORY.equals(block.name())) {
             return read(toolCallId, block, execution, excerptChars, visibleVersion);
         }
         throw new IllegalArgumentException("未知的 Task 工具: " + block.name());

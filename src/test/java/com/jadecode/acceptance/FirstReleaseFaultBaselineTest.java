@@ -226,44 +226,95 @@ class FirstReleaseFaultBaselineTest {
     }
 
     /**
-     * Task 发布提交前退出，旧版本和材料状态不变；下一次 Executor 触发维护后复用摘要并发布。
+     * 分别在草稿提交前后和正式发布中退出服务，重启后逐条复核 SQLite 的修订、回执和版本。
      *
-     * @throws Exception 启动、崩溃或维护失败
+     * @param point 本次进程退出的精确边界
+     * @throws Exception 启动、崩溃、恢复或读取数据库失败
      */
-    @Test
-    void taskPublicationRollsBackThenRepublishesFromSavedSummary() throws Exception {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = CrashPoint.class, names = {
+            "BEFORE_CURATOR_DRAFT_COMMIT", "AFTER_CURATOR_DRAFT_COMMIT", "BEFORE_TASK_PUBLICATION_COMMIT" })
+    void resumesDraftOrAcceptedSubmissionExactlyOnce(CrashPoint point) throws Exception {
         Path workspace = workspace("task");
         ObjectNode root = baseScript();
         ObjectNode requests = requests(root);
-
         requests.set("mr-run-1-t1", JSON.createArrayNode().add(text("第一次完成")));
-
-        requests.set("mr-run-2-t1", JSON.createArrayNode().add(text("第二次完成")));
-        addTaskMaintenance(requests, root);
+        String material = "rollout:rollout-1";
+        ObjectNode fact = JSON.createObjectNode().put("topic", "规则").put("scope", "shared").put("text", "保存原始依据");
+        fact.putArray("evidenceSequences").add(1);
+        requests.set("task-rollout-1", JSON.createArrayNode().add(toolAttempt("record", "record_task_memory",
+                JSON.createObjectNode().set("items", JSON.createArrayNode().add(fact)))));
+        ArrayNode turns = root.putArray("curator");
+        ObjectNode edit = fact.deepCopy().put("kind", "add").put("readWhen", "核对时读");
+        edit.putArray("sourceMaterials").add(material);
+        ObjectNode longItem = edit.deepCopy().put("topic", "回滚").put("text", "😀".repeat(1500) + "X");
+        ObjectNode submit = JSON.createObjectNode().put("baselineVersion", 1).put("draftRevision", 2);
+        submit.putArray("reviewedMaterials").add(material);
+        List<ArrayNode> batches = List.of(
+                JSON.createArrayNode()
+                        .add(tool("read", "read_material", JSON.createObjectNode().put("materialId", material))),
+                JSON.createArrayNode().add(tool("first", "edit_task_memory", edit))
+                        .add(tool("second", "edit_task_memory", longItem))
+                        .add(tool("search", "search_task_memory", JSON.createObjectNode().put("query", "X$"))),
+                JSON.createArrayNode().add(tool("early", "submit_task_memory", submit)),
+                JSON.createArrayNode()
+                        .add(tool("fix", "edit_task_memory",
+                                longItem.deepCopy().put("kind", "update").put("text", "事务全部回滚"))),
+                JSON.createArrayNode()
+                        .add(tool("accept", "submit_task_memory", submit.deepCopy().put("draftRevision", 3))));
+        for (ArrayNode batch : batches) {
+            int turn = turns.size() + 1;
+            turns.addObject().put("taskId", "task-1").put("turn", turn).putArray("attempts").add(attempt(batch));
+        }
         Settings settings = settings("task", workspace, writeScript(root, "task"));
-        String sessionId;
+        Path db = settings.databaseFile();
+        boolean pending = point == CrashPoint.BEFORE_TASK_PUBLICATION_COMMIT;
         try (ProcessFirstReleaseFixture fixture = new ProcessFirstReleaseFixture()) {
             URI address = fixture.start(settings);
-            sessionId = createNewTaskSession(address, workspace);
-            fixture.armCrash(CrashPoint.BEFORE_TASK_PUBLICATION_COMMIT);
-            String runId = submit(address, sessionId, "request-1", "触发 Task 维护");
-            FirstReleaseFixture.CrashHit hit = fixture.awaitCrash(Duration.ofSeconds(90));
-            assertEquals(CrashPoint.BEFORE_TASK_PUBLICATION_COMMIT, hit.point());
-            assertEquals("task-1", hit.subjectId());
-            assertEquals(1, taskVersion(settings.databaseFile(), "task-1"));
-            assertEquals(0, scalarInt(settings.databaseFile(),
-                    "SELECT completed FROM task_rollout_requests WHERE id = ?", "rollout-1"));
-            assertEquals(1, scalarInt(settings.databaseFile(),
-                    "SELECT COUNT(*) FROM task_rollout_summaries WHERE request_id = ?", "rollout-1"));
+            String session = createNewTaskSession(address, workspace);
+            fixture.armCrash(point);
+            submit(address, session, "draft-request", "保存原始依据");
+            var hit = fixture.awaitCrash(Duration.ofSeconds(90));
+            assertEquals(point, hit.point());
+            int revision = pending ? 3 : point == CrashPoint.AFTER_CURATOR_DRAFT_COMMIT ? 1 : 0;
+            ObjectNode stopped = JSON.createObjectNode().put("point", point.name()).put("subjectId", hit.subjectId())
+                    .put("pid", hit.pid()).put("exitCode", hit.exitCode())
+                    .put("runId", scalarString(db, "SELECT id FROM curator_runs", null))
+                    .put("draftRevision", scalarInt(db, "SELECT draft_revision FROM curator_runs", null));
+            assertEquals(revision, stopped.required("draftRevision").intValue());
+            String edits = "SELECT count(*) FROM agent_tool_calls c JOIN agent_tool_results r ON r.tool_call_id=c.id "
+                    + "WHERE c.tool_name='edit_task_memory' AND r.status='SUCCESS'";
+            stopped.put("editReceipts", scalarInt(db, edits, null)).put("publishedVersion", taskVersion(db, "task-1"))
+                    .put("pendingSubmissions", scalarInt(db,
+                            "SELECT count(*) FROM curator_runs WHERE publication_status='PENDING'", null));
+            assertEquals(revision, stopped.required("editReceipts").intValue());
+            assertEquals(pending ? 1 : 0, stopped.required("pendingSubmissions").intValue());
+            assertEquals(1, stopped.required("publishedVersion").intValue());
+            Files.writeString(db.resolveSibling("draft-crash-receipt.json"), stopped.toPrettyString());
+            assertEquals("[]", scalarString(db, "SELECT memory FROM task_versions WHERE version=1", null));
+            assertEquals(0, scalarInt(db, "SELECT completed FROM task_rollout_requests WHERE id=?", "rollout-1"));
 
             URI restarted = fixture.start(settings);
-            String secondRun = submit(restarted, sessionId, "request-2", "再次触发维护");
-            awaitStatus(restarted, secondRun, "COMPLETED");
             awaitTaskVersion(restarted, "task-1", 2);
-            assertEquals(1, scalarInt(settings.databaseFile(),
-                    "SELECT completed FROM task_rollout_requests WHERE id = ?", "rollout-1"));
-            assertTrue(scalarInt(settings.databaseFile(),
-                    "SELECT COUNT(*) FROM task_versions WHERE task_id = ?", "task-1") >= 2);
+            assertEquals(3, scalarInt(db, "SELECT draft_revision FROM curator_runs", null));
+            assertEquals(3, scalarInt(db, edits, null));
+            assertEquals(1, scalarInt(db,
+                    "SELECT count(*) FROM curator_runs WHERE published_version=2 AND publication_status='PUBLISHED'",
+                    null));
+            assertEquals(1, scalarInt(db,
+                    "SELECT count(*) FROM curator_run_replay_entries WHERE record_kind='submission'", null));
+            assertEquals(1, scalarInt(db,
+                    "SELECT count(*) FROM curator_run_replay_entries WHERE record_kind='publication'", null));
+            assertEquals(2,
+                    scalarInt(db, "SELECT completed_version FROM task_rollout_requests WHERE id=?", "rollout-1"));
+            assertEquals(2, scalarInt(db, "SELECT count(*) FROM task_versions WHERE task_id=?", "task-1"));
+            JsonNode memory = JSON.readTree(scalarString(db, "SELECT memory FROM task_versions WHERE version=2", null));
+            assertEquals(2, memory.size());
+            assertEquals("事务全部回滚", memory.get(1).required("text").textValue());
+            String output = "SELECT r.output FROM agent_tool_results r JOIN agent_tool_calls c ON r.tool_call_id=c.id WHERE c.provider_call_id=?";
+            assertTrue(scalarString(db, output, "early").contains("回滚 正文 1501"));
+            assertTrue(scalarString(db, output, "search").contains("- [回滚] 核对时读"));
+            assertEquals(5, scalarInt(db, "SELECT count(*) FROM model_attempts WHERE purpose='CURATOR'", null));
         }
     }
 
@@ -932,7 +983,7 @@ class FirstReleaseFaultBaselineTest {
                 .put("providerCallId", "provider-submit").put("name", "submit_task_memory");
         ObjectNode submitArguments = JSON.createObjectNode().put("baselineVersion", 1);
         submitArguments.putArray("reviewedMaterials").add("rollout:rollout-1");
-        submitArguments.putArray("changes");
+        submitArguments.put("draftRevision", 0);
         submitCall.set("arguments", submitArguments);
         submitContent.add(submitCall);
         submit.set("attempts", JSON.createArrayNode().add(attempt(submitContent)));

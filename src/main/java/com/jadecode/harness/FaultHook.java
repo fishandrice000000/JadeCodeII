@@ -28,6 +28,10 @@ public interface FaultHook {
         BEFORE_RECOVERED_TOOL_RESULT_COMMIT,
         /** 中止意图已提交，Runtime 尚未请求停止工具，主体为 run ID。 */
         AFTER_ABORT_INTENT_COMMIT_BEFORE_TOOL_STOP,
+        /** 草稿和编辑回执已写入事务，尚未提交，主体为原工具调用 ID。 */
+        BEFORE_CURATOR_DRAFT_COMMIT,
+        /** 草稿和编辑回执已一起提交，尚未执行同批下一条调用，主体为原工具调用 ID。 */
+        AFTER_CURATOR_DRAFT_COMMIT,
         /** Task 新版本及材料状态已写入事务，即将提交，主体为 Task ID。 */
         BEFORE_TASK_PUBLICATION_COMMIT,
         /** Verifier 工具启动已登记，最终结果尚待提交，主体为 Tool Call ID。 */

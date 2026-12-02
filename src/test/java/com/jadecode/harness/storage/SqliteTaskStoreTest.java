@@ -99,7 +99,7 @@ class SqliteTaskStoreTest {
                     new MemoryFact("回滚", scope, "撤销全部变更", List.of()));
             List<Long> evidence = note.candidate().evidenceSequences();
             List<String> sources = List.of("note:" + note.toolCallId());
-            String excessive = "😀".repeat(100_001);
+            String excessive = "😀".repeat(1_501);
             MemoryItem tooLong = new MemoryItem("回滚", scope, "修改事务时读", excessive, evidence);
             assertThrows(IllegalArgumentException.class, () -> store.publish(new Publication(task, 1,
                     List.of(tooLong),

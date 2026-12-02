@@ -52,7 +52,8 @@ public final class TaskCurationValidator {
                     + "，当前基线 " + context.base().version());
         }
         if (maxEdits > 0 && submission.edits().size() > maxEdits) {
-            throw new IllegalArgumentException("提交改动条数超过上限: " + submission.edits().size() + " > " + maxEdits);
+            throw new IllegalArgumentException("草稿改动 " + submission.edits().size() + " 条，上限 " + maxEdits
+                    + "，还需减少 " + (submission.edits().size() - maxEdits) + " 条改动");
         }
         List<String> reviewed = distinct(submission.reviewedMaterials(), "材料");
         if (submission.edits().isEmpty() && reviewed.isEmpty()) {
@@ -132,12 +133,11 @@ public final class TaskCurationValidator {
             note.candidate().scope().workspace().ifPresent(workspaces::add);
         }
         Set<String> sourceMaterials = new LinkedHashSet<>();
-        for (int index = 0; index < submission.edits().size(); index++) {
-            MemoryEdit edit = submission.edits().get(index);
-            String change = "changes[" + index + "]";
+        for (MemoryEdit edit : submission.edits()) {
+            String change = TaskCurationPrompts.scopeLabel(edit.scope()) + " / " + edit.topic();
             edit.scope().workspace().ifPresent(workspace -> {
                 if (!workspaces.contains(workspace.toAbsolutePath().normalize())) {
-                    throw new IllegalArgumentException("改动作用域不在本轮已知 Workspace 中: " + workspace);
+                    throw new IllegalArgumentException(change + " 的作用域不在本轮已知 Workspace 中");
                 }
             });
             Set<Long> allowed = new HashSet<>(baselineEvidence);
@@ -156,7 +156,7 @@ public final class TaskCurationValidator {
             List<Long> unsupported = edit.evidenceSequences().stream().filter(sequence -> !allowed.contains(sequence))
                     .toList();
             if (!unsupported.isEmpty()) {
-                throw new IllegalArgumentException(DIAGNOSTICS.unsupportedEvidence(index, unsupported,
+                throw new IllegalArgumentException(DIAGNOSTICS.unsupportedEvidence(change, unsupported,
                         edit.sourceMaterials()));
             }
             validateScopeSupport(edit, baselineEvidenceScopes, materialEvidenceScopes);
@@ -219,7 +219,7 @@ public final class TaskCurationValidator {
         boolean supported = scopes.stream().anyMatch(scope -> scope.workspace().isEmpty()
                 || scope.workspace().orElseThrow().toAbsolutePath().normalize().equals(workspace));
         if (!supported) {
-            throw new IllegalArgumentException("Workspace 记忆缺少适用于该 Workspace 的依据: " + edit.topic());
+            throw new IllegalArgumentException("Workspace 记忆缺少适用于该 Workspace 的依据: " + workspace + " / " + edit.topic());
         }
     }
 

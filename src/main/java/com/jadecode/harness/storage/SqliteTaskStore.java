@@ -37,7 +37,6 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.OptionalInt;
 import java.util.Set;
 
 /**
@@ -553,23 +552,25 @@ public final class SqliteTaskStore implements TaskStore {
     }
 
     /**
-     * 读取待发布整理轮冻结的修改额度。
+     * 读取待发布整理轮冻结的修改额度和已随请求呈现的材料。
      *
      * @param taskId 所属 Task
      * @param baselineVersion 整理基线版本
-     * @return 固定额度，没有待发布整理时为空
+     * @return 发布校验依据，没有待发布整理时为空
      */
     @Override
-    public OptionalInt pendingCurationMaxEdits(String taskId, long baselineVersion) {
+    public Optional<CurationReview> pendingCurationReview(String taskId, long baselineVersion) {
         return database.read(db -> {
             try (PreparedStatement find = db.jdbc().prepareStatement(
-                    "SELECT settings_snapshot FROM curator_runs WHERE task_id = ? AND base_version = ?"
+                    "SELECT settings_snapshot,review_progress FROM curator_runs WHERE task_id = ? AND base_version = ?"
                             + " AND publication_status = 'PENDING'")) {
                 find.setString(1, taskId);
                 find.setLong(2, baselineVersion);
                 try (ResultSet rows = find.executeQuery()) {
-                    return rows.next() ? OptionalInt.of(SqliteCuratorRunStore.readMaxEdits(rows.getString(1)))
-                            : OptionalInt.empty();
+                    if (!rows.next()) {
+                        return Optional.empty();
+                    }
+                    return Optional.of(SqliteCuratorRunStore.readReview(rows.getString(1), rows.getString(2)));
                 }
             }
         });

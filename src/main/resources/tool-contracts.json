@@ -28,30 +28,60 @@
     }
   },
   "read_task_memory": {
-    "description": "按 version、scope、topic 精读指定版本的正文和证据号。也可完整分页读取 Task 定义、各 Workspace 的条目和覆盖范围，省略版本时读最新版。续页复制 cursor。",
+    "description": "按版本、具体作用域和主题精读一条 Task 记忆，返回正文与证据号。Executor 读取已发布版本，Curator 读取冻结版本上的当前草稿。回执过长时沿同一定位续读。",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "version": {"type": "integer", "minimum": 1, "description": "精读的固定版本，完整分页时可省略"},
-        "scope": {"type": "string", "minLength": 1, "description": "精读目标的 shared 或 Workspace 绝对路径，与 topic 同时给出"},
-        "topic": {"type": "string", "minLength": 1, "description": "精读目标的完整主题名"},
-        "cursor": {"type": "string", "minLength": 1, "description": "上一页给出的续读游标"}
+        "version": {"type": "integer", "format": "int64", "minimum": 1, "description": "Task 版本号"},
+        "scope": {"type": "string", "minLength": 1, "description": "shared 或 Workspace 的规范绝对路径"},
+        "topic": {"type": "string", "minLength": 1, "description": "该作用域内的完整主题名"},
+        "charOffset": {"type": "integer", "minimum": 0, "description": "同一条目回执给出的后续字符位置"}
       },
-      "required": [],
+      "required": ["version", "scope", "topic"],
       "additionalProperties": false
     }
   },
-  "task_memory_search": {
-    "description": "按字面搜索已发布 Task 条目的主题、读取提示和正文。Executor 默认搜索可见目录版本的共享与当前 Workspace，Curator 默认搜索冻结基线全部作用域。命中给出可复制的精读调用。",
+  "search_task_memory": {
+    "description": "用 rg 默认正则搜索主题、读取提示和正文。Executor 默认查请求所见版本的共享与当前 Workspace，Curator 默认查当前草稿全部作用域。按作用域返回命中的主题与读取提示，截断时可缩小查询。",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "query": {"type": "string", "minLength": 1, "description": "首次查询必填的字面文本"},
-        "version": {"type": "integer", "minimum": 1, "description": "固定版本；Curator 仅可查本轮冻结基线"},
-        "scope": {"type": "string", "minLength": 1, "description": "shared、Workspace 的规范绝对路径或 all"},
-        "cursor": {"type": "string", "minLength": 1, "description": "续页时复制原游标"}
+        "query": {"type": "string", "minLength": 1, "description": "rg 默认正则表达式，支持 (?i) 忽略大小写"},
+        "version": {"type": "integer", "format": "int64", "minimum": 1, "description": "Executor 可选已发布历史版本，Curator 固定本轮基线"},
+        "scope": {"type": "string", "minLength": 1, "description": "shared、Workspace 的规范绝对路径或 all"}
       },
-      "required": [],
+      "required": ["query"],
+      "additionalProperties": false
+    }
+  },
+  "edit_task_memory": {
+    "description": "按当前草稿新增、更新或移除一个主题。成功回执给出新的草稿修订号。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "kind": {"type": "string", "enum": ["add", "update", "remove"]},
+        "topic": {"type": "string", "minLength": 1},
+        "scope": {"type": "string", "minLength": 1, "description": "shared 或 Workspace 的规范绝对路径，与精读使用同一定位"},
+        "readWhen": {"type": "string", "minLength": 1, "description": "新增或更新时必填，单行说明何时读取"},
+        "text": {"type": "string", "minLength": 1, "description": "新增或更新后的完整正文"},
+        "evidenceSequences": {"type": "array", "minItems": 1, "items": {"type": "integer", "format": "int64", "minimum": 1}, "description": "新增、更新或移除的原始证据号"},
+        "reason": {"type": "string", "minLength": 1, "description": "移除时必填"},
+        "sourceMaterials": {"type": "array", "items": {"type": "string", "minLength": 1}}
+      },
+      "required": ["kind", "topic", "scope", "evidenceSequences"],
+      "additionalProperties": false
+    }
+  },
+  "submit_task_memory": {
+    "description": "提交本轮已保存的草稿修订和已完整审阅的材料。退回后逐条修正，再提交新修订。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "baselineVersion": {"type": "integer", "format": "int64", "minimum": 1},
+        "draftRevision": {"type": "integer", "format": "int64", "minimum": 0, "description": "当前草稿修订号，初始为 0"},
+        "reviewedMaterials": {"type": "array", "items": {"type": "string", "minLength": 1}}
+      },
+      "required": ["baselineVersion", "draftRevision", "reviewedMaterials"],
       "additionalProperties": false
     }
   },

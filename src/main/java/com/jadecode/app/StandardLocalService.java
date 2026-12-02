@@ -106,7 +106,7 @@ public final class StandardLocalService implements LocalService {
             用近期工具回执确认哪些步骤已经完成。需要知道文件当前内容时，重新读取相关区间。
             历史中的方案、尝试和待办各有自己的状态，只有实际执行和验证的记录可以作为已完成的依据。
             查 Task 记忆时，先看目录。知道主题就用 read_task_memory 按版本、作用域和主题读取；
-            需要查找相关条目时用 task_memory_search 搜主题、读取提示和正文。发现有证据支持、对后续 Session 仍有用的项目事实时，
+            需要查找相关条目时用 search_task_memory 搜主题、读取提示和正文。发现有证据支持、对后续 Session 仍有用的项目事实时，
             可用 memory_note 提出候选记忆，并选择适当的作用域。
 
             # 验证与交付

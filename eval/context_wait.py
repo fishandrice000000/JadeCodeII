@@ -125,7 +125,7 @@ def trial_progress(batch, job):
                 "curatorRuns": row["curator_runs"], "verifications": row["verifications"],
                 "taskMemoryReadCalls": sum(tool["tool_name"] == "read_task_memory"
                                            for run in runs for tool in run["tool_readbacks"]),
-                "taskMemorySearchCalls": sum(tool["tool_name"] == "task_memory_search"
+                "taskMemorySearchCalls": sum(tool["tool_name"] in {"task_memory_search", "search_task_memory"}
                                              for run in runs for tool in run["tool_readbacks"]),
                 "checkpointGrades": result["checkpointGrades"], "checks": grades, "errors": result["errors"]}
     progress_file = archive / "progress.json"

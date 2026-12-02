@@ -10,7 +10,7 @@ from pilot import STAGES, candidate_receipts, stage_result
 from task_maintenance import snapshot as maintenance_snapshot
 
 
-RECALL_TOOLS = ("task_memory_search", "read_task_memory")
+RECALL_TOOLS = ("task_memory_search", "search_task_memory", "read_task_memory")
 TASK_HEADER = "【Harness Task 自动快照】\n"
 TOKEN_FIELDS = bench.metrics.TOKEN_FIELDS
 
@@ -34,14 +34,14 @@ def input_counts(snapshot, schema, run_id, turn_id, versions, workspace):
                 name = tools.pop(block["providerCallId"], None)
                 if name in RECALL_TOOLS:
                     exposed[name] += len(block["content"])
-    if schema == 8:
+    if schema in (8, 9):
         indices = [index for index, _, _ in directories]
         at = snapshot.get("taskDirectoryIndex")
         if indices != ([] if at is None else [at]) or snapshot.get("taskInjectionIndex", at) != at:
             violations.append("directory count or position")
         for _, body, marker in directories:
             version = versions.get((marker.get("taskId"), marker.get("version")))
-            if version is None or body != directory_text(version, workspace):
+            if version is None or body != directory_text(version, workspace, schema):
                 violations.append("directory differs from its frozen Task version")
     return {"runId": run_id, "turnId": turn_id, "automaticBlocks": len(directories),
             "automaticChars": sum(len(body) for _, body, _ in directories),
@@ -49,7 +49,7 @@ def input_counts(snapshot, schema, run_id, turn_id, versions, workspace):
             "recallReceiptCharsInInput": dict(exposed), "violations": violations}
 
 
-def directory_text(version, workspace):
+def directory_text(version, workspace, schema=9):
     # Reconstruct exactly the scope-visible routes from persisted data, independent of the request under audit.
     lines = ["【Harness Task 自动快照】",
              f"Task {version['task_id']} 版本 {version['version']}（内容版本 {version['content_version']}）",
@@ -59,8 +59,9 @@ def directory_text(version, workspace):
         lines.append(heading)
         lines.extend([f"- [{i['topic']}] {i['readWhen']}" for i in version["memory"]
                       if i["workspace"] == scope] or ["（无）"])
+    search = "task_memory_search" if schema == 8 else "search_task_memory"
     lines.extend(["按本目录版本调用 read_task_memory(version, scope, topic) 读取正文和证据。"
-                  "scope 填 shared 或 Workspace 绝对路径。可用 task_memory_search(query) 搜索正文。",
+                  f"scope 填 shared 或 Workspace 绝对路径。可用 {search}(query) 搜索正文。",
                   "【Harness Task 自动快照结束】"])
     return "\n".join(lines)
 
@@ -94,7 +95,7 @@ def memory_trace(db, schema):
             FROM agent_tool_calls c JOIN model_replies m ON m.id=c.model_reply_id
             JOIN executor_turns t ON t.id=m.executor_turn_id
             LEFT JOIN agent_tool_results u ON u.tool_call_id=c.id
-            WHERE c.tool_name IN ('task_memory_search','read_task_memory') ORDER BY t.created_at,c.block_index"""):
+            WHERE c.tool_name IN ('task_memory_search','search_task_memory','read_task_memory') ORDER BY t.created_at,c.block_index"""):
         call = dict(row)
         call["arguments"] = json.loads(call.pop("arguments_json"))
         calls.append(call)
@@ -212,8 +213,8 @@ def write_comparison(trial: Path, baseline: Path, output: Path):
         raise ValueError("Historical J1 trace or result differs from the recorded baseline")
     mode = plan["mode"]
     old, new = summarize(baseline), summarize(trial)
-    if (old["schema"], new["schema"]) != (7, 8) or old["provenance"] != new["provenance"]:
-        raise ValueError("Expected matching SQLite migration inputs on v7 and v8")
+    if old["schema"] != 7 or new["schema"] not in {8, 9} or old["provenance"] != new["provenance"]:
+        raise ValueError("Expected matching SQLite migration inputs on v7 and v8/v9")
     if any(old[key] != new[key] for key in ("execution", "userMessagesSha256", "workerImage")):
         raise ValueError("Execution budget, prompt list or worker image differs from J1")
     if mode not in ("scripted", "real") or (new["modelSource"] == "deepseek") != (mode == "real"):
