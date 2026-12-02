@@ -5,9 +5,11 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import subprocess
 import sys
+import threading
 import time
 from contextlib import closing
 from types import SimpleNamespace
@@ -131,10 +133,10 @@ def allocation(count):
     return matrix
 
 
-def track(folder, base, image, profile, real, assignments):
+def track(folder, base, image, profile, real, assignments, run_trial):
     folder.mkdir(exist_ok=True)
     seed = folder / "s1"
-    first = trial(seed, stage_case(base, 1, image), 1, None, "published", profile, real)
+    first = run_trial(seed, stage_case(base, 1, image), 1, None, "published", profile, real)
     receipts = [str(seed.relative_to(folder.parent))]
     continuing = first["terminal"] == "COMPLETED"
     parent = seed / "checkpoint"
@@ -145,7 +147,7 @@ def track(folder, base, image, profile, real, assignments):
         case = stage_case(base, stage, image)
         paths = {side:folder/f"s{stage}-{side}" for side in arms}
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            jobs = {side:pool.submit(trial, paths[side], case, stage, parent, mode, profile, real)
+            jobs = {side:pool.submit(run_trial, paths[side], case, stage, parent, mode, profile, real)
                     for side, mode in arms.items()}
             results = {side:job.result() for side, job in jobs.items()}
         a, b = results.values()
@@ -166,13 +168,63 @@ def track(folder, base, image, profile, real, assignments):
             "unreachedStages": list(range(2+(len(receipts)-1)//2, 5))}
 
 
-def waves(out, original, image, profile, real, assignments):
+def provider_abort(directory, audit):
+    if audit["terminal"] != "ABORTED":
+        return None
+    with closing(metrics.open_trace(directory/"trace.sqlite")) as db:
+        reason, finished = db.execute("select status_reason,finished_at from executor_runs where id=?",
+                                      (audit["runId"],)).fetchone()
+        failure = re.fullmatch(r"模型请求重试耗尽: (\S+) 已尝试 (\d+) 次", reason or "")
+        if not failure:
+            return None
+        request, count = failure.groups()
+        statuses = [r[0] for r in db.execute(
+            """select u.status from model_attempts a left join model_attempt_usage u using(attempt_id)
+               where a.request_id=? order by a.attempt_no""", (request,))]
+    transient = {"HTTP_408", "HTTP_429", "HTTP_500", "HTTP_502", "HTTP_503", "HTTP_504"}
+    if len(statuses) == int(count) and set(statuses) <= transient:
+        return {"requestId": request, "statuses": statuses, "finishedAtMs": finished}
+    return None
+
+
+def trial_runner(concurrency, external_retries):
+    slots = threading.BoundedSemaphore(concurrency)
+
+    def run(directory, case, stage, parent, mode, profile, real):
+        retries = directory.parents[2]/"retries"/directory.parent.name/directory.name
+        while True:
+            with slots:
+                audit = trial(directory, case, stage, parent, mode, profile, real)
+            if not real or not external_retries:
+                return audit
+            failure = provider_abort(directory, audit)
+            if failure is None:
+                return audit
+            retries.mkdir(parents=True, exist_ok=True)
+            number = len(list(retries.glob("attempt-*"))) + 1
+            failure["attempt"] = number
+            if number > external_retries:
+                bench.write_json(directory/"external-retry-exhausted.json", failure)
+                return audit
+            backup = retries/f"attempt-{number:02d}"
+            wait_seconds = 60 * 2**(number - 1)
+            retry_at = failure["finishedAtMs"]/1000 + wait_seconds
+            bench.write_json(directory/"external-retry.json", {**failure, "retryAtEpochSeconds": retry_at})
+            print("EXTERNAL_RETRY", directory.relative_to(directory.parents[2]), failure["statuses"], number, flush=True)
+            time.sleep(max(0, retry_at - time.time()))
+            directory.rename(backup)
+
+    return run
+
+
+def waves(out, original, image, profile, real, assignments, *, concurrency=4, external_retries=0):
     out.mkdir(exist_ok=True)
     names = list(assignments)
     tracks = {}
+    run_trial = trial_runner(concurrency, external_retries)
     for start in range(0, len(names), 2):
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            jobs = {n:pool.submit(track, out/n, original, image, profile, real, assignments[n])
+            jobs = {n:pool.submit(track, out/n, original, image, profile, real, assignments[n], run_trial)
                     for n in names[start:start+2]}
             tracks.update({n:job.result() for n,job in jobs.items()})
     return tracks
@@ -239,6 +291,8 @@ def main():
     parser.add_argument("--profile", type=Path, default=PROFILE)
     parser.add_argument("--reference", type=Path, default=REFERENCE)
     parser.add_argument("--allow-real-model", action="store_true")
+    parser.add_argument("--service-concurrency", type=int, choices=range(1, 5), default=4)
+    parser.add_argument("--external-retries", type=int, choices=range(5), default=0)
     args = parser.parse_args()
     batch = args.batch.resolve()
     profile = args.profile.resolve()
@@ -273,7 +327,8 @@ def main():
             fixed, source = fixture.fixed_material(batch, original, reference, profile)
             controls = fixture.grader_controls(batch/"controls",stage_case(original,4,frozen["image"]),reference,source)
             out = batch/"fixed"
-            tracks = waves(out,original,frozen["image"],fixed,False,plan["scripted"])
+            tracks = waves(out, original, frozen["image"], fixed, False, plan["scripted"],
+                           concurrency=args.service_concurrency)
             compared = check_fixed(out,plan["scripted"],tracks)
             ready = {"status":"READY", "mode":"scripted", "planSha256":bench.file_digest(plan_file),
                      "referenceSha256":bench.file_digest(reference),"fixedArmsChecked":compared,
@@ -292,8 +347,11 @@ def main():
                     if key:
                         os.environ["OPENCODE_GO_API_KEY"] = key
             check(os.environ.get("OPENCODE_GO_API_KEY"), "真实模型服务缺少 OpenCode Go 凭据")
-            tracks = waves(batch/"real",original,frozen["image"],profile,True,plan["real"])
-            bench.write_json(batch/"grading-receipts.json",{"tracks":tracks,"planSha256":ready["planSha256"]})
+            check(args.service_concurrency <= plan["maxServices"], "正式并发超过冻结计划上限")
+            tracks = waves(batch/"real",original,frozen["image"],profile,True,plan["real"],
+                           concurrency=args.service_concurrency, external_retries=args.external_retries)
+            bench.write_json(batch/"grading-receipts.json", {"tracks": tracks, "planSha256": ready["planSha256"],
+                             "serviceConcurrency": args.service_concurrency, "externalRetries": args.external_retries})
 
 
 if __name__ == "__main__":

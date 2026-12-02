@@ -54,3 +54,5 @@ python3 -B eval/cases/inventory-replay/handoff.py prepare --batch eval/results/2
 `long-report.json` 的阶段评分按本次请求受理的 Run ID 关联 Verifier。该通用报告的 Session 清单、Run 进展与用量覆盖整份 Trace，配对成本使用本分支 `receipt.json` 的增量。
 
 服务退出、工作区快照和判分已归档后，驱动清理试次的临时工作区。遇到宿主权限不足时，用同一个 Python 镜像清理容器生成的文件。若已归档的旧试次仅因这项清理失败中断，重启批次会补做清理，保留原终态结果并继续下一个 Session。
+
+正式驱动接受 `--service-concurrency` 作为同时运行的服务上限。设定 `--external-retries` 后，驱动在 Trace 中核对导致中止的同一个模型请求。只有其全部尝试均被供应商限流或因可重试的 HTTP 错误失败时，才等待后从该分支的原交接点重跑。旧回执和判分完整保留在 `retries/`，已完成的同对分支沿用原回执。
