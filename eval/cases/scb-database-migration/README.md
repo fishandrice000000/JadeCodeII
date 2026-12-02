@@ -88,6 +88,12 @@ python3 -B "$suite/paired_curation.py" --runtime-root "$runtime_30" --output "$b
 python3 -B "$suite/curator_budget_report.py" --trial "$batch/C30-1" --output "$batch/C30-1-budget.json"
 ```
 
+### 跨条目清理与长期规则
+
+[桌面发行交接夹具](curator_release_fixture.py)提供独立于 SQLite 迁移题的第三个配对。从当前 SQLite 结构新建任务，写入 15 条原始用户消息、含 10 个主题的 V36 基线，以及 #13–15 的 3 条冻结事实。基线同时含共享与 Workspace 规则、4 处已经失效的动作和 6 个背景主题。每场独占 Workspace 和 SQLite。固定模型读材料、同轮编辑 4 项，下一轮提交修订 4。真实模型通过相同的服务入口自主整理。
+
+三对试验采用两个迁移配对和一个桌面发行配对。每对两组的短编辑提示、工具、额度和冻结内容一致，仅替换搜索指引。先封存判分口径，用历史六场校准，再对匿名发布正文和读取提示评分。解盲后检查搜索命中的条目是否得到精读、修改，以及工具错误与 token。采用条件见本地 Spec 12 第 9 节。
+
 ## J3 与历史 J2 的直接对照
 
 [长场入口](pilot.py)在 `jade-only` 下用 `--baseline-j2 <历史批次>/long/J2` 指定已归档的 v8 直接对照，登记新试次为 J3。其余输入仍包括 `--case`、`--preflight`、`--batch` 和显式运行模式。原有 `--historical` 入口用于 J1→J2。两种基线选项互斥。
