@@ -22,7 +22,8 @@ PROFILE_SHA256 = "5f2760cc50227b87f25c1ac85d384fbd7b93ed00ab294a63785ef403619cb1
 # 固定生产组装结果，只归一化随试次分配的 Workspace 绝对路径；路由按数据库模型来源独立核对。
 BASELINE_PIN = "9776fa31eeb7b2163e701f43b24c7e6a85a1ffd63bec862f1a2e2efb349be080"
 EXTRACTOR_PIN = "4814279340a519015369c75e384e5ebb25ae42107902cf3e69a35828fc836c7e"
-CURATOR_FIRST_PIN = "4c0cd7d0b015cd5df9c3ddd868f8562803f49e6df0b428af27c66414fb5dce00"
+CURATOR_FIRST_PIN = "ebbfb5c4a5860140cfb0a0f617ce5a072a554159a34ca1304f76a170a3d9fd85"
+ARCHIVED_V9_FIRST_PIN = "4c0cd7d0b015cd5df9c3ddd868f8562803f49e6df0b428af27c66414fb5dce00"
 # 只读复算时使用原 C1 归档当时的目录和正文摘要。
 ARCHIVED_V8_PINS = ("2a16703be30d02d1856fd26b1c923aeb8c49a3c3e85be3e2730f21b3b26f95da",
                     "7cb8c69e11c04fba66a75cddfce8b48b4ec07cfd6e06381b9154f7466c10e1f9")
@@ -47,6 +48,23 @@ def fixture_digest(value, workspace):
 def check_prompt(snapshot, workspace, expected):
     parts = {key: snapshot[key] for key in ("systemInstructions", "messages", "tools")}
     checked(fixture_digest(parts, workspace) == expected, "输入与预登记的未提示答案版本不匹配")
+
+
+def check_turn_allowance(sent, limit):
+    first = sent[1]
+    previous_history = []
+    for turn, snapshot in sorted(sent.items()):
+        checked(1 <= turn <= limit, f"T{turn} 超出冻结的 {limit} 轮额度")
+        text = f"【Harness 轮次】当前第 {turn}/{limit} 轮。本次仍可回复，回复后最多还可回复 {limit - turn} 轮。"
+        hint = {"role": "USER", "source": "HARNESS", "content": [{"type": "text", "text": text}]}
+        messages = snapshot["messages"]
+        harness_messages = [message for message in messages if message.get("source") == "HARNESS"]
+        checked(messages and messages[-1] == hint and harness_messages == [first["messages"][0], hint],
+                f"T{turn} 的目录、轮次提示位置或剩余额度有误")
+        history = messages[:-1]
+        checked(snapshot["systemInstructions"] == first["systemInstructions"]
+                and history[:len(previous_history)] == previous_history, f"T{turn} 的系统指令或已有历史发生变化")
+        previous_history = history
 
 
 def select_memory(source_items, workspace):
@@ -260,7 +278,7 @@ def visible_in_next_input(call, next_input):
     return False
 
 
-def report(output, database, mode, *, frozen_material_sha=None):
+def report(output, database, mode, *, frozen_material_sha=None, first_pin=CURATOR_FIRST_PIN):
     with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
         requests = [dict(row) for row in db.execute("""SELECT a.purpose,a.request_id,a.attempt_no,
@@ -272,7 +290,11 @@ def report(output, database, mode, *, frozen_material_sha=None):
                 else "deepseek:opencode-go:deepseek-v4.1-flash"), "数据库模型来源不符")
         schema, = db.execute("pragma user_version").fetchone()
         checked(schema in {8, 9}, f"未知的 C1 归档格式 {schema}")
-        baseline_pin, first_pin = ARCHIVED_V8_PINS if schema == 8 else (BASELINE_PIN, CURATOR_FIRST_PIN)
+        baseline_pin = BASELINE_PIN
+        if schema == 8:
+            baseline_pin, first_pin = ARCHIVED_V8_PINS
+        else:
+            checked(first_pin in {CURATOR_FIRST_PIN, ARCHIVED_V9_FIRST_PIN}, "C1 首轮提示摘要未登记")
         revision = "NULL AS draft_revision" if schema == 8 else "draft_revision"
         curators = [dict(row) for row in db.execute(f"""SELECT id,base_version,frozen_materials,review_progress,
              submission_snapshot,{revision},publication_status,status,status_reason,publication_reason,published_version
@@ -316,6 +338,9 @@ def report(output, database, mode, *, frozen_material_sha=None):
         if curators:
             checked(1 in sent, "Curator 首轮缺少模型尝试")
             check_prompt(sent[1], workspace, first_pin)
+            if first_pin == CURATOR_FIRST_PIN:
+                limit, = db.execute("SELECT reply_limit FROM curator_runs WHERE id=?", (curators[0]["id"],)).fetchone()
+                check_turn_allowance(sent, limit)
             if schema == 9:
                 check_memory_tools(sent[1], curator=True)
                 directory = sent[1]["messages"][0]["content"][0]["text"]
@@ -398,7 +423,9 @@ def main():
         database = output / "state/jadecodeii.db"
         service = json.loads((output / "service.json").read_text())
         model_mode = "scripted" if service["model"]["type"] == "scripted" else "real"
-        result = report(output, database, model_mode)
+        fixture = bench.read_json(output / "fixture.json")
+        result = report(output, database, model_mode,
+                        first_pin=fixture.get("curatorFirstInputSha256", ARCHIVED_V9_FIRST_PIN))
         print(json.dumps(result, ensure_ascii=False, indent=2))
         if not result["curatorTerminal"]:
             return 2
@@ -411,6 +438,7 @@ def main():
     result = {"mode": mode, "infraComplete": False}
     try:
         seed_receipt, before = seed(database, args.source, workspace)
+        seed_receipt["curatorFirstInputSha256"] = CURATOR_FIRST_PIN
         bench.write_json(output / "fixture.json", seed_receipt)
         bench.write_json(output / "baseline-memory.json", before)
         checked(bench.file_digest(args.profile) == PROFILE_SHA256, "J1 的有效配置摘要不匹配")

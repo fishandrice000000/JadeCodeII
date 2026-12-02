@@ -54,7 +54,8 @@ public final class StandardMemoryCurator implements MemoryCurator {
     }
 
     /**
-     * 执行或续跑一轮整理。已接受的提交直接交给 Task Maintainer 继续发布。
+     * 执行或续跑一轮整理。新请求在回执后显示当前冻结额度，重试复用原请求。
+     * 已接受的提交直接交给 Task Maintainer 继续发布。
      *
      * @param context 冻结的基线、摘要和笔记
      * @return 已通过工具校验的提交，未提交或额度耗尽时为空
@@ -72,18 +73,22 @@ public final class StandardMemoryCurator implements MemoryCurator {
         TaskCuratorTools tools = new TaskCuratorTools(context, budget);
         tools.restore(checkpoint.draft(), checkpoint.readProgress());
         Optional<ModelProgress> lastTurn = checkpoint.lastTurn();
+        long nextTurn = lastTurn.map(progress -> progress.request().turnNumber()).orElse(1L);
         List<Message> messages = new ArrayList<>(lastTurn
                 .map(progress -> progress.request().input().messages())
                 .orElseGet(() -> List.of(new Message(Message.Role.USER,
                         List.of(new TextBlock(TaskCurationPrompts.briefing(context))),
                         Optional.of(SessionMessage.Source.HARNESS)))));
+        // 恢复时保留请求快照，只从后续对话的工作副本摘去原请求的轮次提示。
+        if (lastTurn.isPresent() && messages.getLast().equals(turnNotice(nextTurn, budget.turnLimit()))) {
+            messages.removeLast();
+        }
         String taskId = context.base().taskId();
         ModelInput.Options options = new ModelInput.Options(budget.modelOptions().provider(),
                 budget.modelOptions().model(),
                 Optional.of("task-curation-" + taskId + "-" + runId), budget.modelOptions().maxOutputTokens(),
                 budget.modelOptions().reasoningEffort());
         int toolCalls = checkpoint.toolCalls();
-        long nextTurn = lastTurn.map(progress -> progress.request().turnNumber()).orElse(1L);
         for (long turn = nextTurn; turn <= budget.turnLimit(); turn++) {
             Optional<ModelProgress> saved = lastTurn;
             lastTurn = Optional.empty();
@@ -92,8 +97,10 @@ public final class StandardMemoryCurator implements MemoryCurator {
                 request = saved.orElseThrow().request();
             } else {
                 tools.promotePendingReads();
+                List<Message> requestMessages = new ArrayList<>(messages);
+                requestMessages.add(turnNotice(turn, budget.turnLimit()));
                 ModelInput input = new ModelInput(options, TaskCurationPrompts.systemInstructions(budget),
-                        List.copyOf(messages), tools.definitions());
+                        requestMessages, tools.definitions());
                 int estimatedTokens = ModelInputTokenEstimator.estimateInput(input);
                 if (estimatedTokens > budget.inputWindowTokens()) {
                     return abort(runId, "Memory Curator 输入超过窗口: " + estimatedTokens + " / "
@@ -153,6 +160,19 @@ public final class StandardMemoryCurator implements MemoryCurator {
             }
         }
         return abort(runId, "Memory Curator turn 额度耗尽: " + budget.turnLimit());
+    }
+
+    /**
+     * 生成当前请求末尾的 Harness 轮次提示，区分本次回复与以后的可用轮次。
+     *
+     * @param turn 当前逻辑 Turn，从一开始
+     * @param limit 此 Curator Run 冻结的 Turn 上限
+     * @return 随该请求持久化的独立文本消息
+     */
+    private static Message turnNotice(long turn, int limit) {
+        String text = "【Harness 轮次】当前第 " + turn + "/" + limit + " 轮。本次仍可回复，回复后最多还可回复 "
+                + (limit - turn) + " 轮。";
+        return new Message(Message.Role.USER, List.of(new TextBlock(text)), Optional.of(SessionMessage.Source.HARNESS));
     }
 
     /**

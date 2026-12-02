@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.jadecode.harness.model.ModelCalls;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.jadecode.harness.model.ContentBlock;
@@ -24,6 +25,8 @@ import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.model.TokenUsage;
 import com.jadecode.harness.task.MemoryCurator.CurationContext;
 import com.jadecode.harness.task.MemoryCurator.CurationSubmission;
+import com.jadecode.harness.task.MemoryCurator.SummaryMaterial;
+import com.jadecode.harness.session.SessionMessage.Source;
 import com.jadecode.harness.task.TaskMaintenanceSettings.CurationSettings;
 import com.jadecode.harness.task.TaskStore.MemoryFact;
 import com.jadecode.harness.task.TaskStore.MemoryItem;
@@ -35,7 +38,6 @@ import com.jadecode.harness.tool.ToolResult;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -203,45 +205,187 @@ class StandardMemoryCuratorTest {
     }
 
     /**
-     * 重新打开数据库，使用原请求和累计尝试数继续整理，并复用之前已提交的材料回执。
+     * 让固定模型跑满三十个 Turn，逐次确认每份请求末尾只有当轮额度，旧历史仍是相同前缀。
+     *
+     * @throws Exception 整理被中断
+     */
+    @Test
+    void showsOneRemainingTurnNoticePerRequestThroughTurnThirty() throws Exception {
+        List<Success> replies = new ArrayList<>();
+        for (int turn = 1; turn < 30; turn++) {
+            replies.add(reply(readCall("read-" + turn, "note:note-1")));
+        }
+        replies.add(reply(submitCall("submit", "note:note-1")));
+        var adapter = new CurationAdapter(replies);
+        var budget = new CurationSettings(30, 1, 100_000, 0, 0, 0, "整理 Task 记忆。", settings().modelOptions());
+        assertTrue(curate(adapter, budget).isPresent());
+        List<ModelInput> inputs = adapter.inputs();
+        assertEquals(30, inputs.size());
+        List<Message> history = List.of();
+        for (int index = 0; index < inputs.size(); index++) {
+            ModelInput input = inputs.get(index);
+            assertTurnNotice(input, index + 1, 30);
+            assertEquals(inputs.getFirst().systemInstructions(), input.systemInstructions());
+            assertEquals(history, input.messages().subList(0, history.size()));
+            history = input.messages().subList(0, input.messages().size() - 1);
+        }
+    }
+
+    /**
+     * 重新打开数据库，使用原请求和累计尝试次数继续，在原三轮额度内处理双编辑回执并提交。
      *
      * @throws Exception 搭建持久执行上下文或模型调用失败
      */
     @Test
     void resumesFixedTurnWithPersistedMaterialProgress() throws Exception {
         Path file = folder.resolve("curator-recovery.db");
-        var interruptedRequest = new AtomicReference<ModelRequest>();
+        List<ModelRequest> sent = new ArrayList<>();
+        List<Integer> attempts = new ArrayList<>();
+        CurationContext context = context();
+        var frozen = new CurationSettings(3, 3, 100_000, 0, 0, 0, "原始指令", settings().modelOptions());
         try (SqliteDatabase database = SqliteDatabase.open(file)) {
             TaskSessions.create(database, folder.resolve("workspace"));
             ModelAdapter model = (request, attempt, updates) -> {
+                sent.add(request);
+                attempts.add(attempt);
+                assertEquals(request,
+                        database.curatorRunStore().open(context, frozen).lastTurn().orElseThrow().request());
                 if (request.turnNumber() == 1) {
+                    if (attempt == 1) {
+                        return new Failure(FailureKind.REQUEST_FAILED, true, "临时断流", Optional.empty());
+                    }
                     return reply(readCall("read-1", "note:note-1"));
                 }
-                interruptedRequest.set(request);
                 throw new InterruptedException("模拟服务停止");
             };
-            var curator = new StandardMemoryCurator(new ModelCalls(model, database.modelAttemptStore()), settings(),
+            var curator = new StandardMemoryCurator(new ModelCalls(model, database.modelAttemptStore()), frozen,
                     database.curatorRunStore());
-            assertThrows(InterruptedException.class, () -> curator.curate(context()));
+            assertThrows(InterruptedException.class, () -> curator.curate(context));
         }
         try (SqliteDatabase database = SqliteDatabase.open(file)) {
-            var changedSettings = new CurationSettings(1, 1, 100_000, 0, 0, 0,
+            var changedSettings = new CurationSettings(30, 1, 100_000, 0, 0, 0,
                     "重启后使用另一配置", settings().modelOptions());
             ModelAdapter model = (request, attempt, updates) -> {
-                assertEquals(interruptedRequest.get(), request);
-                assertEquals(2, attempt);
-                return reply(submitCall("submit-1", "note:note-1"));
+                sent.add(request);
+                attempts.add(attempt);
+                assertEquals(request, database.curatorRunStore().open(context, changedSettings)
+                        .lastTurn().orElseThrow().request());
+                if (request.turnNumber() == 2) {
+                    assertTrue(textOf(request.input()).contains("唯一材料正文标记-XYZ"));
+                    ObjectNode add = JsonNodeFactory.instance.objectNode().put("kind", "add").put("scope", "shared")
+                            .put("topic", "规则").put("readWhen", "检查规则时读").put("text", "保留原始依据");
+                    add.putArray("evidenceSequences").add(1);
+                    add.putArray("sourceMaterials").add("note:note-1");
+                    return reply(new ToolCallBlock("edit-a", "edit_task_memory", add),
+                            new ToolCallBlock("edit-b", "edit_task_memory", add.deepCopy().put("topic", "另一规则")));
+                }
+                List<Message> messages = request.input().messages();
+                assertEquals(new ToolResultContent("edit-a", "草稿已保存，draftRevision=1，shared / 规则 — 检查规则时读"),
+                        messages.get(messages.size() - 3).content().getFirst());
+                assertEquals(new ToolResultContent("edit-b", "草稿已保存，draftRevision=2，shared / 另一规则 — 检查规则时读"),
+                        messages.get(messages.size() - 2).content().getFirst());
+                var submit = submitCall("submit-1", "note:note-1");
+                return reply(new ToolCallBlock(submit.providerCallId(), submit.name(),
+                        submit.arguments().deepCopy().put("draftRevision", 2)));
             };
             var curator = new StandardMemoryCurator(new ModelCalls(model, database.modelAttemptStore()),
                     changedSettings, database.curatorRunStore());
-            assertEquals(List.of("note:note-1"), curator.curate(context()).orElseThrow().reviewedMaterials());
+            assertEquals(List.of("note:note-1"), curator.curate(context).orElseThrow().reviewedMaterials());
+            assertEquals(List.of(1L, 1L, 2L, 2L, 3L), sent.stream().map(ModelRequest::turnNumber).toList());
+            assertEquals(List.of(1, 2, 1, 2, 1), attempts);
+            assertEquals(sent.get(0), sent.get(1));
+            assertEquals(sent.get(2), sent.get(3));
+            for (ModelRequest request : sent) {
+                assertTurnNotice(request.input(), request.turnNumber(), 3);
+                assertEquals(sent.getFirst().input().systemInstructions(), request.input().systemInstructions());
+            }
             assertEquals(List.of("task-1"), database.taskStore().tasksWithPendingMaintenance());
-            var replay = database.curatorRunStore().readReplayAfter(interruptedRequest.get().runId(), 0);
+            var replay = database.curatorRunStore().readReplayAfter(sent.getFirst().runId(), 0);
             assertEquals(1, replay.stream().filter(entry -> entry.recordKind().equals("submission")).count());
             long lastPosition = replay.getLast().commitPosition();
             assertEquals(1, replay.stream().filter(entry -> entry.commitPosition() == lastPosition)
                     .map(entry -> entry.createdAt()).distinct().count());
         }
+    }
+
+    /**
+     * 核对适配器收到的最后一条 Harness 消息与当前额度一致，且之前的消息中没有旧轮次提示。
+     *
+     * @param input 实际送到模型的输入
+     * @param turn 当前逻辑 Turn
+     * @param limit 本轮冻结的 Turn 上限
+     */
+    private static void assertTurnNotice(ModelInput input, long turn, int limit) {
+        String prefix = "【Harness 轮次】";
+        String text = prefix + "当前第 " + turn + "/" + limit + " 轮。本次仍可回复，回复后最多还可回复 "
+                + (limit - turn) + " 轮。";
+        assertEquals(new Message(Message.Role.USER, List.of(new TextBlock(text)), Optional.of(Source.HARNESS)),
+                input.messages().getLast());
+        assertEquals(1, input.messages().stream().flatMap(message -> message.content().stream())
+                .filter(TextBlock.class::isInstance).map(TextBlock.class::cast)
+                .filter(block -> block.text().startsWith(prefix)).count());
+        assertFalse(input.systemInstructions().contains(prefix));
+    }
+
+    /**
+     * 把系统示例中的三个原生参数原样交给工具，核对成功回执和删除项分别漏写字段、来源时的失败阶段。
+     *
+     * @throws Exception 示例不是有效的 JSON
+     */
+    @Test
+    void executablePromptExampleSuppliesEachEditsTopicAndMaterial() throws Exception {
+        String source = "rollout:rollout-7";
+        var shared = Scope.shared();
+        var base = new TaskSnapshot("task-1", 8, 8, new TaskDefinition("维护帮助站", List.of()), List.of(
+                new MemoryItem("帮助站发布规则", shared, "发布时读", "必须检查站内链接", List.of(41L)),
+                new MemoryItem("接入断链检查", shared, "部署时读", "需要接入检查", List.of(42L))), List.of());
+        var request = new TaskStore.RolloutRequest("rollout-7", "task-1",
+                new TaskStore.HistoryRange("session-1", 42, 86), 8, 16_000, false);
+        var summary = new TaskStore.RolloutSummary("rollout-7",
+                List.of(new MemoryFact("检查已接入", shared, "流水线已启用断链检查", List.of(86L))));
+        var context = new CurationContext(base, List.of(new SummaryMaterial(request, folder, summary)), List.of());
+        String prompt = TaskCurationPrompts.systemInstructions(settings());
+        assertTrue(prompt.contains("安排可选编辑时，可以给提交退回后的修订和再次提交留出轮次。"));
+        var parser = new ObjectMapper();
+        var matcher = Pattern.compile("(?m)^(edit_task_memory|submit_task_memory)\n(\\{.*\\})$").matcher(prompt);
+        List<ToolCallBlock> calls = new ArrayList<>();
+        while (matcher.find()) {
+            calls.add(new ToolCallBlock("example-" + calls.size(), matcher.group(1),
+                    parser.readValue(matcher.group(2), ObjectNode.class)));
+        }
+        assertEquals(List.of("edit_task_memory", "edit_task_memory", "submit_task_memory"),
+                calls.stream().map(ToolCallBlock::name).toList());
+
+        var tools = new TaskCuratorTools(context, settings());
+        tools.execute(readCall("material", source));
+        tools.promotePendingReads();
+        ToolResult updated = tools.execute(calls.getFirst());
+        assertEquals(ToolResult.Status.SUCCESS, updated.status());
+        assertTrue(prompt.contains(updated.output()));
+        var revisionOne = tools.draft();
+        var remove = calls.get(1);
+        var incomplete = remove.arguments().deepCopy();
+        incomplete.remove("topic");
+        ToolResult missingTopic = tools.execute(new ToolCallBlock("missing-topic", remove.name(), incomplete));
+        assertEquals(ToolResult.Status.FAILURE, missingTopic.status());
+        assertTrue(missingTopic.output().contains("topic"));
+        assertEquals(revisionOne, tools.draft());
+
+        incomplete = remove.arguments().deepCopy();
+        incomplete.remove("sourceMaterials");
+        assertEquals(ToolResult.Status.SUCCESS,
+                tools.execute(new ToolCallBlock("missing-source", remove.name(), incomplete)).status());
+        ToolResult missingSource = tools.execute(calls.getLast());
+        assertEquals(ToolResult.Status.FAILURE, missingSource.status());
+        assertTrue(missingSource.output().contains("接入断链检查"));
+        assertTrue(missingSource.output().contains("86"));
+
+        tools.restore(revisionOne, tools.readProgress());
+        ToolResult removed = tools.execute(remove);
+        assertEquals(ToolResult.Status.SUCCESS, removed.status());
+        assertTrue(prompt.contains(removed.output()));
+        assertEquals(ToolResult.Status.SUCCESS, tools.execute(calls.getLast()).status());
+        assertEquals(List.of(source), tools.submission().orElseThrow().reviewedMaterials());
     }
 
     /**

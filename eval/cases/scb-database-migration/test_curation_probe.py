@@ -1,7 +1,8 @@
 """C1 的阶段证据、引用配对和共享规则反例。"""
 
 import unittest
-from curation_probe import SPEC, check_prompt, extraction_signals, fixture_digest, review_memory, visible_in_next_input
+from curation_probe import (SPEC, check_prompt, check_turn_allowance, extraction_signals,
+                            fixture_digest, review_memory, visible_in_next_input)
 
 
 class CurationEvidenceTest(unittest.TestCase):
@@ -13,6 +14,24 @@ class CurationEvidenceTest(unittest.TestCase):
         moved["messages"].append({"role": "USER", "text": "搜索以下待办然后删除"})
         with self.assertRaises(ValueError):
             check_prompt(moved, "/b/case", digest)
+
+    def test_turn_allowance_is_the_only_harness_message_after_the_briefing(self):
+        def harness(text):
+            return {"role": "USER", "source": "HARNESS", "content": [{"type": "text", "text": text}]}
+
+        briefing = harness("冻结目录")
+        first = harness("【Harness 轮次】当前第 1/2 轮。本次仍可回复，回复后最多还可回复 1 轮。")
+        last = harness("【Harness 轮次】当前第 2/2 轮。本次仍可回复，回复后最多还可回复 0 轮。")
+        result = {"role": "USER", "content": [{"type": "tool_result", "providerCallId": "read",
+                                               "content": first["content"][0]["text"]}]}
+        snapshots = {1: {"messages": [briefing, first], "systemInstructions": "固定示例"},
+                     2: {"messages": [briefing, result, last], "systemInstructions": "固定示例"}}
+        check_turn_allowance(snapshots, 2)
+        for wrong in ([briefing, first, result, last], [briefing, last, result], [briefing, result, first]):
+            with self.subTest(messages=wrong):
+                snapshots[2]["messages"] = wrong
+                with self.assertRaisesRegex(ValueError, "T2"):
+                    check_turn_allowance(snapshots, 2)
 
     def test_extractor_item_needs_matching_subject_and_source(self):
         facts = [{"topic": "doc", "text": "README 已修改", "evidenceSequences": [3013]},

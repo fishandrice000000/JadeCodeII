@@ -86,7 +86,9 @@ def read_result(output, mode):
     probe.checked(fixture["materialSourceSha256"] == MATERIAL_DB_PIN and fixture["materialSha256"] == MATERIAL_PIN
                   and fixture["baselineSha256"] == probe.BASELINE_PIN and fixture["profileSha256"] == probe.PROFILE_SHA256,
                   "Fixture receipt is not bound to the paired Curator baseline")
-    result = probe.report(output, database, mode, frozen_material_sha=MATERIAL_PIN)
+    # 已登记的配对服务均使用当时的系统指令，v8 的首轮摘要由归档格式决定。
+    result = probe.report(output, database, mode, frozen_material_sha=MATERIAL_PIN,
+                          first_pin=probe.ARCHIVED_V9_FIRST_PIN)
     result.update(settings)
     probe.checked(result["curatorTerminal"] and result["modelAttempts"], "No completed production Curator trial")
     expected = ("opencode-go", "deepseek-v4.1-flash") if mode == "real" else ("scripted", "scripted-model")
