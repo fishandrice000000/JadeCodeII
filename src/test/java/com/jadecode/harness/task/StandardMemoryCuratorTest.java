@@ -394,7 +394,7 @@ class StandardMemoryCuratorTest {
         }
     }
 
-    /** 审阅清单包含来源材料时，删除项自身漏掉来源仍会在正式提交时收到主题和缺乏依据的证据号。 */
+    /** 删除基线条目的依据缺少来源时先提醒，仍未修正便提交时，正式校验会退回该主题。 */
     @Test
     void requiresTheRemovalToAttributeItsNewEvidenceAtSubmission() {
         try (SqliteDatabase database = SqliteDatabase.open(folder.resolve("curator.db"))) {
@@ -406,8 +406,11 @@ class StandardMemoryCuratorTest {
             var remove = JsonNodeFactory.instance.objectNode().put("kind", "remove").put("scope", "shared")
                     .put("topic", "接入断链检查").put("reason", "检查已启用");
             remove.putArray("evidenceSequences").add(86);
-            assertEquals(ToolResult.Status.SUCCESS,
-                    tools.execute(new ToolCallBlock("remove", TaskCuratorTools.EDIT_TASK_MEMORY, remove)).status());
+            ToolResult saved = tools.execute(new ToolCallBlock("remove", TaskCuratorTools.EDIT_TASK_MEMORY, remove));
+            assertEquals(ToolResult.Status.SUCCESS, saved.status());
+            assertTrue(saved.output().contains("已移除"));
+            assertTrue(saved.output().contains("#86") && saved.output().contains(source));
+            assertTrue(saved.output().contains("sourceMaterials"));
             ObjectNode submit = submitCall("submit", source).arguments()
                     .put("baselineVersion", context.base().version()).put("draftRevision", tools.draft().revision());
             ToolResult rejected = tools
@@ -416,6 +419,122 @@ class StandardMemoryCuratorTest {
             assertTrue(rejected.output().contains("接入断链检查"));
             assertTrue(rejected.output().contains("86"));
         }
+    }
+
+    /**
+     * 固定模型在读取笔记的同一回复内编辑一条记忆，下一次编辑才可得到这份材料的来源建议。
+     *
+     * @throws Exception 模型调用中断或测试数据库无法打开
+     */
+    @Test
+    void suggestsOnlyMaterialsAlreadyPresentedInTheEditingRequest() throws Exception {
+        String material = "note:note-1";
+        ObjectNode edit = JsonNodeFactory.instance.objectNode().put("kind", "add").put("scope", "shared")
+                .put("topic", "规则").put("readWhen", "核对时读").put("text", "保留原始依据");
+        edit.putArray("evidenceSequences").add(1);
+        ObjectNode update = edit.deepCopy().put("kind", "update");
+        ObjectNode fixed = update.deepCopy();
+        fixed.putArray("sourceMaterials").add(material);
+        ObjectNode submit = submitCall("final", material).arguments().put("draftRevision", 3);
+        var adapter = new CurationAdapter(List.of(
+                reply(readCall("read", material), new ToolCallBlock("early", TaskCuratorTools.EDIT_TASK_MEMORY, edit)),
+                reply(new ToolCallBlock("later", TaskCuratorTools.EDIT_TASK_MEMORY, update)),
+                reply(new ToolCallBlock("fixed", TaskCuratorTools.EDIT_TASK_MEMORY, fixed),
+                        new ToolCallBlock("final", TaskCuratorTools.SUBMIT_TASK_MEMORY, submit))));
+        CurationSubmission submission = curate(adapter, settings()).orElseThrow();
+        assertEquals(3, adapter.inputs().size());
+        var early = receiptBeforeTurnNotice(adapter.inputs().get(1));
+        assertEquals("early", early.providerCallId());
+        assertTrue(early.content().contains("#1") && early.content().contains("read_material"), early.content());
+        assertFalse(early.content().contains(material), early.content());
+        var later = receiptBeforeTurnNotice(adapter.inputs().get(2));
+        assertEquals("later", later.providerCallId());
+        assertTrue(later.content().contains("#1") && later.content().contains(material), later.content());
+        assertTrue(later.content().contains("sourceMaterials"));
+        assertEquals(List.of(material), submission.edits().getFirst().sourceMaterials());
+    }
+
+    /**
+     * 返回实际模型输入末尾当轮额度前的工具回执。
+     *
+     * @param input 固定模型收到的请求输入
+     * @return 当轮最后一项工具回执
+     */
+    private static ToolResultContent receiptBeforeTurnNotice(ModelInput input) {
+        List<Message> messages = input.messages();
+        return (ToolResultContent) messages.get(messages.size() - 2).content().getFirst();
+    }
+
+    /** 已读材料中的重复证据列出全部候选，已覆盖的序号和本轮未呈现的笔记不会被列为缺失来源。 */
+    @Test
+    void listsOnlyPresentCandidatesForEachMissingNumber() {
+        var shared = Scope.shared();
+        var base = new TaskSnapshot("task-1", 1, 1, new TaskDefinition("目标", List.of()),
+                List.of(new MemoryItem("长期规则", shared, "核对时读", "原文", List.of(1L))), List.of());
+        var notes = List.of(new MemoryNote("used", "session-1", new MemoryFact("已有依据", shared, "记录", List.of(2L))),
+                new MemoryNote("a", "session-1", new MemoryFact("候选甲", shared, "记录", List.of(1L, 3L))),
+                new MemoryNote("b", "session-1", new MemoryFact("候选乙", shared, "记录", List.of(3L))),
+                new MemoryNote("unseen", "session-1", new MemoryFact("另一个候选", shared, "记录", List.of(3L))));
+        var tools = new TaskCuratorTools(new CurationContext(base, List.of(), notes), settings());
+        for (String id : List.of("used", "a", "b")) {
+            tools.execute(readCall(id, "note:" + id));
+        }
+        tools.promotePendingReads();
+        ObjectNode add = JsonNodeFactory.instance.objectNode().put("kind", "add").put("scope", "shared")
+                .put("topic", "发布规则").put("readWhen", "核对时读").put("text", "发布前检查");
+        add.putArray("evidenceSequences").add(1).add(2).add(3);
+        add.putArray("sourceMaterials").add("note:used");
+        ToolResult warning = tools.execute(new ToolCallBlock("add", TaskCuratorTools.EDIT_TASK_MEMORY, add));
+        assertEquals(ToolResult.Status.SUCCESS, warning.status());
+        String text = warning.output();
+        assertTrue(text.contains("#3") && text.contains("note:a") && text.contains("note:b"), text);
+        assertFalse(text.contains("#1") || text.contains("#2") || text.contains("note:unseen"), text);
+        assertEquals(List.of("note:used"), tools.draft().edits().getFirst().sourceMaterials());
+        add.put("kind", "update");
+        ObjectNode unseen = add.deepCopy();
+        unseen.withArray("sourceMaterials").add("note:unseen");
+        String missingRead = tools.execute(new ToolCallBlock("unseen", TaskCuratorTools.EDIT_TASK_MEMORY, unseen))
+                .output();
+        assertTrue(missingRead.contains("read_material") && missingRead.contains("note:unseen"), missingRead);
+        ObjectNode unknown = add.deepCopy();
+        unknown.withArray("sourceMaterials").add("note:unknown");
+        String invalidId = tools.execute(new ToolCallBlock("unknown", TaskCuratorTools.EDIT_TASK_MEMORY, unknown))
+                .output();
+        assertTrue(invalidId.contains("list_materials") && invalidId.contains("note:unknown"), invalidId);
+        add.withArray("sourceMaterials").add("note:b");
+        ToolResult corrected = tools.execute(new ToolCallBlock("fix", TaskCuratorTools.EDIT_TASK_MEMORY, add));
+        assertEquals("草稿已保存，draftRevision=4，shared / 发布规则 — 核对时读", corrected.output());
+
+        ObjectNode remove = JsonNodeFactory.instance.objectNode().put("kind", "remove").put("scope", "shared")
+                .put("topic", "发布规则").put("reason", "取消本轮新增");
+        remove.putArray("evidenceSequences").add(999);
+        ToolResult cancelled = tools.execute(new ToolCallBlock("remove", TaskCuratorTools.EDIT_TASK_MEMORY, remove));
+        assertEquals("草稿已保存，draftRevision=5，shared / 发布规则 — 已移除", cancelled.output());
+        assertTrue(tools.draft().edits().isEmpty());
+    }
+
+    /** 同一基线序号支持本 Workspace，改写到共享作用域时需要额外列入已读的共享来源。 */
+    @Test
+    void warnsOnlyWhenTheNetEditLacksEvidenceForItsScope() {
+        var local = Scope.of(folder);
+        var localNote = new MemoryItem("局部规则", local, "核对时读", "本地检查", List.of(9L));
+        var base = new TaskSnapshot("task-1", 1, 1, new TaskDefinition("目标", List.of()), List.of(localNote), List.of());
+        var shared = new MemoryNote("global", "session-1", new MemoryFact("共享规则", Scope.shared(), "全部检查", List.of(9L)));
+        var tools = new TaskCuratorTools(new CurationContext(base, List.of(), List.of(shared)), settings());
+        tools.execute(readCall("read", "note:global"));
+        tools.promotePendingReads();
+        ObjectNode add = JsonNodeFactory.instance.objectNode().put("kind", "add").put("scope", folder.toString())
+                .put("topic", "发布规则").put("readWhen", "核对时读").put("text", "发布前检查");
+        add.putArray("evidenceSequences").add(9);
+        assertEquals("草稿已保存，draftRevision=1，" + folder + " / 发布规则 — 核对时读",
+                tools.execute(new ToolCallBlock("local", TaskCuratorTools.EDIT_TASK_MEMORY, add)).output());
+        add.put("scope", "shared");
+        ToolResult warning = tools.execute(new ToolCallBlock("shared", TaskCuratorTools.EDIT_TASK_MEMORY, add));
+        assertEquals(ToolResult.Status.SUCCESS, warning.status());
+        assertTrue(warning.output().contains("作用域") && warning.output().contains("note:global"), warning.output());
+        add.put("kind", "update").putArray("sourceMaterials").add("note:global");
+        assertEquals("草稿已保存，draftRevision=3，shared / 发布规则 — 核对时读",
+                tools.execute(new ToolCallBlock("fix", TaskCuratorTools.EDIT_TASK_MEMORY, add)).output());
     }
 
     /**

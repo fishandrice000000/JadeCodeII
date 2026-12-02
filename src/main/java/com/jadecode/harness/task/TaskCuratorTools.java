@@ -58,6 +58,9 @@ final class TaskCuratorTools {
     /** 本轮冻结输入。 */
     private final CurationContext context;
 
+    /** 用于提示本轮净改动证据归属的冻结索引。 */
+    private final TaskCurationEvidence evidence;
+
     /** 整理配置。 */
     private final TaskMaintenanceSettings.CurationSettings settings;
 
@@ -96,6 +99,7 @@ final class TaskCuratorTools {
      */
     TaskCuratorTools(CurationContext context, TaskMaintenanceSettings.CurationSettings settings) {
         this.context = context;
+        this.evidence = new TaskCurationEvidence(context);
         this.settings = settings;
         for (SummaryMaterial material : context.summaries()) {
             String id = TaskMaterialIds.rollout(material.request().id());
@@ -248,11 +252,11 @@ final class TaskCuratorTools {
     }
 
     /**
-     * 修改当前草稿中的一个主题。已受理的其他主题继续留在原修订位置。
+     * 修改当前草稿中的一个主题，并在成功回执里指出容量超额或本条净改动缺少的依据。
      *
      * @param callId 本次调用 ID
      * @param arguments 编辑类型、定位和本条内容
-     * @return 已保存的主题和新修订号
+     * @return 已保存的主题、新修订号及需核对的问题
      * @throws IllegalArgumentException 编辑字段或目标无效
      */
     private ToolResult edit(String callId, ObjectNode arguments) {
@@ -265,6 +269,9 @@ final class TaskCuratorTools {
         List<MemoryItem> edited = candidate.stream().filter(item -> item.scope().equals(scope)
                 && item.topic().equals(edit.topic())).toList();
         List<String> issues = TaskMemoryEditor.capacityIssues(candidate.size(), edited);
+        // 删掉本轮新增项或抄回基线会抵消净改动，此时没有待发布的依据要核对。
+        next.edits().stream().filter(net -> net.scope().equals(scope) && net.topic().equals(edit.topic()))
+                .findFirst().ifPresent(net -> issues.addAll(evidence.advice(net, presentedMaterials)));
         String route = edited.isEmpty() ? "已移除" : edited.getFirst().readWhen();
         draft = next;
         return success(callId, "草稿已保存，draftRevision=" + draft.revision() + "，"

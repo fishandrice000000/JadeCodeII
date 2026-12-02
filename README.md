@@ -67,7 +67,7 @@ Executor 在 Run 开始、重新装入上下文和成功压缩后刷新 Task 目
 
 两个角色都用 `search_task_memory(query, scope?, version?)` 按 rg 默认正则逐行搜索 topic、readWhen 和正文。运行本地服务的宿主机需要能从 PATH 调用 `rg`。Executor 默认查发起调用的请求所见版本和目录范围，可指定历史版本或用 `scope=all` 查其他 Workspace。回执按作用域列出完整命中条目的主题和读取提示。超限时显示命中数和已显示数，可缩小表达式或限定作用域。
 
-Extractor 从冻结的历史区间提炼事实。Curator 首轮收到 Task 目标、硬约束、冻结版本、各 Session 覆盖区间及全部作用域的短目录。它按需精读旧主题，用 `list_materials`、`read_material` 审阅材料，逐条用 `edit_task_memory` 增删改。之后的搜索与精读反映本轮私有草稿，`search_task_memory(query=".", scope="all")` 可重看最新目录。每次受理编辑与回执在同一 SQLite 事务落盘，重启后按原修订继续。
+Extractor 从冻结的历史区间提炼事实。Curator 首轮收到 Task 目标、硬约束、冻结版本、各 Session 覆盖区间及全部作用域的短目录。它按需精读旧主题，用 `list_materials`、`read_material` 审阅材料，逐条用 `edit_task_memory` 增删改。之后的搜索与精读反映本轮私有草稿，`search_task_memory(query=".", scope="all")` 可重看最新目录。每次受理编辑与回执在同一 SQLite 事务落盘，重启后按原修订继续。若这条编辑的证据缺少来源，成功回执列出待核对的证据号，并在已完整呈现的材料中提示候选。Curator 可自行安排修正；正式提交会复核所有来源。
 
 `submit_task_memory(baselineVersion, draftRevision, reviewedMaterials)` 提交已保存的草稿。发布候选在所有作用域合计最多 **100 条**，每条正文最多 **1,500 个 Unicode 码点**。草稿可以暂时超额。退回回执指出问题主题、实际长度和超出量，或还需减少的条数。Curator 修正相关条目后重新提交修订号。Harness 复核已进入模型输入的材料与证据，按最终候选一次发布。
 

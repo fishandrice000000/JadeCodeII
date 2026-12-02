@@ -2,20 +2,12 @@ package com.jadecode.harness.task;
 
 import com.jadecode.harness.task.MemoryCurator.CurationContext;
 import com.jadecode.harness.task.MemoryCurator.CurationSubmission;
-import com.jadecode.harness.task.MemoryCurator.SummaryMaterial;
 import com.jadecode.harness.task.TaskStore.MemoryEdit;
-import com.jadecode.harness.task.TaskStore.MemoryFact;
 import com.jadecode.harness.task.TaskStore.MemoryItem;
-import com.jadecode.harness.task.TaskStore.MemoryNote;
-import com.jadecode.harness.task.TaskStore.Scope;
-import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
@@ -59,24 +51,9 @@ public final class TaskCurationValidator {
         if (submission.edits().isEmpty() && reviewed.isEmpty()) {
             throw new IllegalArgumentException("提交至少需要一项改动或一份已审阅材料");
         }
-        Map<String, SummaryMaterial> summaries = new LinkedHashMap<>();
-        for (SummaryMaterial material : context.summaries()) {
-            String id = TaskMaterialIds.rollout(material.request().id());
-            if (summaries.put(id, material) != null) {
-                throw new IllegalArgumentException("rollout 摘要材料重复: " + id);
-            }
-        }
-        Map<String, MemoryNote> notes = new LinkedHashMap<>();
-        for (MemoryNote note : context.notes()) {
-            String id = TaskMaterialIds.note(note.toolCallId());
-            if (notes.put(id, note) != null) {
-                throw new IllegalArgumentException("候选笔记材料重复: " + id);
-            }
-        }
-        Set<String> known = new HashSet<>(summaries.keySet());
-        known.addAll(notes.keySet());
+        TaskCurationEvidence evidence = new TaskCurationEvidence(context);
         for (String materialId : reviewed) {
-            if (!known.contains(materialId)) {
+            if (!evidence.containsMaterial(materialId)) {
                 throw new IllegalArgumentException(DIAGNOSTICS.unknownMaterial(materialId));
             }
         }
@@ -87,62 +64,14 @@ public final class TaskCurationValidator {
                 }
             }
         }
-        Set<Long> baselineEvidence = new HashSet<>();
-        Map<Long, Set<Scope>> baselineEvidenceScopes = new HashMap<>();
-        for (MemoryItem item : context.base().memory()) {
-            baselineEvidence.addAll(item.evidenceSequences());
-            for (Long sequence : item.evidenceSequences()) {
-                baselineEvidenceScopes.computeIfAbsent(sequence, ignored -> new HashSet<>())
-                        .add(item.scope());
-            }
-        }
-        Map<String, Set<Long>> materialEvidence = new HashMap<>();
-        Map<String, Map<Long, Set<Scope>>> materialEvidenceScopes = new HashMap<>();
-        for (Map.Entry<String, SummaryMaterial> entry : summaries.entrySet()) {
-            Set<Long> evidence = new HashSet<>();
-            Map<Long, Set<Scope>> scopes = new HashMap<>();
-            for (MemoryFact item : entry.getValue().summary().items()) {
-                evidence.addAll(item.evidenceSequences());
-                for (Long sequence : item.evidenceSequences()) {
-                    scopes.computeIfAbsent(sequence, ignored -> new HashSet<>()).add(item.scope());
-                }
-            }
-            materialEvidence.put(entry.getKey(), evidence);
-            materialEvidenceScopes.put(entry.getKey(), scopes);
-        }
-        for (Map.Entry<String, MemoryNote> entry : notes.entrySet()) {
-            MemoryFact candidate = entry.getValue().candidate();
-            materialEvidence.put(entry.getKey(), Set.copyOf(candidate.evidenceSequences()));
-            Map<Long, Set<Scope>> scopes = new HashMap<>();
-            for (Long sequence : candidate.evidenceSequences()) {
-                scopes.computeIfAbsent(sequence, ignored -> new HashSet<>()).add(candidate.scope());
-            }
-            materialEvidenceScopes.put(entry.getKey(), scopes);
-        }
-        Set<Path> workspaces = new HashSet<>();
-        for (MemoryItem item : context.base().memory()) {
-            item.scope().workspace().ifPresent(workspaces::add);
-        }
-        for (SummaryMaterial material : context.summaries()) {
-            workspaces.add(material.workspace().toAbsolutePath().normalize());
-            for (MemoryFact item : material.summary().items()) {
-                item.scope().workspace().ifPresent(workspaces::add);
-            }
-        }
-        for (MemoryNote note : context.notes()) {
-            note.candidate().scope().workspace().ifPresent(workspaces::add);
-        }
         Set<String> sourceMaterials = new LinkedHashSet<>();
         for (MemoryEdit edit : submission.edits()) {
             String change = TaskCurationPrompts.scopeLabel(edit.scope()) + " / " + edit.topic();
-            edit.scope().workspace().ifPresent(workspace -> {
-                if (!workspaces.contains(workspace.toAbsolutePath().normalize())) {
-                    throw new IllegalArgumentException(change + " 的作用域不在本轮已知 Workspace 中");
-                }
-            });
-            Set<Long> allowed = new HashSet<>(baselineEvidence);
+            if (!evidence.containsScope(edit.scope())) {
+                throw new IllegalArgumentException(change + " 的作用域不在本轮已知 Workspace 中");
+            }
             for (String materialId : edit.sourceMaterials()) {
-                if (!known.contains(materialId)) {
+                if (!evidence.containsMaterial(materialId)) {
                     throw new IllegalArgumentException(
                             change + ".sourceMaterials: " + DIAGNOSTICS.unknownMaterial(materialId));
                 }
@@ -150,16 +79,19 @@ public final class TaskCurationValidator {
                     throw new IllegalArgumentException(change + ".sourceMaterials 未列入 reviewedMaterials: " + materialId
                             + "。请用 read_material 核对正文，再填写已审阅材料。");
                 }
-                allowed.addAll(materialEvidence.getOrDefault(materialId, Set.of()));
                 sourceMaterials.add(materialId);
             }
-            List<Long> unsupported = edit.evidenceSequences().stream().filter(sequence -> !allowed.contains(sequence))
-                    .toList();
-            if (!unsupported.isEmpty()) {
-                throw new IllegalArgumentException(DIAGNOSTICS.unsupportedEvidence(change, unsupported,
+            TaskCurationEvidence.Support support = evidence.check(edit, edit.sourceMaterials());
+            if (!support.missing().isEmpty()) {
+                throw new IllegalArgumentException(DIAGNOSTICS.unsupportedEvidence(change, support.missing(),
                         edit.sourceMaterials()));
             }
-            validateScopeSupport(edit, baselineEvidenceScopes, materialEvidenceScopes);
+            if (!support.scopeSupported()) {
+                if (edit.scope().workspace().isEmpty()) {
+                    throw new IllegalArgumentException("共享记忆缺少共享范围内的明确依据: " + edit.topic());
+                }
+                throw new IllegalArgumentException("Workspace 记忆缺少适用于该 Workspace 的依据: " + change);
+            }
         }
         List<MemoryItem> memory;
         try {
@@ -185,42 +117,6 @@ public final class TaskCurationValidator {
         }
         return new CurationPlan(memory, List.copyOf(submission.edits()), completedRollouts, incorporatedNotes,
                 reviewedNotes);
-    }
-
-    /**
-     * 按本次改动实际引用的基线条目和来源材料校验作用域。
-     * 共享结论必须引用共享范围内的明确依据；Workspace 结论需要该 Workspace 或共享依据。
-     * 未列入 sourceMaterials 的材料，即使含有相同证据序号，也不参与作用域判断。
-     *
-     * @param edit 待校验改动
-     * @param baselineEvidenceScopes 基线证据序号到条目作用域的索引
-     * @param materialEvidenceScopes 材料证据序号到条目作用域的索引
-     * @throws IllegalArgumentException 作用域缺少适用依据
-     */
-    private static void validateScopeSupport(MemoryEdit edit, Map<Long, Set<Scope>> baselineEvidenceScopes,
-            Map<String, Map<Long, Set<Scope>>> materialEvidenceScopes) {
-        Set<Scope> scopes = new HashSet<>();
-        for (Long sequence : edit.evidenceSequences()) {
-            scopes.addAll(baselineEvidenceScopes.getOrDefault(sequence, Set.of()));
-            for (String materialId : edit.sourceMaterials()) {
-                Map<Long, Set<Scope>> materialScopes = materialEvidenceScopes.get(materialId);
-                if (materialScopes != null) {
-                    scopes.addAll(materialScopes.getOrDefault(sequence, Set.of()));
-                }
-            }
-        }
-        if (edit.scope().workspace().isEmpty()) {
-            if (scopes.stream().noneMatch(scope -> scope.workspace().isEmpty())) {
-                throw new IllegalArgumentException("共享记忆缺少共享范围内的明确依据: " + edit.topic());
-            }
-            return;
-        }
-        Path workspace = edit.scope().workspace().orElseThrow().toAbsolutePath().normalize();
-        boolean supported = scopes.stream().anyMatch(scope -> scope.workspace().isEmpty()
-                || scope.workspace().orElseThrow().toAbsolutePath().normalize().equals(workspace));
-        if (!supported) {
-            throw new IllegalArgumentException("Workspace 记忆缺少适用于该 Workspace 的依据: " + workspace + " / " + edit.topic());
-        }
     }
 
     /**
