@@ -1,8 +1,9 @@
 """Regression checks for interpreting the archived Executor request, independent of a model."""
 import copy
+import sqlite3
 import unittest
 
-from memory_report import input_counts
+from memory_report import input_counts, usage_at
 
 
 class InputAuditTest(unittest.TestCase):
@@ -53,6 +54,21 @@ class InputAuditTest(unittest.TestCase):
                             "run", "turn", self.versions, "/w")
         self.assertFalse(audit["violations"])
         self.assertEqual({"task_memory_search": 3}, audit["recallReceiptCharsInInput"])
+
+    def test_wall_clock_cutoff_excludes_later_usage_and_reports_missing_values(self):
+        with sqlite3.connect(":memory:") as db:
+            db.row_factory = sqlite3.Row
+            db.executescript("""
+                CREATE TABLE model_attempts(attempt_id TEXT, started_at INTEGER);
+                CREATE TABLE model_attempt_usage(attempt_id TEXT, finished_at INTEGER, input_tokens INTEGER,
+                    output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER);
+                INSERT INTO model_attempts VALUES ('a',10),('b',20),('c',301),('d',200);
+                INSERT INTO model_attempt_usage VALUES ('a',300,8,2,30,0),('b',301,1,0,0,0),('d',230,NULL,NULL,NULL,NULL);
+            """)
+            at_cut = usage_at(db, 300)
+            self.assertEqual((3, 2, 2, 40), tuple(at_cut[k] for k in (
+                "attempts", "ended", "missingFinalUsage", "knownTokens")))
+            self.assertEqual(41, usage_at(db, 301)["knownTokens"])
 
     def test_historical_v7_full_snapshots_preserve_repetition(self):
         snapshot = {"messages": [self.message, self.message]}

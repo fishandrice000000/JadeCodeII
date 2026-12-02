@@ -60,6 +60,25 @@ class TaskMaintenanceTest(unittest.TestCase):
             self.assertEqual("NOT_REACHED", drain.record["status"])
             self.assertIsNone(drain.record["tailUsage"])
 
+    def test_keeps_first_comparison_checkpoint_even_when_final_drain_is_later(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            drain = maintenance.TaskDrain(Path(tmp), 600, 300)
+            point = observation()
+            point["observedAtMs"] = 300099
+            drain.retain_comparison(point)
+            self.assertNotIn("comparison", drain.record)
+            point = dict(point, observedAtMs=300101)
+            drain.retain_comparison(point)
+            drain.retain_comparison(dict(point, drained=True, observedAtMs=450100))
+            self.assertEqual(point, json.loads(drain.path.read_text())["comparison"])
+
+    def test_early_drain_is_recorded_at_its_real_observation_time(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            drain = maintenance.TaskDrain(Path(tmp), 300, 300)
+            point = observation(drained=True)
+            drain.retain_comparison(point)
+            self.assertEqual(point, drain.record["comparison"])
+
     def test_trigger_captures_version_and_usage_in_transaction(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "trace.sqlite"

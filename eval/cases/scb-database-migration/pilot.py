@@ -23,6 +23,34 @@ from pi_model_broker import upstream_request
 
 STAGES = (("4", 39), ("8", 23), ("12", 25), ("16", 30), ("final", 20))
 TOKENS = ("input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens")
+SPEC12 = "ad0506d6b765a33414088414c4cdd73566bebd3f"
+J2_FILES = {
+    "trace.sqlite": "9c252dea0623e7737a74d8c87714970cda32fedda6b971c4366142206fffa561",
+    "result.json": "5b8f35a5b188eee808263e6c5ef25cc27e4e1dec303bc4cb2767cb3354a72279",
+    "manifest.json": "7964acf7037c09024e482b22c8865975a8e0c67daf1e55717d8bb3aea245d570",
+    "task-maintenance.json": "e53262d8182ed350036281d6b7601aab763672d3c2fa41392e26a72cda58794c",
+}
+
+
+def verify_j2_baseline(directory):
+    if bench.file_digest(directory.parent / "plan.json") != "c631d282b9f424d50929ca2cb1e281cd53bfde2184a03b5897000bcf3df99af3":
+        raise ValueError("J2 plan differs from the frozen inputs")
+    for filename, digest in J2_FILES.items():
+        if bench.file_digest(directory / filename) != digest:
+            raise ValueError(f"Historical J2 {filename} differs from the frozen v8 trial")
+    grades = {}
+    for stage, _ in STAGES:
+        folder = "grader" if stage == "final" else f"checkpoints/{stage}"
+        grades[stage] = bench.file_digest(directory / folder / "summary.json")
+    if bench.json_digest(grades) != "725bd9b50318870448b7f0c5d8f0f89c5a285bd5acc7ca2a26c51de0ab66b0b1":
+        raise ValueError("Historical J2 official grades differ from the frozen v8 trial")
+
+
+def check_spec12_service(commit):
+    # Infra commits may follow the product revision; pin the actual Maven and service sources.
+    for path in ("src/main", "pom.xml"):
+        if bench.git(bench.ROOT, "rev-parse", f"{commit}:{path}") != bench.git(bench.ROOT, "rev-parse", f"{SPEC12}:{path}"):
+            raise ValueError(f"J3 requires Spec 12 service sources: {path}")
 
 
 def known_tokens(usage):
@@ -57,14 +85,15 @@ def jade(case_file, profile, batch, *, trial_id="J1", scripted=False, drain=None
     return 2 if bench.trial_has_errors(result) else 0
 
 
-def check_memory_inputs(case_file, preflight, historical):
+def check_memory_inputs(case_file, preflight, historical, baseline_name="J1"):
     case = bench.read_case(case_file)
     old = bench.read_json(historical / "plan.json")
     profile = historical / "profile-384k.json"
     receipt = bench.read_json(preflight / "receipt.json")
     grades = [(r["stage"], r["reference"], r["passed"], r["total"]) for r in receipt["grades"]]
     expected = [(s, i, n, n) for i, (s, n) in enumerate(STAGES, 1)] + [("final", 4, 0, 20)]
-    if (old["trials"] != ["J1", "P1"] or case["id"] != "scb-database-migration"
+    expected_trials = ["J2"] if baseline_name == "J2" else ["J1", "P1"]
+    if (old["trials"] != expected_trials or case["id"] != "scb-database-migration"
             or list(map(len, case["sessions"])) != [4] * 5 or case["goalRuns"] != list(range(1, 21))
             or case["gradeAfterRuns"] != [4, 8, 12, 16] or not case["gradeFinalOnlyOnCompletion"]
             or grades != expected or case["image"] != old["workerImage"]
@@ -77,11 +106,11 @@ def check_memory_inputs(case_file, preflight, historical):
             or contents_digest(case_file.parent / "upstream/database_migration", ("tests",))
             != case["provenance"]["testsAndAssetsSha256"]):
         raise ValueError("Frozen database_migration case/profile/grader/preflight mismatch")
-    baseline = historical / "J1"
+    baseline = historical / baseline_name
     result = bench.read_json(baseline / "result.json")
     if (len(result["runs"]) != 20 or any(r["status"] != "COMPLETED" for r in result["runs"])
             or any(stage_result(baseline, result, s, n)["status"] not in {"PASSED", "FAILED"} for s, n in STAGES)):
-        raise ValueError("Historical J1 lacks all 20 completed Runs and five valid grades")
+        raise ValueError(f"Historical {baseline_name} lacks all 20 completed Runs and five valid grades")
     return case, old, profile
 
 
@@ -109,11 +138,27 @@ def jade_only(args):
     from memory_report import write_comparison
     from task_maintenance import TaskDrain
     case_file = args.case.resolve(strict=True)
-    historical = args.historical.resolve(strict=True)
     preflight = args.preflight.resolve(strict=True)
-    case, old, profile = check_memory_inputs(case_file, preflight, historical)
     if args.drain_seconds < 0:
         raise ValueError("--drain-seconds must be nonnegative")
+    service_commit = bench.git(bench.ROOT, "rev-parse", "HEAD").decode().strip()
+    if args.baseline_j2:
+        baseline = args.baseline_j2.resolve(strict=True)
+        historical = baseline.parent
+        trial_id = "J3"
+        if baseline.name != "J2":
+            raise ValueError("--baseline-j2 must point to the archived J2 trial directory")
+        verify_j2_baseline(baseline)
+        check_spec12_service(service_commit)
+        if bench.git(bench.ROOT, "status", "--porcelain", "--", "src/main", "pom.xml"):
+            raise ValueError("J3 requires the pinned service and Maven sources on disk")
+        if args.drain_seconds < 300:
+            raise ValueError("J3 needs the 300 second comparison window")
+    else:
+        historical = args.historical.resolve(strict=True)
+        baseline = historical / "J1"
+        trial_id = "J2"
+    case, old, profile = check_memory_inputs(case_file, preflight, historical, baseline.name)
     if not args.scripted and not os.environ.get("OPENCODE_GO_API_KEY", "").strip():
         raise ValueError("Set OPENCODE_GO_API_KEY for the real Jade trial")
     bench.build_service(True)
@@ -121,8 +166,7 @@ def jade_only(args):
     batch.mkdir(mode=0o700, parents=True)
     shutil.copyfile(case_file, batch / "case.json")
     shutil.copyfile(profile, batch / "profile-384k.json")
-    baseline = historical / "J1"
-    plan = {"trials": ["J2"], "mode": "scripted" if args.scripted else "real",
+    plan = {"trials": [trial_id], "mode": "scripted" if args.scripted else "real",
             "case": str(case_file), "caseSha256": old["caseSha256"], "workerImage": case["image"],
             "profileSha256": old["profileSha256"], "sessions": [4] * 5, "preflight": str(preflight),
             "preflightSha256": bench.file_digest(preflight / "receipt.json"),
@@ -130,20 +174,22 @@ def jade_only(args):
             "baselineTraceSha256": bench.file_digest(baseline / "trace.sqlite"),
             "baselineResultSha256": bench.file_digest(baseline / "result.json"),
             "drainSeconds": args.drain_seconds}
+    if trial_id == "J3":
+        plan.update(serviceCommit=service_commit, serviceSourceRevision=SPEC12, comparisonSeconds=300)
     bench.write_json(batch / "plan.json", plan)
     effective = fixed_profile(profile, batch) if args.scripted else batch / "profile-384k.json"
-    drain = TaskDrain(batch / "J2", args.drain_seconds)
-    code = jade(case_file, effective, batch, trial_id="J2", scripted=args.scripted, drain=drain)
+    drain = TaskDrain(batch / trial_id, args.drain_seconds, plan.get("comparisonSeconds"))
+    code = jade(case_file, effective, batch, trial_id=trial_id, scripted=args.scripted, drain=drain)
     if not drain.path.exists():
         bench.write_json(drain.path, drain.record)
-    if not (batch / "J2/trace.sqlite").is_file():
+    if not (batch / trial_id / "trace.sqlite").is_file():
         bench.write_json(batch / "memory-comparison.json", {"mode": plan["mode"], "status": "MISSING_TRACE",
-                        "errors": bench.read_json(batch / "J2/result.json")["errors"]})
+                        "errors": bench.read_json(batch / trial_id / "result.json")["errors"]})
         return 2
     try:
-        comparison = write_comparison(batch / "J2", baseline, batch / "memory-comparison.json")
+        comparison = write_comparison(batch / trial_id, baseline, batch / "memory-comparison.json")
     except (ValueError, KeyError, OSError, sqlite3.Error) as failure:
-        result = bench.read_json(batch / "J2/result.json")
+        result = bench.read_json(batch / trial_id / "result.json")
         bench.write_json(batch / "memory-comparison.json", {
             "mode": plan["mode"], "status": "INVALID_EVIDENCE", "reason": str(failure),
             "runsObserved": len(result["runs"]), "runErrors": result["errors"],
@@ -306,9 +352,12 @@ if __name__ == "__main__":
     launch.add_argument("--not-before", type=datetime.fromisoformat, required=True)
     launch.add_argument("--batch", type=Path, required=True)
     launch.add_argument("--allow-real-model", action="store_true", required=True)
-    memory = commands.add_parser("jade-only", help="仅运行新版 Task 记忆的数据库迁移 J2")
-    for option in ("case", "preflight", "historical", "batch"):
+    memory = commands.add_parser("jade-only", help="运行单场数据库迁移长程试次并对照指定基线")
+    for option in ("case", "preflight", "batch"):
         memory.add_argument("--" + option, type=Path, required=True)
+    baseline = memory.add_mutually_exclusive_group(required=True)
+    baseline.add_argument("--historical", type=Path, help="J1 所在批次目录，用于原 J1→J2 对照")
+    baseline.add_argument("--baseline-j2", type=Path, help="使用已归档的 J2 试次目录作为 Spec 12 J3 的直接对照")
     memory.add_argument("--drain-seconds", type=int, default=300, help="R20 后自然排空观察窗口")
     mode = memory.add_mutually_exclusive_group(required=True)
     mode.add_argument("--scripted", action="store_true")

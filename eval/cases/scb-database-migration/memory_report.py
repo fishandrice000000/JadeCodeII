@@ -6,7 +6,7 @@ from contextlib import closing
 from pathlib import Path
 
 from prepare_case import bench
-from pilot import STAGES, candidate_receipts, stage_result
+from pilot import SPEC12, STAGES, candidate_receipts, check_spec12_service, stage_result, verify_j2_baseline
 from task_maintenance import snapshot as maintenance_snapshot
 
 
@@ -205,6 +205,62 @@ def summarize(directory):
             "stages": archived_grades(directory, result, manifest), "candidates": candidate_receipts(directory)}
 
 
+def comparison_window(directory, maintenance, historical=False):
+    """Use the R20 transaction and the same wall-clock cutoff; retain the actual state observation time."""
+    terminal = maintenance.get("terminal")
+    if not terminal:
+        return {"status": "R20_NOT_REACHED"}
+    result = bench.read_json(directory / "result.json")
+    actual = maintenance_snapshot(directory / "trace.sqlite", result["taskId"], result["runs"], {})
+    start = actual["atRunTransition"]
+    if terminal["atRunTransition"] != start or terminal["usageAtRunEnd"] != start["usage"]:
+        raise ValueError("R20 receipt differs from the persisted transition")
+    end = start["runFinishedAtMs"]
+    cutoff = end + 300_000
+    point = maintenance.get("final" if historical else "comparison")
+    report = {"status": maintenance["status"], "r20": start, "offsetSeconds": 300, "cutoffMs": cutoff,
+              "at300s": None, "maintenanceAtObservation": None, "post300sKnownTokens": None}
+    with closing(bench.metrics.open_trace(directory / "trace.sqlite")) as db:
+        covered, = db.execute("SELECT covered_history FROM task_versions WHERE task_id=? AND version=?",
+                              (result["taskId"], start["taskVersion"])).fetchone()
+        report["r20"] = dict(start, coveredHistory=json.loads(covered))
+        if not point:
+            if maintenance["status"] in ("DRAINED", "PENDING"):
+                raise ValueError("Missing 300 second comparison receipt")
+            return report
+        final = maintenance["final"]
+        if not final or not end <= point["observedAtMs"] <= final["observedAtMs"]:
+            raise ValueError("R20+300s observation is outside the actual observation window")
+        if point["observedAtMs"] < cutoff and (maintenance["status"] != "DRAINED" or point != final):
+            raise ValueError("An early comparison observation requires a confirmed final drain")
+        if (point["runFinishedAtMs"] != end or point["atRunTransition"] != start
+                or point["observedAtMs"] < cutoff and not point["drained"]):
+            raise ValueError("R20+300s observation missing or taken too early")
+        # Historical J2 polled 199 ms after its deadline. Account tokens by trace timestamps
+        # and keep the polled coverage/backlog separately. Early drains have zero additional work.
+        usage = usage_at(db, cutoff)
+    report["at300s"] = usage
+    report["maintenanceAtObservation"] = {k: point[k] for k in (
+        "observedAtMs", "taskVersion", "coverage", "pendingRollouts", "pendingNotes", "activeCurators", "drained")}
+    report["maintenanceAtObservation"]["offsetMs"] = point["observedAtMs"] - end
+    report["post300sKnownTokens"] = final["usage"]["knownTokens"] - usage["knownTokens"]
+    report["post300sObservationMs"] = max(0, final["observedAtMs"] - cutoff)
+    return report
+
+
+def usage_at(db, cutoff):
+    sums = ", ".join(f"coalesce(sum(u.{field}),0) AS {field}" for field in TOKEN_FIELDS)
+    missing = " OR ".join(f"u.{field} IS NULL" for field in TOKEN_FIELDS)
+    row = dict(db.execute(f"""
+        SELECT count(*) AS attempts, count(u.attempt_id) AS ended,
+               count(*) FILTER (WHERE {missing}) AS missingFinalUsage, {sums}
+        FROM model_attempts a LEFT JOIN model_attempt_usage u
+            ON a.attempt_id=u.attempt_id AND u.finished_at<=? WHERE a.started_at<=?
+        """, (cutoff, cutoff)).fetchone())
+    row["knownTokens"] = sum(row[key] for key in TOKEN_FIELDS)
+    return row
+
+
 def write_comparison(trial: Path, baseline: Path, output: Path):
     trial, baseline = trial.resolve(), baseline.resolve()
     plan = bench.read_json(trial.parent / "plan.json")
@@ -212,9 +268,20 @@ def write_comparison(trial: Path, baseline: Path, output: Path):
             or bench.file_digest(baseline / "result.json") != plan["baselineResultSha256"]):
         raise ValueError("Historical J1 trace or result differs from the recorded baseline")
     mode = plan["mode"]
+    spec12 = plan["trials"] == ["J3"]
+    if spec12:
+        verify_j2_baseline(baseline)
     old, new = summarize(baseline), summarize(trial)
-    if old["schema"] != 7 or new["schema"] not in {8, 9} or old["provenance"] != new["provenance"]:
+    if spec12:
+        if ((old["trialId"], old["schema"], new["trialId"], new["schema"]) != ("J2", 8, "J3", 9)
+                or plan.get("comparisonSeconds") != 300 or plan.get("serviceSourceRevision") != SPEC12
+                or new["serviceCommit"] != plan["serviceCommit"]):
+            raise ValueError("Expected historical v8 J2 and a Spec 12 v9 J3 trial")
+        check_spec12_service(new["serviceCommit"])
+    elif old["schema"] != 7 or new["schema"] not in {8, 9}:
         raise ValueError("Expected matching SQLite migration inputs on v7 and v8/v9")
+    if old["provenance"] != new["provenance"]:
+        raise ValueError("Database migration provenance differs")
     if any(old[key] != new[key] for key in ("execution", "userMessagesSha256", "workerImage")):
         raise ValueError("Execution budget, prompt list or worker image differs from J1")
     if mode not in ("scripted", "real") or (new["modelSource"] == "deepseek") != (mode == "real"):
@@ -240,9 +307,9 @@ def write_comparison(trial: Path, baseline: Path, output: Path):
     verify_drain(trial, maintenance)
     within = None
     change = None
-    interval = bench.read_json(baseline.parent / "plan.json")["historical"]["interval"]
+    interval = None if spec12 else bench.read_json(baseline.parent / "plan.json")["historical"]["interval"]
     observed_directory = any(turn["automaticBlocks"] for turn in new["memory"]["turns"])
-    if (mode == "real" and new["completed"] and old["completed"] and new["usageComplete"] and old["usageComplete"]
+    if (not spec12 and mode == "real" and new["completed"] and old["completed"] and new["usageComplete"] and old["usageComplete"]
             and comparable_grades and maintenance["status"] == "DRAINED" and observed_directory
             and not new["memory"]["turnsWithDirectoryViolation"]):
         within = interval[0] <= new["knownTokens"] <= interval[1]
@@ -253,6 +320,28 @@ def write_comparison(trial: Path, baseline: Path, output: Path):
             "baselineTail": "No separate post-R20 drain receipt exists for J1. Its archived total includes only recorded usage.",
             "units": "Task text and visible recall results count Unicode code points per logical Executor input. "
                      "Model usage counts each attempt. Token totals include input, cache reads, cache writes and output."}
+    if spec12:
+        old_maintenance = bench.read_json(baseline / "task-maintenance.json")
+        verify_drain(baseline, old_maintenance)
+        data.pop("baselineTail")
+        data["matchedWindows"] = {"baseline": comparison_window(baseline, old_maintenance, historical=True),
+                                  "trial": comparison_window(trial, maintenance)}
+        # J2 had a pending Curator after 300 s. Report known sums even with incomplete usage,
+        # but give a percentage only when both sides have all usage at the corresponding boundary.
+        windows = data["matchedWindows"]
+        differences = {}
+        for key in ("r20", "at300s"):
+            pair = [windows[side].get(key) for side in ("baseline", "trial")]
+            if key == "r20":
+                pair = [point["usage"] if point else None for point in pair]
+            old_use, new_use = pair
+            if mode == "real" and new["completed"] and old_use and new_use:
+                known = new_use["knownTokens"] - old_use["knownTokens"]
+                complete = not old_use["missingFinalUsage"] and not new_use["missingFinalUsage"]
+                differences[key] = {"knownTokenDelta": known, "usageComplete": complete,
+                                    "percent": 100 * known / old_use["knownTokens"]
+                                    if complete and old_use["knownTokens"] else None}
+        windows["differences"] = differences
     bench.write_json(output, data)
     return data
 

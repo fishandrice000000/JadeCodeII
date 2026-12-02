@@ -78,3 +78,9 @@ python3 -B "$suite/curator_pair_report.py" --old "$batch/C-old-1" --new "$batch/
 ```
 
 省略 `--allow-real-model` 可运行固定模型演练，对应报告使用 `--scripted`。第二对使用独立归档。真实试次逐场检查完整发布记忆中的旧待办、仍有效的约束及原始证据。报告按 SQLite 模型尝试计量，保留缺失用量和退回情况。Executor 复用 E1 的召回入口并使用新版服务检出。
+
+## J3 与历史 J2 的直接对照
+
+[长场入口](pilot.py)在 `jade-only` 下用 `--baseline-j2 <历史批次>/long/J2` 指定已归档的 v8 直接对照，登记新试次为 J3。其余输入仍包括 `--case`、`--preflight`、`--batch` 和显式运行模式。原有 `--historical` 入口用于 J1→J2。两种基线选项互斥。
+
+[比较报告](memory_report.py)核对服务版本、题面、配置和判分证据，并单列 R20 终态、R20 后 300 秒以及此后的后台收尾用量。维护状态显示实际采样时刻，缺失的用量保留标记。需要观察更长的后台尾段时，可用 `--drain-seconds` 指定超过 300 秒的窗口。

@@ -123,13 +123,22 @@ def snapshot(database, task, runs, targets):
 
 
 class TaskDrain:
-    def __init__(self, archive, seconds):
+    def __init__(self, archive, seconds, comparison_seconds=None):
         self.path = archive / "task-maintenance.json"
         self.seconds = seconds
+        self.comparison_seconds = comparison_seconds
         self.targets = {}
         self.deadline = None
         self.record = {"status": "NOT_REACHED", "observationLimitSeconds": seconds, "terminal": None,
                        "final": None, "elapsedMs": None, "tailUsage": None}
+
+    def retain_comparison(self, point):
+        if self.comparison_seconds is None or "comparison" in self.record:
+            return
+        elapsed = point["observedAtMs"] - point["runFinishedAtMs"]
+        if point["drained"] or elapsed >= self.comparison_seconds * 1000:
+            self.record["comparison"] = point
+            bench.write_json(self.path, self.record)
 
     def terminal(self, database, progress):
         if len(progress["runs"]) != 20:
@@ -152,6 +161,7 @@ class TaskDrain:
                     if process.poll() is not None:
                         self.record.update(status="FAILED", error=f"Service exited with {process.returncode}")
                         break
+                    self.retain_comparison(final)
                     remaining = self.deadline - time.monotonic()
                     if final["drained"] and (first or remaining >= 0):
                         self.record["status"] = "DRAINED"
