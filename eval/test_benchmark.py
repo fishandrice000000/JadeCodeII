@@ -237,6 +237,19 @@ def check_usage_formula():
                                       )["cache_eligible_attempts"] == 1
 
 
+def check_fork_grades(archive):
+    history = [{"id": key, "status": "COMPLETED", "verifications": [{"id": key + "-verifier"}]}
+               for key in ("earlier", "current")]
+    result = {"runs": [{"runId": "current"}], "checkpointGrades": {}, "graderStatus": "PASSED",
+              "finalPatch": {"runId": "current", "runNumber": 1, "complete": True}}
+    final = bench.long_report.grades(archive, {"sessions": [["接手"]]}, result, history)["final"]
+    assert final["runId"] == "current" and final["verifications"] == history[1]["verifications"]
+    result["graderStatus"] = "NOT_REACHED"
+    result["finalPatch"]["complete"] = False
+    absent = bench.long_report.grades(archive, {"sessions": [["接手", "后续"]]}, result, history)["final"]
+    assert absent["runId"] is None and absent["verifications"] == []
+
+
 def main():
     check_poll_retry()
     check_long_notice()
@@ -244,6 +257,7 @@ def main():
     check_usage_formula()
     with tempfile.TemporaryDirectory(prefix="jadecodeii-benchmark-smoke-") as temporary:
         root = Path(temporary)
+        check_fork_grades(root)
         repository = root / "source"
         repository.mkdir()
         (repository / "README.md").write_text("Benchmark fixture\n", encoding="utf-8")

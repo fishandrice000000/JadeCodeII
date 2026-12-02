@@ -36,12 +36,19 @@ def patch_filename(stage):
 
 def grades(archive, case, result, runs):
     stages = {}
+    runs_by_id = {run["id"]: run for run in runs}
+    receipts = result.get("runs", [])
     checkpoints = [(str(number), number) for number in case.get("gradeAfterRuns", ())]
     checkpoints.append(("final", sum(map(len, case["sessions"]))))
     for tag, number in checkpoints:
-        run = runs[number - 1] if number <= len(runs) else None
         grade_file = "grader/summary.json" if tag == "final" else f"checkpoints/{tag}/summary.json"
         patch = result.get("finalPatch") if tag == "final" else result.get("checkpointPatches", {}).get(tag)
+        # 派生库含此前 Session 的 Run，阶段序号以本试次受理的请求为准。
+        receipt_id = receipts[number - 1]["runId"] if number <= len(receipts) else None
+        patch_id = patch.get("runId") if patch and patch.get("runNumber", number) == number else None
+        if patch_id and receipt_id and patch_id != receipt_id:
+            raise ValueError(f"阶段 {tag} 的补丁与请求回执属于不同 Run")
+        run = runs_by_id.get(patch_id or receipt_id)
         status = result["graderStatus"] if tag == "final" else result["checkpointGrades"].get(tag)
         status = status or ("NOT_REACHED" if run is None or run["status"] != "COMPLETED" else "NOT_RUN")
         stages[tag] = {"runNumber": number, "runId": run["id"] if run else None, "status": status,

@@ -50,3 +50,5 @@ python3 -B eval/cases/inventory-replay/handoff.py prepare --batch eval/results/2
 [批次驱动](handoff.py)将题面、Worker 镜像 ID、源码、编译产物、模型模板及分组冻结在 `plan.json`。预检通过后生成 `ready.json`，逐项记录固定场及评分回执的摘要。重复执行 `prepare` 可复核已就绪批次。正式启动须使用相同批次的 `run --batch <目录> --allow-real-model`，并提供 OpenCode Go 凭据。批次锁防止重复并发启动，未确认受理的目录会保留现场。
 
 每个分支的 `trace.sqlite` 保留实际请求、工具调用与结果。`receipt.json` 保存首轮输入核对、查询回执在哪一轮可见、每一份候选及最终判分。首次全项合格候选对应的耗时从用户请求受理计到该候选送验受理。用量按角色列出未缓存输入、缓存读写、输出及缺失尝试，扣除断点已经存在的尝试。完整工具回执可用于复核 Executor 通过何种途径找回先前约定。设施生成原始证据和独立评分，正式组间结论另行分析。
+
+`long-report.json` 的阶段评分按本次请求受理的 Run ID 关联 Verifier。该通用报告的 Session 清单、Run 进展与用量覆盖整份 Trace，配对成本使用本分支 `receipt.json` 的增量。

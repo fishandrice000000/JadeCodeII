@@ -244,6 +244,9 @@ def receipt(path, case, parent, mode, result):
                 check(options["provider"] == "scripted", "固定演练出现了外部模型路由")
             audit["providerSessionId"] = sid
         candidates = grade_candidates(db, path, case, rid)
+    reported = bench.read_json(path / "long-report.json")["quality"]["final"]
+    check(reported["runId"] == rid and [v["id"] for v in reported["verifications"]] ==
+          [v["id"] for v in candidates], "阶段报告与当前 Run 的送验记录不符")
     final = None
     check(result["graderStatus"] in ("PASSED", "FAILED") if run["status"] == "COMPLETED"
           else result["graderStatus"] == "NOT_REACHED", "终态与最终判分不一致")
