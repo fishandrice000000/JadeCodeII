@@ -28,3 +28,9 @@ python3 -B eval/cases/campus-transfer/participant.py next --batch /absolute/path
 ~~~
 
 预检用固定模型在两个真实服务中写入、读回一份普通文件，核对实际 Executor 工具定义、目录和后台请求。预检回执冻结本题材料与关闭组对应的生产源码。正式场遇到经实际模型记录确认的限流或可重试 HTTP 错误，从该轮受理前的数据库和工作区快照重试，最多两次。失败尝试单独保留。有效请求的原生上下文超限按实际产品结果记录。首稿之后的后台排空单列。
+
+若旧驱动已将外部故障登记为本场终态，可运行以下恢复入口。驱动核对同一数据库的轮前快照、真实供应商故障及原用户消息指纹，把失败现场移到该场的重试目录。另一场可以继续运行。若供应商返回 HTTP 200 的流式错误，仅在错误正文明确为网络连接丢失且对应 Executor 尝试记录一致时重试。[外部故障分类回归](test_external_retry.py)覆盖真实响应形状、混合尝试及产品输入错误。
+
+~~~sh
+python3 -B eval/cases/campus-transfer/run.py retry-lane --batch /absolute/path/to/new-batch --lane 青禾 --allow-real-model
+~~~

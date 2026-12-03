@@ -66,9 +66,9 @@ def capture_version(batch):
 
 
 class Service:
-    def __init__(self, archive, batch, mode, profile):
+    def __init__(self, archive, batch, mode, profile, root=None):
         self.archive, self.batch, self.mode, self.profile = archive, batch, mode, profile
-        self.root = Path(tempfile.mkdtemp(prefix="jadecodeii-benchmark-"))
+        self.root = root or Path(tempfile.mkdtemp(prefix="jadecodeii-benchmark-"))
         self.workspace = self.root / "workspace"
         self.database = self.root / "state/jadecodeii.db"
         self.process = None
@@ -161,15 +161,33 @@ class Service:
         return receipt, public
 
     def external_failure(self, receipt):
-        match = re.fullmatch(r"模型请求重试耗尽: (\S+) 已尝试 (\d+) 次", receipt["terminal"]["reason"] or "")
-        if not match:
-            return None
+        reason = receipt["terminal"]["reason"] or ""
+        exhausted = re.fullmatch(r"模型请求重试耗尽: (\S+) 已尝试 (\d+) 次", reason)
         with closing(bench.metrics.open_trace(self.database)) as db:
-            statuses = [r[0] for r in db.execute(
-                "SELECT u.status FROM model_attempts a LEFT JOIN model_attempt_usage u USING(attempt_id) "
-                "WHERE a.request_id=? ORDER BY attempt_no", (match[1],))]
-        if len(statuses) == int(match[2]) and set(statuses) <= EXTERNAL:
-            return {"requestId": match[1], "statuses": statuses}
+            if exhausted:
+                statuses = [r[0] for r in db.execute(
+                    "SELECT u.status FROM model_attempts a LEFT JOIN model_attempt_usage u USING(attempt_id) "
+                    "WHERE a.request_id=? ORDER BY attempt_no", (exhausted[1],))]
+                if len(statuses) == int(exhausted[2]) and set(statuses) <= EXTERNAL:
+                    return {"requestId": exhausted[1], "statuses": statuses}
+            marker = "模型服务拒绝请求 (HTTP 200): 200: "
+            if marker not in reason:
+                return None
+            try:
+                payload = json.loads(reason.split(marker, 1)[1])
+            except ValueError:
+                return None
+            if not isinstance(payload, dict) or payload.get("type") != "error":
+                return None
+            error = payload.get("error")
+            if not isinstance(error, dict) or error.get("type") != "api_error" or error.get("message") != "Network connection lost.":
+                return None
+            last = db.execute("SELECT a.request_id,u.status FROM model_attempts a JOIN executor_turns t "
+                              "ON t.id=a.executor_turn_id LEFT JOIN model_attempt_usage u USING(attempt_id) "
+                              "WHERE t.executor_run_id=? AND a.purpose='EXECUTOR' ORDER BY t.turn_no DESC,a.attempt_no DESC LIMIT 1",
+                              (receipt["runId"],)).fetchone()
+            if last and last[1] == "HTTP_200":
+                return {"requestId": last[0], "statuses": [last[1]], "providerError": error}
         return None
 
     def finish(self, drain):
@@ -285,28 +303,94 @@ def preflight(batch):
     print(json.dumps({"preflight": str(root), "on": on, "off": off}, ensure_ascii=False), flush=True)
 
 
-def live_lane(batch, label, mode):
+def recover_external(batch, label, mode):
     arc = batch / "private" / label
-    arc.mkdir()
+    frozen = READ(batch / "ready.json")
+    for name in ("rounds.txt", "rubric.tsv", "role-card.md", "final.txt", "profile.json", "full-off.patch", "participant.py"):
+        if bench.file_digest(CASE / name) != frozen["scenarioHashes"][name]:
+            raise ValueError(f"重试材料与已发送试次不一致: {name}")
+    for name, digest in frozen["controlSources"].items():
+        if bench.file_digest(bench.ROOT / name) != digest:
+            raise ValueError("关闭组对应的生产源码已改变")
+    previous_result = READ(arc / "result.json")
+    n = previous_result["failedRound"]
+    if previous_result["completed"] != n - 1:
+        raise ValueError("受理前轮数不一致")
+    live = READ(arc / "live.json")
+    command = Path(f"/proc/{live['pid']}/cmdline")
+    if command.exists() and str(live["root"]).encode() in command.read_bytes():
+        raise ValueError("原服务仍在使用该工作区")
+    service = Service(arc, batch, mode, MODEL_PROFILE, Path(live["root"]))
+    service.generation = live["generation"]
+    service.session = live["session"]
+    failed = arc / f"{n:02}"
+    receipt = READ(failed / "receipt.json")
+    failure = service.external_failure(receipt)
+    if not failure:
+        raise ValueError("终态与供应商记录不支持外部故障重试")
+    with closing(bench.metrics.open_trace(service.root / "before-round/state.sqlite")) as db:
+        assert db.execute("SELECT count(*) FROM executor_runs").fetchone()[0] == n-1
+        assert db.execute("SELECT count(*) FROM executor_runs WHERE status!='COMPLETED'").fetchone()[0] == 0
+        prior_id = db.execute("SELECT database_id FROM service_state").fetchone()[0]
+    with closing(bench.metrics.open_trace(service.database)) as db:
+        assert prior_id == db.execute("SELECT database_id FROM service_state").fetchone()[0]
+    ticket = ticket_dir(batch, label, n)
+    response = READ(ticket / "reply.json")
+    replay_body = (response["reaction"]+"\n\n" if response["reaction"] else "") + content()[n-1]
+    assert replay_body == (failed/"user.txt").read_text() and receipt["bodySha256"] == hashlib.sha256(replay_body.encode()).hexdigest()
+    attempt = len(list(arc.glob(f"retry-{n:02}-*"))) + 1
+    if attempt > 2:
+        raise ValueError("该轮两次外部重试额度已用尽")
+    retired = arc / f"retry-{n:02}-{attempt}"
+    failed.rename(retired)
+    for name in ("result.json","trace.sqlite","workspace","drain.json"):
+        artifact = arc / name
+        if artifact.exists():
+            artifact.rename(retired / name)
+    WRITE(retired / "cause.json", {**failure,"checkpointThroughRound":n-1,"bodySha256":receipt["bodySha256"]})
+    deadline = receipt["returnedAtMs"]/1000 + 60*attempt
+    time.sleep(max(0, deadline - time.time()))
+    service.restore()
+    (batch / "dialogue" / label / "closed.json").unlink(missing_ok=True)
+    return service, n
+
+
+def live_lane(batch, label, mode, recover=False):
+    arc = batch / "private" / label
     public = batch / "dialogue" / label
-    public.mkdir()
-    service = Service(arc, batch, mode, MODEL_PROFILE)
-    previous, previous_id, closed = "", None, {"completed": 0}
+    if recover:
+        service, first = recover_external(batch, label, mode)
+    else:
+        arc.mkdir()
+        public.mkdir()
+        service = Service(arc, batch, mode, MODEL_PROFILE)
+        first = 1
+    closed = {"completed": first-1}
+    previous, previous_id = "", None
+    if first > 1:
+        prev = arc / f"{first-1:02}"
+        previous, previous_id = (prev/"assistant.txt").read_text(), READ(prev/"receipt.json")["runId"]
     try:
-        service.start()
+        if not recover:
+            service.start()
         rounds = content()
-        for n, base in enumerate(rounds, 1):
+        for n in range(first, len(rounds)+1):
+            base = rounds[n-1]
             path = ticket_dir(batch, label, n)
-            path.mkdir()
-            WRITE(path / "ticket.json", {"lane": label, "round": n, "fixed": n in FIXED,
-                                         "previous": previous, "base": base, "previousRun": previous_id})
+            if recover and n == first:
+                assert READ(path / "ticket.json")["previousRun"] == previous_id
+            else:
+                path.mkdir()
+                WRITE(path / "ticket.json", {"lane": label, "round": n, "fixed": n in FIXED,
+                                             "previous": previous, "base": base, "previousRun": previous_id})
             while not (path / "reply.json").exists():
                 time.sleep(0.5)
             response = READ(path / "reply.json")
             body = (response["reaction"] + "\n\n" if response["reaction"] else "") + base
             service.checkpoint()
             dest = arc / f"{n:02}"
-            for attempt in range(3):
+            already_failed = len(list(arc.glob(f"retry-{n:02}-*")))
+            for attempt in range(already_failed, 3):
                 receipt, previous = service.submit(dest, body)
                 if receipt["terminal"]["status"] == "COMPLETED":
                     break
@@ -372,12 +456,23 @@ def run(batch):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("preflight", "run"))
+    parser.add_argument("action", choices=("preflight", "run", "retry-lane"))
     parser.add_argument("--batch", type=Path, default=BATCH)
     parser.add_argument("--allow-real-model", action="store_true")
+    parser.add_argument("--lane", choices=LABELS)
     args = parser.parse_args()
     batch = args.batch.resolve()
     batch.mkdir(parents=True, exist_ok=True)
+    if args.action == "retry-lane":
+        if not args.lane or not args.allow_real_model:
+            parser.error("重试须指定 --lane 和 --allow-real-model")
+        mode = READ(batch / "private/assignment.json")[args.lane]
+        with (batch / "private" / args.lane / "recovery.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            outcome = live_lane(batch, args.lane, mode, recover=True)
+            if outcome["completed"] != 37 or outcome.get("auditError") or outcome.get("error"):
+                raise RuntimeError("重试轨迹未完整交付，查看 result.json")
+        return
     with (batch / "batch.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if args.action == "preflight":
