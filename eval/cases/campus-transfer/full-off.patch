@@ -1,0 +1,69 @@
+--- a/src/main/java/com/jadecode/app/StandardLocalService.java
++++ b/src/main/java/com/jadecode/app/StandardLocalService.java
+@@ -109,3 +108,0 @@
+-            查 Task 记忆时，先看目录。知道主题就用 read_task_memory 按版本、作用域和主题读取；
+-            需要查找相关条目时用 search_task_memory 搜主题、读取提示和正文。发现有证据支持、对后续 Session 仍有用的项目事实时，
+-            可用 memory_note 提出候选记忆，并选择适当的作用域。
+@@ -161 +157,0 @@
+-            若后续工作还需复查已经读过的 Task 条目，可保留工具回执中的版本、作用域和主题。
+@@ -323 +318,0 @@
+-            maintainer.recoverPendingMaintenance();
+--- a/src/main/java/com/jadecode/coding/tool/StandardToolCatalogs.java
++++ b/src/main/java/com/jadecode/coding/tool/StandardToolCatalogs.java
+@@ -44 +43,0 @@
+-        entries.addAll(tasks.entries());
+--- a/src/main/java/com/jadecode/harness/context/StandardContextAssembler.java
++++ b/src/main/java/com/jadecode/harness/context/StandardContextAssembler.java
+@@ -131 +130,0 @@
+-            instructions += "\n\n" + TASK_CONTEXT_INSTRUCTIONS;
+--- a/src/main/java/com/jadecode/harness/runtime/StandardAgentLoop.java
++++ b/src/main/java/com/jadecode/harness/runtime/StandardAgentLoop.java
+@@ -1084,11 +1083,0 @@
+-        Optional<Reminder> reminder = Optional.empty();
+-        if (execution.verificationId().isEmpty()) {
+-            if (latest.isEmpty() || active.taskMemory().isEmpty()) {
+-                // 开始、重启续接和阶段切换后的首个请求装入最新完整快照
+-                loadTaskContext(execution, active, nextTurn, latest.isEmpty()
+-                        ? TaskWaitTrigger.INITIAL_CONTEXT_LOAD
+-                        : TaskWaitTrigger.CONTEXT_RELOAD);
+-            } else {
+-                reminder = taskReminder(execution, active);
+-            }
+-        }
+@@ -1098,8 +1086,0 @@
+-        if (reminder.isPresent()) {
+-            Optional<SessionMessage> appended = store.appendHarnessMessage(runId, reminder.orElseThrow().text());
+-            if (appended.isPresent()) {
+-                pending.add(appended.orElseThrow());
+-                pending.sort(Comparator.comparingLong(SessionMessage::number));
+-                active.markReminded(reminder.orElseThrow().contentVersion());
+-            }
+-        }
+@@ -1112,5 +1093 @@
+-            ContextCompactor.Result compacted = compactor.compact(execution, settings.modelRetryLimit());
+-            if (compacted.status() == ContextCompactor.Status.COMMITTED && execution.verificationId().isEmpty()) {
+-                // Compaction 成功提交后先补登记并装入最新 Task 快照，再重新组装
+-                loadTaskContext(execution, active, nextTurn, TaskWaitTrigger.AFTER_COMPACTION);
+-            }
++            compactor.compact(execution, settings.modelRetryLimit());
+--- a/src/main/java/com/jadecode/harness/runtime/StandardAgentRuntime.java
++++ b/src/main/java/com/jadecode/harness/runtime/StandardAgentRuntime.java
+@@ -486,17 +486 @@
+-        try {
+-            RunProgress progress = store.findRun(runId).orElse(null);
+-            if (progress == null) {
+-                return;
+-            }
+-            Session session = store.findSession(progress.run().sessionId()).orElse(null);
+-            if (session == null) {
+-                return;
+-            }
+-            taskMaintainer.maintain(session.taskId()).whenComplete((snapshot, failure) -> {
+-                if (failure != null) {
+-                    LOGGER.log(Level.WARNING, "Task 整理触发失败: " + session.taskId(), failure);
+-                }
+-            });
+-        } catch (RuntimeException failure) {
+-            LOGGER.log(Level.WARNING, "Task 整理触发失败: " + runId, failure);
+-        }
++        // 此实验配置从首次 Run 开始关闭 Task 后台维护。
