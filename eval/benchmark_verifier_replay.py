@@ -64,7 +64,7 @@ def source_digests():
     return {str(path.relative_to(bench.ROOT)): bench.file_digest(path) for path in files if path.is_file()}
 
 
-def build(build_root):
+def build(build_root, *, extra_sources=()):
     """编译到批次临时目录，避免使用其他评测进程的构建产物。"""
     shutil.copytree(bench.ROOT / "src/main", build_root / "src/main")
     shutil.copyfile(bench.ROOT / "pom.xml", build_root / "pom.xml")
@@ -74,7 +74,8 @@ def build(build_root):
     target = build_root / "target"
     classes = target / "classes"
     classpath = os.pathsep.join((str(classes), (target / "classpath.txt").read_text().strip()))
-    subprocess.run(["javac", "--release", "21", "-cp", classpath, "-d", str(classes), *map(str, JAVA_SOURCES)],
+    subprocess.run(["javac", "--release", "21", "-cp", classpath, "-d", str(classes),
+                    *map(str, (*JAVA_SOURCES, *extra_sources))],
                    env=env, check=True)
     return ["java", "-cp", classpath, SERVICE_MAIN]
 
@@ -195,14 +196,14 @@ def script_tool(name, **arguments):
                          "name": name, "arguments": arguments})
 
 
-def model_script(candidate, mode, offline):
+def model_script(candidate, mode, offline, worker_check=WORKER_CHECK):
     requests = {
         "mr-run-1-t1": script_reply({"type": "text", "text": FINAL_REPLY}),
         "task-rollout-1": script_tool("record_task_memory", items=[]),
     }
     if offline:
         prefix = "vr-verification-reply-run-1-t1-t"
-        requests[prefix + "1"] = script_tool("shell", command=WORKER_CHECK)
+        requests[prefix + "1"] = script_tool("shell", command=worker_check)
         requests[prefix + "2"] = script_tool("submit_verification_report", passed=(mode == "user-goal"),
                                               summary="固定验收", evidence=["固定证据"])
     return {"requests": requests}
@@ -412,9 +413,12 @@ def summarize_trace(trace, candidate, trial, identity):
                 "usage": usage, "tools": tools}
 
 
-def run_trial(command, inputs, trial, case, archive, identity, key=None, timeout=None):
+def run_trial(command, inputs, trial, case, archive, identity, key=None, timeout=None, *,
+              worker_check=WORKER_CHECK, verifier_instructions=None, user_goal=None):
     archive.mkdir(mode=0o700)
     candidate = candidate_input(inputs, trial["candidate"])
+    if user_goal is not None:
+        candidate["userGoal"] = user_goal
     bench.write_json(archive / "trial.json", {**trial, **identity})
     offline = identity["modelSource"] == "offline"
     if offline != (key is None):
@@ -440,9 +444,11 @@ def run_trial(command, inputs, trial, case, archive, identity, key=None, timeout
                                    "stateDirectory": str(scratch / "state"),
                                    "defaultSandboxImage": case["image"], "port": 0})
             model = scratch / "model.json"
-            bench.write_json(model, model_script(candidate, trial["mode"], offline))
+            bench.write_json(model, model_script(candidate, trial["mode"], offline, worker_check))
             settings = scratch / "input.json"
             bench.write_json(settings, {"mode": trial["mode"],
+                                        **({"verifierInstructions": verifier_instructions}
+                                           if verifier_instructions is not None else {}),
                                         **({"controlText": control_text(candidate)}
                                            if trial["mode"] == "executor-criteria" else {}),
                                         "batchId": identity["batchId"], "trialId": trial["id"]})

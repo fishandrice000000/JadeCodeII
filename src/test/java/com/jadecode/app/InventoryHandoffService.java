@@ -92,7 +92,7 @@ public final class InventoryHandoffService {
      *
      * @param original 保留正常读写和异步发布行为的维护器
      */
-    private record EmptyView(TaskMaintainer original) implements TaskMaintainer {
+    record EmptyView(TaskMaintainer original) implements TaskMaintainer {
         /**
          * 保留身份、目标、约束、版本和历史覆盖范围，生成没有主题的快照。
          *

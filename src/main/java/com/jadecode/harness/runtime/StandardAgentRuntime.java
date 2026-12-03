@@ -459,6 +459,7 @@ public final class StandardAgentRuntime implements AgentRuntime {
      * @throws InterruptedException 准备副本时线程被中断
      */
     private void handleFinalReply(String runId) throws InterruptedException {
+        faultHook.reached(FaultHook.CrashPoint.AFTER_EXECUTOR_FINAL_REPLY, runId);
         switch (coordinator.checkCompletion(runId)) {
             case READY -> {
                 switch (store.tryCompleteRun(runId)) {

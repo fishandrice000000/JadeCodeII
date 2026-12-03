@@ -69,9 +69,13 @@ public final class VerifierReplayMain {
                     if (request.verification().isEmpty()) {
                         return assembled;
                     }
-                    // 固定生产角色指令，取自组装请求，供归档复核所有轮次。
-                    instructions.compareAndSet(null, request.systemInstructions());
-                    return criteria.map(text -> withCriteria(assembled, text)).orElse(assembled);
+                    // 实验只在指定旧版时替换角色指令。逐次发送的凭据记录实际选中的指令。
+                    var selected = input.has("verifierInstructions")
+                            ? new ModelInput(assembled.options(), input.required("verifierInstructions").asText(),
+                                    assembled.messages(), assembled.tools())
+                            : assembled;
+                    instructions.compareAndSet(null, selected.systemInstructions());
+                    return criteria.map(text -> withCriteria(selected, text)).orElse(selected);
                 }, sandbox);
         recordExecution(settings.databaseFile(), input.required("batchId").asText(),
                 input.required("trialId").asText(), args[3]);

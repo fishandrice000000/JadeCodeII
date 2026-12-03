@@ -100,6 +100,8 @@ python3 eval/benchmark_pi_comparison.py report "$batch"
 
 ### Verifier 固定补丁对照
 
+[Verifier 验收与返修质量评测](verifier_quality/README.md)比较两版退回规则，复核固定补丁上的缺陷检出和误退，并从同一个首次完工断点比较直接交付、两版独立验收和原 Executor 自查。
+
 [回放入口](benchmark_verifier_replay.py)以固定补丁对照两种验收输入。A1 和 A3 各有三对试次，最终官测 21/21 的参考补丁有一对，合计 14 场。`user-goal` 走生产组装路径，Verifier 每轮收到同一份用户目标与自己的验收历史。`executor-criteria` 只在实验驱动中为同一份输入增加历史 Executor 的交付说明和条件。参考补丁使用固定的中性交付说明。配对试次串行相邻执行，交替轮换先后顺序。
 
 ```sh
