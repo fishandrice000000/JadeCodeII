@@ -403,3 +403,19 @@ CREATE INDEX sandbox_registrations_verifier ON sandbox_registrations(verifier_ru
 CREATE INDEX task_rollout_requests_pending ON task_rollout_requests(task_id, completed, created_order);
 
 CREATE INDEX task_memory_notes_pending ON task_memory_notes(task_id, status, created_order);
+
+CREATE TABLE executor_environment_uses (
+    registration_id TEXT PRIMARY KEY REFERENCES sandbox_registrations(id),
+    physical_id TEXT NOT NULL REFERENCES sandbox_registrations(id),
+    generation INTEGER NOT NULL,
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    definition TEXT NOT NULL,
+    docker_id TEXT,
+    deadline INTEGER NOT NULL,
+    phase TEXT NOT NULL CHECK(phase IN ('PREPARING','ACTIVE','REVOKING','PARKED','RETIRED')),
+    parked_at INTEGER,
+    retirement_reason TEXT,
+    UNIQUE(physical_id,generation)
+);
+
+CREATE UNIQUE INDEX executor_environment_current ON executor_environment_uses(session_id) WHERE phase != 'RETIRED';

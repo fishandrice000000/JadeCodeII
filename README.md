@@ -34,6 +34,16 @@ java -cp "target/classes:$(cat target/test-classpath.txt)" com.jadecode.app.Loca
 
 服务会打印实际回环地址。`stateDirectory` 下固定保存 `jadecodeii.db` 和 `verification-copies/`；重启使用同一目录。关闭使用 `Ctrl+C`，未结束的 run 保留断点供下次启动恢复。
 
+### Session 的 Executor 容器
+
+首次使用工具时，服务从固定镜像创建默认断网的容器。同一 Session 送验时停机，返修或后续 Run 取得工作区写入资格后可启动同一个容器。因此安装在容器可写层的构建工具能继续使用。Verifier 从基础镜像启动并使用候选副本。
+
+Shell 通过 `networkTargets` 逐次申请目标。批准后，服务停止旧进程，给同一工作容器接入本次专属内网。代理只转发批准的 CONNECT 目标，并在调用截止时间自行退出。下一条普通工具执行前，服务确认已撤权、停机，并在离线启动后检查只有回环接口。
+
+该功能使用 Docker 的只读镜像挂载和 isolated 内部网桥，已在 Linux Docker Engine 29.10.1 验证。服务启动时用同一状态目录的文件锁防止两个进程同时操作容器。SQLite 结构为 v10，开发数据可用新的状态目录重建。
+
+已完成 Run 的可写层默认保留 1 小时，单个服务的闲置可写层默认共用 2 GiB。可用 JVM 参数 `-Djadecode.sandbox.idleSeconds` 和 `-Djadecode.sandbox.retainedBytes` 调整，回收器在启动时和随后每 30 秒检查。向 `DELETE /sessions/{id}/sandbox` 发出请求可重置空闲会话的环境，成功返回 204，会话忙时返回 409。工作区及显式挂载的文件继续保留。
+
 ### 用 `/goal` 验收当前 Run
 
 在消息框或 Session 的消息 API 中发送 `/goal 实现 CLI 参数解析，并保留 --help 的既有输出`。命令正文支持多行，是本 Run 的验收目标。普通消息交给 Executor 执行或答复；有目标的 Run 在 Executor 完工后自动送验。Verifier 在可写副本中独立检查，退回报告交给同一 Run 的 Executor 修复，当前交付通过后才能完成。

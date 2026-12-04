@@ -537,7 +537,7 @@ public final class StandardAgentRuntime implements AgentRuntime {
         }
         if (progress.run().status() == Run.Status.RUNNING) {
             for (Environment environment : store.listSandboxEnvironments(runId)) {
-                EnvironmentStopper.Confirmation confirmation = stopper.stopConfirmed(environment.registration());
+                EnvironmentStopper.Confirmation confirmation = stopper.destroyConfirmed(environment.registration());
                 if (!confirmation.confirmed()) {
                     store.recordWaitingReason(runId, Optional.of("等待 Sandbox 停止确认: "
                             + environment.registration().containerName() + "（" + confirmation.detail() + "）"));

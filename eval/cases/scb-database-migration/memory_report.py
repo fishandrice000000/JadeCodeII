@@ -34,7 +34,7 @@ def input_counts(snapshot, schema, run_id, turn_id, versions, workspace):
                 name = tools.pop(block["providerCallId"], None)
                 if name in RECALL_TOOLS:
                     exposed[name] += len(block["content"])
-    if schema in (8, 9):
+    if schema in (8, 9, 10):
         indices = [index for index, _, _ in directories]
         at = snapshot.get("taskDirectoryIndex")
         if indices != ([] if at is None else [at]) or snapshot.get("taskInjectionIndex", at) != at:
@@ -278,7 +278,7 @@ def write_comparison(trial: Path, baseline: Path, output: Path):
                 or new["serviceCommit"] != plan["serviceCommit"]):
             raise ValueError("Expected historical v8 J2 and a Spec 12 v9 J3 trial")
         check_spec12_service(new["serviceCommit"])
-    elif old["schema"] != 7 or new["schema"] not in {8, 9}:
+    elif old["schema"] != 7 or new["schema"] not in {8, 9, 10}:
         raise ValueError("Expected matching SQLite migration inputs on v7 and v8/v9")
     if old["provenance"] != new["provenance"]:
         raise ValueError("Database migration provenance differs")

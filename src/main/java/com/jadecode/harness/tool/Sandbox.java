@@ -29,6 +29,30 @@ public interface Sandbox {
     CreationResult create(Environment environment) throws IOException, InterruptedException;
 
     /**
+     * 准备一代 Executor 环境，普通独立 Sandbox 按登记创建，支持停放的实现接管同一会话的容器。
+     * @param environment 所属调用和挂载
+     * @param timeout 本次工具的时限
+     * @return 创建或接管结果
+     * @throws IOException 准备执行环境失败
+     * @throws InterruptedException 创建或接管被中断
+     */
+    default CreationResult acquireExecutor(Environment environment, Duration timeout)
+            throws IOException, InterruptedException {
+        return create(environment);
+    }
+
+    /**
+     * 结束本代执行。独立容器停止后删除，支持复用的实现可将容器停放。
+     * @param registration 本代登记
+     * @throws IOException 无法确认已停机或完成资源处置
+     * @throws InterruptedException 停机被中断
+     */
+    default void release(Registration registration) throws IOException, InterruptedException {
+        stop(registration);
+        remove(registration);
+    }
+
+    /**
      * 按登记的容器名观察环境，返回能够与登记核对的实际归属和运行状态。
      *
      * @param containerName 已持久化的容器名
@@ -79,6 +103,24 @@ public interface Sandbox {
      * @throws InterruptedException 清理期间执行线程被中断
      */
     void remove(Registration registration) throws IOException, InterruptedException;
+
+    /** 停放容器真实状态无法核对，Run 须保留写入资格。 */
+    final class HandoffPending extends IOException {
+        /** 保存 Docker 的核查失败原因。
+         * @param failure 原始查询或停放错误
+         */
+        public HandoffPending(IOException failure) {
+            super(failure.getMessage(), failure);
+        }
+    }
+
+    /** 原调用的网络授权到期，Worker 尚未派发。 */
+    final class NetworkDeadlineExpired extends IOException {
+        /** 给原调用回执记录截止原因。 */
+        public NetworkDeadlineExpired() {
+            super("原调用联网时限已到，未派发");
+        }
+    }
 
     /** 表示按登记创建 Sandbox 的结果。 */
     enum CreationResult {
@@ -166,10 +208,17 @@ public interface Sandbox {
          *
          * @param source 缓存在宿主机上的路径
          * @param destination 缓存在容器内的路径
+         * @throws IllegalArgumentException 目标不是绝对路径，或遮盖可信运行程序
          */
         public CacheMount {
             Objects.requireNonNull(source, "source");
-            Objects.requireNonNull(destination, "destination");
+            Path target = Path.of(destination).normalize();
+            Path runtime = Path.of("/jadecode-runtime");
+            if (!target.isAbsolute() || target.startsWith(runtime) || runtime.startsWith(target)
+                    || destination.contains(":")) {
+                throw new IllegalArgumentException("缓存目的地须为可信运行目录之外的绝对路径: " + destination);
+            }
+            destination = target.toString();
         }
     }
 

@@ -68,7 +68,7 @@ class SessionHttpContractTest {
         ExecutionStore store = database.executionStore();
         StandardSessionApi api = new StandardSessionApi(store, database.taskStore(),
                 database.toolAuthorizationStore(), database.historyReader(), database.verificationStore(),
-                new StubRuntime(store, database.toolAuthorizationStore()));
+                new StubRuntime(store, database.toolAuthorizationStore()), sessionId -> true);
         session = api.createSession(workspace, new NewTask(new TaskDefinition("测试任务", java.util.List.of())));
         server = new LocalWebServer(api, noUpdates());
         base = server.start(0);

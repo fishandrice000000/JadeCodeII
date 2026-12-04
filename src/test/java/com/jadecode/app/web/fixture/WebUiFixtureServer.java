@@ -1015,6 +1015,11 @@ public final class WebUiFixtureServer {
         }
 
         @Override
+        public boolean resetSandbox(String sessionId) {
+            return true;
+        }
+
+        @Override
         public boolean setSessionMode(String sessionId, Mode mode) {
             CountDownLatch applyGate;
             synchronized (modeApplyGateLock) {

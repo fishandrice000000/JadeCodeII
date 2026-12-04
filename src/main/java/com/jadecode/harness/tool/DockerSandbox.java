@@ -34,6 +34,8 @@ import java.util.concurrent.TimeoutException;
  */
 public final class DockerSandbox implements Sandbox {
 
+    /** Harness 只读镜像挂载提供的静态可执行文件。 */
+    static final String TRUSTED_WORKER = "/jadecode-runtime/jadecode-worker";
     /** 容器内 Worker 的安装路径。 */
     private static final String WORKER_PATH = "/usr/local/bin/jadecode-worker";
 
@@ -56,7 +58,7 @@ public final class DockerSandbox implements Sandbox {
     private static final String PROXY_ALIAS = "jcii-proxy";
 
     /** Harness 固定的可信代理镜像，与项目选定的执行镜像分离。 */
-    private static final String PROXY_IMAGE = "jadecodeii-gatekeeper:dev";
+    static final String PROXY_IMAGE = "jadecodeii-gatekeeper:dev";
 
     /** 容器标签：沙箱实例 ID。 */
     private static final String LABEL_SANDBOX = "jadecodeii.sandbox.id";
@@ -154,7 +156,7 @@ public final class DockerSandbox implements Sandbox {
             requireSuccess(List.of(dockerBinary, "network", "create", "--label",
                     LABEL_SANDBOX + "=" + registration.id(), egressNetwork));
             try {
-                startProxyContainer(registration, environment, internalNetwork, egressNetwork);
+                startProxyContainer(registration, environment, internalNetwork, egressNetwork, PROXY_IMAGE, 0);
             } catch (IOException | InterruptedException | RuntimeException failure) {
                 cleanUpNetworkTopology(registration, internalNetwork, egressNetwork);
                 throw failure;
@@ -217,6 +219,28 @@ public final class DockerSandbox implements Sandbox {
     public WorkerResult execute(Registration registration, String toolCallId, ToolCallBlock block, Duration timeout,
             int excerptChars, Optional<FileEditIntentStore.Intent> edit)
             throws IOException, TimeoutException, InterruptedException {
+        return executeWorker(registration, toolCallId, block, timeout, excerptChars, edit, WORKER_PATH, List.of());
+    }
+
+    /**
+     * 通过 Docker exec 启动选定的 Worker，仅本次进程接收调用环境变量。
+     * @param registration 物理容器登记
+     * @param toolCallId 持久调用 ID
+     * @param block 原工具参数
+     * @param timeout 剩余时限
+     * @param excerptChars 回执字符额度
+     * @param edit 编辑意图
+     * @param worker 固定的 Worker 路径
+     * @param options 本次进程的环境参数
+     * @return Worker 回执
+     * @throws IOException 容器异常或回执无效
+     * @throws TimeoutException 执行超过时限
+     * @throws InterruptedException 执行等待被中断
+     */
+    WorkerResult executeWorker(Registration registration, String toolCallId, ToolCallBlock block, Duration timeout,
+            int excerptChars,
+            Optional<FileEditIntentStore.Intent> edit, String worker, List<String> options)
+            throws IOException, TimeoutException, InterruptedException {
         Objects.requireNonNull(registration, "registration");
         Objects.requireNonNull(toolCallId, "toolCallId");
         Objects.requireNonNull(block, "block");
@@ -238,8 +262,10 @@ public final class DockerSandbox implements Sandbox {
         envelope.set("arguments", block.arguments());
         envelope.put("excerptChars", excerptChars);
         edit.ifPresent(intent -> envelope.set("edit", JSON.valueToTree(intent)));
-        Process process = new ProcessBuilder(List.of(dockerBinary, "exec", "-i", "-w", WORKSPACE_MOUNT,
-                registration.containerName(), WORKER_PATH)).start();
+        List<String> command = new ArrayList<>(List.of(dockerBinary, "exec", "-i", "-w", WORKSPACE_MOUNT));
+        command.addAll(options);
+        command.addAll(List.of(registration.containerName(), worker));
+        Process process = new ProcessBuilder(command).start();
         ByteArrayOutputStream stdout = new ByteArrayOutputStream();
         ByteArrayOutputStream stderr = new ByteArrayOutputStream();
         Thread outputDrain = drainTo(process.getInputStream(), stdout);
@@ -248,7 +274,13 @@ public final class DockerSandbox implements Sandbox {
             input.write(envelope.toString().getBytes(StandardCharsets.UTF_8));
             input.flush();
         }
-        boolean finished = process.waitFor(timeout.toMillis(), TimeUnit.MILLISECONDS);
+        boolean finished;
+        try {
+            finished = process.waitFor(timeout.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (InterruptedException interrupted) {
+            process.destroyForcibly();
+            throw interrupted;
+        }
         if (!finished) {
             process.destroyForcibly();
             outputDrain.join(1000);
@@ -311,7 +343,7 @@ public final class DockerSandbox implements Sandbox {
         Optional<Observation> found = find(registration.containerName());
         if (found.isPresent()) {
             requireOwnership(found.get(), registration);
-            CommandResult removed = run(List.of(dockerBinary, "rm", "-f", registration.containerName()));
+            CommandResult removed = run(List.of(dockerBinary, "rm", "-f", "-v", registration.containerName()));
             if (removed.exitCode() != 0 && find(registration.containerName()).isPresent()) {
                 throw new IOException("无法移除容器: " + excerpt(removed.stderr()));
             }
@@ -377,7 +409,7 @@ public final class DockerSandbox implements Sandbox {
             arguments.add("-v");
             arguments.add(cache.source().toAbsolutePath().normalize() + ":" + cache.destination());
         }
-        workerEnvironment.forEach((key, value) -> {
+        new java.util.TreeMap<>(workerEnvironment).forEach((key, value) -> {
             arguments.add("-e");
             arguments.add(key + "=" + value);
         });
@@ -386,6 +418,164 @@ public final class DockerSandbox implements Sandbox {
         arguments.add(registration.imageIdentity());
         arguments.add("infinity");
         return arguments;
+    }
+
+    /** 生成包含全部挂载、镜像和运行参数的复用签名。
+     * @param env 预期环境
+     * @param trusted 可信镜像 ID
+     * @return 参数摘要
+     */
+    String definition(Environment env, String trusted) {
+        var fixed = new Registration("definition", "definition", "definition", "definition",
+                env.registration().imageIdentity(), Optional.empty());
+        var normalized = new Environment(fixed, env.workingDirectory(), env.cacheMounts(), List.of());
+        try {
+            var digest = java.security.MessageDigest.getInstance("SHA-256");
+            for (String item : createArguments(normalized, null)) {
+                digest.update(item.getBytes(StandardCharsets.UTF_8));
+                digest.update((byte) 0);
+            }
+            return java.util.HexFormat.of().formatHex(digest.digest(trusted.getBytes(StandardCharsets.UTF_8)));
+        } catch (java.security.NoSuchAlgorithmException impossible) {
+            throw new AssertionError(impossible);
+        }
+    }
+
+    /** 以只读镜像中的静态空闲程序创建可接管容器，禁用项目健康检查。
+     * @param env 离线物理容器定义
+     * @param trusted 固定的可信镜像 ID
+     * @throws IOException 创建失败
+     * @throws InterruptedException 创建被中断
+     */
+    void createRetained(Environment env, String trusted) throws IOException, InterruptedException {
+        List<String> args = createArguments(env, null);
+        if (!imagePresent(env.registration().imageIdentity()))
+            throw new IOException("缺少 Sandbox 镜像: " + env.registration().imageIdentity());
+        String volumes = control("image", "inspect", "--format",
+                "{{range $name, $v := .Config.Volumes}}{{println $name}}{{end}}", env.registration().imageIdentity());
+        Path runtime = Path.of(TRUSTED_WORKER).getParent();
+        for (String volume : volumes.lines().toList()) {
+            Path target = Path.of(volume).normalize();
+            if (target.startsWith(runtime) || runtime.startsWith(target)) {
+                throw new IOException("镜像卷与可信运行目录重叠: " + target);
+            }
+        }
+        int entry = args.size() - 4;
+        args.subList(entry, args.size()).clear();
+        args.addAll(List.of("--pull=never", "--no-healthcheck", "--mount",
+                "type=image,src=" + trusted + ",dst=/jadecode-runtime,image-subpath=usr/local/bin,readonly",
+                "--entrypoint", TRUSTED_WORKER, env.registration().imageIdentity(), "-idle"));
+        requireSuccess(args);
+    }
+
+    /** 运行容器控制命令并返回去除首尾空白的输出。
+     * @param args Docker 子命令及参数
+     * @return 命令输出
+     * @throws IOException Docker 操作失败
+     * @throws InterruptedException 操作被中断
+     */
+    String control(String... args) throws IOException, InterruptedException {
+        var command = new ArrayList<String>();
+        command.add(dockerBinary);
+        command.addAll(List.of(args));
+        var result = run(command);
+        if (result.exitCode() != 0)
+            throw new IOException("docker " + args[0] + " 失败: " + excerpt(result.stderr()));
+        return result.stdout();
+    }
+
+    /** 读取容器实际端点，容器创建时的网络模式不随切换更新。
+     * @param name 物理容器
+     * @return 实际接入的网络名
+     * @throws IOException 查验失败
+     * @throws InterruptedException 查验被中断
+     */
+    List<String> endpoints(String name) throws IOException, InterruptedException {
+        return control("inspect", "--format", "{{range $k, $v := .NetworkSettings.Networks}}{{println $k}}{{end}}",
+                name).lines().toList();
+    }
+
+    /** 为调用创建隔离内网、出口网及到期退出的代理。
+     * @param env 调用登记
+     * @param name 工作容器
+     * @param trusted 代理镜像 ID
+     * @param deadline 固定截止毫秒
+     * @throws IOException 拓扑创建或检查失败
+     * @throws InterruptedException 开网被中断
+     */
+    void openNetwork(Environment env, String name, String trusted, long deadline)
+            throws IOException, InterruptedException {
+        Registration reg = env.registration();
+        String inner = reg.containerName() + NETWORK_SUFFIX;
+        String egress = reg.containerName() + EGRESS_SUFFIX;
+        String label = LABEL_SANDBOX + "=" + reg.id();
+        String callLabel = LABEL_TOOL_CALL + "=" + reg.networkToolCallId().orElseThrow();
+        control("network", "create", "--internal", "-o", "com.docker.network.bridge.gateway_mode_ipv4=isolated",
+                "--label", label, "--label", callLabel, inner);
+        control("network", "create", "--label", label, "--label", callLabel, egress);
+        control("network", "disconnect", "none", name);
+        control("network", "connect", inner, name);
+        if (!endpoints(name).equals(List.of(inner)))
+            throw new IOException("工作容器实际联网端点不符");
+        startProxyContainer(reg, env, inner, egress, trusted, deadline);
+    }
+
+    /** 获取本次代理在专属内网的地址，供单次 Worker 使用。
+     * @param reg 联网登记
+     * @return docker exec 的环境参数
+     * @throws IOException 无法定位代理
+     * @throws InterruptedException 查看代理被中断
+     */
+    List<String> proxyOptions(Registration reg) throws IOException, InterruptedException {
+        String name = reg.containerName();
+        String ip = control("inspect", "--format",
+                "{{(index .NetworkSettings.Networks \"" + name + NETWORK_SUFFIX + "\").IPAddress}}",
+                name + PROXY_SUFFIX);
+        if (ip.isBlank())
+            throw new IOException("代理内网端点缺失");
+        var args = new ArrayList<String>();
+        for (String key : List.of("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")) {
+            args.addAll(List.of("-e", key + "=http://" + ip + ":" + PROXY_PORT));
+        }
+        args.addAll(List.of("-e", "NO_PROXY=", "-e", "no_proxy="));
+        return args;
+    }
+
+    /** 撤销代理并恢复容器的断网端点，最后停止工作容器。
+     * @param reg 单次联网登记
+     * @param physical 物理容器登记
+     * @param observation 已核对归属的容器状态
+     * @throws IOException 停止或资源清理未确认
+     * @throws InterruptedException 清理被中断
+     */
+    void closeNetwork(Registration reg, Registration physical, Optional<Observation> observation)
+            throws IOException, InterruptedException {
+        String name = physical.containerName();
+        String inner = reg.containerName() + NETWORK_SUFFIX;
+        try {
+            removeOwnedProxy(reg);
+            if (observation.isPresent()) {
+                var nets = endpoints(name);
+                if (!nets.equals(List.of("none"))) {
+                    if (!nets.isEmpty() && !nets.equals(List.of(inner)))
+                        throw new IOException("容器挂载了登记以外的网络");
+                    if (nets.contains(inner) && !ownsNetwork(inner, reg.id()))
+                        throw new IOException("联网登记的内部网络已消失");
+                    if (!observation.get().running())
+                        control("start", name);
+                    if (nets.contains(inner))
+                        control("network", "disconnect", inner, name);
+                    control("network", "connect", "none", name);
+                    if (!endpoints(name).equals(List.of("none")))
+                        throw new IOException("未确认断网");
+                }
+            }
+        } finally {
+            if (observation.isPresent())
+                stop(physical);
+        }
+        removeOwnedNetwork(inner, reg.id());
+        removeOwnedNetwork(reg.containerName() + EGRESS_SUFFIX, reg.id());
     }
 
     /**
@@ -435,12 +625,15 @@ public final class DockerSandbox implements Sandbox {
      * @param registration 沙箱登记
      * @param environment 已登记的环境定义，提供获准访问的目标
      * @param internalNetwork 代理接收沙箱请求的内部网络
+     * @param proxyImage 可信代理镜像
+     * @param deadline 绝对截止毫秒，零表示由独立临时环境管理
      * @param egressNetwork 代理访问获准目标的出口网络
      * @throws IOException 创建或启动代理容器失败
      * @throws InterruptedException 创建期间执行线程被中断
      */
     private void startProxyContainer(Registration registration, Sandbox.Environment environment,
-            String internalNetwork, String egressNetwork) throws IOException, InterruptedException {
+            String internalNetwork, String egressNetwork, String proxyImage, long deadline)
+            throws IOException, InterruptedException {
         String proxyName = registration.containerName() + PROXY_SUFFIX;
         List<String> arguments = new ArrayList<>();
         arguments.add(dockerBinary);
@@ -463,8 +656,13 @@ public final class DockerSandbox implements Sandbox {
         arguments.add(LABEL_TOOL_CALL + "=" + registration.networkToolCallId().orElse(""));
         arguments.add("--entrypoint");
         arguments.add(WORKER_PATH);
-        arguments.add(PROXY_IMAGE);
-        arguments.add("-proxy");
+        arguments.add(proxyImage);
+        if (deadline > 0) {
+            arguments.add("-proxy-until");
+            arguments.add(Long.toString(deadline));
+        } else {
+            arguments.add("-proxy");
+        }
         for (String target : environment.networkTargets()) {
             arguments.add("-allow");
             arguments.add(target);
@@ -481,7 +679,7 @@ public final class DockerSandbox implements Sandbox {
      * @throws IOException 无法核对归属、移除容器或复核结果
      * @throws InterruptedException 清理期间执行线程被中断
      */
-    private void removeOwnedProxy(Registration registration) throws IOException, InterruptedException {
+    void removeOwnedProxy(Registration registration) throws IOException, InterruptedException {
         String proxyName = registration.containerName() + PROXY_SUFFIX;
         Optional<Observation> proxy = find(proxyName);
         if (proxy.isEmpty()) {
@@ -504,21 +702,35 @@ public final class DockerSandbox implements Sandbox {
      * @throws InterruptedException 清理期间执行线程被中断
      */
     private void removeOwnedNetwork(String networkName, String sandboxId) throws IOException, InterruptedException {
+        if (!ownsNetwork(networkName, sandboxId))
+            return;
+        CommandResult removed = run(List.of(dockerBinary, "network", "rm", networkName));
+        if (removed.exitCode() != 0) {
+            throw new IOException("无法移除网络，可能有容器仍接入: " + networkName + " " + excerpt(removed.stderr()));
+        }
+    }
+
+    /**
+     * 核对实际网桥带有本次登记的标签。
+     * @param networkName 网桥名
+     * @param sandboxId 本次调用的沙箱登记
+     * @return 网络存在且归属相符时为真
+     * @throws IOException 归属不符或无法查验
+     * @throws InterruptedException 查验被中断
+     */
+    private boolean ownsNetwork(String networkName, String sandboxId) throws IOException, InterruptedException {
         CommandResult inspected = run(List.of(dockerBinary, "network", "inspect", "--format",
                 "{{index .Labels \"jadecodeii.sandbox.id\"}}", networkName));
         if (inspected.exitCode() != 0) {
             if (inspected.stderr().contains("not found") || inspected.stderr().contains("No such network")) {
-                return;
+                return false;
             }
             throw new IOException("无法核对网络状态: " + networkName + " " + excerpt(inspected.stderr()));
         }
         if (!inspected.stdout().equals(sandboxId)) {
             throw new IOException("网络归属与登记不符: " + networkName);
         }
-        CommandResult removed = run(List.of(dockerBinary, "network", "rm", networkName));
-        if (removed.exitCode() != 0) {
-            throw new IOException("无法移除网络，可能有容器仍接入: " + networkName + " " + excerpt(removed.stderr()));
-        }
+        return true;
     }
 
     /**
@@ -529,48 +741,16 @@ public final class DockerSandbox implements Sandbox {
      * @param egressNetwork 出口网络名
      */
     private void cleanUpNetworkTopology(Registration registration, String internalNetwork, String egressNetwork) {
+        if (internalNetwork == null)
+            return;
         try {
-            removeContainerQuietly(registration.containerName() + PROXY_SUFFIX);
-        } catch (InterruptedException failure) {
+            removeOwnedProxy(registration);
+            removeOwnedNetwork(internalNetwork, registration.id());
+            removeOwnedNetwork(egressNetwork, registration.id());
+        } catch (IOException ignored) {
+            // 持久登记保留资源名，后续停止确认会继续核对归属。
+        } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
-        }
-        try {
-            if (internalNetwork != null) {
-                removeNetworkQuietly(internalNetwork);
-            }
-            if (egressNetwork != null) {
-                removeNetworkQuietly(egressNetwork);
-            }
-        } catch (InterruptedException failure) {
-            Thread.currentThread().interrupt();
-        }
-    }
-
-    /**
-     * 尽力移除容器，容器不存在或移除失败不影响调用方。
-     *
-     * @param containerName 容器名
-     * @throws InterruptedException 移除期间执行线程被中断
-     */
-    private void removeContainerQuietly(String containerName) throws InterruptedException {
-        try {
-            run(List.of(dockerBinary, "rm", "-f", containerName));
-        } catch (IOException failure) {
-            // 容器已不存在或移除失败时按尽力清理处理
-        }
-    }
-
-    /**
-     * 尽力移除 Docker 网络，网络不存在或移除失败不影响调用方。
-     *
-     * @param networkName 网络名
-     * @throws InterruptedException 移除期间执行线程被中断
-     */
-    private void removeNetworkQuietly(String networkName) throws InterruptedException {
-        try {
-            run(List.of(dockerBinary, "network", "rm", networkName));
-        } catch (IOException failure) {
-            // 网络已不存在或移除失败时按尽力清理处理
         }
     }
 
@@ -646,8 +826,15 @@ public final class DockerSandbox implements Sandbox {
         try (InputStream output = process.getInputStream()) {
             output.transferTo(stdout);
         }
-        int exitCode = process.waitFor();
-        errorDrain.join(2000);
+        // 中断不撤回已送至 Docker 的变更，待原命令实际退出才释放本代操作锁。
+        int exitCode;
+        try {
+            exitCode = process.waitFor();
+            errorDrain.join();
+        } catch (InterruptedException interrupted) {
+            process.onExit().join();
+            throw interrupted;
+        }
         return new CommandResult(exitCode, stdout.toString(StandardCharsets.UTF_8).trim(),
                 stderr.toString(StandardCharsets.UTF_8).trim());
     }

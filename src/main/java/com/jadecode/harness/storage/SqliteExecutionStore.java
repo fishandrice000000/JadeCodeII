@@ -568,12 +568,7 @@ public final class SqliteExecutionStore implements ExecutionStore {
             if (findGoal(jdbc, runId, Optional.empty()).isPresent()) {
                 return CompletionResult.GOAL_REQUIRES_VERIFICATION;
             }
-            try (PreparedStatement update = jdbc.prepareStatement(
-                    "UPDATE executor_runs SET status = 'COMPLETED', finished_at = ? WHERE id = ?")) {
-                update.setLong(1, System.currentTimeMillis());
-                update.setString(2, runId);
-                update.executeUpdate();
-            }
+            completeExecutor(jdbc, runId);
             Run completed = new Run(runId, run.sessionId(), run.number(), run.acceptedOrder(),
                     Run.Status.COMPLETED, run.phase(), Optional.empty());
             long position = db.nextSessionCommitPosition(jdbc, run.sessionId());
@@ -581,6 +576,29 @@ public final class SqliteExecutionStore implements ExecutionStore {
                     CommitLogJson.writeRunView(completed));
             return CompletionResult.COMPLETED;
         });
+    }
+
+    /**
+     * 一并提交 Run 完成时间与闲置保留起点。独立验收占用的时间不消耗完成后的保留期限。
+     * @param jdbc 提交当前 Run 终态的事务连接
+     * @param runId 已满足完成条件的 Run
+     * @throws SQLException 无法写入终态或停放起点
+     */
+    static void completeExecutor(Connection jdbc, String runId) throws SQLException {
+        long finished = System.currentTimeMillis();
+        try (var update = jdbc.prepareStatement(
+                "UPDATE executor_runs SET status='COMPLETED', status_reason=NULL, finished_at=? WHERE id=?")) {
+            update.setLong(1, finished);
+            update.setString(2, runId);
+            update.executeUpdate();
+        }
+        try (var park = jdbc.prepareStatement(
+                "UPDATE executor_environment_uses SET parked_at=? WHERE phase='PARKED' AND registration_id IN "
+                        + "(SELECT id FROM sandbox_registrations WHERE executor_run_id=?)")) {
+            park.setLong(1, finished);
+            park.setString(2, runId);
+            park.executeUpdate();
+        }
     }
 
     /**
@@ -1557,7 +1575,7 @@ public final class SqliteExecutionStore implements ExecutionStore {
     }
 
     /**
-     * 插入一条工具最终结果。
+     * 保存最终回执，并在同一事务中把已开放的 Executor 联网登记转到撤权阶段。
      *
      * @param jdbc 事务使用的连接
      * @param result 对应原调用的最终结果
@@ -1568,6 +1586,11 @@ public final class SqliteExecutionStore implements ExecutionStore {
         String attemptOutcome = result.source() == ToolResult.Source.RECONCILIATION ? "OUTCOME_UNKNOWN"
                 : result.status() == ToolResult.Status.NOT_EXECUTED ? "INTERRUPTED" : result.status().name();
         finishOpenToolAttempt(jdbc, result.toolCallId(), attemptOutcome, null);
+        try (var revoke = jdbc.prepareStatement(
+                "UPDATE executor_environment_uses SET phase='REVOKING' WHERE phase='ACTIVE' AND registration_id IN (SELECT id FROM sandbox_registrations WHERE network_tool_call_id=?)")) {
+            revoke.setString(1, result.toolCallId());
+            revoke.executeUpdate();
+        }
         try (PreparedStatement insert = jdbc.prepareStatement(
                 "INSERT INTO agent_tool_results(tool_call_id, status, output, source, evidence, evidence_sequence, committed_at, exit_code) "
                         + "VALUES(?, ?, ?, ?, ?, ?, ?, ?)")) {

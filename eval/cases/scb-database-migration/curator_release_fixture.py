@@ -70,7 +70,8 @@ def seed(database, workspace, *, runtime):
     with closing(sqlite3.connect(database)) as db:
         db.execute("PRAGMA foreign_keys=ON")
         db.executescript((runtime / "src/main/resources/sqlite-schema.sql").read_text())
-        db.execute("PRAGMA user_version=9")
+        version = 10 if db.execute("SELECT 1 FROM sqlite_schema WHERE name='executor_environment_uses'").fetchone() else 9
+        db.execute(f"PRAGMA user_version={version}")
         db.execute("INSERT INTO tasks VALUES ('task-1',36,1)")
         db.execute("""INSERT INTO task_versions(task_id,version,content_version,goal,constraints,memory,
                       covered_history,description,edits,definition_changed,content_changed,created_order)

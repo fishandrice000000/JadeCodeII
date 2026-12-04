@@ -603,6 +603,11 @@ class LocalWebServerTest {
         }
 
         @Override
+        public boolean resetSandbox(String sessionId) {
+            return true;
+        }
+
+        @Override
         public boolean setSessionMode(String sessionId, Mode mode) {
             return modeSaved;
         }

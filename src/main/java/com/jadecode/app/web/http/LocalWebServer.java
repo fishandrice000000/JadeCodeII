@@ -275,6 +275,12 @@ public final class LocalWebServer implements AutoCloseable {
                 requireMethod(method, "POST", "消息提交只支持 POST");
                 submitMessage(exchange, sessionId);
             }
+            case "sandbox" -> {
+                requireMethod(method, "DELETE", "重置容器只支持 DELETE");
+                if (!api.resetSandbox(sessionId))
+                    throw ApiException.sessionBusy("Session 仍持有执行资格");
+                exchange.sendResponseHeaders(204, -1);
+            }
             case "mode" -> {
                 requireMethod(method, "PUT", "模式切换只支持 PUT");
                 setMode(exchange, sessionId);

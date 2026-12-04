@@ -9,12 +9,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.sql.Connection;
-import java.sql.DriverManager;
-import java.sql.ResultSet;
-import java.sql.Statement;
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
@@ -187,7 +182,14 @@ public final class ProcessFirstReleaseFixture implements FirstReleaseFixture {
         }
         process = null;
         if (settings != null) {
-            cleanupDocker(settings);
+            try {
+                RegisteredResourceCleanup.cleanIfPresent(settings.databaseFile());
+            } catch (IOException cleanupFailure) {
+                if (failure == null) {
+                    throw cleanupFailure;
+                }
+                failure.addSuppressed(cleanupFailure);
+            }
         }
         if (failure != null) {
             throw failure;
@@ -219,51 +221,6 @@ public final class ProcessFirstReleaseFixture implements FirstReleaseFixture {
             return text.length() <= 4000 ? text : text.substring(text.length() - 4000);
         } catch (IOException unreadable) {
             return "（日志无法读取: " + unreadable.getMessage() + "）";
-        }
-    }
-
-    /**
-     * 按数据库登记的容器名清理本用例资源。
-     *
-     * @param settings 本次验收设置
-     */
-    private static void cleanupDocker(Settings settings) {
-        Path database = settings.databaseFile();
-        if (!Files.isRegularFile(database)) {
-            return;
-        }
-        List<String> containers = new ArrayList<>();
-        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
-                Statement statement = connection.createStatement();
-                ResultSet rows = statement.executeQuery("SELECT container_name FROM sandbox_registrations")) {
-            while (rows.next()) {
-                containers.add(rows.getString(1));
-            }
-        } catch (Exception unreadable) {
-            return;
-        }
-        for (String container : containers) {
-            command("docker", "rm", "-f", container);
-            command("docker", "rm", "-f", container + "-proxy");
-            command("docker", "network", "rm", container + "-net");
-            command("docker", "network", "rm", container + "-egress");
-        }
-    }
-
-    /**
-     * 执行清理命令并忽略失败，资源可能已经被服务正常清理。
-     *
-     * @param command 命令及参数
-     */
-    private static void command(String... command) {
-        try {
-            Process process = new ProcessBuilder(command).redirectErrorStream(true)
-                    .redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
-            process.waitFor(30, TimeUnit.SECONDS);
-        } catch (IOException | InterruptedException ignored) {
-            if (ignored instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
         }
     }
 

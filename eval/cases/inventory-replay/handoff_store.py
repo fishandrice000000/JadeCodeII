@@ -59,13 +59,14 @@ def restore_database(parent, workspace, database):
     old_root = str(Path(record["workspace"]).parent) + "/"
     new_root = str(workspace.parent) + "/"
     with closing(sqlite3.connect(database)) as db, db:
-        check(db.execute("pragma user_version").fetchone()[0] == 9, "库存接手需要 SQLite v9")
+        check(db.execute("pragma user_version").fetchone()[0] == 10, "库存接手需要 SQLite v10")
         task, = db.execute("select id from tasks").fetchall()
         check(not db.execute("select 1 from executor_runs where status not in ('COMPLETED','ABORTED')").fetchone(),
               "交接点仍有 Executor 在运行")
         # 历史回执、已有版本、未完成的整理草稿和其工具参数共享 Workspace 身份。
         # 保留工具尝试到旧注册的外键。派生服务的清理器只能访问本分支的容器名。
         identity = str(uuid.uuid4())
+        db.execute("update executor_environment_uses set phase='RETIRED', retirement_reason='派生独立评测分支' where phase!='RETIRED'")
         db.execute("update sandbox_registrations set container_name=? || rowid", ("jade-historical-"+identity+"-",))
         db.execute("update service_state set database_id=?", (identity,))
         tables = db.execute("select name from sqlite_schema where type='table' and name not like 'sqlite_%'").fetchall()

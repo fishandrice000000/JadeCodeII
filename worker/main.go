@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -52,6 +53,33 @@ const (
 func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
+		case "-check-offline":
+			interfaces, err := net.Interfaces()
+			if err != nil || len(interfaces) != 1 || interfaces[0].Name != "lo" {
+				os.Exit(4)
+			}
+			fmt.Println("lo")
+			return
+		case "-idle":
+			for {
+				time.Sleep(24 * time.Hour)
+			}
+		case "-proxy-until":
+			if len(os.Args) < 4 {
+				os.Exit(4)
+			}
+			millis, err := strconv.ParseInt(os.Args[2], 10, 64)
+			remaining := time.Until(time.UnixMilli(millis))
+			if err != nil || remaining <= 0 {
+				os.Exit(4)
+			}
+			// 退出整个进程会同时关闭监听套接字和正在转发的连接。
+			time.AfterFunc(remaining, func() { os.Exit(0) })
+			if err := runProxy(os.Args[3:]); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(4)
+			}
+			return
 		case "-proxy":
 			if err := runProxy(os.Args[2:]); err != nil {
 				fmt.Fprintln(os.Stderr, "代理模式启动失败: "+err.Error())

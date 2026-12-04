@@ -67,6 +67,228 @@ class FirstReleaseFaultBaselineTest {
     }
 
     /**
+     * 在联网授权交接的四个位置终止 Java 服务，验证调用只执行一次且重启后只能离线派发。
+     * @param point 终止位置
+     * @throws Exception 进程、数据库或 Docker 核对失败
+     */
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = CrashPoint.class, names = { "BEFORE_EXECUTOR_NETWORK_OPEN",
+            "BEFORE_EXECUTOR_NETWORK_RESULT", "AFTER_EXECUTOR_NETWORK_RESULT", "BEFORE_EXECUTOR_NETWORK_PARK_COMMIT" })
+    void restoresNetworkGeneration(CrashPoint point) throws Exception {
+        Path workspace = workspace("net");
+        var root = baseScript();
+        var args = JSON.createObjectNode().put("command", "echo tick >>count; echo installed >/opt/spec13-marker")
+                .put("timeoutSeconds", 30);
+        args.putArray("networkTargets").add("repo.invalid");
+        requests(root).set("mr-run-1-t1", JSON.createArrayNode().add(toolAttempt("online", "shell", args)));
+        requests(root).set("mr-run-1-t2", JSON.createArrayNode().add(shellAttempt("offline",
+                "test \"$(ls /sys/class/net)\" = lo && cat /opt/spec13-marker > receipt", null)));
+        requests(root).set("mr-run-1-t3", JSON.createArrayNode().add(text("完成")));
+        var settings = settings("network", workspace, writeScript(root, "network"));
+        try (var fixture = new ProcessFirstReleaseFixture()) {
+            URI address = fixture.start(settings);
+            String session = createNewTaskSession(address, workspace);
+            setMode(address, session, "YOLO");
+            String run = submit(address, session, "network", "准备环境");
+            String call = awaitApproval(address, run).get("toolCallId").asText();
+            fixture.armCrash(point);
+            send(address, "POST", "/tool-calls/" + call + "/decision", "{\"decision\":\"APPROVED\"}", 200);
+            assertEquals(point, fixture.awaitCrash(Duration.ofSeconds(45)).point());
+            address = fixture.start(settings);
+            awaitStatus(address, run, "COMPLETED");
+            assertEquals("tick\n", Files.readString(workspace.resolve("count")));
+            assertEquals("installed\n", Files.readString(workspace.resolve("receipt")));
+            assertEquals(point == CrashPoint.BEFORE_EXECUTOR_NETWORK_RESULT ? "OUTCOME_UNKNOWN" : "SUCCESS",
+                    result(settings.databaseFile(), call).orElseThrow().status());
+            assertEquals(1, scalarInt(settings.databaseFile(),
+                    "SELECT count(*) FROM agent_tool_attempts WHERE tool_call_id=?", call));
+        }
+    }
+
+    /**
+     * 在联网代次已登记而 Worker 尚未派发时退出，原截止时间之后的恢复只记录未执行。
+     * @throws Exception 真实进程、数据库或副作用检查失败
+     */
+    @Test
+    void expiredApprovalDoesNotDispatchOnRecovery() throws Exception {
+        Path ws = workspace("expiry");
+        var root = baseScript();
+        var arguments = JSON.createObjectNode().put("command", "touch unexpected").put("timeoutSeconds", 3);
+        arguments.putArray("networkTargets").add("repo.invalid");
+        requests(root).set("mr-run-1-t1", JSON.createArrayNode().add(toolAttempt("online", "shell", arguments)));
+        requests(root).set("mr-run-1-t2", JSON.createArrayNode().add(text("完成")));
+        var settings = settings("expiry", ws, writeScript(root, "expiry"));
+        try (var fixture = new ProcessFirstReleaseFixture()) {
+            URI uri = fixture.start(settings);
+            String session = createNewTaskSession(uri, ws);
+            String run = submit(uri, session, "expiry", "运行一次联网工具");
+            String call = awaitApproval(uri, run).get("toolCallId").asText();
+            fixture.armCrash(CrashPoint.BEFORE_EXECUTOR_NETWORK_OPEN);
+            send(uri, "POST", "/tool-calls/" + call + "/decision", "{\"decision\":\"APPROVED\"}", 200);
+            fixture.awaitCrash(Duration.ofSeconds(15));
+            long end = Long.parseLong(scalarString(settings.databaseFile(),
+                    "SELECT deadline FROM executor_environment_uses JOIN sandbox_registrations ON id=registration_id WHERE network_tool_call_id=?", call));
+            Thread.sleep(Math.max(0, end - System.currentTimeMillis()) + 100);
+            awaitStatus(fixture.start(settings), run, "COMPLETED");
+            assertEquals("NOT_EXECUTED", result(settings.databaseFile(), call).orElseThrow().status());
+            assertEquals(0, attempts(settings.databaseFile(), call));
+            assertFalse(Files.exists(ws.resolve("unexpected")));
+        }
+    }
+
+    /**
+     * 验收使用独立镜像和副本，返修与同会话下一 Run 能接回原容器，显式重置只回收可写层。
+     * @throws Exception 服务调用、磁盘或数据库断言失败
+     */
+    @Test
+    void reusesExecutorForRepairAndNextRun() throws Exception {
+        Path ws = workspace("repair");
+        var root = baseScript();
+        var requests = requests(root);
+        requests.set("mr-run-1-t1", JSON.createArrayNode()
+                .add(shellAttempt("prepare", "echo tool >/opt/session-tool; echo candidate >product", null)));
+        requests.set("mr-run-1-t2", JSON.createArrayNode().add(text("请验收")));
+        String verify = "test ! -e /opt/session-tool && test -f product && echo separate >verifier-only && echo inspected";
+        requests.set("vr-verification-reply-run-1-t2-t1",
+                JSON.createArrayNode().add(shellAttempt("verify", verify, null)));
+        var rejected = JSON.createObjectNode().put("passed", false).put("summary", "需要修订");
+        rejected.putArray("evidence").add("已检查候选产物");
+        requests.set("vr-verification-reply-run-1-t2-t2",
+                JSON.createArrayNode().add(toolAttempt("reject", "submit_verification_report", rejected)));
+        requests.set("mr-run-1-t3", JSON.createArrayNode()
+                .add(shellAttempt("repair", "test ! -e verifier-only && cat /opt/session-tool >repaired", null)));
+        requests.set("mr-run-1-t4", JSON.createArrayNode().add(text("已返修")));
+        requests.set("vr-verification-reply-run-1-t4-t1", JSON.createArrayNode().add(reportAttempt()));
+        requests.set("mr-run-2-t1", JSON.createArrayNode().add(shellAttempt("reuse",
+                "touch new-generation; while test ! -f proceed; do sleep 0.1; done; cat /opt/session-tool >next-run",
+                null)));
+        requests.set("mr-run-2-t2", JSON.createArrayNode().add(text("已使用")));
+        requests.set("mr-run-3-t1", JSON.createArrayNode()
+                .add(shellAttempt("isolated", "test ! -e /opt/session-tool && echo isolated >separate-session", null)));
+        requests.set("mr-run-3-t2", JSON.createArrayNode().add(text("完成")));
+        Settings settings = settings("handoff", ws, writeScript(root, "handoff"), List.of(verify));
+        try (var fixture = new ProcessFirstReleaseFixture()) {
+            URI address = fixture.start(settings);
+            String session = createNewTaskSession(address, ws);
+            setMode(address, session, "YOLO");
+            String run = submit(address, session, "one", "/goal 修订 product");
+            awaitStatus(address, run, "COMPLETED");
+            assertEquals("tool\n", Files.readString(ws.resolve("repaired")));
+            assertFalse(Files.exists(ws.resolve("verifier-only")));
+            assertTrue(
+                    scalarString(settings.databaseFile(), "SELECT output FROM agent_tool_results WHERE tool_call_id=?",
+                            "vcall-verification-reply-run-1-t2-t1-b0").contains("inspected"));
+            assertEquals(1, scalarInt(settings.databaseFile(),
+                    "SELECT count(*) FROM executor_environment_uses u JOIN sandbox_registrations s ON s.id=u.registration_id "
+                            + "JOIN executor_runs r ON s.executor_run_id=r.id WHERE r.id=? AND u.phase='PARKED' AND u.parked_at=r.finished_at", run));
+            String next = submit(address, session, "two", "继续");
+            awaitFile(ws.resolve("new-generation"), Duration.ofSeconds(15));
+            // 模拟旧代停止与销毁被延迟到下一 Run 已取得容器之后。
+            try (var db = com.jadecode.harness.storage.SqliteDatabase.open(settings.databaseFile())) {
+                var late = new com.jadecode.harness.tool.SessionSandbox(new com.jadecode.harness.tool.DockerSandbox(),
+                        new com.jadecode.harness.storage.ExecutorEnvironmentStore(db), Duration.ofHours(1), 1024,
+                        com.jadecode.harness.FaultHook.NONE);
+                var old = db.executionStore().listSandboxEnvironments(run).getFirst().registration();
+                late.release(old);
+                late.remove(old);
+            }
+            Files.writeString(ws.resolve("proceed"), "ok");
+            awaitStatus(address, next, "COMPLETED");
+            assertEquals("tool\n", Files.readString(ws.resolve("next-run")));
+            String other = createNewTaskSession(address, ws);
+            setMode(address, other, "YOLO");
+            awaitStatus(address, submit(address, other, "three", "另一个会话"), "COMPLETED");
+            assertTrue(Files.exists(ws.resolve("separate-session")));
+            assertEquals(1, scalarInt(settings.databaseFile(),
+                    "SELECT count(DISTINCT docker_id) FROM executor_environment_uses WHERE session_id=?", session));
+            assertEquals(3, scalarInt(settings.databaseFile(),
+                    "SELECT MAX(generation) FROM executor_environment_uses WHERE session_id=?", session));
+            send(address, "DELETE", "/sessions/" + session + "/sandbox", null, 204);
+            assertEquals(0, scalarInt(settings.databaseFile(),
+                    "SELECT COUNT(*) FROM executor_environment_uses WHERE session_id=? AND phase!='RETIRED'", session));
+            assertTrue(Files.exists(ws.resolve("product")));
+        }
+    }
+
+    /**
+     * 工作进程已建立允许的连接时杀死 Java 服务，独立观察代理到期以及隧道读端收到 EOF。
+     * @throws Exception 网络夹具、进程或回执核对失败
+     */
+    @Test
+    void activeTunnelExpiresWithoutHarness() throws Exception {
+        Path ws = workspace("deadline");
+        String name = "jcii-deadline-" + java.util.UUID.randomUUID();
+        String command = """
+                bash -c '
+                addr=${HTTPS_PROXY#http://}
+                for i in {1..100}; do
+                    if exec 3<>/dev/tcp/${addr%:*}/8080; then
+                        printf "CONNECT repo-fixture:8080 HTTP/1.1\\r\\n\\r\\n" >&3
+                        read -r line <&3
+                        if [[ "$line" == *"200 Connection"* ]]; then
+                            (while read -r line; do :; done; date +%s%3N > tunnel-closed) <&3 >/dev/null 2>&1 &
+                            touch connected
+                            exit 0
+                        fi
+                        exec 3>&-
+                    fi
+                    sleep 0.1
+                done
+                exit 1'
+                """;
+        var root = baseScript();
+        var args = JSON.createObjectNode().put("command", command).put("timeoutSeconds", 12);
+        args.putArray("networkTargets").add("repo-fixture:8080");
+        requests(root).set("mr-run-1-t1", JSON.createArrayNode().add(toolAttempt("tunnel", "shell", args)));
+        requests(root).set("mr-run-1-t2", JSON.createArrayNode().add(text("完成")));
+        var settings = settings("deadline", ws, writeScript(root, "deadline"));
+        try (var fixture = new ProcessFirstReleaseFixture()) {
+            URI address = fixture.start(settings);
+            String session = createNewTaskSession(address, ws);
+            String run = submit(address, session, "tunnel", "使用受控连接");
+            String call = awaitApproval(address, run).get("toolCallId").asText();
+            fixture.armCrash(CrashPoint.AFTER_EXECUTOR_NETWORK_RESULT);
+            send(address, "POST", "/tool-calls/" + call + "/decision", "{\"decision\":\"APPROVED\"}", 200);
+            String net = null;
+            long until = System.nanoTime() + Duration.ofSeconds(8).toNanos();
+            while (System.nanoTime() < until) {
+                try (var db = DriverManager.getConnection("jdbc:sqlite:" + settings.databaseFile());
+                        var q = db.prepareStatement(
+                                "SELECT container_name FROM sandbox_registrations WHERE network_tool_call_id=?")) {
+                    q.setString(1, call);
+                    try (var rows = q.executeQuery()) {
+                        if (rows.next()) {
+                            net = rows.getString(1);
+                            if (new ProcessBuilder("docker", "network", "inspect", net + "-egress")
+                                    .redirectOutput(ProcessBuilder.Redirect.DISCARD).start().waitFor() == 0)
+                                break;
+                        }
+                    }
+                }
+                Thread.sleep(50);
+            }
+            org.junit.jupiter.api.Assertions.assertNotNull(net);
+            var server = new ProcessBuilder("docker", "run", "-d", "--rm", "--network", net + "-egress",
+                    "--network-alias", "repo-fixture", "--name", name,
+                    "--entrypoint", "/usr/local/bin/jadecode-worker", IMAGE, "-proxy", "-allow", "unused").start();
+            assertEquals(0, server.waitFor());
+            fixture.awaitCrash(Duration.ofSeconds(15));
+            assertTrue(Files.exists(ws.resolve("connected")));
+            long deadline = Long.parseLong(scalarString(settings.databaseFile(),
+                    "SELECT deadline FROM executor_environment_uses u JOIN sandbox_registrations s ON u.registration_id=s.id WHERE s.network_tool_call_id=?",
+                    call));
+            awaitFile(ws.resolve("tunnel-closed"), Duration.ofSeconds(16));
+            long eof = Long.parseLong(Files.readString(ws.resolve("tunnel-closed")).strip());
+            assertTrue(eof >= deadline - 100 && eof < deadline + 1500, "隧道关闭时刻偏差 " + (eof - deadline));
+            assertFalse(dockerRunning(net + "-proxy"));
+            new ProcessBuilder("docker", "rm", "-f", name).start().waitFor();
+            awaitStatus(fixture.start(settings), run, "COMPLETED");
+        } finally {
+            new ProcessBuilder("docker", "rm", "-f", name).start().waitFor();
+        }
+    }
+
+    /**
      * 模型回复与工具引用提交前退出，保留该次调用的用量。重启后关联最终采用的另一次尝试。
      *
      * @throws Exception 启动、崩溃或恢复失败
@@ -634,7 +856,7 @@ class FirstReleaseFaultBaselineTest {
         HttpRequest.Builder builder = HttpRequest.newBuilder(address.resolve(path))
                 .timeout(Duration.ofSeconds(30));
         if (body == null) {
-            builder.GET();
+            builder.method(method, HttpRequest.BodyPublishers.noBody());
         } else {
             builder.header("Content-Type", "application/json")
                     .method(method, HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8));
@@ -658,7 +880,7 @@ class FirstReleaseFaultBaselineTest {
         HttpRequest.Builder builder = HttpRequest.newBuilder(address.resolve(path))
                 .timeout(Duration.ofSeconds(30));
         if (body == null) {
-            builder.GET();
+            builder.method(method, HttpRequest.BodyPublishers.noBody());
         } else {
             builder.header("Content-Type", "application/json")
                     .method(method, HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8));

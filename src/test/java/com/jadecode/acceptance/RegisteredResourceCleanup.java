@@ -55,6 +55,26 @@ public final class RegisteredResourceCleanup {
     }
 
     /**
+     * 在临时状态目录删除前清理其中登记的物理容器和单次网络。
+     * @param database 该次测试的数据库文件
+     * @throws IOException 登记读取失败或有资源未能确认删除
+     */
+    public static void cleanIfPresent(Path database) throws IOException {
+        if (!Files.isRegularFile(database)) {
+            return;
+        }
+        List<String> failures;
+        try {
+            failures = clean(database, new DockerSandbox());
+        } catch (Exception failure) {
+            throw new IOException("无法清理测试环境 " + database, failure);
+        }
+        if (!failures.isEmpty()) {
+            throw new IOException(String.join("\n", failures));
+        }
+    }
+
+    /**
      * 按 SQLite 中保存的 Sandbox 登记逐条调用 {@link DockerSandbox#remove(Registration)}。
      * 单条失败时记录容器名和原因并继续处理其余登记，返回全部失败信息。
      *

@@ -552,10 +552,10 @@ public final class StandardAgentLoop implements AgentLoop {
     }
 
     /**
-     * 执行一条已获准的调用。联网调用为本次执行登记并创建绑定该调用的临时环境，
+     * 执行一条已获准的调用。Executor 为每次联网新建接管登记，Verifier 创建本次专属容器，
      * 离线调用复用当前执行实例的默认环境。调用方在登记本次尝试之前确定等待时限，
      * 每次尝试独立计时；启动记录提交后再交给 Worker，
-     * Worker 回执映射为最终结果，联网临时环境在调用结束后确认停止并清理。
+     * Worker 回执映射为最终结果。联网调用撤权并确认停机后才可继续派发。
      *
      * @param execution 本次推进使用的会话、角色历史、工作目录和回复额度
      * @param reply 调用所属的完整模型回复
@@ -573,44 +573,76 @@ public final class StandardAgentLoop implements AgentLoop {
             throws InterruptedException {
         String runId = execution.runId();
         ActiveExecution active = executions.get(executionKey(execution));
+        if (!networkTargets.isEmpty() && execution.verificationId().isEmpty()
+                && active.defaultEnvironment().isPresent()) {
+            Registration previous = active.defaultEnvironment().orElseThrow().registration();
+            var parked = stopper.stopConfirmed(previous);
+            if (!parked.confirmed()) {
+                recordStopWaiting(runId, previous.containerName(), parked.detail());
+                return StopReason.WAITING_FOR_SANDBOX_STOP;
+            }
+            active.clearDefaultEnvironment();
+        }
         PreparedEnvironment prepared = networkTargets.isEmpty()
                 ? ensureDefaultEnvironment(execution, active)
-                : createNetworkedEnvironment(execution, call, networkTargets, active);
+                : createNetworkedEnvironment(execution, call, networkTargets, active, timeout);
+        if (prepared.issue() == PreparationIssue.HANDOFF_PENDING) {
+            recordStopWaiting(runId, prepared.environment().registration().containerName(),
+                    prepared.failure().orElseThrow());
+            return StopReason.WAITING_FOR_SANDBOX_STOP;
+        }
+        if (prepared.issue() == PreparationIssue.EXPIRED) {
+            saveToolResult(execution, block.name(), new ToolResult(call.id(), ToolResult.Status.NOT_EXECUTED,
+                    prepared.failure().orElseThrow(), ToolResult.Source.HARNESS, Optional.empty()));
+            return null;
+        }
         if (prepared.failure().isPresent()) {
             return handleCreationFailure(execution, active, call, prepared);
         }
         Environment environment = prepared.environment();
-        int attemptNumber = callAttempts(reply, call).size() + 1;
-        store.recordToolAttempt(
-                new ToolAttempt(call.id(), Optional.of(environment.registration().id()), attemptNumber, Instant.now()));
-        if (execution.verificationId().isPresent()) {
-            faultHook.reached(CrashPoint.AFTER_VERIFIER_TOOL_START_BEFORE_RESULT_COMMIT, call.id());
-        }
-        WorkerResult worker;
+        boolean executorNetwork = execution.verificationId().isEmpty() && !networkTargets.isEmpty();
         try {
-            worker = executeWorker(execution, call, block, environment, timeout);
-        } catch (TimeoutException | IOException failure) {
-            store.finishToolAttempt(call.id(), failure instanceof TimeoutException ? "TIMEOUT" : "FAILURE",
-                    failure.getMessage());
-            return handleExecutionFailure(execution, reply, call, block, environment, allowSafeRetry, failure,
-                    onUpdate);
-        }
-        if (execution.verificationId().isEmpty()
-                && ("write_file".equals(block.name()) || "edit_file".equals(block.name()))
-                && worker.status() == WorkerStatus.SUCCESS) {
-            faultHook.reached(CrashPoint.AFTER_FILE_WRITE_BEFORE_RESULT_COMMIT, call.id());
-        }
-        saveToolResult(execution, block.name(), workerResult(call.id(), worker));
-        if (!networkTargets.isEmpty()) {
-            // 联网临时环境必须在推进批次下一项之前确认停止并清理
-            EnvironmentStopper.Confirmation confirmation = stopper.stopConfirmed(environment.registration());
-            if (!confirmation.confirmed()) {
-                recordStopWaiting(runId, environment.registration().containerName(), confirmation.detail());
-                return StopReason.WAITING_FOR_SANDBOX_STOP;
+            int attemptNumber = callAttempts(reply, call).size() + 1;
+            store.recordToolAttempt(
+                    new ToolAttempt(call.id(), Optional.of(environment.registration().id()), attemptNumber,
+                            Instant.now()));
+            if (execution.verificationId().isPresent()) {
+                faultHook.reached(CrashPoint.AFTER_VERIFIER_TOOL_START_BEFORE_RESULT_COMMIT, call.id());
             }
-            clearStopWaiting(runId);
+            WorkerResult worker;
+            try {
+                worker = executeWorker(execution, call, block, environment, timeout);
+            } catch (TimeoutException | IOException failure) {
+                store.finishToolAttempt(call.id(), failure instanceof TimeoutException ? "TIMEOUT" : "FAILURE",
+                        failure.getMessage());
+                return handleExecutionFailure(execution, reply, call, block, environment, allowSafeRetry, failure,
+                        onUpdate);
+            }
+            if (execution.verificationId().isEmpty()
+                    && ("write_file".equals(block.name()) || "edit_file".equals(block.name()))
+                    && worker.status() == WorkerStatus.SUCCESS) {
+                faultHook.reached(CrashPoint.AFTER_FILE_WRITE_BEFORE_RESULT_COMMIT, call.id());
+            }
+            if (executorNetwork)
+                faultHook.reached(CrashPoint.BEFORE_EXECUTOR_NETWORK_RESULT, call.id());
+            saveToolResult(execution, block.name(), workerResult(call.id(), worker));
+            if (executorNetwork)
+                faultHook.reached(CrashPoint.AFTER_EXECUTOR_NETWORK_RESULT, call.id());
+            if (!networkTargets.isEmpty()) {
+                // 必须确认本次网络和旧写入进程已停止，才能派发下一项。
+                EnvironmentStopper.Confirmation confirmation = stopper.stopConfirmed(environment.registration());
+                if (!confirmation.confirmed()) {
+                    recordStopWaiting(runId, environment.registration().containerName(), confirmation.detail());
+                    return StopReason.WAITING_FOR_SANDBOX_STOP;
+                }
+                clearStopWaiting(runId);
+            }
+            return null;
+        } catch (RuntimeException | InterruptedException failure) {
+            if (executorNetwork)
+                stopper.stopConfirmed(environment.registration());
+            throw failure;
         }
-        return null;
     }
 
     /**
@@ -804,7 +836,7 @@ public final class StandardAgentLoop implements AgentLoop {
             throws InterruptedException {
         Optional<Environment> existing = active.defaultEnvironment();
         if (existing.isPresent()) {
-            return new PreparedEnvironment(existing.orElseThrow(), Optional.empty());
+            return new PreparedEnvironment(existing.orElseThrow(), Optional.empty(), PreparationIssue.NONE);
         }
         Optional<Environment> defaultDefinition = registeredDefaultDefinition(execution);
         String image = defaultDefinition.map(environment -> environment.registration().imageIdentity())
@@ -821,7 +853,7 @@ public final class StandardAgentLoop implements AgentLoop {
                 "jadecodeii-" + sandboxId, definition.registration().imageIdentity(), Optional.empty());
         Environment environment = new Environment(registration, definition.workingDirectory(),
                 definition.cacheMounts(), List.of());
-        PreparedEnvironment prepared = createEnvironment(environment);
+        PreparedEnvironment prepared = createEnvironment(execution, environment, settings.toolTimeout());
         if (prepared.failure().isEmpty()) {
             active.replaceDefaultEnvironment(environment);
         }
@@ -829,19 +861,20 @@ public final class StandardAgentLoop implements AgentLoop {
     }
 
     /**
-     * 为一条联网调用登记并创建绑定该调用的临时环境。
+     * 为本次联网登记批准的目标，并准备该角色的工作容器与专属代理。
      * 恢复使用原调用登记的镜像和挂载，其次使用该角色的默认环境定义。
      * 创建失败时返回实际镜像标识和原因，由调用方按角色收尾。
      *
      * @param execution 本次推进使用的会话、角色历史、工作目录和回复额度
-     * @param call 使用临时环境的调用引用
+     * @param call 申请联网的调用引用
      * @param networkTargets 该调用获准访问的目标
      * @param active 当前 run 的执行实例状态
-     * @return 可用的临时联网环境；缺少本地镜像时环境为空且带上实际尝试使用的镜像标识
+     * @param timeout 本次工具等待时限
+     * @return 本次登记及准备结果，失败时记录镜像与具体原因
      * @throws InterruptedException 创建环境时线程被中断
      */
     private PreparedEnvironment createNetworkedEnvironment(Execution execution, ToolCall call,
-            List<String> networkTargets, ActiveExecution active) throws InterruptedException {
+            List<String> networkTargets, ActiveExecution active, Duration timeout) throws InterruptedException {
         Optional<Environment> definition = store.listSandboxEnvironments(execution.runId(), execution.verificationId())
                 .stream()
                 .filter(environment -> environment.registration().networkToolCallId().filter(call.id()::equals)
@@ -856,37 +889,58 @@ public final class StandardAgentLoop implements AgentLoop {
                 "jadecodeii-" + sandboxId, image, Optional.of(call.id()));
         Environment environment = new Environment(registration, execution.workingDirectory(),
                 definition.map(Environment::cacheMounts).orElseGet(() -> cacheMountsFor(execution)), networkTargets);
-        return createEnvironment(environment);
+        return createEnvironment(execution, environment, timeout);
     }
 
     /**
      * 先提交环境登记，再请求创建容器，并返回实际尝试的镜像和已知故障。
      *
+     * @param execution 当前执行角色
+     * @param timeout 本次审批的有效时限
      * @param environment 本次准备创建的环境
      * @return 环境登记及可向用户展示的创建故障
      * @throws InterruptedException 创建环境时线程被中断
      */
-    private PreparedEnvironment createEnvironment(Environment environment) throws InterruptedException {
+    private PreparedEnvironment createEnvironment(Execution execution, Environment environment, Duration timeout)
+            throws InterruptedException {
         store.saveSandboxRegistration(environment);
         String image = environment.registration().imageIdentity();
         try {
-            if (sandbox.create(environment) == CreationResult.CREATED) {
-                return new PreparedEnvironment(environment, Optional.empty());
+            if ((execution.verificationId().isEmpty() ? sandbox.acquireExecutor(environment, timeout)
+                    : sandbox.create(environment)) == CreationResult.CREATED) {
+                return new PreparedEnvironment(environment, Optional.empty(), PreparationIssue.NONE);
             }
-            return new PreparedEnvironment(environment, Optional.of("缺少 Sandbox 镜像: " + image));
+            return new PreparedEnvironment(environment, Optional.of("缺少 Sandbox 镜像: " + image),
+                    PreparationIssue.CREATE_FAILED);
         } catch (IOException failure) {
             return new PreparedEnvironment(environment,
-                    Optional.of("Sandbox 创建失败: " + image + "（" + failure.getMessage() + "）"));
+                    Optional.of("Sandbox 创建失败: " + image + "（" + failure.getMessage() + "）"),
+                    failure instanceof Sandbox.HandoffPending ? PreparationIssue.HANDOFF_PENDING
+                            : failure instanceof Sandbox.NetworkDeadlineExpired ? PreparationIssue.EXPIRED
+                                    : PreparationIssue.CREATE_FAILED);
         }
+    }
+
+    /** 创建环境后的派发、等待、未执行或中止分支。 */
+    private enum PreparationIssue {
+        /** 环境已就绪。 */
+        NONE,
+        /** 旧容器状态尚未确认。 */
+        HANDOFF_PENDING,
+        /** 未派发的原调用已经到期。 */
+        EXPIRED,
+        /** 创建失败，按角色报告。 */
+        CREATE_FAILED
     }
 
     /**
      * 保存已登记的环境和对应的创建结果。
      *
      * @param environment 恢复和故障报告使用的环境登记
+     * @param issue Runtime 的处置分支
      * @param failure 创建未成功时的原因，创建成功时为空
      */
-    private record PreparedEnvironment(Environment environment, Optional<String> failure) {
+    private record PreparedEnvironment(Environment environment, Optional<String> failure, PreparationIssue issue) {
     }
 
     /**
@@ -1410,7 +1464,7 @@ public final class StandardAgentLoop implements AgentLoop {
      */
     private StopReason completeAbort(String runId) throws InterruptedException {
         for (Environment environment : store.listSandboxEnvironments(runId)) {
-            EnvironmentStopper.Confirmation confirmation = stopper.stopConfirmed(environment.registration());
+            EnvironmentStopper.Confirmation confirmation = stopper.destroyConfirmed(environment.registration());
             if (!confirmation.confirmed()) {
                 recordStopWaiting(runId, environment.registration().containerName(), confirmation.detail());
                 return StopReason.WAITING_FOR_SANDBOX_STOP;

@@ -90,14 +90,14 @@ def copy_records(db, table, predicate, expressions=None):
     db.execute(f"INSERT INTO main.{table} ({columns}) SELECT {values} FROM old.{table} WHERE {predicate}")
 
 
-def seed(database, source, workspace, *, runtime=ROOT, schema=9):
+def seed(database, source, workspace, *, runtime=ROOT, schema=10):
     checked(bench.file_digest(source) == SOURCE_SHA256, "J1 归档 SHA256 不匹配")
     database.parent.mkdir()
     with closing(sqlite3.connect(database, uri=True)) as db:
         db.row_factory = sqlite3.Row
         db.execute("ATTACH DATABASE ? AS old", (source.resolve().as_uri() + "?mode=ro",))
         db.executescript((runtime / "src/main/resources/sqlite-schema.sql").read_text())
-        checked(schema in (8, 9), "C1 仅支持 v8 或 v9 状态库")
+        checked(schema in (8, 9, 10), "C1 仅支持 v8、v9 或 v10 状态库")
         db.execute(f"pragma user_version={schema}")
         base = dict(db.execute("SELECT * FROM old.task_versions WHERE task_id='task-1' AND version=36").fetchone())
         original = json.loads(base["memory"])
@@ -146,7 +146,7 @@ def seed(database, source, workspace, *, runtime=ROOT, schema=9):
             "retainedTopics": len(items), "derivation": changes, "retainedTextCodePoints": sum(len(x["text"]) for x in items)}, items
 
 
-def scripted(items, workspace, incomplete, schema=9):
+def scripted(items, workspace, incomplete, schema=10):
     by_name = {item["topic"]: item for item in items}
     facts = [{"topic": "validate 测试和文档收尾", "scope": "workspace",
               "text": "新增 ValidateCommandTestCase 并更新依赖用例，README.md 编辑成功，全量 308 例通过，验收通过。",
@@ -189,7 +189,7 @@ def scripted(items, workspace, incomplete, schema=9):
                         for n, result in enumerate(steps, 1)]}
 
 
-def config(output, profile, mode, items, incomplete, schema=9):
+def config(output, profile, mode, items, incomplete, schema=10):
     model = profile["model"]
     checked(model == {"type": "deepseek", "provider": "opencode-go", "reasoningEffort": "high"},
             "C1 需要无凭据的 J1 OpenCode Go high 模板")
@@ -290,7 +290,7 @@ def report(output, database, mode, *, frozen_material_sha=None, first_pin=CURATO
         checked(source and source[0] and source[0].startswith("script:" if mode == "scripted"
                 else "deepseek:opencode-go:deepseek-v4.1-flash"), "数据库模型来源不符")
         schema, = db.execute("pragma user_version").fetchone()
-        checked(schema in {8, 9}, f"未知的 C1 归档格式 {schema}")
+        checked(schema in {8, 9, 10}, f"未知的 C1 归档格式 {schema}")
         baseline_pin = BASELINE_PIN
         if schema == 8:
             baseline_pin, first_pin = ARCHIVED_V8_PINS
@@ -342,7 +342,7 @@ def report(output, database, mode, *, frozen_material_sha=None, first_pin=CURATO
             if first_pin in {CURATOR_FIRST_PIN, ARCHIVED_EXAMPLE_FIRST_PIN}:
                 limit, = db.execute("SELECT reply_limit FROM curator_runs WHERE id=?", (curators[0]["id"],)).fetchone()
                 check_turn_allowance(sent, limit)
-            if schema == 9:
+            if schema >= 9:
                 check_memory_tools(sent[1], curator=True)
                 directory = sent[1]["messages"][0]["content"][0]["text"]
                 headings = {}

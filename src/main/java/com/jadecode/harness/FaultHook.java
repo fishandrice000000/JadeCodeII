@@ -20,6 +20,14 @@ public interface FaultHook {
     enum CrashPoint {
         /** 模型回复和全部工具引用已写入事务，即将提交，主体为模型请求 ID。 */
         BEFORE_MODEL_REPLY_COMMIT,
+        /** 联网环境意图已提交，尚未创建调用专属网络。 */
+        BEFORE_EXECUTOR_NETWORK_OPEN,
+        /** 联网 Worker 已返回，结果尚未提交。 */
+        BEFORE_EXECUTOR_NETWORK_RESULT,
+        /** 联网结果已提交，待关闭代理及工作容器。 */
+        AFTER_EXECUTOR_NETWORK_RESULT,
+        /** Docker 撤权清理完成，停放状态尚未提交。 */
+        BEFORE_EXECUTOR_NETWORK_PARK_COMMIT,
         /** Executor 完工回复已提交且执行环境已停止，即将检查该 Run 的验收条件。主体为 Run ID。 */
         AFTER_EXECUTOR_FINAL_REPLY,
         /** 编辑前后摘要已提交，Worker 尚未写盘，主体为 Tool Call ID。 */

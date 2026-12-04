@@ -190,6 +190,24 @@ public interface SessionApi {
      */
     boolean setSessionMode(String sessionId, Mode mode);
 
+    /** 重置已闲置的 Executor 环境。
+     * @param sessionId 会话标识
+     * @return 已重置时为真，会话忙时为假
+     * @throws java.io.IOException 容器清理未完成
+     */
+    boolean resetSandbox(String sessionId) throws java.io.IOException;
+
+    /** 提供会话开发环境的重置操作。 */
+    @FunctionalInterface
+    interface SandboxReset {
+        /** 在会话空闲时释放停放的容器。
+         * @param sessionId 会话标识
+         * @return 已重置或本无容器时为真
+         * @throws java.io.IOException 容器操作未确认
+         */
+        boolean reset(String sessionId) throws java.io.IOException;
+    }
+
     /**
      * 保存打开会话所需的信息和当前 Shell 授权设置。
      *

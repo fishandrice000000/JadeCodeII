@@ -74,10 +74,11 @@ class LocalServiceNetworkAcceptanceTest {
     }
 
     /**
-     * 清理受控目标容器，网络与代理由服务正常收尾。
+     * 清理受控目标容器，并核实本次登记的工作容器和网络都已移除。
+     * @throws Exception 资源清理失败
      */
     @AfterEach
-    void cleanupTargets() {
+    void cleanupTargets() throws Exception {
         for (String target : targets) {
             try {
                 Process process = new ProcessBuilder("docker", "rm", "-f", target)
@@ -88,6 +89,7 @@ class LocalServiceNetworkAcceptanceTest {
             }
         }
         targets.clear();
+        com.jadecode.acceptance.RegisteredResourceCleanup.cleanIfPresent(folder.resolve("state/jadecodeii.db"));
     }
 
     /**
@@ -125,9 +127,28 @@ class LocalServiceNetworkAcceptanceTest {
                     "{\"decision\":\"APPROVED\"}", 200);
 
             String container = awaitNetworkSandbox(settings.databaseFile(), runId, "call-run-1-t2-b0");
-            startTarget(targetA, container + "-egress", "TARGET-A-OK", certificates);
-            startTarget(targetB, container + "-egress", "TARGET-B-OK", certificates);
+            startTarget(targetA, targetA, container + "-egress", "#!/bin/sh\n# TARGET-A-OK\necho codegen-ok",
+                    certificates);
+            startTarget(targetB, targetB, container + "-egress", "TARGET-B-OK", certificates);
+            Process inspect = new ProcessBuilder("docker", "inspect", "--format",
+                    "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", targetA).start();
+            String targetIp = new String(inspect.getInputStream().readAllBytes(), StandardCharsets.UTF_8).strip();
+            assertEquals(0, inspect.waitFor());
+            assertFalse(targetIp.isEmpty());
+            Files.writeString(workspace.resolve("target-ip"), targetIp);
+            JsonNode second = awaitApproval(address, runId);
+            assertEquals(targetB, second.get("networkTargets").get(0).asText());
+            send(address, "POST", "/tool-calls/" + second.get("toolCallId").asText() + "/decision",
+                    "{\"decision\":\"APPROVED\"}", 200);
+            String secondNetwork = awaitNetworkSandbox(settings.databaseFile(), runId,
+                    second.get("toolCallId").asText());
+            startTarget(targetB + "-again", targetB, secondNetwork + "-egress", "TARGET-B-OK", certificates);
+            JsonNode denied = awaitApproval(address, runId);
+            send(address, "POST", "/tool-calls/" + denied.get("toolCallId").asText() + "/decision",
+                    "{\"decision\":\"DENIED\"}", 200);
             awaitCompleted(address, runId);
+            assertFalse(Files.exists(workspace.resolve("unapproved")));
+            assertEquals("partial", Files.readString(workspace.resolve("partial")).strip());
 
             JsonNode history = json(send(address, "GET", "/sessions/" + sessionId + "/history", null, 200));
             String offline = resultsFor(history, "mr-run-1-t1");
@@ -136,11 +157,30 @@ class LocalServiceNetworkAcceptanceTest {
             assertTrue(networked.contains("TARGET-A-OK"), networked);
             assertTrue(networked.contains("403"), networked);
             assertFalse(networked.contains("TARGET-B-OK"), networked);
+            assertTrue(resultsFor(history, "mr-run-1-t4").contains("403"));
+            assertTrue(resultsFor(history, "mr-run-1-t4").contains("TARGET-B-OK"));
+            assertTrue(networked.contains("wrong-port-denied"), networked);
+            assertTrue(Files.exists(workspace.resolve("direct-blocked")));
+            assertEquals("codegen-ok", Files.readString(workspace.resolve("receipt")).strip());
 
-            assertFalse(dockerExists("container", container), "临时 Sandbox 应已清理");
+            try (Connection db = DriverManager.getConnection("jdbc:sqlite:" + settings.databaseFile());
+                    var q = db.createStatement();
+                    var rows = q.executeQuery(
+                            "SELECT count(DISTINCT docker_id),max(generation) FROM executor_environment_uses")) {
+                assertTrue(rows.next());
+                assertEquals(1, rows.getInt(1));
+                assertEquals(5, rows.getInt(2));
+            }
+            try (Connection db = DriverManager.getConnection("jdbc:sqlite:" + settings.databaseFile());
+                    var q = db.createStatement();
+                    var rows = q.executeQuery("SELECT exit_code FROM agent_tool_results WHERE tool_call_id='call-run-1-t6-b0'")) {
+                assertTrue(rows.next());
+                assertEquals(7, rows.getInt(1));
+            }
             assertFalse(dockerExists("container", container + "-proxy"), "代理应已清理");
             assertFalse(dockerExists("network", container + "-net"), "内部网络应已清理");
             assertFalse(dockerExists("network", container + "-egress"), "出口网络应已清理");
+            send(address, "DELETE", "/sessions/" + sessionId + "/sandbox", null, 204);
         }
     }
 
@@ -185,7 +225,7 @@ class LocalServiceNetworkAcceptanceTest {
                 query.setString(1, runId);
                 query.setString(2, callId);
                 try (ResultSet rows = query.executeQuery()) {
-                    if (rows.next()) {
+                    if (rows.next() && dockerExists("network", rows.getString(1) + "-egress")) {
                         return rows.getString(1);
                     }
                 }
@@ -260,24 +300,27 @@ class LocalServiceNetworkAcceptanceTest {
      * 在 Runtime 的出口网络上启动受控 TLS 目标。
      *
      * @param name 目标容器名
+     * @param alias 本次证书覆盖的目标主机名
      * @param egressNetwork 出口网络
      * @param marker 返回正文
      * @param certificates 证书目录
      * @throws Exception 启动失败
      */
-    private void startTarget(String name, String egressNetwork, String marker, Path certificates) throws Exception {
+    private void startTarget(String name, String alias, String egressNetwork, String marker, Path certificates)
+            throws Exception {
         // 目标容器只存活一小段时间，避免测试目标仍接入 egress 网络时阻塞服务的网络清理。
         Process create = new ProcessBuilder("docker", "create", "--name", name, "--network", egressNetwork,
+                "--network-alias", alias,
                 "-v", certificates.toAbsolutePath() + ":/certs:ro", "--entrypoint", "/bin/sh", IMAGE, "-c",
-                "timeout 8s /usr/local/bin/jadecode-worker -tlsserve " + marker
-                        + " /certs/server.pem /certs/server.key")
+                "exec timeout 8s /usr/local/bin/jadecode-worker -tlsserve \"$1\" /certs/server.pem /certs/server.key",
+                "target", marker)
                 .redirectErrorStream(true).start();
         assertTrue(create.waitFor(60, TimeUnit.SECONDS), "目标创建超时");
         assertEquals(0, create.exitValue(), "目标创建失败");
+        targets.add(name);
         Process start = new ProcessBuilder("docker", "start", name).start();
         assertTrue(start.waitFor(60, TimeUnit.SECONDS), "目标启动超时");
         assertEquals(0, start.exitValue(), "目标启动失败");
-        targets.add(name);
     }
 
     /**
@@ -293,15 +336,34 @@ class LocalServiceNetworkAcceptanceTest {
         ObjectNode requests = root.putObject("requests");
 
         requests.set("mr-run-1-t1", JSON.createArrayNode().add(shellAttempt("provider-offline",
-                "curl -sSf --max-time 5 https://" + targetA + "/hello || true", List.of())));
+                "mkdir -p /opt/spec13; echo prepared >/opt/spec13/prior; (while test ! -f online; do sleep 0.1; done; touch stale-offline) </dev/null >/dev/null 2>&1 & curl -sSf --max-time 5 https://"
+                        + targetA + "/hello || true",
+                List.of())));
         requests.set("mr-run-1-t2", JSON.createArrayNode().add(shellAttempt("provider-network",
-                "for i in $(seq 1 60); do "
-                        + "curl --cacert /certs/server.pem -sSf --max-time 10 https://" + targetA + "/hello "
-                        + "&& break; sleep 1; done; "
+                "test -s /opt/spec13/prior || exit 2; touch online; for i in $(seq 1 60); do "
+                        + "curl --cacert /certs/server.pem -sSf -o /opt/spec13/codegen --max-time 10 https://" + targetA
+                        + "/hello "
+                        + "&& break; sleep 1; done; cat /opt/spec13/codegen; "
                         + "curl --cacert /certs/server.pem -sS --max-time 10 https://"
-                        + targetB + "/hello || true",
+                        + targetB + "/hello || true; "
+                        + "if curl --max-time 2 -sS https://" + targetA
+                        + ":444/hello 2>&1 | grep -q 403; then echo wrong-port-denied; fi; "
+                        + "for i in $(seq 1 40); do test -s target-ip && break; sleep 0.1; done; "
+                        + "if test -s target-ip && ! curl -ksSf --noproxy '*' --max-time 2 https://$(cat target-ip)/; then touch direct-blocked; fi; "
+                        + "chmod +x /opt/spec13/codegen; "
+                        + "(while test ! -f offline; do sleep 0.1; done; touch stale-online) </dev/null >/dev/null 2>&1 &",
                 List.of(targetA))));
-        requests.set("mr-run-1-t3", JSON.createArrayNode().add(textAttempt("联网验收完成")));
+        requests.set("mr-run-1-t3", JSON.createArrayNode().add(shellAttempt("offline-use",
+                "touch offline; sleep 0.4; test ! -e stale-online && test ! -e stale-offline && test \"$(ls /sys/class/net)\" = lo && /opt/spec13/codegen >receipt",
+                List.of())));
+        requests.set("mr-run-1-t4",
+                JSON.createArrayNode()
+                        .add(shellAttempt("different-scope", "curl -sS https://" + targetA
+                                + "/hello; for i in $(seq 1 30); do curl -sSf --cacert /certs/server.pem https://"
+                                + targetB + "/hello && break; sleep 1; done", List.of(targetB))));
+        requests.set("mr-run-1-t5", JSON.createArrayNode().add(shellAttempt("denied", "touch unapproved", List.of(targetA))));
+        requests.set("mr-run-1-t6", JSON.createArrayNode().add(shellAttempt("partial", "echo partial >partial; exit 7", List.of())));
+        requests.set("mr-run-1-t7", JSON.createArrayNode().add(textAttempt("联网验收完成")));
         Path script = folder.resolve("network-script.json");
         Files.writeString(script, root.toPrettyString(), StandardCharsets.UTF_8);
         return script;
@@ -381,7 +443,7 @@ class LocalServiceNetworkAcceptanceTest {
     private static HttpResponse<String> rawSend(URI address, String method, String path, String body) throws Exception {
         HttpRequest.Builder builder = HttpRequest.newBuilder(address.resolve(path)).timeout(Duration.ofSeconds(30));
         if (body == null) {
-            builder.GET();
+            builder.method(method, HttpRequest.BodyPublishers.noBody());
         } else {
             builder.header("Content-Type", "application/json")
                     .method(method, HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8));

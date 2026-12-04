@@ -195,7 +195,7 @@ class StandardSessionApiTest {
         TaskStore tasks = database.taskStore();
         HistoryReader history = database.historyReader();
         return new StandardSessionApi(store, tasks, authorizations, history, verifications,
-                new StubRuntime(store, authorizations));
+                new StubRuntime(store, authorizations), sessionId -> true);
     }
 
     /** 将消息受理、取消和审批决定交给真实存储的 Runtime 替身。 */

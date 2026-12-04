@@ -32,6 +32,8 @@ import com.jadecode.harness.task.TaskMaintenanceSettings.ExtractionSettings;
 import com.jadecode.harness.task.TaskMaintainer;
 import com.jadecode.harness.task.TaskTools;
 import com.jadecode.harness.tool.DockerSandbox;
+import com.jadecode.harness.tool.SessionSandbox;
+import com.jadecode.harness.storage.ExecutorEnvironmentStore;
 import com.jadecode.harness.tool.Sandbox.CacheMount;
 import com.jadecode.harness.tool.ToolCatalog;
 import com.jadecode.harness.verifier.FileSystemVerificationWorkspace;
@@ -193,6 +195,8 @@ public final class StandardLocalService implements LocalService {
 
     /** 本次启动打开的数据库。 */
     private SqliteDatabase database;
+    /** 同一数据库同时只允许一个服务进程变更其容器。关闭通道后释放锁。 */
+    private java.nio.channels.FileChannel lifecycleLock;
 
     /** Web 入口。 */
     private LocalWebServer webServer;
@@ -205,6 +209,8 @@ public final class StandardLocalService implements LocalService {
 
     /** 承载 Task 维护任务的执行器。 */
     private ExecutorService maintenanceExecutor;
+    /** 定期回收已结束 Run 的闲置容器。 */
+    private java.util.concurrent.ScheduledExecutorService sandboxCollector;
 
     /**
      * 创建使用空故障处理器的正式服务。
@@ -279,6 +285,14 @@ public final class StandardLocalService implements LocalService {
                     normalizeWorkspaces(settings.workspaces()), sandbox);
             runtimeExecutor = Executors.newVirtualThreadPerTaskExecutor();
             maintenanceExecutor = Executors.newVirtualThreadPerTaskExecutor();
+            lifecycleLock = java.nio.channels.FileChannel.open(settings.stateDirectory().resolve("sandbox.lock"),
+                    java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE);
+            try {
+                if (lifecycleLock.tryLock() == null)
+                    throw new IOException("状态目录已有活跃的 Harness");
+            } catch (java.nio.channels.OverlappingFileLockException occupied) {
+                throw new IOException("状态目录已有活跃的 Harness", occupied);
+            }
             database = SqliteDatabase.open(settings.databaseFile(), faultHook);
             try {
                 database.bindModelSource(model.sourceId());
@@ -297,7 +311,21 @@ public final class StandardLocalService implements LocalService {
             ToolCatalog verifierCatalog = StandardToolCatalogs.verifier(coding, contextTools);
             AgentRuntimeSettings wiredSettings = runtimeSettings(settings, model, database.databaseId(), workspaces,
                     defaultImage, Map.of(AgentRole.EXECUTOR, executorCatalog, AgentRole.VERIFIER, verifierCatalog));
-            EnvironmentStopper stopper = new EnvironmentStopper(sandbox,
+            SessionSandbox sessions = new SessionSandbox(sandbox, new ExecutorEnvironmentStore(database),
+                    Duration.ofSeconds(Long.getLong("jadecode.sandbox.idleSeconds", 3600L)),
+                    Long.getLong("jadecode.sandbox.retainedBytes", 2L * 1024 * 1024 * 1024), faultHook);
+            sandboxCollector = Executors.newSingleThreadScheduledExecutor();
+            sandboxCollector.scheduleWithFixedDelay(() -> {
+                try {
+                    sessions.collectIdle();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                } catch (Exception failure) {
+                    System.getLogger(StandardLocalService.class.getName()).log(System.Logger.Level.WARNING, "闲置容器回收失败",
+                            failure);
+                }
+            }, 0, 30, java.util.concurrent.TimeUnit.SECONDS);
+            EnvironmentStopper stopper = new EnvironmentStopper(sessions,
                     execution.stopAttemptTimeout(), execution.stopRetryDelays(),
                     EnvironmentStopper.Delayer::sleep);
             StandardContextAssembler assembler = new StandardContextAssembler(
@@ -311,7 +339,7 @@ public final class StandardLocalService implements LocalService {
                     new FileSystemVerificationWorkspace(settings.verificationCopies(), databaseExclusions(settings)),
                     wiredSettings);
             StandardAgentLoop loop = new StandardAgentLoop(database.executionStore(),
-                    database.toolAuthorizationStore(), modelCalls, assembler, compactor, contextTools, sandbox,
+                    database.toolAuthorizationStore(), modelCalls, assembler, compactor, contextTools, sessions,
                     new CodingToolAuthorizationPolicy(coding, wiredSettings.preapprovedShellCommands()), coding,
                     coding, stopper, wiredSettings, database.verificationStore(),
                     executorMemory, taskTools, taskSettings, faultHook);
@@ -322,7 +350,7 @@ public final class StandardLocalService implements LocalService {
                     runtime::addUpdateListener);
             webServer = new LocalWebServer(new StandardSessionApi(database.executionStore(), database.taskStore(),
                     database.toolAuthorizationStore(), database.historyReader(), database.verificationStore(),
-                    runtime), updates);
+                    runtime, sessions::reset), updates);
             maintainer.recoverPendingMaintenance();
             runtime.recoverAfterRestart();
             URI address = webServer.start(settings.port());
@@ -379,6 +407,8 @@ public final class StandardLocalService implements LocalService {
             }
             updates = null;
         }
+        failure = shutdown(sandboxCollector, "容器回收器", failure);
+        sandboxCollector = null;
         failure = shutdown(runtimeExecutor, "run 执行器", failure);
         failure = shutdown(maintenanceExecutor, "Task 维护执行器", failure);
         runtimeExecutor = null;
@@ -390,6 +420,14 @@ public final class StandardLocalService implements LocalService {
                 failure = append(failure, new IOException("关闭 SQLite 失败", closeFailure));
             }
             database = null;
+        }
+        if (lifecycleLock != null) {
+            try {
+                lifecycleLock.close();
+            } catch (IOException problem) {
+                failure = append(failure, problem);
+            }
+            lifecycleLock = null;
         }
         started = false;
         return failure;
@@ -605,7 +643,8 @@ public final class StandardLocalService implements LocalService {
      */
     private static List<Path> databaseExclusions(Settings settings) {
         Path database = settings.databaseFile().toAbsolutePath().normalize();
-        return List.of(database, Path.of(database + "-wal"), Path.of(database + "-shm"),
+        return List.of(database, settings.stateDirectory().resolve("sandbox.lock").toAbsolutePath().normalize(),
+                Path.of(database + "-wal"), Path.of(database + "-shm"),
                 Path.of(database + "-journal"));
     }
 }

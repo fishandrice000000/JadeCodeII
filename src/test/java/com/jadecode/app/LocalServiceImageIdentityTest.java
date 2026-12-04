@@ -137,6 +137,7 @@ class LocalServiceImageIdentityTest {
             send(address, "POST", "/tool-calls/" + pending.get("toolCallId").asText() + "/decision",
                     "{\"decision\":\"APPROVED\"}", 200);
             String oldContainer = awaitDefaultContainer(settings.databaseFile(), runId, firstContainer);
+            assertEquals(firstContainer, oldContainer);
             assertEquals(imageA, dockerImageOf(oldContainer));
             assertEquals(imageA, latestDefaultImage(settings.databaseFile(), runId));
             awaitCompleted(address, runId);
@@ -144,6 +145,7 @@ class LocalServiceImageIdentityTest {
             send(address, "PUT", "/sessions/" + sessionId + "/mode", "{\"mode\":\"YOLO\"}", 200);
             String secondRun = submit(address, sessionId, "request-2");
             String newContainer = awaitDefaultContainer(settings.databaseFile(), secondRun, oldContainer);
+            assertNotEquals(oldContainer, newContainer);
             assertEquals(imageB, dockerImageOf(newContainer));
             awaitCompleted(address, secondRun);
             assertEquals(imageB, latestDefaultImage(settings.databaseFile(), secondRun));
@@ -199,6 +201,121 @@ class LocalServiceImageIdentityTest {
             assertTrue(reason.contains(imageA), reason);
         }
         cleanupContainers(restarted.databaseFile());
+    }
+
+    /**
+     * 从正式服务提交写入并重启，独立核对闲置期限、磁盘预算、容器丢失与归属冲突。
+     * @param scenario 要验证的收尾条件
+     * @throws Exception 服务调用或物理状态核对失败
+     */
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = { "idle", "budget", "missing", "foreign", "unavailable" })
+    void retainsOnlyOwnedIdleContainers(String scenario) throws Exception {
+        Path workspace = Files.createDirectories(folder.resolve("retention")).toRealPath();
+        ObjectNode root = JSON.createObjectNode();
+        ObjectNode req = root.putObject("requests");
+        req.set("mr-run-1-t1",
+                JSON.createArrayNode().add(shell("prepare", "echo original > product && echo keep >/opt/retained")));
+        req.set("mr-run-1-t2", JSON.createArrayNode().add(text("完成")));
+        req.set("mr-run-2-t1",
+                JSON.createArrayNode().add(shell("second", "test ! -f /opt/retained && cat product > new-layer")));
+        req.set("mr-run-2-t2", JSON.createArrayNode().add(text("完成")));
+        Path script = folder.resolve("retention.json");
+        Files.writeString(script, root.toPrettyString());
+        Settings settings = new Settings(folder.resolve("retention-state"), 0, new ScriptedModel(script),
+                ExecutionSettings.defaults(),
+                TaskMaintenanceConfig.defaults(), IMAGE,
+                Map.of(workspace, new WorkspaceExecution(IMAGE, List.of(), List.of())));
+        Path db = settings.databaseFile();
+        databases.add(db);
+        String session;
+        String name;
+        String firstRun;
+        try (var first = new StandardLocalService()) {
+            URI uri = first.start(settings);
+            session = json(
+                    send(uri, "POST", "/sessions",
+                            "{\"workspace\":" + JSON.writeValueAsString(workspace.toString())
+                                    + ",\"newTask\":{\"goal\":\"停放\",\"constraints\":[]}}",
+                            201))
+                    .get("sessionId").asText();
+            send(uri, "PUT", "/sessions/" + session + "/mode", "{\"mode\":\"YOLO\"}", 200);
+            firstRun = submit(uri, session, "first");
+            awaitCompleted(uri, firstRun);
+            name = latestDefaultContainer(db, firstRun);
+            assertEquals("false", dockerOutput("inspect", "--format", "{{.State.Running}}", name));
+        }
+        String key = switch (scenario) {
+            case "idle" -> "jadecode.sandbox.idleSeconds";
+            case "budget" -> "jadecode.sandbox.retainedBytes";
+            default -> null;
+        };
+        String previous = key == null ? null : System.setProperty(key, "0");
+        try {
+            if (scenario.equals("missing") || scenario.equals("foreign"))
+                command("docker", "rm", name);
+            if (scenario.equals("foreign"))
+                command("docker", "create", "--network", "none", "--name", name, IMAGE);
+            try (var second = new StandardLocalService()) {
+                URI uri;
+                if (scenario.equals("unavailable")) {
+                    Path cli = folder.resolve("docker-control");
+                    Files.writeString(cli, "#!/bin/sh\nif [ \"$1\" = inspect ]; then echo 'docker temporarily unavailable' >&2; exit 1; fi\nexec docker \"$@\"\n");
+                    assertTrue(cli.toFile().setExecutable(true));
+                    uri = second.start(settings, java.util.function.UnaryOperator.identity(), (request, input) -> input,
+                            new com.jadecode.harness.tool.DockerSandbox(cli.toString()));
+                } else {
+                    uri = second.start(settings);
+                }
+                if (scenario.equals("foreign") || scenario.equals("unavailable")) {
+                    String expected = scenario.equals("foreign") ? "归属" : "temporarily unavailable";
+                    String id = dockerOutput("inspect", "--format", "{{.Id}}", name);
+                    String run = submit(uri, session, "second");
+                    long limit = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+                    while (System.nanoTime() < limit && !runReason(db, run).orElse("").contains(expected)) {
+                        Thread.sleep(100);
+                    }
+                    assertTrue(runReason(db, run).orElse("").contains(expected));
+                    assertEquals(id, dockerOutput("inspect", "--format", "{{.Id}}", name));
+                    org.junit.jupiter.api.Assertions.assertFalse(Files.exists(workspace.resolve("new-layer")));
+                } else if (scenario.equals("missing")) {
+                    awaitCompleted(uri, submit(uri, session, "second"));
+                    assertEquals("original", Files.readString(workspace.resolve("new-layer")).strip());
+                } else {
+                    long limit = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+                    while (System.nanoTime() < limit && dockerExists("container", name))
+                        Thread.sleep(100);
+                    org.junit.jupiter.api.Assertions.assertFalse(dockerExists("container", name));
+                }
+                assertEquals("original", Files.readString(workspace.resolve("product")).strip());
+                if (!scenario.equals("foreign") && !scenario.equals("unavailable")) {
+                    // Docker 的删除回执先于 SQLite 的停放记录提交，分别等待这两个事实。
+                    String query = "SELECT retirement_reason FROM executor_environment_uses u "
+                            + "JOIN sandbox_registrations s ON s.id=u.registration_id WHERE executor_run_id=?";
+                    String reason = scalar(db, query, firstRun);
+                    long limit = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+                    while (reason == null && System.nanoTime() < limit) {
+                        Thread.sleep(50);
+                        reason = scalar(db, query, firstRun);
+                    }
+                    org.junit.jupiter.api.Assertions.assertNotNull(reason, "缺少持久化回收原因");
+                    assertTrue(reason.contains(switch (scenario) {
+                        case "idle" -> "期限";
+                        case "budget" -> "预算";
+                        default -> "丢失";
+                    }), reason);
+                }
+            }
+        } finally {
+            if (key != null) {
+                if (previous == null)
+                    System.clearProperty(key);
+                else
+                    System.setProperty(key, previous);
+            }
+            if (scenario.equals("foreign"))
+                command("docker", "rm", name);
+        }
     }
 
     /**
@@ -370,13 +487,12 @@ class LocalServiceImageIdentityTest {
         while (System.nanoTime() < deadline) {
             try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
                     PreparedStatement query = connection.prepareStatement(
-                            "SELECT container_name FROM sandbox_registrations WHERE executor_run_id = ? "
-                                    + "AND network_tool_call_id IS NULL ORDER BY rowid DESC LIMIT 1")) {
+                            "SELECT p.container_name,s.container_name FROM sandbox_registrations s JOIN executor_environment_uses u ON u.registration_id=s.id JOIN sandbox_registrations p ON p.id=u.physical_id WHERE s.executor_run_id=? AND s.network_tool_call_id IS NULL AND u.phase IN ('ACTIVE','PARKED') ORDER BY s.rowid DESC LIMIT 1")) {
                 query.setString(1, runId);
                 try (ResultSet rows = query.executeQuery()) {
                     if (rows.next()) {
                         String container = rows.getString(1);
-                        if (!container.equals(previous) && dockerExists("container", container)) {
+                        if (!rows.getString(2).equals(previous) && dockerExists("container", container)) {
                             return container;
                         }
                     }

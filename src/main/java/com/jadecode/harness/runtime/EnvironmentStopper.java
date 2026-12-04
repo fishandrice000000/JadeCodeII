@@ -79,7 +79,22 @@ public final class EnvironmentStopper {
         Objects.requireNonNull(registration, "registration");
         // 同一登记同时只允许一个调用方占位并发起停止，避免两个线程各起一次操作
         synchronized (registrationMonitors.computeIfAbsent(registration.id(), ignored -> new Object())) {
-            return confirmStopped(registration);
+            return confirmStopped(registration, false);
+        }
+    }
+
+    /**
+     * 中止时销毁当前 Run 所认领的容器，复用独占停止流程。
+     * @param registration 对应的使用代次
+     * @return 销毁确认
+     * @throws InterruptedException 等待清理被中断
+     */
+    public Confirmation destroyConfirmed(Registration registration) throws InterruptedException {
+        synchronized (registrationMonitors.computeIfAbsent(registration.id(), ignored -> new Object())) {
+            Confirmation release = confirmStopped(registration, false);
+            if (!release.confirmed())
+                return release;
+            return confirmStopped(registration, true);
         }
     }
 
@@ -87,15 +102,17 @@ public final class EnvironmentStopper {
      * 在已取得该登记独占监视器的前提下确认停止。先查已确认记录和在途操作，
      * 再按退避序列发起尝试。
      *
+     * @param destroy 本次要求销毁容器时为真
      * @param registration 需要停止并清理的环境登记
      * @return 确认结果，无法确认时包含最后一次失败的具体原因
      * @throws InterruptedException 等待重试间隔或等待停止操作退出时线程被中断
      */
-    private Confirmation confirmStopped(Registration registration) throws InterruptedException {
-        if (confirmedRegistrations.contains(registration.id())) {
+    private Confirmation confirmStopped(Registration registration, boolean destroy) throws InterruptedException {
+        String key = destroy ? registration.id() + "/discard" : registration.id();
+        if (confirmedRegistrations.contains(key)) {
             return new Confirmation(true, "此前已确认停止并清理");
         }
-        Confirmation settled = settlePreviousOperation(registration);
+        Confirmation settled = settlePreviousOperation(key);
         if (settled != null) {
             return settled;
         }
@@ -104,9 +121,9 @@ public final class EnvironmentStopper {
             if (attempt > 0) {
                 delayer.delay(retryWaits.get(attempt - 1));
             }
-            AttemptResult result = attemptStop(registration);
+            AttemptResult result = attemptStop(registration, key, destroy);
             if (result.stopError() == null) {
-                confirmedRegistrations.add(registration.id());
+                confirmedRegistrations.add(key);
                 return new Confirmation(true, "已确认停止并清理");
             }
             if (result.operationStillRunning()) {
@@ -123,21 +140,21 @@ public final class EnvironmentStopper {
      * 处理该登记上一次仍未退出的停止操作。操作仍在运行时返回尚未确认，
      * 已经退出时按记录的结果确认成功或移除句柄以允许下一次尝试。
      *
-     * @param registration 待确认的环境登记
+     * @param key 本代停止或销毁操作的键
      * @return 需要直接返回的结论，可以发起新的停止尝试时为空
      */
-    private Confirmation settlePreviousOperation(Registration registration) {
-        InFlightStop previous = inFlightStops.get(registration.id());
+    private Confirmation settlePreviousOperation(String key) {
+        InFlightStop previous = inFlightStops.get(key);
         if (previous == null) {
             return null;
         }
         if (previous.operation().isAlive()) {
             return new Confirmation(false, "上一次停止操作仍在运行，尚未确认退出");
         }
-        inFlightStops.remove(registration.id(), previous);
+        inFlightStops.remove(key, previous);
         if (previous.failureReason() == null) {
             // 上次超时后操作自行成功退出，沿用其成功结果
-            confirmedRegistrations.add(registration.id());
+            confirmedRegistrations.add(key);
             return new Confirmation(true, "上一次停止操作已在超时后完成");
         }
         return null;
@@ -148,15 +165,20 @@ public final class EnvironmentStopper {
      * 停止与清理抛出异常时记录为首个失败原因；超时后请求中断并等待退出。
      *
      * @param registration 需要停止并清理的环境登记
+     * @param key 本代操作的键
+     * @param destroy 本次要求销毁容器时为真
      * @return 本次尝试的结果，包含是否已实际退出和失败原因
      * @throws InterruptedException 等待停止操作退出时线程被中断
      */
-    private AttemptResult attemptStop(Registration registration) throws InterruptedException {
+    private AttemptResult attemptStop(Registration registration, String key, boolean destroy)
+            throws InterruptedException {
         String[] failure = new String[1];
         Thread operation = new Thread(() -> {
             try {
-                sandbox.stop(registration);
-                sandbox.remove(registration);
+                if (destroy)
+                    sandbox.remove(registration);
+                else
+                    sandbox.release(registration);
             } catch (InterruptedException interrupted) {
                 // 超时后的中断请求在此结束本次停止，实际退出由外层等待
                 Thread.currentThread().interrupt();
@@ -168,19 +190,19 @@ public final class EnvironmentStopper {
             }
         }, "sandbox-stop-attempt");
         InFlightStop inFlight = new InFlightStop(operation, failure);
-        inFlightStops.put(registration.id(), inFlight);
+        inFlightStops.put(key, inFlight);
         operation.setDaemon(true);
         operation.start();
         operation.join(attemptTimeout.toMillis());
         if (!operation.isAlive()) {
-            inFlightStops.remove(registration.id(), inFlight);
+            inFlightStops.remove(key, inFlight);
             return new AttemptResult(failure[0], false);
         }
         // 只发中断请求不足以结束操作，必须等到它真正退出
         operation.interrupt();
         operation.join(attemptTimeout.toMillis());
         if (!operation.isAlive()) {
-            inFlightStops.remove(registration.id(), inFlight);
+            inFlightStops.remove(key, inFlight);
             return new AttemptResult(failure[0] == null ? "停止操作被中断" : failure[0], false);
         }
         // 操作仍未退出，保留句柄，下一次进入时据此拒绝发起新的停止

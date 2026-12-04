@@ -56,6 +56,8 @@ public final class StandardSessionApi implements SessionApi {
 
     /** 受理消息、取消 run 和保存审批决定。 */
     private final AgentRuntime runtime;
+    /** 已停容器的重置入口。 */
+    private final SandboxReset reset;
 
     /**
      * 创建组合现有持久化与 Runtime 的会话操作。
@@ -65,16 +67,24 @@ public final class StandardSessionApi implements SessionApi {
      * @param authorizations 授权存储
      * @param history 历史读取器
      * @param verifications 验收存储
+     * @param reset 已停环境的重置操作
      * @param runtime Agent Runtime
      */
     public StandardSessionApi(ExecutionStore store, TaskStore tasks, ToolAuthorizationStore authorizations,
-            HistoryReader history, VerificationStore verifications, AgentRuntime runtime) {
+            HistoryReader history, VerificationStore verifications, AgentRuntime runtime, SandboxReset reset) {
+        this.reset = Objects.requireNonNull(reset, "reset");
         this.store = Objects.requireNonNull(store, "store");
         this.tasks = Objects.requireNonNull(tasks, "tasks");
         this.authorizations = Objects.requireNonNull(authorizations, "authorizations");
         this.history = Objects.requireNonNull(history, "history");
         this.verifications = Objects.requireNonNull(verifications, "verifications");
         this.runtime = Objects.requireNonNull(runtime, "runtime");
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public boolean resetSandbox(String sessionId) throws java.io.IOException {
+        return reset.reset(sessionId);
     }
 
     /**

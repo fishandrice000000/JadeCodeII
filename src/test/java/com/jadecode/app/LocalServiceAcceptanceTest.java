@@ -56,6 +56,17 @@ class LocalServiceAcceptanceTest {
     Path folder;
 
     /**
+     * 在 JUnit 回收临时数据库前释放已经停放的容器。
+     * @throws Exception 按登记清理 Docker 资源失败
+     */
+    @org.junit.jupiter.api.AfterEach
+    void cleanupRetainedEnvironments() throws Exception {
+        com.jadecode.acceptance.RegisteredResourceCleanup.cleanIfPresent(folder.resolve("state/jadecodeii.db"));
+        com.jadecode.acceptance.RegisteredResourceCleanup
+                .cleanIfPresent(folder.resolve("verification-state/jadecodeii.db"));
+    }
+
+    /**
      * 确认本机 Docker 和验收镜像可用。
      *
      * @throws Exception Docker 检查失败

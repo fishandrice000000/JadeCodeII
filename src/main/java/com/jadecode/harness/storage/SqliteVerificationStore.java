@@ -545,12 +545,7 @@ public final class SqliteVerificationStore implements VerificationStore {
             if (complete) {
                 next = new Run(run.id(), run.sessionId(), run.number(), run.acceptedOrder(),
                         Run.Status.COMPLETED, run.phase(), Optional.empty());
-                try (PreparedStatement update = jdbc.prepareStatement(
-                        "UPDATE executor_runs SET status = 'COMPLETED', status_reason = NULL, finished_at = ? WHERE id = ?")) {
-                    update.setLong(1, System.currentTimeMillis());
-                    update.setString(2, run.id());
-                    update.executeUpdate();
-                }
+                SqliteExecutionStore.completeExecutor(jdbc, run.id());
             } else {
                 next = new Run(run.id(), run.sessionId(), run.number(), run.acceptedOrder(),
                         Run.Status.RUNNING, Optional.of(Run.Phase.WORK), Optional.empty());
