@@ -1,7 +1,6 @@
 """低频采集长程试次的进度、用量与资源，保留 Run 诊断证据。"""
 
 import json
-import os
 import shutil
 import sqlite3
 import subprocess
@@ -9,21 +8,12 @@ import time
 from contextlib import closing
 from pathlib import Path
 
-import benchmark_metrics as metrics
+from eval.engine.files import local_environment, now_ms
+from . import metrics
 
 
 SAMPLE_INTERVAL = 60
 RUN_NOTICE_SECONDS = 1800
-
-
-def now_ms():
-    return time.time_ns() // 1_000_000
-
-
-def local_environment():
-    """评测用的子进程不使用模型凭据。"""
-    return {key: value for key, value in os.environ.items()
-            if key not in {"DEEPSEEK_API_KEY", "OPENCODE_GO_API_KEY", "JADECODEII_CONFIG"}}
 
 
 def read_activity(db, run_id):
@@ -129,11 +119,14 @@ class TrialObservation:
         self.names = set()
         self.notified = set()
         self.active_run = None
+        self.session = None
+        self.accepted_at = None
         self.notice_at = None
         result["runNotices"] = []
 
     def accepted(self, run):
         self.active_run = run["runId"]
+        self.accepted_at = run["acceptedAtMs"]
         self.notice_at = time.monotonic() + max(0, RUN_NOTICE_SECONDS - (now_ms() - run["acceptedAtMs"]) / 1000)
         current = self.result.setdefault("activity", {})
         current.update(runId=self.active_run, startedAtMs=run["acceptedAtMs"], status="ACCEPTED", phase=None,
@@ -211,12 +204,9 @@ class TrialObservation:
         with (self.archive / "resources.jsonl").open("a", encoding="utf-8") as output:
             output.write(json.dumps(result, ensure_ascii=False) + "\n")
         self.next_sample = time.monotonic() + SAMPLE_INTERVAL
-        current = self.result["runs"][-1] if self.result["runs"] else {}
-        sessions = self.result.get("sessionReceipts", ())
-        accepted = current.get("acceptedAtMs")
         activity = self.result.setdefault("activity", {})
-        activity.update(sample=result, sessionNumber=sessions[-1]["sessionNumber"] if sessions else None,
-                        runId=self.active_run, elapsedMs=max(0, at - accepted) if self.active_run and accepted else None)
+        activity.update(sample=result, sessionNumber=self.session, runId=self.active_run,
+                        elapsedMs=max(0, at - self.accepted_at) if self.active_run and self.accepted_at else None)
         if run := result.get("run"):
             activity.update(status=run["status"], phase=run["phase"], lastProgressAtMs=run["lastProgressAtMs"])
         elif event == "SESSION_START":

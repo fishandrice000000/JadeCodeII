@@ -1,5 +1,7 @@
 # Verifier 验收与返修质量
 
+本文保存当时的执行流程与统计口径，原代码版本见[历史实验索引](../README.md)。
+
 固定补丁回答“同一段代码上的指定行为是否被正确判断”。从首次完工断点分叉回答“增加一次独立验收后，用户最终拿到的代码改善了多少，以及同等额外预算给原 Executor 自查能做到多少”。
 
 | 入口 | 用途 |
@@ -8,11 +10,11 @@
 | [delivery.py](delivery.py) | 封存首次完工，恢复独立分支，复核额外预算并配对首末交付 |
 | [fixtures.py](fixtures.py) | 固定历史补丁、Trace、题面、角色原文及 CSV 的两种补充条件 |
 | [scoring.py](scoring.py) | 运行外部判分器和补充行为探针，计算修好、改坏和未交付损失 |
-| [test_quality.py](test_quality.py) | 检查分母、证据归属和实际发送费用的边界 |
+| [test_quality.py](check_quality.py) | 检查分母、证据归属和实际发送费用的边界 |
 
 ## 离线验收
 
-在仓库根目录运行。需要本地 Maven 依赖、Docker、三组原题镜像及 [SQLite R12](../results/18-scb-database-migration-pilot-1201/comparison.json)、[CSV](../results/28-config-compaction-recall/README.md)、[file_backup](../results/17-scb-file-backup-run-goal-verifier-1201/reviews.json) 的完整本地归档。每次采集传入一个新目录。
+在仓库根目录运行。需要本地 Maven 依赖、Docker、三组原题镜像及 [SQLite R12](../../../results/18-scb-database-migration-pilot-1201/comparison.json)、[CSV](../../../results/28-config-compaction-recall/README.md)、[file_backup](../../../results/17-scb-file-backup-run-goal-verifier-1201/reviews.json) 的完整本地归档。每次采集传入一个新目录。
 
 ```sh
 python3 -B eval/verifier_quality/test_quality.py

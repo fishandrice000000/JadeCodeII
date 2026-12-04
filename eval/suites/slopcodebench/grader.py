@@ -15,11 +15,11 @@ import uuid
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
-from prepare import bench, contents_digest
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from eval.engine.files import read_json, write_json
+from eval.suites.slopcodebench.inputs import contents_digest
 
 
-STAGES = {"5": (1, 32), "11": (2, 18), "15": (3, 18), "final": (4, 21)}
-DATABASE_STAGES = {"4": (1, 39), "8": (2, 23), "12": (3, 25), "16": (4, 30), "final": (5, 20)}
 CONTAINER_LABEL = "jadecodeii.scb-grader"
 
 
@@ -122,13 +122,10 @@ class PytestResults:
             self.cases[report.nodeid] = "passed" if report.passed else "failed"
 
 
-def run_grade(problem, image, expected_digest, artifacts, workspace, checkpoint, patch_digest, *, problem_name="file_backup"):
-    if problem_name == "database_migration":
-        number, expected = DATABASE_STAGES[checkpoint]
-        entry_file, directories, static = "migration_tool.py", ("tests",), None
-    else:
-        number, expected = STAGES[checkpoint]
-        entry_file, directories, static = "backup_scheduler.py", ("tests", "files"), problem / "tests/assets/files"
+def run_grade(problem, image, expected_digest, artifacts, workspace, checkpoint, patch_digest, *, rules):
+    number, expected = rules["stages"][checkpoint]
+    entry_file, directories = rules["entryFile"], rules["directories"]
+    static = problem / rules["static"] if rules.get("static") else None
     suite = f"checkpoint_{number}"
     artifacts.mkdir(mode=0o700, parents=True)
     summary = {"checkpoint": suite, "expected": expected, "patchSha256": patch_digest,
@@ -177,7 +174,7 @@ def run_grade(problem, image, expected_digest, artifacts, workspace, checkpoint,
             summary["cases"] = results.cases
             summary["counts"] = {name: list(results.cases.values()).count(name)
                                  for name in ("passed", "failed", "skipped", "errors", "notRun")}
-            bench.write_json(artifacts / "summary.json", summary)
+            write_json(artifacts / "summary.json", summary)
     print(f"{suite} {summary['status']} {summary['counts']}\n证据: {artifacts}")
     return {"PASSED": 0, "FAILED": 1, "ERROR": 2}[summary["status"]]
 
@@ -191,14 +188,14 @@ def main():
         return invoke_candidate(sys.argv[2:])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--problem", type=Path, required=True)
-    parser.add_argument("--problem-name", choices=("file_backup", "database_migration"), default="file_backup")
+    parser.add_argument("--rules", type=Path, required=True)
     parser.add_argument("--image", required=True)
     parser.add_argument("--test-sha", required=True)
     args = parser.parse_args()
     return run_grade(args.problem.resolve(), args.image, args.test_sha,
                      Path(os.environ["JADECODEII_BENCHMARK_GRADE_ARTIFACTS"]).resolve(), Path.cwd(),
                      os.environ["JADECODEII_BENCHMARK_CHECKPOINT"], os.environ["JADECODEII_BENCHMARK_PATCH_SHA256"],
-                     problem_name=args.problem_name)
+                     rules=read_json(args.rules))
 
 
 if __name__ == "__main__":

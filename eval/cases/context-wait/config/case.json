@@ -20,5 +20,5 @@
   "gradeAfterRuns": [2, 4],
   "goalRuns": [5],
   "requireVerification": true,
-  "grader": {"kind": "command", "command": ["python3", "{caseDir}/../grade.py", "config"]}
+  "grader": {"kind": "command", "files": ["{caseDir}/../config_checks.py"], "command": ["python3", "{caseDir}/../grade.py", "config"]}
 }

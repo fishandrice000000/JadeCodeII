@@ -8,7 +8,7 @@ import time
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler
 
-from benchmark import write_json
+from eval.engine.files import write_json
 
 
 MODEL = "deepseek-v4.1-flash"

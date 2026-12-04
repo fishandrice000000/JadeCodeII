@@ -4,7 +4,7 @@ import json
 import sqlite3
 from contextlib import closing
 
-import benchmark_metrics as metrics
+from . import metrics
 
 
 SUMMARY_PREFIX = "上下文摘要:\n"

@@ -1,5 +1,7 @@
 # Task 上下文等待对照题
 
+题面和判据可直接用于[新版评测包](../../README.md)。下文记录当时的等待时间对照与执行脚本。
+
 三道题分别使用独立的 Python 起始仓库。每道题的 Session 共享一个 Task 和 Workspace。同一 Session 内，上一 Run 进入终态后立即发送下一条需求。三组分别设置 `contextWaitSeconds` 为 90、180、0，Run 观察上限为 90 分钟。
 
 | 题目 | Session 内消息数 | 中间判分 Run | 规则与交付 |

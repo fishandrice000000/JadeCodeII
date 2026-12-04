@@ -5,13 +5,14 @@ import tempfile
 from pathlib import Path
 
 CASE_DIR = Path(__file__).resolve().parent
-GRADER_DIR = CASE_DIR.parent / "scb-file-backup"
-sys.path.insert(0, str(GRADER_DIR))
-from prepare import REVISION, UPSTREAM, bench, contents_digest
+sys.path.insert(0, str(CASE_DIR.parents[2]))
+from eval.engine.files import json_digest, local_environment, read_json, write_json
+from eval.engine.workspace import git, prepare_checkout
+from eval.suites.slopcodebench.inputs import REVISION, UPSTREAM, contents_digest, grader
 
 
 def make_sessions(problem):
-    layout = bench.read_json(CASE_DIR / "runs.json")
+    layout = read_json(CASE_DIR / "runs.json")
     if list(map(len, layout)) != [4] * 5:
         raise ValueError("Expected four requests per upstream checkpoint")
     sessions = []
@@ -41,13 +42,13 @@ def make_starter(directory):
     directory.mkdir()
     (directory / "README.md").write_text("# SQLite migration tool\n\nEntry point: `python3 migration_tool.py`.\n")
     (directory / ".gitignore").write_text("__pycache__/\n*.py[cod]\n.pytest_cache/\n")
-    bench.git(directory, "init", "-q", "--template=")
-    bench.git(directory, "add", "--force", "-A")
-    env = {**bench.observation.local_environment(), "GIT_AUTHOR_DATE": "2000-01-01T00:00:00Z",
+    git(directory, "init", "-q", "--template=")
+    git(directory, "add", "--force", "-A")
+    env = {**local_environment(), "GIT_AUTHOR_DATE": "2000-01-01T00:00:00Z",
            "GIT_COMMITTER_DATE": "2000-01-01T00:00:00Z"}
-    bench.git(directory, "-c", "user.name=JadeCode II Benchmark", "-c", "user.email=benchmark@jadecode.invalid",
+    git(directory, "-c", "user.name=JadeCode II Benchmark", "-c", "user.email=benchmark@jadecode.invalid",
               "-c", "core.hooksPath=/dev/null", "commit", "-qm", "Public SQLite migration starter", env=env)
-    return bench.git(directory, "rev-parse", "HEAD").decode().strip()
+    return git(directory, "rev-parse", "HEAD").decode().strip()
 
 
 def prepare(args):
@@ -61,27 +62,24 @@ def prepare(args):
         if source is None:
             source = root / "upstream-git"
             source.mkdir()
-            bench.git(source, "init", "-q", "--template=")
-            bench.git(source, "fetch", "-q", "--depth=1", "--no-tags", UPSTREAM, REVISION)
+            git(source, "init", "-q", "--template=")
+            git(source, "fetch", "-q", "--depth=1", "--no-tags", UPSTREAM, REVISION)
         prepared = root / "prepared"
         prepared.mkdir(mode=0o700)
-        bench.prepare_checkout(source, REVISION, prepared / "upstream", "LICENSE", "database_migration")
+        prepare_checkout(source, REVISION, prepared / "upstream", "LICENSE", "database_migration")
         problem = prepared / "upstream" / "database_migration"
         sessions = make_sessions(problem)
         commit = make_starter(prepared / "starter")
-        provenance = {"upstreamCommit": REVISION, "starterCommit": commit, "promptsSha256": bench.json_digest(sessions),
+        provenance = {"upstreamCommit": REVISION, "starterCommit": commit, "promptsSha256": json_digest(sessions),
                       "testsAndAssetsSha256": contents_digest(problem, ("tests",)),
                       "executionImageId": args.worker_image, "gradingImageId": args.grading_image}
-        grader = ["python3", str(GRADER_DIR / "grade.py"), "--problem-name", "database_migration",
-                  "--problem", "{caseDir}/upstream/database_migration", "--image", args.grading_image,
-                  "--test-sha", provenance["testsAndAssetsSha256"]]
-        bench.write_json(prepared / "case.json", {
+        write_json(prepared / "case.json", {
             "id": "scb-database-migration", "goal": "Implement a command-line migration tool for SQLite databases.",
             "repository": "starter", "baseCommit": commit, "image": args.worker_image, "sessions": sessions,
-            "goalRuns": list(range(1, 21)), "gradeAfterRuns": [4, 8, 12, 16], "gradeFinalOnlyOnCompletion": True,
-            "requireVerification": True, "grader": {"kind": "command", "command": grader}, "provenance": provenance,
+            "goalRuns": list(range(1, 21)), "gradeAfterRuns": [4, 8, 12, 16],
+            "requireVerification": True, "grader": grader(CASE_DIR, "database_migration", args.grading_image, provenance["testsAndAssetsSha256"]), "provenance": provenance,
         })
-        bench.write_json(prepared / "inputs.json", provenance)
+        write_json(prepared / "inputs.json", provenance)
         prepared.rename(output)
     return output / "case.json"
 

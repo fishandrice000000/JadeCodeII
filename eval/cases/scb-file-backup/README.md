@@ -1,5 +1,7 @@
 # SlopCodeBench 备份调度长程题
 
+当前题目的交付、参考判分通过[公共评测包](../../README.md)运行。[阶段规则](rules.json)和[题面切分](runs.json)随题维护。准备输入后运行 `python3 -m eval.suites.slopcodebench.reference --case <case.json> --output <新目录>`。下文保存此前实验条件与命令记录。
+
 本题使用 SlopCodeBench `file_backup` 的四份规格以及对应的官方 pytest。一个试次使用同一 Task、同一 Workspace 和 20 个 Executor Run。题面由准备脚本从[固定上游版本](https://github.com/gabeorlanski/scb-problems/tree/9cd9ca3a51c3d3e2a99d2488a25baf73a2204451/file_backup)生成。上游题目和许可文本保存在本机评测目录。
 
 | Session | Run | 上游章节与交付 |
@@ -23,7 +25,7 @@ python3 eval/cases/scb-file-backup/check_grader.py --case eval/local/scb-file-ba
 
 [准备脚本](prepare.py)支持指定 `--upstream` 使用已有的本地题库和 `--output` 选择新的输入目录。它导出固定提交，核对镜像依赖并记录起始提交、题面和官方测试摘要、执行及判分镜像 ID。资料一致时可重复使用同一输出目录。
 
-[官测入口](grade.py)在评测侧运行各阶段的原始 pytest 文件。每次测试的候选 CLI 在独立断网容器内运行，可读取只读应用树和公开资源，可写当前用例的临时目录。[判分验收入口](check_grader.py)使用固定上游参考程序核对 32、18、18、21 个用例，并检查第三阶段版本交给第四阶段时的 14 项通过和 7 项失败。可用 `--output` 保留参考补丁、JUnit XML、pytest 日志和用例明细。
+[官测入口](../../suites/slopcodebench/grader.py)在评测侧运行各阶段的原始 pytest 文件。每次测试的候选 CLI 在独立断网容器内运行，可读取只读应用树和公开资源，可写当前用例的临时目录。[判分验收入口](../../experiments/history/scb_file_backup_check.py)使用固定上游参考程序核对 32、18、18、21 个用例，并检查第三阶段版本交给第四阶段时的 14 项通过和 7 项失败。可用 `--output` 保留参考补丁、JUnit XML、pytest 日志和用例明细。
 
 ## 复判
 
@@ -40,7 +42,7 @@ python3 eval/benchmark.py regrade --case eval/local/scb-file-backup/case.json \
 
 ## 固定模型与恢复验收
 
-[固定模型验收](../../test_scb_file_backup.py)通过正式服务和本机 Docker 核对 1 个 Task、4 个 Session、20 个 Executor Run、请求幂等和四个阶段补丁。固定模型仅在 R5、R11、R15、R16、R20 开启验收，其中 R16 用于覆盖验收期间恢复。脚本还覆盖断点命中、未命中、无匹配回执的意外退出及服务中止，模型回复由本机脚本提供。
+[固定模型验收](../../experiments/history/check_scb_file_backup.py)通过正式服务和本机 Docker 核对 1 个 Task、4 个 Session、20 个 Executor Run、请求幂等和四个阶段补丁。固定模型仅在 R5、R11、R15、R16、R20 开启验收，其中 R16 用于覆盖验收期间恢复。脚本还覆盖断点命中、未命中、无匹配回执的意外退出及服务中止，模型回复由本机脚本提供。
 
 ```sh
 python3 eval/test_scb_file_backup.py --case eval/local/scb-file-backup/case.json

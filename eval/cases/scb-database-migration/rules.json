@@ -1,0 +1,36 @@
+{
+  "entryFile": "migration_tool.py",
+  "directories": [
+    "tests"
+  ],
+  "static": null,
+  "stages": {
+    "4": [
+      1,
+      39
+    ],
+    "8": [
+      2,
+      23
+    ],
+    "12": [
+      3,
+      25
+    ],
+    "16": [
+      4,
+      30
+    ],
+    "final": [
+      5,
+      20
+    ]
+  },
+  "referenceFiles": [
+    "migration_tool.py"
+  ],
+  "negativeReference": [
+    4,
+    0
+  ]
+}

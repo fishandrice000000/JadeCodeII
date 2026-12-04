@@ -64,5 +64,5 @@
   "gradeAfterRuns": [8, 32, 33, 37],
   "goalRuns": [8, 16, 24, 31, 40],
   "requireVerification": true,
-  "grader": {"kind": "command", "command": ["python3", "{caseDir}/../grade.py", "backup"]}
+  "grader": {"kind": "command", "files": ["{caseDir}/../backup_checks.py"], "command": ["python3", "{caseDir}/../grade.py", "backup"]}
 }
