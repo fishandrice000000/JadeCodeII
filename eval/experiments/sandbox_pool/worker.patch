@@ -1,0 +1,20 @@
+--- a/worker/main.go
++++ b/worker/main.go
+@@ -130,4 +130,15 @@
+
+-	}
++	}
+-	emit(dispatch(request))
++	if request.RootIdentity == "" {
++		emit(dispatch(request))
++		return
++	}
++	var mount syscall.Statfs_t
++	err = syscall.Statfs("/workspace", &mount)
++	started := time.Now().UnixMilli()
++	receipt := dispatch(request)
++	finished := time.Now().UnixMilli()
++	receipt.Payload = fmt.Sprintf("POOL_WORKER %s %d %d %t\n%s", request.ToolCallID, started, finished,
++		err == nil && mount.Flags&1 != 0, receipt.Payload)
++	emit(receipt)
+ }

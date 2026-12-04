@@ -1,0 +1,12 @@
+--- a/src/main/java/com/jadecode/harness/tool/SessionSandbox.java
++++ b/src/main/java/com/jadecode/harness/tool/SessionSandbox.java
+@@ -320,6 +320,9 @@
+             if (obs.isPresent()) {
+                 String id = docker.control("inspect", "--format", "{{.Id}}", use.physical().containerName());
+                 store.mark(use, "PARKED", id);
++                if (store.environment(reg.id()).externalToolCallId().isPresent()) {
++                    discard(use, "基准逐次删除");
++                }
+             } else {
+                 store.retire(use, "容器已消失，可写层已丢失");
+             }

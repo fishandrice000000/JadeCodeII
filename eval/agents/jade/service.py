@@ -193,10 +193,13 @@ def stop_service(process):
         raise RuntimeError(f"服务关闭退出码 {process.returncode}")
 
 
-def java(*args):
-    classpath = os.pathsep.join([str(ROOT / "target/classes"), str(ROOT / "target/test-classes"),
-                                 CLASSPATH_FILE.read_text(encoding="utf-8").strip()])
-    return ["java", "-cp", classpath, *map(str, args)]
+def java_classpath(prefix=()):
+    return os.pathsep.join([*map(str, prefix), str(ROOT / "target/classes"), str(ROOT / "target/test-classes"),
+                            CLASSPATH_FILE.read_text(encoding="utf-8").strip()])
+
+
+def java(*args, classpath_prefix=(), options=()):
+    return ["java", *options, "-cp", java_classpath(classpath_prefix), *map(str, args)]
 
 
 def remove_sandbox_registrations(database, log):

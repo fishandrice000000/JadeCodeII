@@ -1,0 +1,11 @@
+--- a/src/main/java/com/jadecode/harness/tool/SessionSandbox.java
++++ b/src/main/java/com/jadecode/harness/tool/SessionSandbox.java
+@@ -94,7 +94,7 @@
+             Use previous = binding == null ? store.current(owner).orElse(null) : null;
+             String trusted;
+             try {
+-                trusted = docker.resolveImageIdentity(DockerSandbox.PROXY_IMAGE);
++                trusted = docker.resolveImageIdentity(System.getProperty("pool.probe.image"));
+             } catch (IOException failure) {
+                 if (previous != null)
+                     throw new HandoffPending(failure);

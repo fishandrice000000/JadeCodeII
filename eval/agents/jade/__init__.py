@@ -18,14 +18,17 @@ class JadeAgent:
     publication_timeout: float = 30
     name = "jade"
 
+    def java_command(self, *args):
+        return service.java(*args)
+
     @contextmanager
     def start(self, case, archive, scratch, workspace):
         config = scratch / "service.json"
         db = scratch / "state/jadecodeii.db"
         log = archive / "service.log"
-        command = service.java(EVAL / "java/BenchmarkServiceMain.java", self.template, config,
-                               case["repository"], workspace, case.get("image", ""),
-                               str(self.allow_real_model).lower(), "", "false")
+        command = self.java_command(EVAL / "java/BenchmarkServiceMain.java", self.template, config,
+                                    case["repository"], workspace, case.get("image", ""),
+                                    str(self.allow_real_model).lower(), "", "false")
         with log.open("ab") as output:
             process = subprocess.Popen(command, cwd=ROOT, stdout=output, stderr=subprocess.STDOUT,
                                        start_new_session=True)
