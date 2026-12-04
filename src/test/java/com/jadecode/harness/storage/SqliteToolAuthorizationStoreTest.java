@@ -2,6 +2,7 @@ package com.jadecode.harness.storage;
 
 import com.jadecode.harness.fixture.ModelAttemptFixture;
 import com.jadecode.harness.fixture.TaskSessions;
+import com.jadecode.harness.storage.ExternalWorkspaceStore.Choice;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -105,15 +106,16 @@ class SqliteToolAuthorizationStoreTest {
             assertEquals(Optional.of(networked), authorizations.findApproval(secondCall));
             assertEquals(Optional.of(offline), authorizations.findPendingApproval(runId));
             // 批准第一条后清除等待原因，待处理请求轮到下一条
-            Approval decided = authorizations.saveDecision(batch.firstCall(), Decision.APPROVED);
+            Approval decided = authorizations.saveDecision(batch.firstCall(), Decision.APPROVED, Choice.DIRECTORY_ONCE);
             assertEquals(new Approval(batch.firstCall(), runId, List.of(), Optional.of(Decision.APPROVED)),
                     decided);
             assertTrue(store.findRun(runId).orElseThrow().run().reason().isEmpty());
             assertEquals(Optional.of(networked), authorizations.findPendingApproval(runId));
             // 重复提交相同决定返回原记录，不同决定冲突
-            assertEquals(decided, authorizations.saveDecision(batch.firstCall(), Decision.APPROVED));
+            assertEquals(decided,
+                    authorizations.saveDecision(batch.firstCall(), Decision.APPROVED, Choice.DIRECTORY_ONCE));
             assertThrows(IllegalStateException.class,
-                    () -> authorizations.saveDecision(batch.firstCall(), Decision.DENIED));
+                    () -> authorizations.saveDecision(batch.firstCall(), Decision.DENIED, Choice.DIRECTORY_ONCE));
         }
         try (SqliteDatabase reopened = SqliteDatabase.open(file)) {
             SqliteToolAuthorizationStore authorizations = reopened.toolAuthorizationStore();
@@ -139,14 +141,14 @@ class SqliteToolAuthorizationStoreTest {
             assertTrue(store.recordAbortIntent(batch.runId(), "用户取消").isPresent());
             assertTrue(authorizations.findPendingApproval(batch.runId()).isEmpty());
             assertThrows(IllegalStateException.class,
-                    () -> authorizations.saveDecision(batch.firstCall(), Decision.APPROVED));
+                    () -> authorizations.saveDecision(batch.firstCall(), Decision.APPROVED, Choice.DIRECTORY_ONCE));
             assertEquals(Optional.of(offline), authorizations.findApproval(batch.firstCall()));
             // 提交中止终态后授权流程整体拒绝
             store.commitAbortedRun(batch.runId());
             assertThrows(IllegalStateException.class,
                     () -> authorizations.requestApproval(batch.secondCall(), List.of()));
             assertThrows(IllegalStateException.class,
-                    () -> authorizations.saveDecision(batch.firstCall(), Decision.APPROVED));
+                    () -> authorizations.saveDecision(batch.firstCall(), Decision.APPROVED, Choice.DIRECTORY_ONCE));
             // 已有启动记录或最终结果的调用不能新登记授权
             RunningBatch fresh = runningBatch(database, store, "fresh");
             store.saveSandboxRegistration(
@@ -169,7 +171,7 @@ class SqliteToolAuthorizationStoreTest {
             assertThrows(NoSuchElementException.class,
                     () -> authorizations.requestApproval("call-missing", List.of()));
             assertThrows(NoSuchElementException.class,
-                    () -> authorizations.saveDecision("call-missing", Decision.APPROVED));
+                    () -> authorizations.saveDecision("call-missing", Decision.APPROVED, Choice.DIRECTORY_ONCE));
             assertTrue(authorizations.findApproval("call-missing").isEmpty());
         }
     }
@@ -196,7 +198,7 @@ class SqliteToolAuthorizationStoreTest {
                 throw new IllegalStateException("提交边界注入失败");
             });
             assertThrows(IllegalStateException.class,
-                    () -> authorizations.saveDecision(batch.firstCall(), Decision.DENIED));
+                    () -> authorizations.saveDecision(batch.firstCall(), Decision.DENIED, Choice.DIRECTORY_ONCE));
             assertTrue(authorizations.findApproval(batch.firstCall()).orElseThrow().decision().isEmpty());
             assertEquals(Optional.of("等待授权决定"), store.findRun(batch.runId()).orElseThrow().run().reason());
         }

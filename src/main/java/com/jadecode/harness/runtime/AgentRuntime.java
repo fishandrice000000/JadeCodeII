@@ -1,6 +1,7 @@
 package com.jadecode.harness.runtime;
 
 import com.jadecode.harness.storage.ExecutionStore.MessageAcceptance;
+import com.jadecode.harness.storage.ExternalWorkspaceStore.Choice;
 
 /**
  * 接收 Session 的执行请求并协调 run 的启动、中止与恢复。
@@ -37,12 +38,14 @@ public interface AgentRuntime {
      * 批准后执行授权所指的原调用。拒绝后提交拒绝执行的工具结果，再推进同批下一项。
      *
      * @param toolCallId 等待决定的原 Tool Call ID
+     * @param directoryChoice 用户选择的只读目录范围和期限
      * @param decision 对已登记授权范围作出的决定
      * @return 已持久化的请求和决定
      * @throws java.util.NoSuchElementException 指定调用没有授权请求
      * @throws IllegalStateException 已有不同决定，或者调用所属的 run 正在中止或已经终结
      */
-    ToolAuthorizationStore.Approval decideToolCall(String toolCallId, ToolAuthorizationStore.Decision decision);
+    ToolAuthorizationStore.Approval decideToolCall(String toolCallId, ToolAuthorizationStore.Decision decision,
+            Choice directoryChoice);
 
     /**
      * 依据已提交记录完成服务启动恢复。对每个旧中止意图，在返回前提交中止终态或记录等待

@@ -216,7 +216,8 @@ class SharedExecutionContractTest {
         Sandbox.Registration linked = new Sandbox.Registration("sandbox-network", base.runId(), base.executionId(),
                 "jadecodeii-sandbox-network", base.imageIdentity(), Optional.of(callId));
         List<String> targets = new ArrayList<>(List.of("repository.example"));
-        Sandbox.Environment temporary = new Sandbox.Environment(linked, offline.workingDirectory(), List.of(), targets);
+        Sandbox.Environment temporary = new Sandbox.Environment(linked, offline.workingDirectory(), List.of(), targets,
+                Optional.empty());
         targets.clear();
 
         assertTrue(base.networkToolCallId().isEmpty());
@@ -224,8 +225,8 @@ class SharedExecutionContractTest {
         assertEquals(callId, temporary.registration().networkToolCallId().orElseThrow());
         assertEquals(List.of("repository.example"), temporary.networkTargets());
         assertThrows(IllegalArgumentException.class, () -> new Sandbox.Environment(base, offline.workingDirectory(),
-                List.of(), temporary.networkTargets()));
+                List.of(), temporary.networkTargets(), Optional.empty()));
         assertThrows(IllegalArgumentException.class, () -> new Sandbox.Environment(linked, offline.workingDirectory(),
-                List.of(), List.of()));
+                List.of(), List.of(), Optional.empty()));
     }
 }

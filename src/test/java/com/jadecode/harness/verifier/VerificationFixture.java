@@ -385,7 +385,7 @@ final class VerificationFixture implements AutoCloseable {
         Sandbox.Registration registration = new Sandbox.Registration("sb-" + verification.id(), runId,
                 "exec-verifier", "jadecodeii-" + verification.id(), "test-image", Optional.empty());
         Sandbox.Environment environment = new Sandbox.Environment(registration, verification.copy().directory(),
-                List.of(), List.of());
+                List.of(), List.of(), Optional.empty());
         store.saveSandboxRegistration(environment);
         return environment;
     }

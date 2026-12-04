@@ -1,5 +1,7 @@
 package com.jadecode.app.web.service;
 
+import com.jadecode.harness.storage.ExternalWorkspaceStore.Choice;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -68,7 +70,8 @@ class SessionHttpContractTest {
         ExecutionStore store = database.executionStore();
         StandardSessionApi api = new StandardSessionApi(store, database.taskStore(),
                 database.toolAuthorizationStore(), database.historyReader(), database.verificationStore(),
-                new StubRuntime(store, database.toolAuthorizationStore()), sessionId -> true);
+                new StubRuntime(store, database.toolAuthorizationStore()), sessionId -> true, reg -> {
+                });
         session = api.createSession(workspace, new NewTask(new TaskDefinition("测试任务", java.util.List.of())));
         server = new LocalWebServer(api, noUpdates());
         base = server.start(0);
@@ -241,8 +244,9 @@ class SessionHttpContractTest {
         }
 
         @Override
-        public ToolAuthorizationStore.Approval decideToolCall(String toolCallId, Decision decision) {
-            return authorizations.saveDecision(toolCallId, decision);
+        public ToolAuthorizationStore.Approval decideToolCall(String toolCallId, Decision decision,
+                Choice directoryChoice) {
+            return authorizations.saveDecision(toolCallId, decision, directoryChoice);
         }
 
         @Override

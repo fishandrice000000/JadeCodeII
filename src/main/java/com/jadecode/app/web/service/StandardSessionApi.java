@@ -2,28 +2,30 @@ package com.jadecode.app.web.service;
 
 import com.jadecode.app.web.SessionApi;
 import com.jadecode.harness.runtime.AgentRuntime;
-import com.jadecode.harness.runtime.ToolAuthorizationStore;
 import com.jadecode.harness.runtime.ToolAuthorizationStore.Approval;
 import com.jadecode.harness.runtime.ToolAuthorizationStore.Decision;
 import com.jadecode.harness.runtime.ToolAuthorizationStore.Mode;
+import com.jadecode.harness.runtime.ToolAuthorizationStore;
 import com.jadecode.harness.session.Run;
 import com.jadecode.harness.session.Session;
-import com.jadecode.harness.storage.ExecutionStore;
 import com.jadecode.harness.storage.ExecutionStore.MessageAcceptance;
 import com.jadecode.harness.storage.ExecutionStore.RunProgress;
 import com.jadecode.harness.storage.ExecutionStore.ToolCallDetails;
-import com.jadecode.harness.storage.HistoryReader;
+import com.jadecode.harness.storage.ExecutionStore;
+import com.jadecode.harness.storage.ExternalWorkspaceStore.Choice;
+import com.jadecode.harness.storage.ExternalWorkspaceStore;
 import com.jadecode.harness.storage.HistoryReader.Evidence;
 import com.jadecode.harness.storage.HistoryReader.HistorySnapshot;
 import com.jadecode.harness.storage.HistoryReader.SessionHistory;
-import com.jadecode.harness.task.TaskStore;
+import com.jadecode.harness.storage.HistoryReader;
 import com.jadecode.harness.task.TaskStore.BindingTarget;
 import com.jadecode.harness.task.TaskStore.TaskDefinition;
 import com.jadecode.harness.task.TaskStore.TaskSnapshot;
 import com.jadecode.harness.task.TaskStore.TaskSummary;
 import com.jadecode.harness.task.TaskStore.VersionChange;
-import com.jadecode.harness.verifier.VerificationStore;
+import com.jadecode.harness.task.TaskStore;
 import com.jadecode.harness.verifier.VerificationStore.VerificationReport;
+import com.jadecode.harness.verifier.VerificationStore;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -58,6 +60,22 @@ public final class StandardSessionApi implements SessionApi {
     private final AgentRuntime runtime;
     /** 已停容器的重置入口。 */
     private final SandboxReset reset;
+    /** 撤销目录权限后的停机入口。 */
+    private final StopDirectoryUse stopUse;
+
+    /** {@inheritDoc} */
+    @Override
+    public List<ExternalWorkspaceStore.Grant> directoryGrants(String task) {
+        findTask(task).orElseThrow();
+        return authorizations.externalWorkspaces().grants(task);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public void revokeDirectory(String task, String grant) throws java.io.IOException {
+        for (var reg : authorizations.externalWorkspaces().revoke(task, grant))
+            stopUse.stop(reg);
+    }
 
     /**
      * 创建组合现有持久化与 Runtime 的会话操作。
@@ -67,11 +85,14 @@ public final class StandardSessionApi implements SessionApi {
      * @param authorizations 授权存储
      * @param history 历史读取器
      * @param verifications 验收存储
+     * @param stopUse 撤销目录授权时的停止入口
      * @param reset 已停环境的重置操作
      * @param runtime Agent Runtime
      */
     public StandardSessionApi(ExecutionStore store, TaskStore tasks, ToolAuthorizationStore authorizations,
-            HistoryReader history, VerificationStore verifications, AgentRuntime runtime, SandboxReset reset) {
+            HistoryReader history, VerificationStore verifications, AgentRuntime runtime, SandboxReset reset,
+            StopDirectoryUse stopUse) {
+        this.stopUse = Objects.requireNonNull(stopUse);
         this.reset = Objects.requireNonNull(reset, "reset");
         this.store = Objects.requireNonNull(store, "store");
         this.tasks = Objects.requireNonNull(tasks, "tasks");
@@ -242,21 +263,23 @@ public final class StandardSessionApi implements SessionApi {
         Approval value = approval.orElseThrow();
         ToolCallDetails details = requireToolCall(value.toolCallId());
         return Optional.of(new PendingApproval(value.toolCallId(), value.runId(), details.verificationId(),
-                details.toolName(), details.arguments(), value.networkTargets()));
+                details.toolName(), details.arguments(), value.networkTargets(),
+                authorizations.externalWorkspaces().request(value.toolCallId()).orElse(null)));
     }
 
     /**
      * 保存审批决定并返回补齐后的展示信息。
      *
      * @param toolCallId 原 Tool Call ID
+     * @param directoryChoice 用户选择的只读目录范围和期限
      * @param decision 批准或拒绝
      * @return 已提交决定
      * @throws NoSuchElementException 原调用没有授权请求
      * @throws IllegalStateException 已有不同决定，或所属 run 正在中止或已经终结
      */
     @Override
-    public DecisionResult decideToolCall(String toolCallId, Decision decision) {
-        Approval approval = runtime.decideToolCall(toolCallId, decision);
+    public DecisionResult decideToolCall(String toolCallId, Decision decision, Choice directoryChoice) {
+        Approval approval = runtime.decideToolCall(toolCallId, decision, directoryChoice);
         ToolCallDetails details = requireToolCall(approval.toolCallId());
         return new DecisionResult(approval.toolCallId(), approval.runId(), details.verificationId(),
                 details.toolName(), approval.networkTargets(), approval.decision().orElse(decision));

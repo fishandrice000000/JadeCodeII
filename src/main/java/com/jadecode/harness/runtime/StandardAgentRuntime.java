@@ -1,7 +1,7 @@
 package com.jadecode.harness.runtime;
 
-import com.jadecode.harness.FaultHook;
 import com.jadecode.harness.FaultHook.CrashPoint;
+import com.jadecode.harness.FaultHook;
 import com.jadecode.harness.runtime.AgentLoop.Execution;
 import com.jadecode.harness.runtime.AgentLoop.ModelUpdate;
 import com.jadecode.harness.runtime.AgentLoop.StopReason;
@@ -9,15 +9,16 @@ import com.jadecode.harness.runtime.ToolAuthorizationStore.Approval;
 import com.jadecode.harness.runtime.ToolAuthorizationStore.Decision;
 import com.jadecode.harness.session.Run;
 import com.jadecode.harness.session.Session;
-import com.jadecode.harness.storage.ExecutionStore;
 import com.jadecode.harness.storage.ExecutionStore.MessageAcceptance;
 import com.jadecode.harness.storage.ExecutionStore.RunProgress;
 import com.jadecode.harness.storage.ExecutionStore.StartResult;
+import com.jadecode.harness.storage.ExecutionStore;
+import com.jadecode.harness.storage.ExternalWorkspaceStore.Choice;
 import com.jadecode.harness.task.TaskMaintainer;
 import com.jadecode.harness.tool.Sandbox.Environment;
 import com.jadecode.harness.verifier.VerificationCoordinator;
-import com.jadecode.harness.verifier.VerificationStore;
 import com.jadecode.harness.verifier.VerificationStore.VerificationRun;
+import com.jadecode.harness.verifier.VerificationStore;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Objects;
@@ -173,16 +174,17 @@ public final class StandardAgentRuntime implements AgentRuntime {
      * 批准后执行授权所指的原调用。拒绝后提交拒绝执行的工具结果，再推进同批下一项。
      *
      * @param toolCallId 等待决定的原 Tool Call ID
+     * @param directoryChoice 用户选择的只读目录范围和期限
      * @param decision 对已登记授权范围作出的决定
      * @return 已持久化的请求和决定
      * @throws NoSuchElementException 指定调用没有授权请求
      * @throws IllegalStateException 已有不同决定，或者调用所属的 run 正在中止或已经终结
      */
     @Override
-    public Approval decideToolCall(String toolCallId, Decision decision) {
+    public Approval decideToolCall(String toolCallId, Decision decision, Choice directoryChoice) {
         Objects.requireNonNull(toolCallId, "toolCallId");
         Objects.requireNonNull(decision, "decision");
-        Approval approval = authorizations.saveDecision(toolCallId, decision);
+        Approval approval = authorizations.saveDecision(toolCallId, decision, directoryChoice);
         submitRunTask(approval.runId());
         return approval;
     }

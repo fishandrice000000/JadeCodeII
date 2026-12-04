@@ -53,6 +53,8 @@ const state = {
   taskLatest: null,
   taskVersion: null,
   taskChanges: [],
+  directoryGrants: [],
+  directorySelection: null,
   taskLoading: false,
   previews: new Map(),
   eventSource: null,
@@ -707,13 +709,15 @@ async function loadTaskPanel() {
   state.taskLoading = true;
   renderInspector();
   try {
-    const [latest, changes] = await Promise.all([
+    const [latest, changes, grants] = await Promise.all([
       request("GET", `/tasks/${encodeURIComponent(taskId)}`),
       request("GET", `/tasks/${encodeURIComponent(taskId)}/changes`),
+      request("GET", `/tasks/${encodeURIComponent(taskId)}/directory-grants`),
     ]);
     if (token !== state.selectionToken || state.details?.session.taskId !== taskId) {
       return;
     }
+    state.directoryGrants = grants;
     state.taskLatest = latest;
     state.task = latest;
     state.taskVersion = latest.version;
@@ -824,15 +828,17 @@ async function abortSelectedRun() {
   }
 }
 
-async function decideApproval(decision) {
+async function decideApproval(decision, directoryChoice) {
   if (!state.pendingApproval) {
     return;
   }
   const approval = state.pendingApproval;
   try {
     await request("POST", `/tool-calls/${encodeURIComponent(approval.toolCallId)}/decision`,
-      { decision });
+      { decision, directoryChoice });
     state.pendingApproval = null;
+    state.directorySelection = null;
+    if (directoryChoice?.endsWith("_TASK")) await loadTaskPanel();
     showToast(decision === "APPROVED" ? "已批准原调用" : "已拒绝原调用", "success");
     renderInspector();
     await refreshSelectedRunRelated();
@@ -1578,13 +1584,45 @@ function renderApprovalCard(approval) {
   } else {
     card.append(el("div", { className: "muted small", text: "离线调用，不需要联网目标。" }));
   }
+  let directoryChoice;
+  if (approval.directory?.grantId) {
+    card.append(el("div", { className: "small", text: `已获只读授权的工作目录 · ${approval.directory.requested}` }));
+    if (approval.directory.worktree) {
+      card.append(el("div", { className: "muted small", text: `Git 工作树 · ${approval.directory.worktree}` }));
+    }
+  }
+  if (approval.directory && !approval.directory.grantId) {
+    const directory = approval.directory;
+    const root = el("select", { attrs: { "aria-label": "允许读取的目录" } }, [
+      el("option", { value: "DIRECTORY", text: directory.requested }),
+    ]);
+    if (directory.worktree && directory.worktree !== directory.requested) {
+      root.append(el("option", { value: "WORKTREE", text: `整个 Git 工作树 · ${directory.worktree}` }));
+    }
+    const scope = el("select", { attrs: { "aria-label": "授权期限" } }, [
+      el("option", { value: "ONCE", text: "仅本次调用" }),
+      el("option", { value: "TASK", text: "当前 Task 的所有 Session" }),
+    ]);
+    card.append(el("label", { text: "允许只读访问 " }, [root]), el("label", { text: "授权期限 " }, [scope]));
+    const selected = state.directorySelection;
+    if (selected?.call === approval.toolCallId) {
+      root.value = selected.root;
+      scope.value = selected.scope;
+    }
+    const remember = () => {
+      state.directorySelection = { call: approval.toolCallId, root: root.value, scope: scope.value };
+    };
+    root.addEventListener("change", remember);
+    scope.addEventListener("change", remember);
+    directoryChoice = () => `${root.value}_${scope.value}`;
+  }
   card.append(el("div", { className: "approval-actions" }, [
     el("button", {
       type: "button",
       className: "primary-button",
       text: "批准",
       dataset: { testid: "approve-tool" },
-      onClick: () => decideApproval("APPROVED"),
+      onClick: () => decideApproval("APPROVED", directoryChoice?.()),
     }),
     el("button", {
       type: "button",
@@ -1704,6 +1742,21 @@ function renderTaskPanel() {
         task.definition.constraints.map((text) => el("li", { text })))
       : el("p", { className: "muted small", text: "没有共享约束。" }),
   ]));
+  if (!historical && state.directoryGrants.length) {
+    const grants = el("section", { className: "task-section" }, [el("h4", { text: "已授权的只读目录" })]);
+    for (const grant of state.directoryGrants) {
+      grants.append(el("div", { className: "inline-actions" }, [
+        el("code", { text: grant.root }),
+        el("button", { type: "button", text: "撤销", onClick: async () => {
+          try {
+            await request("DELETE", `/tasks/${encodeURIComponent(task.taskId)}/directory-grants/${encodeURIComponent(grant.id)}`);
+            await loadTaskPanel();
+          } catch (error) { showError(error); }
+        } }),
+      ]));
+    }
+    card.append(grants);
+  }
   card.append(renderTaskMemory(task));
   card.append(renderTaskCoverage(task));
   card.append(renderTaskChanges());

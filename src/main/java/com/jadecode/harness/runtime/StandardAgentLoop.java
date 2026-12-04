@@ -1,14 +1,14 @@
 package com.jadecode.harness.runtime;
 
-import com.jadecode.harness.FaultHook;
 import com.jadecode.harness.FaultHook.CrashPoint;
-import com.jadecode.harness.context.ContextAssembler;
+import com.jadecode.harness.FaultHook;
 import com.jadecode.harness.context.ContextAssembler.Assembly;
 import com.jadecode.harness.context.ContextAssembler.WindowStatus;
+import com.jadecode.harness.context.ContextAssembler;
 import com.jadecode.harness.context.ContextCompactor;
 import com.jadecode.harness.context.HarnessContextTools;
-import com.jadecode.harness.model.ContentBlock;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
+import com.jadecode.harness.model.ContentBlock;
 import com.jadecode.harness.model.ModelAdapter.AttemptResult;
 import com.jadecode.harness.model.ModelAdapter.Failure;
 import com.jadecode.harness.model.ModelAdapter.Success;
@@ -18,41 +18,42 @@ import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.model.StoredModelReply;
 import com.jadecode.harness.session.Run;
 import com.jadecode.harness.session.SessionMessage;
-import com.jadecode.harness.storage.ExecutionStore;
 import com.jadecode.harness.storage.ExecutionStore.ModelProgress;
-import com.jadecode.harness.storage.ExecutionStore.RunProgress;
 import com.jadecode.harness.storage.ExecutionStore.RunGoal;
+import com.jadecode.harness.storage.ExecutionStore.RunProgress;
 import com.jadecode.harness.storage.ExecutionStore.ToolProgress;
+import com.jadecode.harness.storage.ExecutionStore;
+import com.jadecode.harness.storage.ExternalWorkspaceStore.Binding;
 import com.jadecode.harness.storage.RunTimelineEvents.TaskContextWait;
 import com.jadecode.harness.storage.RunTimelineEvents.TaskWaitTrigger;
 import com.jadecode.harness.task.TaskContextSnapshot;
-import com.jadecode.harness.task.TaskMaintainer;
 import com.jadecode.harness.task.TaskMaintainer.ContextRefresh;
 import com.jadecode.harness.task.TaskMaintainer.WaitOutcome;
+import com.jadecode.harness.task.TaskMaintainer;
 import com.jadecode.harness.task.TaskMaintenanceSettings;
 import com.jadecode.harness.task.TaskMemoryText;
-import com.jadecode.harness.task.TaskTools;
-import com.jadecode.harness.task.TaskToolNames;
 import com.jadecode.harness.task.TaskStore.TaskSnapshot;
-import com.jadecode.harness.tool.Sandbox;
+import com.jadecode.harness.task.TaskToolNames;
+import com.jadecode.harness.task.TaskTools;
+import com.jadecode.harness.tool.FileEditIntentStore;
 import com.jadecode.harness.tool.Sandbox.CreationResult;
 import com.jadecode.harness.tool.Sandbox.Environment;
 import com.jadecode.harness.tool.Sandbox.Registration;
 import com.jadecode.harness.tool.Sandbox.WorkerResult;
-import com.jadecode.harness.tool.FileEditIntentStore;
 import com.jadecode.harness.tool.Sandbox.WorkerStatus;
+import com.jadecode.harness.tool.Sandbox;
 import com.jadecode.harness.tool.ToolAttempt;
 import com.jadecode.harness.tool.ToolCall;
 import com.jadecode.harness.tool.ToolCatalog;
-import com.jadecode.harness.tool.ToolRecovery;
 import com.jadecode.harness.tool.ToolRecovery.RetryPolicy;
+import com.jadecode.harness.tool.ToolRecovery;
 import com.jadecode.harness.tool.ToolResult;
 import com.jadecode.harness.tool.ToolResultOutput;
 import com.jadecode.harness.tool.ToolRoute;
 import com.jadecode.harness.tool.ToolTimeoutPolicy;
-import com.jadecode.harness.verifier.VerificationStore;
 import com.jadecode.harness.verifier.VerificationStore.VerificationReport;
 import com.jadecode.harness.verifier.VerificationStore.VerificationRun;
+import com.jadecode.harness.verifier.VerificationStore;
 import com.jadecode.harness.verifier.VerificationTools;
 import java.io.IOException;
 import java.nio.file.Path;
@@ -421,16 +422,26 @@ public final class StandardAgentLoop implements AgentLoop {
             return resumeInterruptedCall(execution, reply, call, block, active, onUpdate);
         }
         ToolAuthorizationStore.Mode runMode = authorizations.readRunMode(runId).orElseThrow();
-        ToolAuthorizationPolicy.Assessment assessment = policy.assess(block, runMode, execution.workspace());
+        WorkingDirectory directory;
+        try {
+            directory = resolveDirectory(execution, call, block);
+        } catch (IllegalArgumentException | IOException failure) {
+            saveFailureIfAbsent(execution, block.name(), call.id(), "工作目录不可用: " + failure.getMessage());
+            return null;
+        }
+        ToolAuthorizationPolicy.Assessment assessment = policy.assess(block, runMode, directory.path());
         if (assessment instanceof ToolAuthorizationPolicy.RejectArguments rejected) {
             saveToolResult(execution, block.name(), new ToolResult(call.id(), ToolResult.Status.FAILURE,
                     "参数错误: " + rejected.reason(), ToolResult.Source.HARNESS, Optional.empty()));
             return null;
         }
         List<String> networkTargets = List.of();
-        if (assessment instanceof ToolAuthorizationPolicy.RequireApproval required) {
-            ToolAuthorizationStore.Approval approval = authorizations.requestApproval(call.id(),
-                    required.networkTargets());
+        if (assessment instanceof ToolAuthorizationPolicy.RequireApproval || directory.needsApproval()
+                || block.arguments().has("workdir") && authorizations.findApproval(call.id()).isPresent()) {
+            var targets = assessment instanceof ToolAuthorizationPolicy.RequireApproval required
+                    ? required.networkTargets()
+                    : List.<String>of();
+            ToolAuthorizationStore.Approval approval = authorizations.requestApproval(call.id(), targets);
             if (approval.decision().isEmpty()) {
                 return StopReason.WAITING_FOR_APPROVAL;
             }
@@ -444,6 +455,45 @@ public final class StandardAgentLoop implements AgentLoop {
         }
         Duration timeout = timeoutPolicy.explicitTimeout(block).orElse(settings.toolTimeout());
         return executeCall(execution, reply, call, block, networkTargets, true, timeout, onUpdate);
+    }
+
+    /** Shell 策略使用的真实宿主目录及其待审批状态。
+     * @param path 本次执行的目录
+     * @param needsApproval 此调用是否尚缺外部目录授权
+     */
+    private record WorkingDirectory(Path path, boolean needsApproval) {
+    }
+
+    /** 解析调用的工作目录，外部请求使用首次登记的路径快照。
+     * @param execution 当前角色及主工作区
+     * @param call 持久调用
+     * @param block 模型给出的工具与参数
+     * @return 本次 Shell 策略使用的真实目录及审批状态
+     * @throws IOException 宿主目录不存在或无法读取
+     * @throws IllegalArgumentException 当前角色、工具或参数格式不支持选择工作目录
+     * @throws InterruptedException Git 工作树查询被中断
+     */
+    private WorkingDirectory resolveDirectory(Execution execution, ToolCall call, ToolCallBlock block)
+            throws IOException, InterruptedException {
+        var argument = block.arguments().get("workdir");
+        if (argument == null)
+            return new WorkingDirectory(execution.workspace(), false);
+        if (execution.verificationId().isPresent() || !List.of("shell", "read_file", "grep").contains(block.name()))
+            throw new IllegalArgumentException("此工具或角色不支持 workdir");
+        if (!argument.isTextual() || !Path.of(argument.asText()).isAbsolute())
+            throw new IllegalArgumentException("workdir 必须是宿主目录的绝对路径");
+        var directories = authorizations.externalWorkspaces();
+        var recorded = directories.request(call.id());
+        if (recorded.isEmpty()) {
+            Path requested = Path.of(argument.asText()).toRealPath();
+            if (!java.nio.file.Files.isDirectory(requested))
+                throw new IOException("workdir 必须指向目录");
+            if (requested.startsWith(execution.workspace().toRealPath()))
+                return new WorkingDirectory(requested, false);
+            recorded = Optional.of(directories.prepare(execution.runId(), call.id(), requested));
+        }
+        var request = recorded.orElseThrow();
+        return new WorkingDirectory(Path.of(request.requested()), request.grantId() == null);
     }
 
     /**
@@ -540,7 +590,8 @@ public final class StandardAgentLoop implements AgentLoop {
                 return StopReason.WAITING_FOR_SANDBOX_STOP;
             }
             clearStopWaiting(runId);
-            if (environment.registration().networkToolCallId().isEmpty()) {
+            if (environment.registration().networkToolCallId().isEmpty()
+                    && environment.externalToolCallId().isEmpty()) {
                 // 默认环境已确认停止，重放前按新登记重建
                 active.clearDefaultEnvironment();
             }
@@ -552,10 +603,10 @@ public final class StandardAgentLoop implements AgentLoop {
     }
 
     /**
-     * 执行一条已获准的调用。Executor 为每次联网新建接管登记，Verifier 创建本次专属容器，
-     * 离线调用复用当前执行实例的默认环境。调用方在登记本次尝试之前确定等待时限，
+     * 执行一条已获准的调用。Executor 为外部目录或联网创建调用专属接管登记，普通调用使用主环境。
+     * Verifier 的联网调用使用本次专属容器。调用方在登记本次尝试之前确定等待时限，
      * 每次尝试独立计时；启动记录提交后再交给 Worker，
-     * Worker 回执映射为最终结果。联网调用撤权并确认停机后才可继续派发。
+     * Worker 回执映射为最终结果。调用专属环境确认停机后才可继续派发。
      *
      * @param execution 本次推进使用的会话、角色历史、工作目录和回复额度
      * @param reply 调用所属的完整模型回复
@@ -573,7 +624,17 @@ public final class StandardAgentLoop implements AgentLoop {
             throws InterruptedException {
         String runId = execution.runId();
         ActiveExecution active = executions.get(executionKey(execution));
-        if (!networkTargets.isEmpty() && execution.verificationId().isEmpty()
+        Optional<Binding> external = Optional.empty();
+        if (block.arguments().has("workdir") && authorizations.externalWorkspaces().request(call.id()).isPresent()) {
+            try {
+                external = Optional.of(authorizations.externalWorkspaces().binding(runId, call.id()));
+            } catch (IOException invalid) {
+                saveFailureIfAbsent(execution, block.name(), call.id(), invalid.getMessage());
+                return null;
+            }
+        }
+        boolean perCall = !networkTargets.isEmpty() || external.isPresent();
+        if (perCall && execution.verificationId().isEmpty()
                 && active.defaultEnvironment().isPresent()) {
             Registration previous = active.defaultEnvironment().orElseThrow().registration();
             var parked = stopper.stopConfirmed(previous);
@@ -583,9 +644,9 @@ public final class StandardAgentLoop implements AgentLoop {
             }
             active.clearDefaultEnvironment();
         }
-        PreparedEnvironment prepared = networkTargets.isEmpty()
+        PreparedEnvironment prepared = !perCall
                 ? ensureDefaultEnvironment(execution, active)
-                : createNetworkedEnvironment(execution, call, networkTargets, active, timeout);
+                : createCallEnvironment(execution, call, networkTargets, active, timeout, external);
         if (prepared.issue() == PreparationIssue.HANDOFF_PENDING) {
             recordStopWaiting(runId, prepared.environment().registration().containerName(),
                     prepared.failure().orElseThrow());
@@ -628,7 +689,7 @@ public final class StandardAgentLoop implements AgentLoop {
             saveToolResult(execution, block.name(), workerResult(call.id(), worker));
             if (executorNetwork)
                 faultHook.reached(CrashPoint.AFTER_EXECUTOR_NETWORK_RESULT, call.id());
-            if (!networkTargets.isEmpty()) {
+            if (perCall) {
                 // 必须确认本次网络和旧写入进程已停止，才能派发下一项。
                 EnvironmentStopper.Confirmation confirmation = stopper.stopConfirmed(environment.registration());
                 if (!confirmation.confirmed()) {
@@ -639,7 +700,7 @@ public final class StandardAgentLoop implements AgentLoop {
             }
             return null;
         } catch (RuntimeException | InterruptedException failure) {
-            if (executorNetwork)
+            if (perCall)
                 stopper.stopConfirmed(environment.registration());
             throw failure;
         }
@@ -749,7 +810,7 @@ public final class StandardAgentLoop implements AgentLoop {
             return StopReason.WAITING_FOR_SANDBOX_STOP;
         }
         clearStopWaiting(runId);
-        if (environment.registration().networkToolCallId().isEmpty()) {
+        if (environment.registration().networkToolCallId().isEmpty() && environment.externalToolCallId().isEmpty()) {
             // 默认环境已停止，重放时按新登记重建
             executions.get(executionKey(execution)).clearDefaultEnvironment();
         }
@@ -847,12 +908,12 @@ public final class StandardAgentLoop implements AgentLoop {
                         Optional.empty()),
                 execution.workingDirectory(), defaultDefinition.map(Environment::cacheMounts)
                         .orElseGet(() -> cacheMountsFor(execution)),
-                List.of());
+                List.of(), Optional.empty());
         String sandboxId = active.nextSandboxId();
         Registration registration = new Registration(sandboxId, execution.runId(), active.executionId(),
                 "jadecodeii-" + sandboxId, definition.registration().imageIdentity(), Optional.empty());
         Environment environment = new Environment(registration, definition.workingDirectory(),
-                definition.cacheMounts(), List.of());
+                definition.cacheMounts(), List.of(), Optional.empty());
         PreparedEnvironment prepared = createEnvironment(execution, environment, settings.toolTimeout());
         if (prepared.failure().isEmpty()) {
             active.replaceDefaultEnvironment(environment);
@@ -861,34 +922,39 @@ public final class StandardAgentLoop implements AgentLoop {
     }
 
     /**
-     * 为本次联网登记批准的目标，并准备该角色的工作容器与专属代理。
+     * 准备调用专属的环境登记。外部目录只挂载批准根，联网调用另附批准目标。
      * 恢复使用原调用登记的镜像和挂载，其次使用该角色的默认环境定义。
      * 创建失败时返回实际镜像标识和原因，由调用方按角色收尾。
      *
      * @param execution 本次推进使用的会话、角色历史、工作目录和回复额度
-     * @param call 申请联网的调用引用
+     * @param external 只读外部工作目录授权，主容器为空
+     * @param call 申请联网或外部目录的调用引用
      * @param networkTargets 该调用获准访问的目标
      * @param active 当前 run 的执行实例状态
      * @param timeout 本次工具等待时限
      * @return 本次登记及准备结果，失败时记录镜像与具体原因
      * @throws InterruptedException 创建环境时线程被中断
      */
-    private PreparedEnvironment createNetworkedEnvironment(Execution execution, ToolCall call,
-            List<String> networkTargets, ActiveExecution active, Duration timeout) throws InterruptedException {
+    private PreparedEnvironment createCallEnvironment(Execution execution, ToolCall call,
+            List<String> networkTargets, ActiveExecution active, Duration timeout, Optional<Binding> external)
+            throws InterruptedException {
         Optional<Environment> definition = store.listSandboxEnvironments(execution.runId(), execution.verificationId())
                 .stream()
                 .filter(environment -> environment.registration().networkToolCallId().filter(call.id()::equals)
                         .isPresent())
                 .findFirst()
                 .or(() -> registeredDefaultDefinition(execution));
-        String sandboxId = active.nextSandboxId() + "-net-" + call.id();
+        String sandboxId = active.nextSandboxId() + (external.isPresent() ? "-ext-" : "-net-") + call.id();
         String image = definition.map(environment -> environment.registration().imageIdentity())
                 .or(() -> registeredImageIdentity(execution))
                 .orElseGet(() -> settings.workspaceExecution(execution.workspace()).image());
         Registration registration = new Registration(sandboxId, execution.runId(), active.executionId(),
-                "jadecodeii-" + sandboxId, image, Optional.of(call.id()));
-        Environment environment = new Environment(registration, execution.workingDirectory(),
-                definition.map(Environment::cacheMounts).orElseGet(() -> cacheMountsFor(execution)), networkTargets);
+                "jadecodeii-" + sandboxId, image, networkTargets.isEmpty() ? Optional.empty() : Optional.of(call.id()));
+        Environment environment = new Environment(registration,
+                external.map(binding -> Path.of(binding.grant().root())).orElse(execution.workingDirectory()),
+                external.isPresent() ? List.of()
+                        : definition.map(Environment::cacheMounts).orElseGet(() -> cacheMountsFor(execution)),
+                networkTargets, external.map(binding -> call.id()));
         return createEnvironment(execution, environment, timeout);
     }
 
@@ -916,8 +982,9 @@ public final class StandardAgentLoop implements AgentLoop {
             return new PreparedEnvironment(environment,
                     Optional.of("Sandbox 创建失败: " + image + "（" + failure.getMessage() + "）"),
                     failure instanceof Sandbox.HandoffPending ? PreparationIssue.HANDOFF_PENDING
-                            : failure instanceof Sandbox.NetworkDeadlineExpired ? PreparationIssue.EXPIRED
-                                    : PreparationIssue.CREATE_FAILED);
+                            : failure instanceof Sandbox.NetworkDeadlineExpired
+                                    || failure instanceof Sandbox.DirectoryAccessExpired ? PreparationIssue.EXPIRED
+                                            : PreparationIssue.CREATE_FAILED);
         }
     }
 
@@ -1073,7 +1140,8 @@ public final class StandardAgentLoop implements AgentLoop {
     private Optional<Environment> registeredDefaultDefinition(Execution execution) {
         return store.listSandboxEnvironments(execution.runId(), execution.verificationId()).stream()
                 .filter(environment -> environment.registration().networkToolCallId().isEmpty())
-                .filter(environment -> environment.networkTargets().isEmpty())
+                .filter(environment -> environment.networkTargets().isEmpty()
+                        && environment.externalToolCallId().isEmpty())
                 .findFirst();
     }
 

@@ -2,12 +2,16 @@ package com.jadecode.harness.tool;
 
 import com.jadecode.harness.FaultHook;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
-import com.jadecode.harness.storage.ExecutorEnvironmentStore;
 import com.jadecode.harness.storage.ExecutorEnvironmentStore.Use;
+import com.jadecode.harness.storage.ExecutorEnvironmentStore;
+import com.jadecode.harness.storage.ExternalWorkspaceStore.Binding;
 import java.io.IOException;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeoutException;
 
 /** 按持久接管登记管理 Executor 容器，独立验收环境交给原 Docker 生命周期。 */
@@ -18,8 +22,10 @@ public final class SessionSandbox implements Sandbox {
     private final ExecutorEnvironmentStore store;
     /** 调用级故障验收边界。 */
     private final FaultHook faults;
-    /** 同一 Session 的派发、接管和停止共用一把锁。 */
-    private final java.util.concurrent.ConcurrentMap<String, Object> monitors = new java.util.concurrent.ConcurrentHashMap<>();
+    /** 为主环境及外部池提供固定数量的互斥锁，回收历史目录后无需保留其键。 */
+    private final Object[] locks = java.util.stream.IntStream.range(0, 128).mapToObj(i -> new Object()).toArray();
+    /** 正在等候回执的外部调用，可被授权撤销中断。 */
+    private final ConcurrentHashMap<String, FutureTask<WorkerResult>> workers = new ConcurrentHashMap<>();
     /** 已完成 Run 的容器最长保留时长。 */
     private final Duration idleLimit;
     /** 所有闲置可写层的总字节上限。 */
@@ -43,12 +49,20 @@ public final class SessionSandbox implements Sandbox {
             throw new IllegalArgumentException("容器保留预算不能为负");
     }
 
-    /** 按会话定位生命周期操作锁。
+    /** 按主环境或外部池定位生命周期操作锁。
      * @param reg 本次使用登记
-     * @return Session 独占锁
+     * @return 环境独占锁
      */
     private Object monitor(Registration reg) {
-        return monitors.computeIfAbsent(store.session(reg.runId()), key -> new Object());
+        return lock(store.owner(reg));
+    }
+
+    /** 同一逻辑环境始终取用同一把锁。
+     * @param owner 环境键
+     * @return 该键对应的锁
+     */
+    private Object lock(String owner) {
+        return locks[Math.floorMod(owner.hashCode(), locks.length)];
     }
 
     /** {@inheritDoc} */
@@ -68,7 +82,16 @@ public final class SessionSandbox implements Sandbox {
     public CreationResult acquireExecutor(Environment env, Duration timeout) throws IOException, InterruptedException {
         synchronized (monitor(env.registration())) {
             Registration reg = env.registration();
-            Use previous = store.current(reg.runId()).orElse(null);
+            String owner = store.owner(reg);
+            Binding binding;
+            try {
+                binding = env.externalToolCallId().isPresent()
+                        ? store.directories().binding(reg.runId(), env.externalToolCallId().get())
+                        : null;
+            } catch (IOException invalid) {
+                throw new DirectoryAccessExpired(invalid);
+            }
+            Use previous = binding == null ? store.current(owner).orElse(null) : null;
             String trusted;
             try {
                 trusted = docker.resolveImageIdentity(DockerSandbox.PROXY_IMAGE);
@@ -78,6 +101,10 @@ public final class SessionSandbox implements Sandbox {
                 throw failure;
             }
             String signature = docker.definition(env, trusted);
+            String key = binding == null ? owner : owner + ":" + binding.grant().identity() + ":" + signature;
+            if (binding != null) {
+                previous = store.current(key).orElse(null);
+            }
             if (previous != null) {
                 try {
                     if (!previous.phase().equals("PARKED"))
@@ -102,11 +129,18 @@ public final class SessionSandbox implements Sandbox {
                     .map(call -> store.deadline(call, System.currentTimeMillis() + timeout.toMillis())).orElse(0L);
             if (deadline > 0 && deadline <= System.currentTimeMillis())
                 throw new NetworkDeadlineExpired();
-            Use use = store.claim(env, previous, signature, deadline);
+            Use use;
+            try {
+                use = store.claim(env, previous, signature, deadline, key);
+            } catch (com.jadecode.harness.storage.StateConflictException revoked) {
+                throw new DirectoryAccessExpired(revoked);
+            }
             String name = use.physical().containerName();
             if (previous == null) {
                 docker.createRetained(
-                        new Environment(use.physical(), env.workingDirectory(), env.cacheMounts(), List.of()), trusted);
+                        new Environment(use.physical(), env.workingDirectory(), env.cacheMounts(), List.of(),
+                                env.externalToolCallId()),
+                        trusted);
             }
             if (observe(use).isEmpty())
                 throw new IOException("已登记的物理容器在启动前消失");
@@ -117,6 +151,9 @@ public final class SessionSandbox implements Sandbox {
             docker.control("start", name);
             if (!docker.control("exec", name, DockerSandbox.TRUSTED_WORKER, "-check-offline").equals("lo"))
                 throw new IOException("断网接口检查失败");
+            if (binding != null && !binding.grant().identity()
+                    .equals(docker.control("exec", name, DockerSandbox.TRUSTED_WORKER, "-workspace-identity")))
+                throw new IOException("可信 Worker 未确认批准的只读挂载根");
             if (deadline > 0) {
                 faults.reached(FaultHook.CrashPoint.BEFORE_EXECUTOR_NETWORK_OPEN,
                         reg.networkToolCallId().orElseThrow());
@@ -177,8 +214,76 @@ public final class SessionSandbox implements Sandbox {
                 if (timeout.isZero() || timeout.isNegative())
                     throw new TimeoutException("调用联网授权已到期");
             }
-            return docker.executeWorker(use.physical(), call, block, timeout, chars, edit, DockerSandbox.TRUSTED_WORKER,
-                    options);
+            if (!block.arguments().has("workdir")) {
+                if (store.environment(reg.id()).externalToolCallId().isPresent())
+                    throw new IOException("外部环境缺少目标目录");
+                return docker.executeWorker(use.physical(), call, block, timeout, chars, edit,
+                        DockerSandbox.TRUSTED_WORKER, options, "/workspace", null);
+            }
+            var environment = store.environment(reg.id());
+            Path root = environment.workingDirectory().toRealPath();
+            if (environment.externalToolCallId().isEmpty()) {
+                Path requested = Path.of(block.arguments().get("workdir").asText()).toRealPath();
+                if (!requested.startsWith(root))
+                    throw new IOException("工作目录已离开本次主环境");
+                return docker.executeWorker(use.physical(), call, block, timeout, chars, edit,
+                        DockerSandbox.TRUSTED_WORKER, options,
+                        Path.of("/workspace").resolve(root.relativize(requested)).toString(), null);
+            }
+            if (!environment.externalToolCallId().get().equals(call)
+                    || !List.of("shell", "read_file", "grep").contains(block.name()))
+                throw new IOException("调用不属于此只读环境");
+            final Duration limit = timeout;
+            final List<String> flags = options;
+            var worker = new FutureTask<WorkerResult>(() -> {
+                Binding binding = store.directories().binding(reg.runId(), call);
+                if (!root.equals(Path.of(binding.grant().root())))
+                    throw new IOException("批准目录与容器不符");
+                String cwd = Path.of("/workspace").resolve(root.relativize(binding.requested())).toString();
+                return docker.executeWorker(use.physical(), call, block, limit, chars, edit,
+                        DockerSandbox.TRUSTED_WORKER, flags, cwd, binding);
+            });
+            workers.put(reg.id(), worker);
+            Thread execution = Thread.startVirtualThread(worker);
+            try {
+                return worker.get();
+            } catch (java.util.concurrent.CancellationException cancelled) {
+                throw new IOException("外部目录授权已撤销", cancelled);
+            } catch (java.util.concurrent.ExecutionException failure) {
+                if (failure.getCause() instanceof TimeoutException timedOut)
+                    throw timedOut;
+                throw new IOException("外部目录执行失败: " + failure.getCause().getMessage(), failure.getCause());
+            } finally {
+                worker.cancel(true);
+                // Docker 控制线程退出之前不归还锁，旧代不得在下一代启动后再派发。
+                boolean interrupted = false;
+                while (execution.isAlive()) {
+                    try {
+                        execution.join();
+                    } catch (InterruptedException signal) {
+                        interrupted = true;
+                    }
+                }
+                workers.remove(reg.id(), worker);
+                if (interrupted)
+                    Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    /** 撤销后唤醒正在等待回执的调用并确认本代停放。
+     * @param reg 关联已撤销授权的使用登记
+     * @throws IOException 停机失败或等待被中断
+     */
+    public void stopRevoked(Registration reg) throws IOException {
+        var worker = workers.get(reg.id());
+        if (worker != null)
+            worker.cancel(true);
+        try {
+            release(reg);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IOException("撤销目录授权的停机确认被中断", interrupted);
         }
     }
 
@@ -271,7 +376,7 @@ public final class SessionSandbox implements Sandbox {
     public boolean reset(String session) throws IOException {
         if (!store.sessionIdle(session))
             return false;
-        synchronized (monitors.computeIfAbsent(session, key -> new Object())) {
+        synchronized (lock("main:" + session)) {
             if (!store.sessionIdle(session))
                 return false;
             var use = store.forSession(session);

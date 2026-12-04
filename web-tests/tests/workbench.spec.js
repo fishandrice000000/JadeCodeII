@@ -220,9 +220,19 @@ test("消息正文保留缩进和换行", async ({ page }) => {
 test("批准原调用并取消进行中的 run", async ({ page }) => {
   await page.goto("/");
   await expect(page.locator('[data-testid="session-title"]')).toHaveText("session-1");
+  const root = page.getByRole("combobox", { name: "允许读取的目录" });
+  const scope = page.getByRole("combobox", { name: "授权期限" });
+  await expect(root).toHaveValue("DIRECTORY");
+  await expect(scope).toHaveValue("ONCE");
+  await root.selectOption("WORKTREE");
+  await scope.selectOption("TASK");
   await page.locator('[data-testid="approve-tool"]').click();
   await expect(page.locator('[data-testid="approval-card"]')).toHaveCount(0);
 
+  await page.getByTestId("task-refresh").click();
+  await expect(page.getByText("/repos/platform", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "撤销", exact: true }).click();
+  await expect(page.getByText("/repos/platform", { exact: true })).toHaveCount(0);
   page.once("dialog", (dialog) => dialog.accept());
   await page.locator('[data-testid="abort-run"]').click();
   await expect(page.locator('[data-testid="run-status"]')).toContainText("中止", {

@@ -374,6 +374,7 @@ public final class StandardCodingTools implements CodingTools {
         targets.set("items", property("允许访问的联网目标，例如主机或主机:端口"));
         targets.put("description", "可选的联网目标列表，非空时申请受控联网并逐次审批");
         properties.set("networkTargets", targets);
+        properties.set("workdir", property("Executor 可指定宿主工作目录的绝对路径，外部目录需只读授权"));
         ObjectNode timeout = NODES.objectNode();
         timeout.put("type", "integer");
         timeout.put("minimum", 1);

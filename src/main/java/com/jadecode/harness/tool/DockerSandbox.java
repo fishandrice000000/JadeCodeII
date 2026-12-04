@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
+import com.jadecode.harness.storage.ExternalWorkspaceStore.Binding;
 import com.jadecode.harness.tool.Sandbox.CreationResult;
 import com.jadecode.harness.tool.Sandbox.Observation;
 import com.jadecode.harness.tool.Sandbox.Registration;
@@ -136,6 +137,8 @@ public final class DockerSandbox implements Sandbox {
     @Override
     public CreationResult create(Sandbox.Environment environment) throws IOException, InterruptedException {
         Objects.requireNonNull(environment, "environment");
+        if (environment.externalToolCallId().isPresent())
+            throw new IOException("外部目录须由 Executor 接管");
         Registration registration = environment.registration();
         if (!imagePresent(registration.imageIdentity())) {
             return CreationResult.IMAGE_MISSING;
@@ -219,7 +222,8 @@ public final class DockerSandbox implements Sandbox {
     public WorkerResult execute(Registration registration, String toolCallId, ToolCallBlock block, Duration timeout,
             int excerptChars, Optional<FileEditIntentStore.Intent> edit)
             throws IOException, TimeoutException, InterruptedException {
-        return executeWorker(registration, toolCallId, block, timeout, excerptChars, edit, WORKER_PATH, List.of());
+        return executeWorker(registration, toolCallId, block, timeout, excerptChars, edit, WORKER_PATH, List.of(),
+                WORKSPACE_MOUNT, null);
     }
 
     /**
@@ -230,6 +234,8 @@ public final class DockerSandbox implements Sandbox {
      * @param timeout 剩余时限
      * @param excerptChars 回执字符额度
      * @param edit 编辑意图
+     * @param cwd 容器内的工作目录
+     * @param binding 需由可信 Worker 核对的只读挂载身份，主容器为空
      * @param worker 固定的 Worker 路径
      * @param options 本次进程的环境参数
      * @return Worker 回执
@@ -239,7 +245,7 @@ public final class DockerSandbox implements Sandbox {
      */
     WorkerResult executeWorker(Registration registration, String toolCallId, ToolCallBlock block, Duration timeout,
             int excerptChars,
-            Optional<FileEditIntentStore.Intent> edit, String worker, List<String> options)
+            Optional<FileEditIntentStore.Intent> edit, String worker, List<String> options, String cwd, Binding binding)
             throws IOException, TimeoutException, InterruptedException {
         Objects.requireNonNull(registration, "registration");
         Objects.requireNonNull(toolCallId, "toolCallId");
@@ -259,10 +265,16 @@ public final class DockerSandbox implements Sandbox {
         ObjectNode envelope = NODES.objectNode();
         envelope.put("toolCallId", toolCallId);
         envelope.put("name", block.name());
-        envelope.set("arguments", block.arguments());
+        ObjectNode arguments = block.arguments();
+        arguments.remove("workdir");
+        envelope.set("arguments", arguments);
+        if (binding != null) {
+            envelope.put("rootIdentity", binding.grant().identity());
+            envelope.put("cwdIdentity", binding.identity());
+        }
         envelope.put("excerptChars", excerptChars);
         edit.ifPresent(intent -> envelope.set("edit", JSON.valueToTree(intent)));
-        List<String> command = new ArrayList<>(List.of(dockerBinary, "exec", "-i", "-w", WORKSPACE_MOUNT));
+        List<String> command = new ArrayList<>(List.of(dockerBinary, "exec", "-i", "-w", cwd));
         command.addAll(options);
         command.addAll(List.of(registration.containerName(), worker));
         Process process = new ProcessBuilder(command).start();
@@ -403,8 +415,18 @@ public final class DockerSandbox implements Sandbox {
         }
         Path workspace = environment.workingDirectory().toAbsolutePath().normalize();
         boolean readOnly = readOnlyRoot.filter(workspace::startsWith).isPresent();
-        arguments.add("-v");
-        arguments.add(workspace + ":" + WORKSPACE_MOUNT + (readOnly ? ":ro" : ""));
+        if (environment.externalToolCallId().isPresent()) {
+            var user = new com.sun.security.auth.module.UnixSystem();
+            arguments.addAll(List.of("--user", user.getUid() + ":" + user.getGid()));
+            String source = "\"src=" + workspace.toString().replace("\"", "\"\"") + "\"";
+            arguments.addAll(
+                    List.of("--mount", "type=bind," + source + ",dst=/workspace,readonly,bind-recursive=disabled",
+                            "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev", "--cap-drop=ALL",
+                            "--security-opt=no-new-privileges"));
+        } else {
+            arguments.add("-v");
+            arguments.add(workspace + ":" + WORKSPACE_MOUNT + (readOnly ? ":ro" : ""));
+        }
         for (Sandbox.CacheMount cache : environment.cacheMounts()) {
             arguments.add("-v");
             arguments.add(cache.source().toAbsolutePath().normalize() + ":" + cache.destination());
@@ -428,7 +450,8 @@ public final class DockerSandbox implements Sandbox {
     String definition(Environment env, String trusted) {
         var fixed = new Registration("definition", "definition", "definition", "definition",
                 env.registration().imageIdentity(), Optional.empty());
-        var normalized = new Environment(fixed, env.workingDirectory(), env.cacheMounts(), List.of());
+        var normalized = new Environment(fixed, env.workingDirectory(), env.cacheMounts(), List.of(),
+                env.externalToolCallId());
         try {
             var digest = java.security.MessageDigest.getInstance("SHA-256");
             for (String item : createArguments(normalized, null)) {
@@ -456,6 +479,8 @@ public final class DockerSandbox implements Sandbox {
         Path runtime = Path.of(TRUSTED_WORKER).getParent();
         for (String volume : volumes.lines().toList()) {
             Path target = Path.of(volume).normalize();
+            if (env.externalToolCallId().isPresent())
+                throw new IOException("外部工作区镜像不得声明额外的数据卷: " + target);
             if (target.startsWith(runtime) || runtime.startsWith(target)) {
                 throw new IOException("镜像卷与可信运行目录重叠: " + target);
             }

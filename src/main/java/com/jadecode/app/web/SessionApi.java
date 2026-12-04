@@ -6,6 +6,8 @@ import com.jadecode.harness.runtime.ToolAuthorizationStore.Mode;
 import com.jadecode.harness.session.Run;
 import com.jadecode.harness.session.Session;
 import com.jadecode.harness.storage.ExecutionStore.MessageAcceptance;
+import com.jadecode.harness.storage.ExternalWorkspaceStore.Choice;
+import com.jadecode.harness.storage.ExternalWorkspaceStore;
 import com.jadecode.harness.storage.HistoryReader.Evidence;
 import com.jadecode.harness.storage.HistoryReader.HistorySnapshot;
 import com.jadecode.harness.storage.HistoryReader.SessionHistory;
@@ -134,12 +136,13 @@ public interface SessionApi {
      * 重复提交相同决定返回原记录。
      *
      * @param toolCallId 已登记授权请求的原 Tool Call ID
+     * @param directoryChoice 用户选择的只读目录范围和期限
      * @param decision 用户对原申请范围作出的批准或拒绝
      * @return 已保存的授权决定及原调用的展示信息
      * @throws NoSuchElementException 原调用没有授权请求
      * @throws IllegalStateException 已有不同决定，或所属 run 正在中止或已经终结
      */
-    DecisionResult decideToolCall(String toolCallId, Decision decision);
+    DecisionResult decideToolCall(String toolCallId, Decision decision, Choice directoryChoice);
 
     /**
      * 发布用户明确设定的 Task 共享目标和约束。
@@ -197,6 +200,29 @@ public interface SessionApi {
      */
     boolean resetSandbox(String sessionId) throws java.io.IOException;
 
+    /** 查询 Task 中可复用的只读目录授权。
+     * @param task Task ID
+     * @return 有效授权列表
+     */
+    List<ExternalWorkspaceStore.Grant> directoryGrants(String task);
+
+    /** 撤销 Task 授权并等待使用它的环境停机。
+     * @param task Task ID
+     * @param grant 授权 ID
+     * @throws java.io.IOException 停机未完成
+     */
+    void revokeDirectory(String task, String grant) throws java.io.IOException;
+
+    /** 通知 Docker 管理器结束被撤销授权的在途调用。 */
+    @FunctionalInterface
+    interface StopDirectoryUse {
+        /** 确认一代容器停止。
+         * @param reg 待停止的登记
+         * @throws java.io.IOException 停止未确认
+         */
+        void stop(com.jadecode.harness.tool.Sandbox.Registration reg) throws java.io.IOException;
+    }
+
     /** 提供会话开发环境的重置操作。 */
     @FunctionalInterface
     interface SandboxReset {
@@ -225,10 +251,11 @@ public interface SessionApi {
      * @param verificationId Verifier 调用所属的正式验收 ID，Executor 调用为空
      * @param toolName 模型选择的工具名
      * @param arguments 原调用块的完整参数对象
+     * @param directory 外部目录审批范围，普通调用为空
      * @param networkTargets 本次授权申请覆盖的联网目标，离线调用为空列表
      */
     record PendingApproval(String toolCallId, String runId, Optional<String> verificationId, String toolName,
-            ObjectNode arguments, List<String> networkTargets) {
+            ObjectNode arguments, List<String> networkTargets, ExternalWorkspaceStore.Request directory) {
 
         /**
          * 保存待审批投影并固定参数副本。
@@ -238,6 +265,7 @@ public interface SessionApi {
          * @param verificationId Verifier 调用所属的正式验收 ID，Executor 调用为空
          * @param toolName 模型选择的工具名
          * @param arguments 原调用块的完整参数对象
+         * @param directory 外部目录审批范围，普通调用为空
          * @param networkTargets 本次授权申请覆盖的联网目标，离线调用为空列表
          * @throws IllegalArgumentException 工具名为空白或联网目标含空白项
          */

@@ -38,6 +38,8 @@ public interface Sandbox {
      */
     default CreationResult acquireExecutor(Environment environment, Duration timeout)
             throws IOException, InterruptedException {
+        if (environment.externalToolCallId().isPresent())
+            throw new IOException("此 Sandbox 不支持外部目录接管");
         return create(environment);
     }
 
@@ -114,6 +116,16 @@ public interface Sandbox {
         }
     }
 
+    /** 使用登记提交前目录授权已失效。 */
+    final class DirectoryAccessExpired extends IOException {
+        /** 保存授权失效原因。
+         * @param cause 目录已替换或授权已撤销的具体原因
+         */
+        public DirectoryAccessExpired(Exception cause) {
+            super(cause.getMessage(), cause);
+        }
+    }
+
     /** 原调用的网络授权到期，Worker 尚未派发。 */
     final class NetworkDeadlineExpired extends IOException {
         /** 给原调用回执记录截止原因。 */
@@ -169,10 +181,11 @@ public interface Sandbox {
      * @param registration 已持久化的 Sandbox 登记
      * @param workingDirectory 当前角色使用的宿主机工作目录
      * @param cacheMounts 项目显式声明的依赖缓存挂载
+     * @param externalToolCallId 只读外部目录绑定的调用，主环境为空
      * @param networkTargets 该次调用获准访问的目标，空列表表示断网
      */
     record Environment(Registration registration, Path workingDirectory, List<CacheMount> cacheMounts,
-            List<String> networkTargets) {
+            List<String> networkTargets, Optional<String> externalToolCallId) {
 
         /**
          * 固定 Sandbox 的挂载项和与调用绑定的网络范围。
@@ -180,6 +193,7 @@ public interface Sandbox {
          * @param registration 已持久化的 Sandbox 登记
          * @param workingDirectory 当前角色使用的宿主机工作目录
          * @param cacheMounts 项目显式声明的依赖缓存挂载
+         * @param externalToolCallId 只读外部目录绑定的调用，主环境为空
          * @param networkTargets 该次调用获准访问的目标，空列表表示断网
          * @throws IllegalArgumentException 网络目标与登记的联网调用关联不一致
          */
@@ -188,6 +202,9 @@ public interface Sandbox {
             Objects.requireNonNull(workingDirectory, "workingDirectory");
             cacheMounts = List.copyOf(cacheMounts);
             networkTargets = List.copyOf(networkTargets);
+            if (externalToolCallId.isPresent() && !cacheMounts.isEmpty()) {
+                throw new IllegalArgumentException("外部容器只挂载批准的目录");
+            }
             boolean networkEnabled = !networkTargets.isEmpty();
             if (registration.networkToolCallId().isPresent() != networkEnabled) {
                 throw new IllegalArgumentException("Network targets require a matching call registration");

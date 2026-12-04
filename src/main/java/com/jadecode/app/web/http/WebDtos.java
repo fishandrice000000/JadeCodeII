@@ -4,6 +4,8 @@ import com.fasterxml.jackson.annotation.JsonSubTypes;
 import com.fasterxml.jackson.annotation.JsonTypeInfo;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.jadecode.harness.storage.ExternalWorkspaceStore.Choice;
+import com.jadecode.harness.storage.ExternalWorkspaceStore;
 import com.jadecode.harness.storage.RunTimelineEvents.TaskContextWait;
 import com.jadecode.harness.storage.RunTimelineEvents.VerificationRequested;
 import com.jadecode.harness.storage.RunTimelineEvents.VerificationResult;
@@ -408,10 +410,11 @@ public final class WebDtos {
      * @param verificationId Verifier 验收 ID，Executor 调用为空
      * @param toolName 工具名
      * @param arguments 完整工具参数
+     * @param directory 外部目录审批范围，普通调用为空
      * @param networkTargets 联网目标
      */
     public record PendingApprovalView(String toolCallId, String runId, String verificationId, String toolName,
-            JsonNode arguments, List<String> networkTargets) {
+            JsonNode arguments, List<String> networkTargets, ExternalWorkspaceStore.Request directory) {
     }
 
     /**
@@ -502,8 +505,9 @@ public final class WebDtos {
      * 保存审批决定请求。
      *
      * @param decision 批准或拒绝
+     * @param directoryChoice 目录范围与期限，省略时仅本次请求目录
      */
-    public record DecisionRequest(String decision) {
+    public record DecisionRequest(String decision, Choice directoryChoice) {
     }
 
     /**

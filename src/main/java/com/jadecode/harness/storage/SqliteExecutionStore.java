@@ -594,7 +594,7 @@ public final class SqliteExecutionStore implements ExecutionStore {
         }
         try (var park = jdbc.prepareStatement(
                 "UPDATE executor_environment_uses SET parked_at=? WHERE phase='PARKED' AND registration_id IN "
-                        + "(SELECT id FROM sandbox_registrations WHERE executor_run_id=?)")) {
+                        + "(SELECT id FROM sandbox_registrations WHERE executor_run_id=? AND external_tool_call_id IS NULL)")) {
             park.setLong(1, finished);
             park.setString(2, runId);
             park.executeUpdate();
@@ -1099,8 +1099,8 @@ public final class SqliteExecutionStore implements ExecutionStore {
             }
             try (PreparedStatement insert = jdbc.prepareStatement(
                     "INSERT INTO sandbox_registrations(id, executor_run_id, execution_id, container_name, image_identity, "
-                            + "network_tool_call_id, working_directory, cache_mounts, network_targets, verifier_run_id, registered_at) "
-                            + "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
+                            + "network_tool_call_id, working_directory, cache_mounts, network_targets, verifier_run_id, registered_at, external_tool_call_id) "
+                            + "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
                 insert.setString(1, registration.id());
                 insert.setString(2, verificationId.isEmpty() ? registration.runId() : null);
                 insert.setString(3, registration.executionId());
@@ -1112,6 +1112,7 @@ public final class SqliteExecutionStore implements ExecutionStore {
                 insert.setString(9, SqliteDatabase.writeNetworkTargets(environment.networkTargets()));
                 insert.setString(10, verificationId.orElse(null));
                 insert.setLong(11, System.currentTimeMillis());
+                insert.setString(12, environment.externalToolCallId().orElse(null));
                 insert.executeUpdate();
             }
             return null;

@@ -15,11 +15,15 @@ public final class ExecutorEnvironmentStore {
     /** 管理本地事务的数据库。 */
     private final SqliteDatabase database;
 
+    /** 接管时使用的目录授权存储。 */
+    private final ExternalWorkspaceStore directories;
+
     /** 创建容器登记存储。
      * @param database 服务使用的 SQLite 数据库
      */
     public ExecutorEnvironmentStore(SqliteDatabase database) {
         this.database = database;
+        directories = new ExternalWorkspaceStore(database);
     }
 
     /** 一次接管对应一条独立的工具环境登记。
@@ -53,20 +57,42 @@ public final class ExecutorEnvironmentStore {
                 rows.getString("phase"), rows.getLong("deadline"), rows.getLong("parked_at"));
     }
 
+    /** 读取某代环境派发时使用的完整挂载定义。
+     * @param id 使用登记
+     * @return 持久化环境
+     */
+    public Environment environment(String id) {
+        return database.read(db -> db.findSandboxRegistration(db.jdbc(), id).orElseThrow());
+    }
+
+    /** 取得目录授权存储。
+     * @return 用于派发复核的授权入口
+     */
+    public ExternalWorkspaceStore directories() {
+        return directories;
+    }
+
+    /** 计算本代操作的互斥范围，主容器按会话、外部容器按 Task 和批准根分组。
+     * @param reg 使用登记
+     * @return 同一逻辑环境共用的互斥键
+     */
+    public String owner(Registration reg) {
+        return database.read(db -> {
+            var env = db.findSandboxRegistration(db.jdbc(), reg.id());
+            var run = db.requireRunRow(db.jdbc(), reg.runId()).run();
+            if (env.isEmpty() || env.get().externalToolCallId().isEmpty())
+                return "main:" + run.sessionId();
+            return "external:" + db.requireSession(db.jdbc(), run.sessionId()).taskId() + ":"
+                    + env.get().workingDirectory();
+        });
+    }
+
     /** 用登记 ID 查询其接管进度。
      * @param id 本次登记
      * @return 对应的使用记录
      */
     public Optional<Use> find(String id) {
         return lookup("registration_id=?", id);
-    }
-
-    /** 查询 Run 所属的会话，用于串行化该环境的 Docker 操作。
-     * @param run Run 的持久 ID
-     * @return Session ID
-     */
-    public String session(String run) {
-        return database.read(db -> db.requireRunRow(db.jdbc(), run).run().sessionId());
     }
 
     /** 检查会话是否仍有等待或运行中的任务，重置时据此保护验收期间停放的容器。
@@ -85,15 +111,15 @@ public final class ExecutorEnvironmentStore {
      * @return 尚未销毁的最新记录
      */
     public Optional<Use> forSession(String session) {
-        return lookup("phase!='RETIRED' AND session_id=?", session);
+        return current("main:" + session);
     }
 
-    /** 找到本 Run 所在 Session 的当前容器。
-     * @param run 当前 Run
+    /** 按主环境或外部池键查询尚可接管的当前容器。
+     * @param key 池中的环境键
      * @return 最近一代，已销毁时为空
      */
-    public Optional<Use> current(String run) {
-        return lookup("phase!='RETIRED' AND session_id=(SELECT session_id FROM executor_runs WHERE id=?)", run);
+    public Optional<Use> current(String key) {
+        return lookup("phase!='RETIRED' AND pool_key=?", key);
     }
 
     /** 按唯一条件查询登记。
@@ -116,10 +142,11 @@ public final class ExecutorEnvironmentStore {
      * @param env 本次工具环境
      * @param previous 可复用的停放记录
      * @param definition 所选环境配置
+     * @param key 授权、Task 和容器定义共同确定的环境键
      * @param deadline 本次联网截止时刻
      * @return 已提交的新记录
      */
-    public Use claim(Environment env, Use previous, String definition, long deadline) {
+    public Use claim(Environment env, Use previous, String definition, long deadline, String key) {
         Registration registration = env.registration();
         database.write(db -> {
             Connection jdbc = db.jdbc();
@@ -127,6 +154,20 @@ public final class ExecutorEnvironmentStore {
             if (run.run().status() != Run.Status.RUNNING || run.run().phase().orElse(null) != Run.Phase.WORK
                     || run.abortIntent().isPresent()) {
                 throw new IllegalStateException("Run 未持有 Executor 写入资格");
+            }
+            if (env.externalToolCallId().isPresent()) {
+                try (var q = jdbc.prepareStatement(
+                        """
+                                SELECT 1 FROM external_workspace_calls c JOIN directory_grants g ON c.grant_id=g.id AND c.task_id=g.task_id
+                                WHERE c.call_id=? AND c.run_id=? AND g.root=? AND g.revoked_at IS NULL AND (g.task_wide=1 OR g.id=c.call_id)""")) {
+                    q.setString(1, env.externalToolCallId().get());
+                    q.setString(2, registration.runId());
+                    q.setString(3, env.workingDirectory().toString());
+                    try (var rows = q.executeQuery()) {
+                        if (!rows.next())
+                            throw new StateConflictException("外部目录授权已撤销");
+                    }
+                }
             }
             if (registration.networkToolCallId().isPresent()) {
                 try (var q = jdbc.prepareStatement(
@@ -141,15 +182,15 @@ public final class ExecutorEnvironmentStore {
             }
             if (previous != null) {
                 try (var q = jdbc.prepareStatement(
-                        "UPDATE executor_environment_uses SET phase='RETIRED',retirement_reason='已交接下一代' WHERE registration_id=? AND phase='PARKED' AND session_id=?")) {
+                        "UPDATE executor_environment_uses SET phase='RETIRED',retirement_reason='已交接下一代' WHERE registration_id=? AND phase='PARKED' AND pool_key=?")) {
                     q.setString(1, previous.use().id());
-                    q.setString(2, run.run().sessionId());
+                    q.setString(2, key);
                     if (q.executeUpdate() != 1)
                         throw new IllegalStateException("待接管环境未停放");
                 }
             }
             try (var q = jdbc.prepareStatement(
-                    "INSERT INTO executor_environment_uses(registration_id,physical_id,generation,session_id,definition,docker_id,deadline,phase) VALUES(?,?,?,?,?,?,?,'PREPARING')")) {
+                    "INSERT INTO executor_environment_uses(registration_id,physical_id,generation,session_id,definition,docker_id,deadline,pool_key,phase) VALUES(?,?,?,?,?,?,?,?,'PREPARING')")) {
                 q.setString(1, registration.id());
                 q.setString(2, previous == null ? registration.id() : previous.physical().id());
                 q.setLong(3, previous == null ? 1 : previous.generation() + 1);
@@ -157,6 +198,7 @@ public final class ExecutorEnvironmentStore {
                 q.setString(5, definition);
                 q.setString(6, previous == null ? null : previous.dockerId());
                 q.setLong(7, deadline);
+                q.setString(8, key);
                 q.executeUpdate();
             }
             return null;
@@ -227,7 +269,7 @@ public final class ExecutorEnvironmentStore {
         return database.read(db -> {
             List<Use> result = new ArrayList<>();
             try (var q = db.jdbc().prepareStatement(
-                    "SELECT u.* FROM executor_environment_uses u JOIN sandbox_registrations s ON s.id=u.registration_id JOIN executor_runs r ON r.id=s.executor_run_id WHERE u.phase='PARKED' AND r.status IN ('COMPLETED','ABORTED') ORDER BY parked_at DESC");
+                    "SELECT u.* FROM executor_environment_uses u JOIN sandbox_registrations s ON s.id=u.registration_id JOIN executor_runs r ON r.id=s.executor_run_id WHERE u.phase='PARKED' AND (s.external_tool_call_id IS NOT NULL OR r.status IN ('COMPLETED','ABORTED')) ORDER BY parked_at DESC");
                     var rows = q.executeQuery()) {
                 while (rows.next())
                     result.add(read(db.jdbc(), rows));

@@ -1,11 +1,12 @@
 package com.jadecode.harness.runtime;
 
-import com.jadecode.harness.fixture.ModelAttemptFixture;
-import com.jadecode.harness.model.ModelCalls;
 import com.jadecode.harness.FaultHook;
-import com.jadecode.harness.fixture.TaskTestSupport;
+import com.jadecode.harness.fixture.ModelAttemptFixture;
 import com.jadecode.harness.fixture.TaskSessions;
+import com.jadecode.harness.fixture.TaskTestSupport;
 import com.jadecode.harness.model.ExecutionModelOptions;
+import com.jadecode.harness.model.ModelCalls;
+import com.jadecode.harness.storage.ExternalWorkspaceStore.Choice;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -127,7 +128,7 @@ class StandardAgentLoopBatchTest {
             assertEquals(List.of(), waiting.networkTargets());
             assertEquals(Optional.of("等待授权决定"),
                     fixture.store().findRun(denied.runId()).orElseThrow().run().reason());
-            fixture.authorizations().saveDecision("call-run-1-t1-b0", Decision.DENIED);
+            fixture.authorizations().saveDecision("call-run-1-t1-b0", Decision.DENIED, Choice.DIRECTORY_ONCE);
             assertEquals(StopReason.FINAL_REPLY, fixture.loop().run(denied.execution(), update -> {
             }));
             ToolResult deniedResult = fixture.store().readToolProgress("reply-run-1-t1").getFirst().result()
@@ -141,7 +142,7 @@ class StandardAgentLoopBatchTest {
             StartedRun approved = fixture.startRun("workspace-2", "再次清理。");
             assertEquals(StopReason.WAITING_FOR_APPROVAL, fixture.loop().run(approved.execution(), update -> {
             }));
-            fixture.authorizations().saveDecision("call-run-2-t1-b0", Decision.APPROVED);
+            fixture.authorizations().saveDecision("call-run-2-t1-b0", Decision.APPROVED, Choice.DIRECTORY_ONCE);
             assertEquals(StopReason.FINAL_REPLY, fixture.loop().run(approved.execution(), update -> {
             }));
             assertEquals(1, fixture.store().readToolProgress("reply-run-2-t1").getFirst().attempts().size());
@@ -193,7 +194,7 @@ class StandardAgentLoopBatchTest {
             ToolAuthorizationStore.Approval waiting = fixture.authorizations().findApproval("call-run-1-t1-b0")
                     .orElseThrow();
             assertEquals(List.of("repo.example:443"), waiting.networkTargets());
-            fixture.authorizations().saveDecision("call-run-1-t1-b0", Decision.APPROVED);
+            fixture.authorizations().saveDecision("call-run-1-t1-b0", Decision.APPROVED, Choice.DIRECTORY_ONCE);
             assertEquals(StopReason.FINAL_REPLY, fixture.loop().run(started.execution(), update -> {
             }));
             // 临时联网环境绑定该调用，只创建临时环境，调用后停止并清理
@@ -322,7 +323,7 @@ class StandardAgentLoopBatchTest {
             com.jadecode.harness.tool.Sandbox.Registration oldRegistration = new com.jadecode.harness.tool.Sandbox.Registration(
                     "sb-old", runId, "execution-old", "jadecodeii-sb-old", "test-image", Optional.empty());
             store.saveSandboxRegistration(new com.jadecode.harness.tool.Sandbox.Environment(oldRegistration,
-                    folder.resolve("workspace"), List.of(), List.of()));
+                    folder.resolve("workspace"), List.of(), List.of(), Optional.empty()));
             store.recordToolAttempt(new ToolAttempt(write.id(), Optional.of("sb-old"), 1,
                     Instant.parse("2026-01-01T00:00:00Z")));
             // 旧执行已经写入目标文件，回执缺失

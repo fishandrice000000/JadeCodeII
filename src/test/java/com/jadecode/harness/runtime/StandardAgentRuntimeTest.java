@@ -1,10 +1,11 @@
 package com.jadecode.harness.runtime;
 
-import com.jadecode.harness.model.ModelCalls;
 import com.jadecode.harness.FaultHook;
-import com.jadecode.harness.fixture.TaskTestSupport;
 import com.jadecode.harness.fixture.TaskSessions;
+import com.jadecode.harness.fixture.TaskTestSupport;
 import com.jadecode.harness.model.ExecutionModelOptions;
+import com.jadecode.harness.model.ModelCalls;
+import com.jadecode.harness.storage.ExternalWorkspaceStore.Choice;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -110,12 +111,12 @@ class StandardAgentRuntimeTest {
             assertTrue(fixture.store().readExecutionOccupancy(runB).orElseThrow().workspaceHolderRunId()
                     .isPresent());
             // A 拒绝后完成释放 Workspace，B 按受理顺序自动启动并完成
-            fixture.runtime().decideToolCall("call-run-1-t1-b0", Decision.DENIED);
+            fixture.runtime().decideToolCall("call-run-1-t1-b0", Decision.DENIED, Choice.DIRECTORY_ONCE);
             assertEquals(Run.Status.COMPLETED, fixture.statusOf(runA));
             assertEquals(Run.Status.COMPLETED, fixture.statusOf(runB));
             assertEquals(Run.Status.QUEUED, fixture.statusOf(runC));
             // D 完成释放 Task 后，C 自动启动并完成
-            fixture.runtime().decideToolCall("call-run-2-t1-b0", Decision.DENIED);
+            fixture.runtime().decideToolCall("call-run-2-t1-b0", Decision.DENIED, Choice.DIRECTORY_ONCE);
             assertEquals(Run.Status.COMPLETED, fixture.statusOf(runD));
             assertEquals(Run.Status.COMPLETED, fixture.statusOf(runC));
         }
@@ -134,7 +135,7 @@ class StandardAgentRuntimeTest {
             String runId = fixture.submit(session.id(), "request-1", "清理临时目录。");
             assertEquals(Run.Status.RUNNING, fixture.statusOf(runId));
             assertTrue(fixture.authorizations().findPendingApproval(runId).isPresent());
-            fixture.runtime().decideToolCall("call-run-1-t1-b0", Decision.APPROVED);
+            fixture.runtime().decideToolCall("call-run-1-t1-b0", Decision.APPROVED, Choice.DIRECTORY_ONCE);
             assertEquals(Run.Status.COMPLETED, fixture.statusOf(runId));
             assertEquals(1, fixture.store().readToolProgress("reply-run-1-t1").getFirst().attempts().size());
             // 续接后的请求片段携带 run 与请求身份
@@ -166,7 +167,7 @@ class StandardAgentRuntimeTest {
             assertTrue(reopened.sandbox().events().stream()
                     .noneMatch(event -> event.startsWith("execute:call-run-1-t1-b0")));
             assertEquals(Run.Status.RUNNING, reopened.statusOf(runId));
-            reopened.runtime().decideToolCall("call-run-1-t1-b1", Decision.APPROVED);
+            reopened.runtime().decideToolCall("call-run-1-t1-b1", Decision.APPROVED, Choice.DIRECTORY_ONCE);
             assertEquals(Run.Status.COMPLETED, reopened.statusOf(runId));
             assertTrue(reopened.sandbox().events().stream()
                     .anyMatch(event -> event.startsWith("execute:call-run-1-t1-b1")));
@@ -256,7 +257,7 @@ class StandardAgentRuntimeTest {
                 // 等待授权期间收到的补充随续接后的请求纳入
                 receipt(fixture.store().acceptUserMessage(session.id(), "request-2", "顺便看看内容。", 8));
                 await(() -> fixture.authorizations().findPendingApproval(runId).isPresent());
-                fixture.runtime().decideToolCall("call-run-1-t1-b0", Decision.APPROVED);
+                fixture.runtime().decideToolCall("call-run-1-t1-b0", Decision.APPROVED, Choice.DIRECTORY_ONCE);
                 // 第二轮工具执行期间收到的补充阻止完成，run 继续处理
                 await(() -> fixture.sandbox().events().stream()
                         .anyMatch(event -> event.startsWith("execute:call-run-1-t2-b0")));
@@ -285,7 +286,7 @@ class StandardAgentRuntimeTest {
             store.saveSandboxRegistration(new com.jadecode.harness.tool.Sandbox.Environment(
                     new Registration("sb-old", first.runId(), "execution-old", "jadecodeii-sb-old", "test-image",
                             Optional.empty()),
-                    folder.resolve("workspace"), List.of(), List.of()));
+                    folder.resolve("workspace"), List.of(), List.of(), Optional.empty()));
             assertTrue(store.recordAbortIntent(first.runId(), "重启前的取消").isPresent());
             Session contender = TaskSessions.create(database, folder.resolve("workspace"));
             MessageReceipt queued = receipt(store.acceptUserMessage(contender.id(), "request-b", "接着处理。", 8));

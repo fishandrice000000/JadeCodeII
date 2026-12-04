@@ -350,7 +350,7 @@ public final class StandardLocalService implements LocalService {
                     runtime::addUpdateListener);
             webServer = new LocalWebServer(new StandardSessionApi(database.executionStore(), database.taskStore(),
                     database.toolAuthorizationStore(), database.historyReader(), database.verificationStore(),
-                    runtime, sessions::reset), updates);
+                    runtime, sessions::reset, sessions::stopRevoked), updates);
             maintainer.recoverPendingMaintenance();
             runtime.recoverAfterRestart();
             URI address = webServer.start(settings.port());

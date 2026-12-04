@@ -34,13 +34,19 @@ java -cp "target/classes:$(cat target/test-classpath.txt)" com.jadecode.app.Loca
 
 服务会打印实际回环地址。`stateDirectory` 下固定保存 `jadecodeii.db` 和 `verification-copies/`；重启使用同一目录。关闭使用 `Ctrl+C`，未结束的 run 保留断点供下次启动恢复。
 
+### 外部工作区
+
+Executor 的 `shell`、`read_file` 和 `grep` 接受可选的宿主绝对路径 `workdir`。主工作区内的调用使用 Session 容器。首次进入外部目录时，工作台展示请求目录和所属 Git 工作树，默认只批准本次调用读取请求目录。用户也可以批准工作树根，或让同一 Task 的所有 Session 使用该授权。Task 面板可查询和撤销已授权的目录。
+
+外部容器只读挂载批准的根，按请求的子目录启动 Worker。基础镜像、可信 Worker、挂载根和目录身份匹配时，同一 Task 的后续调用可以接管停放的容器。每次调用结束后停止整代进程，`/tmp` 随停机清空。联网仍按调用和目标审批。外部容器使用服务用户的 UID 和主 GID，要求执行镜像没有声明额外的数据卷。外部 Shell 支持 Linux amd64、arm64，仅开放 IP 套接字。依赖 Unix 套接字或 `socketpair` 的工具可在主环境运行。
+
 ### Session 的 Executor 容器
 
 首次使用工具时，服务从固定镜像创建默认断网的容器。同一 Session 送验时停机，返修或后续 Run 取得工作区写入资格后可启动同一个容器。因此安装在容器可写层的构建工具能继续使用。Verifier 从基础镜像启动并使用候选副本。
 
 Shell 通过 `networkTargets` 逐次申请目标。批准后，服务停止旧进程，给同一工作容器接入本次专属内网。代理只转发批准的 CONNECT 目标，并在调用截止时间自行退出。下一条普通工具执行前，服务确认已撤权、停机，并在离线启动后检查只有回环接口。
 
-该功能使用 Docker 的只读镜像挂载和 isolated 内部网桥，已在 Linux Docker Engine 29.10.1 验证。服务启动时用同一状态目录的文件锁防止两个进程同时操作容器。SQLite 结构为 v10，开发数据可用新的状态目录重建。
+该功能使用 Docker 的只读镜像挂载和 isolated 内部网桥，已在 Linux Docker Engine 29.10.1 验证。服务启动时用同一状态目录的文件锁防止两个进程同时操作容器。SQLite 结构为 v11，开发数据可用新的状态目录重建。
 
 已完成 Run 的可写层默认保留 1 小时，单个服务的闲置可写层默认共用 2 GiB。可用 JVM 参数 `-Djadecode.sandbox.idleSeconds` 和 `-Djadecode.sandbox.retainedBytes` 调整，回收器在启动时和随后每 30 秒检查。向 `DELETE /sessions/{id}/sandbox` 发出请求可重置空闲会话的环境，成功返回 204，会话忙时返回 409。工作区及显式挂载的文件继续保留。
 

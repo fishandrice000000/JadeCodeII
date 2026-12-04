@@ -160,6 +160,16 @@ public final class ProcessFirstReleaseFixture implements FirstReleaseFixture {
         return new CrashHit(point, lines.get(1).strip(), pid, exitCode);
     }
 
+    /** 强制终止夹具启动的 Java 服务并等待退出，保留登记的容器用于崩溃恢复核对。
+     * @throws IOException 进程未退出
+     * @throws InterruptedException 等待进程退出被中断
+     */
+    void killService() throws IOException, InterruptedException {
+        process.destroyForcibly();
+        if (!process.waitFor(STOP_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+            throw new IOException("服务未退出");
+    }
+
     /**
      * 关闭验收进程并清理数据库登记对应的容器、代理和网络。清理失败不覆盖首个关闭异常。
      *

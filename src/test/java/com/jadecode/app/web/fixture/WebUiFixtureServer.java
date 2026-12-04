@@ -17,13 +17,15 @@ import com.jadecode.harness.session.Session;
 import com.jadecode.harness.session.SessionMessage;
 import com.jadecode.harness.storage.ExecutionStore.MessageAcceptance;
 import com.jadecode.harness.storage.ExecutionStore.MessageReceipt;
-import com.jadecode.harness.storage.RunTimelineEvents;
+import com.jadecode.harness.storage.ExternalWorkspaceStore.Choice;
+import com.jadecode.harness.storage.ExternalWorkspaceStore;
 import com.jadecode.harness.storage.HistoryReader.CommittedUpdate;
 import com.jadecode.harness.storage.HistoryReader.Evidence;
 import com.jadecode.harness.storage.HistoryReader.HistorySnapshot;
 import com.jadecode.harness.storage.HistoryReader.ModelTurn;
 import com.jadecode.harness.storage.HistoryReader.ReplayCursor;
 import com.jadecode.harness.storage.HistoryReader.SessionHistory;
+import com.jadecode.harness.storage.RunTimelineEvents;
 import com.jadecode.harness.storage.StateConflictException;
 import com.jadecode.harness.task.TaskStore.BindingTarget;
 import com.jadecode.harness.task.TaskStore.ExistingTask;
@@ -58,9 +60,9 @@ import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
@@ -245,6 +247,20 @@ public final class WebUiFixtureServer {
 
     /** 固定数据服务和动作处理器。 */
     private static final class FixtureApi implements SessionApi {
+        /** {@inheritDoc} */
+        @Override
+        public synchronized List<ExternalWorkspaceStore.Grant> directoryGrants(String task) {
+            return grants.getOrDefault(task, List.of());
+        }
+
+        /** {@inheritDoc} */
+        @Override
+        public synchronized void revokeDirectory(String task, String grant) {
+            grants.put(task, directoryGrants(task).stream().filter(value -> !value.id().equals(grant)).toList());
+        }
+
+        /** 浏览器夹具按 Task 保存演示授权。 */
+        private final Map<String, List<ExternalWorkspaceStore.Grant>> grants = new HashMap<>();
 
         /** 提交日志和 SSE 连接。 */
         private final FixtureUpdates updates;
@@ -409,7 +425,8 @@ public final class WebUiFixtureServer {
             turns.put(queued.id(), new ArrayList<>());
 
             pending.put(active.id(), new PendingApproval("call-1", running.id(), Optional.empty(), "shell", shell,
-                    List.of()));
+                    List.of(),
+                    new ExternalWorkspaceStore.Request("/repos/platform/contracts", "/repos/platform", null)));
             reports.put(completed.id(), List.of(new Evidence<>(7,
                     new VerificationReport("verification-1", true, "支付回调测试通过",
                             List.of("npm test 退出码 0")))));
@@ -956,7 +973,8 @@ public final class WebUiFixtureServer {
         }
 
         @Override
-        public synchronized DecisionResult decideToolCall(String toolCallId, Decision decision) {
+        public synchronized DecisionResult decideToolCall(String toolCallId, Decision decision,
+                Choice directoryChoice) {
             for (Map.Entry<String, PendingApproval> entry : pending.entrySet()) {
                 PendingApproval approval = entry.getValue();
                 if (!approval.toolCallId().equals(toolCallId)) {
@@ -965,6 +983,10 @@ public final class WebUiFixtureServer {
                 Run run = findRun(approval.runId()).orElseThrow();
                 if (run.status() != Run.Status.RUNNING) {
                     throw new StateConflictException("run 已经终结");
+                }
+                if (decision == Decision.APPROVED && directoryChoice == Choice.WORKTREE_TASK) {
+                    grants.put(sessions.get(entry.getKey()).taskId(), List.of(
+                            new ExternalWorkspaceStore.Grant(toolCallId, approval.directory().worktree(), "fixture")));
                 }
                 pending.remove(entry.getKey());
                 Run updated = new Run(run.id(), run.sessionId(), run.number(), run.acceptedOrder(),

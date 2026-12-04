@@ -67,6 +67,306 @@ class FirstReleaseFaultBaselineTest {
     }
 
     /**
+     * 两个 Session 在同一 Task 内访问不同子目录，核对物理容器、独立主环境、回收和撤销。
+     * @throws Exception 服务、数据库或 Docker 核对失败
+     */
+    @Test
+    void externalWorktreePoolAcrossSessions() throws Exception {
+        Path ws = workspace("main");
+        Path repo = workspace("platform");
+        Path contracts = Files.createDirectories(repo.resolve("contracts"));
+        Path sdk = Files.createDirectories(repo.resolve("sdk"));
+        Files.setPosixFilePermissions(contracts, java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"));
+        Files.writeString(contracts.resolve("api"), "contracts-marker");
+        Files.writeString(sdk.resolve("api"), "sdk-marker");
+        assertEquals(0, new ProcessBuilder("git", "init", "-q", repo.toString()).start().waitFor());
+        var script = baseScript();
+        var turns = requests(script);
+        turns.putArray("mr-run-1-t1").add(shellAttempt("main", "echo installed >/opt/task14-tool", null));
+        turns.putArray("mr-run-1-t2").add(toolAttempt("contracts", "read_file", JSON.createObjectNode()
+                .put("workdir", contracts.toString()).put("path", "api")));
+        turns.putArray("mr-run-1-t3").add(shellAttempt("resume", "cat /opt/task14-tool > main-receipt", null));
+        turns.putArray("mr-run-1-t4").add(text("完成"));
+        for (int n = 2; n <= 5; n++) {
+            turns.putArray("mr-run-" + n + "-t1").add(toolAttempt("sdk", "grep", JSON.createObjectNode()
+                    .put("workdir", sdk.toString()).put("pattern", "sdk-marker")));
+            turns.putArray("mr-run-" + n + "-t2").add(text("完成"));
+        }
+        var settings = settings("pool", ws, writeScript(script, "pool"));
+        Path db = settings.databaseFile();
+        String physical = "SELECT docker_id FROM executor_environment_uses u JOIN sandbox_registrations s ON s.id=u.registration_id WHERE s.external_tool_call_id=?";
+        String output = "SELECT output FROM agent_tool_results WHERE tool_call_id=?";
+        try (var fixture = new ProcessFirstReleaseFixture()) {
+            URI uri = fixture.start(settings);
+            String first = createNewTaskSession(uri, ws);
+            String second = createExistingTaskSession(uri, ws, "task-1");
+            setMode(uri, first, "YOLO");
+            String r1 = submit(uri, first, "one", "查协议");
+            var pending = awaitApproval(uri, r1);
+            assertEquals(contracts.toString(), pending.path("directory").path("requested").asText());
+            assertEquals(repo.toString(), pending.path("directory").path("worktree").asText());
+            String grant = pending.get("toolCallId").asText();
+            String decision = "/tool-calls/" + grant + "/decision";
+            send(uri, "POST", decision, "{\"decision\":\"APPROVED\",\"directoryChoice\":\"WORKTREE_TASK\"}", 200);
+            awaitStatus(uri, r1, "COMPLETED");
+            assertEquals("installed", Files.readString(ws.resolve("main-receipt")).strip());
+            assertTrue(scalarString(db, output, grant).contains("contracts-marker"));
+            String id = scalarString(db, physical, grant);
+            String inspect = externalInspect(id);
+            assertEquals(id + " false " + repo + " false", inspect);
+            awaitStatus(uri, submit(uri, second, "two", "查 SDK"), "COMPLETED");
+            String secondCall = "call-run-2-t1-b0";
+            assertTrue(scalarString(db, output, secondCall).contains("sdk-marker"));
+            assertEquals(id, scalarString(db, physical, secondCall));
+            assertEquals(2,
+                    scalarInt(db, "SELECT max(generation) FROM executor_environment_uses WHERE docker_id=?", id));
+            // 用相同的生产回收入口将闲置期限缩短为零。
+            try (var database = com.jadecode.harness.storage.SqliteDatabase.open(db)) {
+                new com.jadecode.harness.tool.SessionSandbox(new com.jadecode.harness.tool.DockerSandbox(),
+                        new com.jadecode.harness.storage.ExecutorEnvironmentStore(database), Duration.ZERO, 0,
+                        com.jadecode.harness.FaultHook.NONE).collectIdle();
+            }
+            assertNotEquals(0, new ProcessBuilder("docker", "container", "inspect", id).start().waitFor());
+            awaitStatus(uri, submit(uri, second, "three", "再次查 SDK"), "COMPLETED");
+            assertNotEquals(id, scalarString(db, physical, "call-run-3-t1-b0"));
+            assertEquals("sdk-marker", Files.readString(sdk.resolve("api")));
+            String grants = "/tasks/task-1/directory-grants";
+            assertEquals(grant, json(send(uri, "GET", grants, null, 200)).get(0).get("id").asText());
+            String other = createNewTaskSession(uri, ws);
+            String otherRun = submit(uri, other, "four", "其他 Task 查 SDK");
+            String otherCall = awaitApproval(uri, otherRun).get("toolCallId").asText();
+            send(uri, "POST", "/tool-calls/" + otherCall + "/decision",
+                    "{\"decision\":\"APPROVED\",\"directoryChoice\":\"WORKTREE_TASK\"}", 200);
+            awaitStatus(uri, otherRun, "COMPLETED");
+            assertNotEquals(scalarString(db, physical, "call-run-3-t1-b0"), scalarString(db, physical, otherCall));
+            send(uri, "DELETE", grants + "/" + grant, null, 204);
+            assertEquals(0, json(send(uri, "GET", grants, null, 200)).size());
+            String finalRun = submit(uri, second, "five", "撤销后再查");
+            String last = awaitApproval(uri, finalRun).get("toolCallId").asText();
+            send(uri, "POST", "/tool-calls/" + last + "/decision", "{\"decision\":\"DENIED\"}", 200);
+            awaitStatus(uri, finalRun, "COMPLETED");
+            assertEquals(0, attempts(db, last));
+        }
+    }
+
+    /** 外部目录与联网由同一审批展示且分别生效，下一次联网须重新审批。
+     * @throws Exception 服务、网络拓扑或数据库核对失败
+     */
+    @Test
+    void externalNetworkRemainsCallScoped() throws Exception {
+        Path ws = workspace("app");
+        Path dir = workspace("dependency");
+        var script = baseScript();
+        var turns = requests(script);
+        var online = JSON.createObjectNode().put("workdir", dir.toString()).put("command",
+                "test -n \"$HTTPS_PROXY\" && echo via-proxy");
+        online.putArray("networkTargets").add("repo.invalid");
+        turns.putArray("mr-run-1-t1").add(toolAttempt("online", "shell", online));
+        turns.putArray("mr-run-1-t2")
+                .add(toolAttempt("offline", "shell", JSON.createObjectNode().put("workdir", dir.toString())
+                        .put("command", "test \"$(ls /sys/class/net)\" = lo && echo offline")));
+        turns.putArray("mr-run-1-t3").add(toolAttempt("online-again", "shell", online));
+        turns.putArray("mr-run-1-t4").add(text("完成"));
+        var settings = settings("ext-network", ws, writeScript(script, "ext-network"));
+        try (var fixture = new ProcessFirstReleaseFixture()) {
+            URI uri = fixture.start(settings);
+            String session = createNewTaskSession(uri, ws);
+            setMode(uri, session, "YOLO");
+            String run = submit(uri, session, "network", "在外部目录运行联网和离线工具");
+            var pending = awaitApproval(uri, run);
+            assertEquals("repo.invalid", pending.path("networkTargets").get(0).asText());
+            assertEquals(dir.toString(), pending.path("directory").path("requested").asText());
+            String first = pending.path("toolCallId").asText();
+            send(uri, "POST", "/tool-calls/" + first + "/decision",
+                    "{\"decision\":\"APPROVED\",\"directoryChoice\":\"DIRECTORY_TASK\"}", 200);
+            var next = awaitApproval(uri, run);
+            assertEquals(first, next.path("directory").path("grantId").asText());
+            assertEquals("repo.invalid", next.path("networkTargets").get(0).asText());
+            String last = next.path("toolCallId").asText();
+            send(uri, "POST", "/tool-calls/" + last + "/decision", "{\"decision\":\"DENIED\"}", 200);
+            awaitStatus(uri, run, "COMPLETED");
+            Path db = settings.databaseFile();
+            String output = "SELECT output FROM agent_tool_results WHERE tool_call_id=?";
+            assertTrue(scalarString(db, output, first).contains("via-proxy"));
+            assertTrue(scalarString(db, output, "call-run-1-t2-b0").contains("offline"));
+            assertEquals(0, attempts(db, last));
+            assertEquals(1, scalarInt(db,
+                    "SELECT count(DISTINCT docker_id) FROM executor_environment_uses WHERE pool_key LIKE 'external:%'",
+                    null));
+        }
+    }
+
+    /** 同名宿主目录被替换时，旧审批和已保存的 Task 授权均不能覆盖新目录。
+     * @throws Exception 目录替换、审批或回执核对失败
+     */
+    @Test
+    void externalDirectoryIdentitySurvivesOnlyItsOriginalDirectory() throws Exception {
+        Path ws = workspace("main");
+        Path dir = workspace("reference");
+        Files.writeString(dir.resolve("value"), "initial");
+        var script = baseScript();
+        var turns = requests(script);
+        for (int n = 1; n <= 3; n++) {
+            turns.putArray("mr-run-" + n + "-t1").add(toolAttempt("read", "read_file", JSON.createObjectNode()
+                    .put("workdir", dir.toString()).put("path", "value")));
+            turns.putArray("mr-run-" + n + "-t2").add(text("完成"));
+        }
+        var settings = settings("identity", ws, writeScript(script, "identity"));
+        try (var fixture = new ProcessFirstReleaseFixture()) {
+            URI uri = fixture.start(settings);
+            String session = createNewTaskSession(uri, ws);
+            String first = submit(uri, session, "1", "读取目录");
+            var pending = awaitApproval(uri, first);
+            assertTrue(pending.path("directory").path("worktree").isNull()
+                    || pending.path("directory").path("worktree").isMissingNode());
+            String decision = "/tool-calls/" + pending.get("toolCallId").asText() + "/decision";
+            Files.move(dir, dir.resolveSibling("saved-1"));
+            Files.createDirectory(dir);
+            Files.writeString(dir.resolve("value"), "replacement");
+            send(uri, "POST", decision, "{\"decision\":\"APPROVED\"}", 409);
+            send(uri, "POST", decision, "{\"decision\":\"DENIED\"}", 200);
+            awaitStatus(uri, first, "COMPLETED");
+            String second = submit(uri, session, "2", "批准新目录");
+            String call = awaitApproval(uri, second).get("toolCallId").asText();
+            send(uri, "POST", "/tool-calls/" + call + "/decision",
+                    "{\"decision\":\"APPROVED\",\"directoryChoice\":\"DIRECTORY_TASK\"}", 200);
+            awaitStatus(uri, second, "COMPLETED");
+            assertTrue(scalarString(settings.databaseFile(),
+                    "SELECT output FROM agent_tool_results WHERE tool_call_id=?", call).contains("replacement"));
+            Files.move(dir, dir.resolveSibling("saved-2"));
+            Files.createDirectory(dir);
+            String third = submit(uri, session, "3", "重新核对");
+            var again = awaitApproval(uri, third);
+            assertTrue(again.path("directory").path("grantId").asText("").isEmpty());
+            send(uri, "POST", "/tool-calls/" + again.get("toolCallId").asText() + "/decision",
+                    "{\"decision\":\"DENIED\"}", 200);
+            awaitStatus(uri, third, "COMPLETED");
+            assertEquals(0, attempts(settings.databaseFile(), again.get("toolCallId").asText()));
+        }
+    }
+
+    /** 核对 Docker 自己报告的物理身份、进程状态与实际只读挂载。
+     * @param id 物理容器 ID
+     * @return 容器 ID、运行状态、宿主源和可写标记
+     * @throws Exception Docker 无法查验容器
+     */
+    private static String externalInspect(String id) throws Exception {
+        var inspect = new ProcessBuilder("docker", "inspect", "--format",
+                "{{.Id}} {{.State.Running}} {{range .Mounts}}{{if eq .Destination \"/workspace\"}}{{.Source}} {{.RW}}{{end}}{{end}}",
+                id).start();
+        String receipt = new String(inspect.getInputStream().readAllBytes(), StandardCharsets.UTF_8).strip();
+        assertEquals(0, inspect.waitFor());
+        return receipt;
+    }
+
+    /** 默认只授权单次子目录，只读性、兄弟目录隔离和后续 Shell 审批由真实服务执行。
+     * @throws Exception 服务或容器边界检查失败
+     */
+    @Test
+    void externalDirectoryApprovalAndRevocation() throws Exception {
+        Path ws = workspace("primary");
+        Path repo = workspace("external");
+        Path dir = Files.createDirectories(repo.resolve("contracts"));
+        Files.writeString(Files.createDirectories(repo.resolve("sdk")).resolve("private"), "private");
+        assertEquals(0, new ProcessBuilder("git", "init", "-q", repo.toString()).start().waitFor());
+        var script = baseScript();
+        String command = "test ! -e ../sdk/private && ! touch changed && echo readonly-ok";
+        String waitForRevocation = "touch /tmp/started; sleep 90";
+        var narrow = JSON.createObjectNode().put("workdir", dir.toString()).put("command", command);
+        var turns = requests(script);
+        turns.putArray("mr-run-1-t1").add(toolAttempt("narrow", "shell", narrow));
+        turns.putArray("mr-run-1-t2").add(toolAttempt("again", "shell", narrow));
+        turns.putArray("mr-run-1-t3")
+                .add(toolAttempt("wait", "shell", JSON.createObjectNode().put("workdir", dir.toString())
+                        .put("command", waitForRevocation).put("timeoutSeconds", 100)));
+        turns.putArray("mr-run-1-t4").add(text("结束"));
+        var settings = settings("revoke", ws, writeScript(script, "revoke"), List.of(command, waitForRevocation));
+        try (var fixture = new ProcessFirstReleaseFixture()) {
+            URI uri = fixture.start(settings);
+            String session = createNewTaskSession(uri, ws);
+            String run = submit(uri, session, "revoke", "查看只读目录");
+            String first = awaitApproval(uri, run).get("toolCallId").asText();
+            send(uri, "POST", "/tool-calls/" + first + "/decision", "{\"decision\":\"APPROVED\"}", 200);
+            String grant = awaitApproval(uri, run).get("toolCallId").asText();
+            assertNotEquals(first, grant);
+            var db = settings.databaseFile();
+            assertTrue(scalarString(db, "SELECT output FROM agent_tool_results WHERE tool_call_id=?", first)
+                    .contains("readonly-ok"));
+            assertFalse(Files.exists(dir.resolve("changed")));
+            send(uri, "POST", "/tool-calls/" + grant + "/decision",
+                    "{\"decision\":\"APPROVED\",\"directoryChoice\":\"DIRECTORY_TASK\"}", 200);
+            var pending = awaitApproval(uri, run);
+            assertEquals(grant, pending.path("directory").path("grantId").asText());
+            String ongoing = pending.get("toolCallId").asText();
+            send(uri, "POST", "/tool-calls/" + ongoing + "/decision", "{\"decision\":\"APPROVED\"}", 200);
+            awaitAttempt(db, ongoing);
+            String id = scalarString(db, "SELECT docker_id FROM executor_environment_uses WHERE phase='ACTIVE'", null);
+            awaitExternalWorker(id);
+            send(uri, "DELETE", "/tasks/task-1/directory-grants/" + grant, null, 204);
+            assertEquals(id + " false " + dir + " false", externalInspect(id));
+            awaitStatus(uri, run, "COMPLETED");
+            assertEquals("OUTCOME_UNKNOWN", result(db, ongoing).orElseThrow().status());
+        }
+    }
+
+    /** 等候外部 Shell 已在独立临时文件系统内启动的信号。
+     * @param id 物理容器
+     * @throws Exception 十秒内没有观察到进程标记
+     */
+    private static void awaitExternalWorker(String id) throws Exception {
+        long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+        while (System.nanoTime() < deadline) {
+            if (new ProcessBuilder("docker", "exec", id, "test", "-e", "/tmp/started").start().waitFor() == 0)
+                return;
+            Thread.sleep(80);
+        }
+        throw new AssertionError("外部 Shell 未启动");
+    }
+
+    /** 在外部 Shell 实际运行时强制终止 Java，在同一 Run 恢复后核对旧进程和下一代。
+     * @throws Exception 进程退出、恢复或 Docker 核对失败
+     */
+    @Test
+    void externalShellCrashStopsGenerationBeforeReuse() throws Exception {
+        Path ws = workspace("host");
+        Path dir = workspace("reference");
+        var script = baseScript();
+        var turns = requests(script);
+        turns.putArray("mr-run-1-t1")
+                .add(toolAttempt("long", "shell", JSON.createObjectNode().put("workdir", dir.toString())
+                        .put("command", "touch /tmp/started; sleep 90").put("timeoutSeconds", 100)));
+        turns.putArray("mr-run-1-t2")
+                .add(toolAttempt("after", "shell", JSON.createObjectNode().put("workdir", dir.toString())
+                        .put("command", "test ! -e /tmp/started && echo fresh-generation")));
+        turns.putArray("mr-run-1-t3").add(text("完成"));
+        var settings = settings("ext-crash", ws, writeScript(script, "ext-crash"));
+        Path db = settings.databaseFile();
+        try (var fixture = new ProcessFirstReleaseFixture()) {
+            URI uri = fixture.start(settings);
+            String session = createNewTaskSession(uri, ws);
+            setMode(uri, session, "YOLO");
+            String run = submit(uri, session, "kill", "运行外部调用");
+            String first = awaitApproval(uri, run).get("toolCallId").asText();
+            send(uri, "POST", "/tool-calls/" + first + "/decision",
+                    "{\"decision\":\"APPROVED\",\"directoryChoice\":\"DIRECTORY_TASK\"}", 200);
+            awaitAttempt(db, first);
+            String id = scalarString(db, "SELECT docker_id FROM executor_environment_uses WHERE phase='ACTIVE'", null);
+            awaitExternalWorker(id);
+            fixture.killService();
+            assertEquals(id + " true " + dir + " false", externalInspect(id));
+            awaitStatus(fixture.start(settings), run, "COMPLETED");
+            assertEquals("OUTCOME_UNKNOWN", result(db, first).orElseThrow().status());
+            assertEquals(1, attempts(db, first));
+            assertEquals(2,
+                    scalarInt(db, "SELECT max(generation) FROM executor_environment_uses WHERE docker_id=?", id));
+            assertTrue(
+                    scalarString(db, "SELECT output FROM agent_tool_results WHERE tool_call_id=?", "call-run-1-t2-b0")
+                            .contains("fresh-generation"));
+            assertEquals(id + " false " + dir + " false", externalInspect(id));
+        }
+    }
+
+    /**
      * 在联网授权交接的四个位置终止 Java 服务，验证调用只执行一次且重启后只能离线派发。
      * @param point 终止位置
      * @throws Exception 进程、数据库或 Docker 核对失败
@@ -127,7 +427,8 @@ class FirstReleaseFaultBaselineTest {
             send(uri, "POST", "/tool-calls/" + call + "/decision", "{\"decision\":\"APPROVED\"}", 200);
             fixture.awaitCrash(Duration.ofSeconds(15));
             long end = Long.parseLong(scalarString(settings.databaseFile(),
-                    "SELECT deadline FROM executor_environment_uses JOIN sandbox_registrations ON id=registration_id WHERE network_tool_call_id=?", call));
+                    "SELECT deadline FROM executor_environment_uses JOIN sandbox_registrations ON id=registration_id WHERE network_tool_call_id=?",
+                    call));
             Thread.sleep(Math.max(0, end - System.currentTimeMillis()) + 100);
             awaitStatus(fixture.start(settings), run, "COMPLETED");
             assertEquals("NOT_EXECUTED", result(settings.databaseFile(), call).orElseThrow().status());
@@ -180,7 +481,8 @@ class FirstReleaseFaultBaselineTest {
                             "vcall-verification-reply-run-1-t2-t1-b0").contains("inspected"));
             assertEquals(1, scalarInt(settings.databaseFile(),
                     "SELECT count(*) FROM executor_environment_uses u JOIN sandbox_registrations s ON s.id=u.registration_id "
-                            + "JOIN executor_runs r ON s.executor_run_id=r.id WHERE r.id=? AND u.phase='PARKED' AND u.parked_at=r.finished_at", run));
+                            + "JOIN executor_runs r ON s.executor_run_id=r.id WHERE r.id=? AND u.phase='PARKED' AND u.parked_at=r.finished_at",
+                    run));
             String next = submit(address, session, "two", "继续");
             awaitFile(ws.resolve("new-generation"), Duration.ofSeconds(15));
             // 模拟旧代停止与销毁被延迟到下一 Run 已取得容器之后。

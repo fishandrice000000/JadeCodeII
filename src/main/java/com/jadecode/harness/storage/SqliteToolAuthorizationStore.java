@@ -2,6 +2,7 @@ package com.jadecode.harness.storage;
 
 import com.jadecode.harness.runtime.ToolAuthorizationStore;
 import com.jadecode.harness.session.Run;
+import com.jadecode.harness.storage.ExternalWorkspaceStore.Choice;
 import com.jadecode.harness.storage.SqliteDatabase.RunRow;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -22,6 +23,15 @@ import java.util.Optional;
  */
 public final class SqliteToolAuthorizationStore implements ToolAuthorizationStore {
 
+    /** 与工具审批共用事务的外部目录授权存储。 */
+    private final ExternalWorkspaceStore directories;
+
+    /** {@inheritDoc} */
+    @Override
+    public ExternalWorkspaceStore externalWorkspaces() {
+        return directories;
+    }
+
     /** 登记授权请求时写入 run 的等待原因，决定提交后清除。 */
     private static final String WAITING_FOR_APPROVAL_REASON = "等待授权决定";
 
@@ -35,6 +45,7 @@ public final class SqliteToolAuthorizationStore implements ToolAuthorizationStor
      */
     public SqliteToolAuthorizationStore(SqliteDatabase database) {
         this.database = Objects.requireNonNull(database, "database");
+        directories = new ExternalWorkspaceStore(database);
     }
 
     /**
@@ -204,19 +215,23 @@ public final class SqliteToolAuthorizationStore implements ToolAuthorizationStor
      * 重复提交相同决定返回原记录，不同决定视为冲突。所属 run 正在中止或已终结时拒绝保存。
      *
      * @param toolCallId 已登记授权请求的原 Tool Call ID
+     * @param directoryChoice 用户选择的只读目录范围和期限
      * @param decision 用户的批准或拒绝
      * @return 已提交的授权记录及决定
      * @throws NoSuchElementException 指定调用没有授权请求
      * @throws StateConflictException 已有不同决定，或所属 run 正在中止或已终结
      */
     @Override
-    public Approval saveDecision(String toolCallId, Decision decision) {
+    public Approval saveDecision(String toolCallId, Decision decision, Choice directoryChoice) {
         Objects.requireNonNull(toolCallId, "toolCallId");
         Objects.requireNonNull(decision, "decision");
         return database.write(db -> {
             Connection jdbc = db.jdbc();
             ApprovalRow existing = findApprovalRow(jdbc, toolCallId)
                     .orElseThrow(() -> new NoSuchElementException("Tool call " + toolCallId + " 尚未登记授权请求"));
+            if (decision == Decision.APPROVED) {
+                ExternalWorkspaceStore.approve(jdbc, toolCallId, directoryChoice);
+            }
             if (existing.approval().decision().isPresent()) {
                 if (existing.approval().decision().get() != decision) {
                     throw new StateConflictException("Tool call " + toolCallId + " 已保存不同决定");

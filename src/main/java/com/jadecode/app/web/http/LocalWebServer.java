@@ -8,6 +8,7 @@ import com.jadecode.harness.session.Session;
 import com.jadecode.harness.storage.ExecutionStore.MessageAcceptance;
 import com.jadecode.harness.storage.ExecutionStore.MessageReceipt;
 import com.jadecode.harness.storage.ExecutionStore.RequestConflict;
+import com.jadecode.harness.storage.ExternalWorkspaceStore.Choice;
 import com.jadecode.harness.storage.HistoryReader.ReplayCursor;
 import com.jadecode.harness.storage.StateConflictException;
 import com.jadecode.harness.storage.StorageException;
@@ -361,6 +362,17 @@ public final class LocalWebServer implements AutoCloseable {
             }
             throw ApiException.methodNotAllowed("Task 详情只支持 GET 和 PUT");
         }
+        if (parts.get(2).equals("directory-grants") && parts.size() == 3) {
+            requireMethod(method, "GET", "目录授权列表只支持 GET");
+            writeJson(exchange, 200, api.directoryGrants(taskId));
+            return;
+        }
+        if (parts.get(2).equals("directory-grants") && parts.size() == 4) {
+            requireMethod(method, "DELETE", "撤销目录授权只支持 DELETE");
+            api.revokeDirectory(taskId, parts.get(3));
+            exchange.sendResponseHeaders(204, -1);
+            return;
+        }
         if (parts.size() == 3 && parts.get(2).equals("changes")) {
             requireMethod(method, "GET", "Task 变更记录只支持 GET");
             writeJson(exchange, 200, WebViews.changes(api.readTaskChanges(taskId)));
@@ -515,8 +527,9 @@ public final class LocalWebServer implements AutoCloseable {
      */
     private void decide(HttpExchange exchange, String toolCallId) throws IOException {
         WebDtos.DecisionRequest request = security.readJson(exchange, WebDtos.DecisionRequest.class);
+        Choice directoryChoice = request.directoryChoice() == null ? Choice.DIRECTORY_ONCE : request.directoryChoice();
         Decision decision = parseDecision(request.decision());
-        writeJson(exchange, 200, WebViews.decision(api.decideToolCall(toolCallId, decision)));
+        writeJson(exchange, 200, WebViews.decision(api.decideToolCall(toolCallId, decision, directoryChoice)));
     }
 
     /**

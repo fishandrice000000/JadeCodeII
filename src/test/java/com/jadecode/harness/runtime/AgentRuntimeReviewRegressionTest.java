@@ -1,11 +1,12 @@
 package com.jadecode.harness.runtime;
 
-import com.jadecode.harness.fixture.ModelAttemptFixture;
-import com.jadecode.harness.model.ModelCalls;
 import com.jadecode.harness.FaultHook;
-import com.jadecode.harness.fixture.TaskTestSupport;
+import com.jadecode.harness.fixture.ModelAttemptFixture;
 import com.jadecode.harness.fixture.TaskSessions;
+import com.jadecode.harness.fixture.TaskTestSupport;
 import com.jadecode.harness.model.ExecutionModelOptions;
+import com.jadecode.harness.model.ModelCalls;
+import com.jadecode.harness.storage.ExternalWorkspaceStore.Choice;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -181,7 +182,7 @@ class AgentRuntimeReviewRegressionTest {
                 // 推进任务进入循环后，审批决定在任务退出前提交
                 fixture.runtime.recoverAfterRestart();
                 assertTrue(entered.await(10, TimeUnit.SECONDS));
-                fixture.runtime.decideToolCall("call-run-1-t1-b0", Decision.APPROVED);
+                fixture.runtime.decideToolCall("call-run-1-t1-b0", Decision.APPROVED, Choice.DIRECTORY_ONCE);
                 release.countDown();
                 await(() -> fixture.statusOf(runId) == Run.Status.COMPLETED);
                 // 旧任务退出后补跑一次，唤醒没有被丢弃
@@ -211,7 +212,7 @@ class AgentRuntimeReviewRegressionTest {
             fixture.commitTwoCallReply(runId, "mr-run-1-t1", "reply-run-1-t1", networked, readCall("provider-read"),
                     List.of(first.messageId()));
             fixture.authorizations.requestApproval("call-run-1-t1-b0", List.of("repo.example:443"));
-            fixture.authorizations.saveDecision("call-run-1-t1-b0", Decision.APPROVED);
+            fixture.authorizations.saveDecision("call-run-1-t1-b0", Decision.APPROVED, Choice.DIRECTORY_ONCE);
             fixture.sandbox.failStops(50);
             Execution execution = new Execution(session.id(), runId, Optional.empty(), workspace, 8, workspace,
                     fixture.settings.toolCatalog(AgentRole.EXECUTOR));
@@ -317,7 +318,7 @@ class AgentRuntimeReviewRegressionTest {
             // 旧实例登记的环境使用 old-image，启动记录已提交但结果缺失
             store.saveSandboxRegistration(new Sandbox.Environment(new Registration("sb-old", runId, "execution-old",
                     "jadecodeii-sb-old", "old-image", Optional.empty()), folder.resolve("workspace"), List.of(),
-                    List.of()));
+                    List.of(), Optional.empty()));
             store.recordToolAttempt(
                     new ToolAttempt(read.id(), Optional.of("sb-old"), 1, Instant.parse("2026-01-01T00:00:00Z")));
         }
@@ -359,7 +360,7 @@ class AgentRuntimeReviewRegressionTest {
                     Optional.empty());
             store.saveSandboxRegistration(new Sandbox.Environment(new Registration("sb-old", runId, "execution-old",
                     "jadecodeii-sb-old", "test-image", Optional.empty()), folder.resolve("workspace"), List.of(),
-                    List.of()));
+                    List.of(), Optional.empty()));
             // 两次启动记录都已提交，自动重放额度已经用完
             store.recordToolAttempt(
                     new ToolAttempt(read.id(), Optional.of("sb-old"), 1, Instant.parse("2026-01-01T00:00:00Z")));
@@ -550,7 +551,7 @@ class AgentRuntimeReviewRegressionTest {
                     new Registration("sb-registered", runId, "execution-old",
                             "jadecodeii-sb-registered", "old-image", Optional.empty()),
                     folder.resolve("workspace"),
-                    List.of(), List.of()));
+                    List.of(), List.of(), Optional.empty()));
         }
         try (Fixture fixture = new Fixture(Map.of("mr-run-1-t2", List.of(textReply("已读取。"))), 8,
                 Runnable::run, file)) {
@@ -588,7 +589,7 @@ class AgentRuntimeReviewRegressionTest {
                     new Registration("sb-registered", runId, "execution-old",
                             "jadecodeii-sb-registered", "old-image", Optional.empty()),
                     folder.resolve("workspace"),
-                    List.of(), List.of()));
+                    List.of(), List.of(), Optional.empty()));
         }
         try (Fixture fixture = new Fixture(Map.of(), 8, Runnable::run, file)) {
             fixture.sandbox.reportImageMissing();
@@ -626,7 +627,7 @@ class AgentRuntimeReviewRegressionTest {
                 // 在途执行期间登记一个环境，模拟工具正在该环境中运行
                 fixture.store.saveSandboxRegistration(new Sandbox.Environment(new Registration("sb-old", runId,
                         "execution-old", "jadecodeii-sb-old", "test-image", Optional.empty()),
-                        folder.resolve("workspace"), List.of(), List.of()));
+                        folder.resolve("workspace"), List.of(), List.of(), Optional.empty()));
                 fixture.sandbox.failStops(500);
                 assertTrue(fixture.runtime.requestAbort(runId, "用户取消").isPresent());
                 // 单线程执行器上连续两次静默等待：第一次确保推进任务退出，

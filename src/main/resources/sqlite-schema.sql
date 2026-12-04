@@ -239,7 +239,31 @@ CREATE TABLE agent_tool_approvals (
     CHECK((decision IS NULL)=(decided_at IS NULL))
 );
 
+CREATE TABLE directory_grants (
+    id TEXT PRIMARY KEY REFERENCES agent_tool_calls(id),
+    task_id TEXT NOT NULL REFERENCES tasks(id),
+    root TEXT NOT NULL,
+    identity TEXT NOT NULL,
+    task_wide INTEGER NOT NULL CHECK(task_wide IN (0,1)),
+    revoked_at INTEGER
+);
+
+CREATE INDEX directory_grants_task ON directory_grants(task_id) WHERE task_wide=1 AND revoked_at IS NULL;
+
+CREATE TABLE external_workspace_calls (
+    call_id TEXT PRIMARY KEY REFERENCES agent_tool_calls(id),
+    run_id TEXT NOT NULL REFERENCES executor_runs(id),
+    task_id TEXT NOT NULL REFERENCES tasks(id),
+    requested TEXT NOT NULL,
+    identity TEXT NOT NULL,
+    worktree TEXT,
+    tree_identity TEXT,
+    grant_id TEXT REFERENCES directory_grants(id),
+    choice TEXT
+);
+
 CREATE TABLE sandbox_registrations (
+    external_tool_call_id TEXT REFERENCES external_workspace_calls(call_id),
     id TEXT PRIMARY KEY NOT NULL,
     executor_run_id TEXT REFERENCES executor_runs(id),
     verifier_run_id TEXT REFERENCES verifier_runs(id),
@@ -409,6 +433,7 @@ CREATE TABLE executor_environment_uses (
     physical_id TEXT NOT NULL REFERENCES sandbox_registrations(id),
     generation INTEGER NOT NULL,
     session_id TEXT NOT NULL REFERENCES sessions(id),
+    pool_key TEXT NOT NULL,
     definition TEXT NOT NULL,
     docker_id TEXT,
     deadline INTEGER NOT NULL,
@@ -418,4 +443,4 @@ CREATE TABLE executor_environment_uses (
     UNIQUE(physical_id,generation)
 );
 
-CREATE UNIQUE INDEX executor_environment_current ON executor_environment_uses(session_id) WHERE phase != 'RETIRED';
+CREATE UNIQUE INDEX executor_environment_current ON executor_environment_uses(pool_key) WHERE phase != 'RETIRED';

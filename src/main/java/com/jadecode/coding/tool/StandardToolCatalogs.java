@@ -77,6 +77,11 @@ public final class StandardToolCatalogs {
             if (verifier && !VERIFIER_CODING.contains(definition.name())) {
                 continue;
             }
+            if (verifier) {
+                var schema = definition.inputSchema();
+                ((com.fasterxml.jackson.databind.node.ObjectNode) schema.get("properties")).remove("workdir");
+                definition = new ModelInput.ToolDefinition(definition.name(), definition.description(), schema);
+            }
             entries.add(new ToolCatalog.Entry(definition, ToolRoute.SANDBOX));
         }
     }

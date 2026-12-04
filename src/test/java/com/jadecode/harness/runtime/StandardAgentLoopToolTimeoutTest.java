@@ -1,11 +1,12 @@
 package com.jadecode.harness.runtime;
 
-import com.jadecode.harness.fixture.ModelAttemptFixture;
-import com.jadecode.harness.model.ModelCalls;
 import com.jadecode.harness.FaultHook;
-import com.jadecode.harness.fixture.TaskTestSupport;
+import com.jadecode.harness.fixture.ModelAttemptFixture;
 import com.jadecode.harness.fixture.TaskSessions;
+import com.jadecode.harness.fixture.TaskTestSupport;
 import com.jadecode.harness.model.ExecutionModelOptions;
+import com.jadecode.harness.model.ModelCalls;
+import com.jadecode.harness.storage.ExternalWorkspaceStore.Choice;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -153,7 +154,7 @@ class StandardAgentLoopToolTimeoutTest {
             assertTrue(fixture.store.readToolProgress("reply-run-1-t1").getFirst().attempts().isEmpty());
             assertTrue(fixture.authorizations.findApproval("call-run-1-t1-b0").isPresent());
 
-            fixture.authorizations.saveDecision("call-run-1-t1-b0", Decision.APPROVED);
+            fixture.authorizations.saveDecision("call-run-1-t1-b0", Decision.APPROVED, Choice.DIRECTORY_ONCE);
             assertEquals(StopReason.FINAL_REPLY, fixture.advance(run));
             assertEquals(List.of(Duration.ofSeconds(120)), fixture.sandbox.executionTimeouts("call-run-1-t1-b0"));
             assertEquals(1, fixture.store.readToolProgress("reply-run-1-t1").getFirst().attempts().size());
@@ -222,7 +223,7 @@ class StandardAgentLoopToolTimeoutTest {
         Sandbox.Registration registration = new Sandbox.Registration("sandbox-1", runId, "execution-1",
                 "container-1", "test-image", Optional.empty());
         fixture.store.saveSandboxRegistration(new Sandbox.Environment(registration, fixture.workspace, List.of(),
-                List.of()));
+                List.of(), Optional.empty()));
         fixture.store.recordToolAttempt(new ToolAttempt(callId, Optional.of("sandbox-1"), 1, Instant.now()));
         return callId;
     }

@@ -1,5 +1,8 @@
 package com.jadecode.app.web.http;
 
+import com.jadecode.harness.storage.ExternalWorkspaceStore.Choice;
+import com.jadecode.harness.storage.ExternalWorkspaceStore;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -256,7 +259,7 @@ class LocalWebServerTest {
                 new RunTimelineEvents(List.of(run), List.of(), List.of(), List.of(), List.of(), List.of()),
                 Optional.of(run), new ReplayCursor("session-1", 10)));
         api.pending = Optional.of(new PendingApproval("call-1", "run-1", Optional.empty(),
-                "shell", JsonNodeFactory.instance.objectNode().put("command", "make test"), List.of()));
+                "shell", JsonNodeFactory.instance.objectNode().put("command", "make test"), List.of(), null));
         api.decision = new DecisionResult("call-1", "run-1", Optional.empty(), "shell", List.of(),
                 Decision.APPROVED);
         api.reports = List.of(new Evidence<>(3, new VerificationReport("verification-1", false,
@@ -441,6 +444,16 @@ class LocalWebServerTest {
 
     /** 提供可配置响应和控制字段的会话操作替身。 */
     private static final class StubSessionApi implements SessionApi {
+        /** {@inheritDoc} */
+        @Override
+        public List<ExternalWorkspaceStore.Grant> directoryGrants(String task) {
+            return List.of();
+        }
+
+        /** {@inheritDoc} */
+        @Override
+        public void revokeDirectory(String task, String grant) {
+        }
 
         /** 创建 Session 时返回的记录。 */
         private Session createdSession = new Session("session-1", Path.of("/work").toAbsolutePath(), "task-1");
@@ -572,7 +585,7 @@ class LocalWebServerTest {
         }
 
         @Override
-        public DecisionResult decideToolCall(String toolCallId, Decision decision) {
+        public DecisionResult decideToolCall(String toolCallId, Decision decision, Choice directoryChoice) {
             if (missingDecision) {
                 throw new NoSuchElementException(toolCallId);
             }

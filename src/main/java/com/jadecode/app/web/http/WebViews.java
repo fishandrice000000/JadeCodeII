@@ -371,7 +371,7 @@ final class WebViews {
         ObjectNode arguments = approval.arguments();
         return new WebDtos.PendingApprovalView(approval.toolCallId(), approval.runId(),
                 approval.verificationId().orElse(null), approval.toolName(), arguments,
-                approval.networkTargets());
+                approval.networkTargets(), approval.directory());
     }
 
     /**

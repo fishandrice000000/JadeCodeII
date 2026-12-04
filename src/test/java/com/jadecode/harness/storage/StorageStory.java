@@ -84,6 +84,6 @@ final class StorageStory {
     static Sandbox.Environment environment(String sandboxId, String runId, Path workspace) {
         Sandbox.Registration registration = new Sandbox.Registration(sandboxId, runId, "execution-" + sandboxId,
                 "jadecodeii-" + sandboxId, "test-image", Optional.empty());
-        return new Sandbox.Environment(registration, workspace, List.of(), List.of());
+        return new Sandbox.Environment(registration, workspace, List.of(), List.of(), Optional.empty());
     }
 }

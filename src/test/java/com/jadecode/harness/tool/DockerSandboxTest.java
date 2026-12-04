@@ -232,7 +232,8 @@ class DockerSandboxTest {
         Registration networked = new Registration("sandbox-net", "run-x", "execution-x", uniqueContainerName(),
                 IMAGE, Optional.of("tool-net"));
         Environment networkedEnvironment = new Environment(networked, workspace,
-                List.of(new Sandbox.CacheMount(certificatesA.toAbsolutePath(), "/certs")), List.of(targetA));
+                List.of(new Sandbox.CacheMount(certificatesA.toAbsolutePath(), "/certs")), List.of(targetA),
+                Optional.empty());
         assertEquals(CreationResult.CREATED, sandbox.create(networkedEnvironment));
         created.add(networked);
         // 两个受控 TLS 测试目标挂在出口网络上，代理只能按登记放行 CONNECT
@@ -324,7 +325,8 @@ class DockerSandboxTest {
         Path workspace = Files.createDirectories(folder.resolve("workspace"));
         Registration networked = new Registration("sandbox-net", "run-x", "execution-x", uniqueContainerName(),
                 IMAGE, Optional.of("tool-net"));
-        Environment networkedEnvironment = new Environment(networked, workspace, List.of(), List.of("example.invalid"));
+        Environment networkedEnvironment = new Environment(networked, workspace, List.of(), List.of("example.invalid"),
+                Optional.empty());
         assertEquals(CreationResult.CREATED, sandbox.create(networkedEnvironment));
         created.add(networked);
         // 模拟外层进程退出后的遗留：实例仍在运行，按登记定位并直接清理
@@ -400,7 +402,7 @@ class DockerSandboxTest {
      * @return 环境定义
      */
     private static Environment offlineEnvironment(Registration registration, Path workspace) {
-        return new Environment(registration, workspace, List.of(), List.of());
+        return new Environment(registration, workspace, List.of(), List.of(), Optional.empty());
     }
 
     /**

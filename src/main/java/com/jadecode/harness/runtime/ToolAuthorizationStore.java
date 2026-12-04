@@ -1,5 +1,7 @@
 package com.jadecode.harness.runtime;
 
+import com.jadecode.harness.storage.ExternalWorkspaceStore.Choice;
+import com.jadecode.harness.storage.ExternalWorkspaceStore;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -10,6 +12,10 @@ import java.util.Optional;
  * 联网访问总是根据绑定该 Tool Call 及访问目标的授权记录核验。
  */
 public interface ToolAuthorizationStore {
+    /** 取得同一数据库中的目录授权记录。
+     * @return 当前服务的目录授权存储
+     */
+    ExternalWorkspaceStore externalWorkspaces();
 
     /**
      * 查询 Session 当前的 Shell 授权模式。新会话的初始模式为普通模式。
@@ -73,12 +79,13 @@ public interface ToolAuthorizationStore {
      * 决定提交后，Runtime 才能按批准的范围发起原调用，或为拒绝执行保存结果。
      *
      * @param toolCallId 已登记授权请求的原 Tool Call ID
+     * @param directoryChoice 用户选择的只读目录范围和期限
      * @param decision 用户的批准或拒绝
      * @return 已提交的授权记录及决定
      * @throws java.util.NoSuchElementException 指定调用没有授权请求
      * @throws IllegalStateException 已有不同决定，或所属 run 正在中止或已经终结
      */
-    Approval saveDecision(String toolCallId, Decision decision);
+    Approval saveDecision(String toolCallId, Decision decision, Choice directoryChoice);
 
     /** Session 选择的 run Shell 授权模式。 */
     enum Mode {

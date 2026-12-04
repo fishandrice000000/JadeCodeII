@@ -4,6 +4,7 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "workdir": {"type": "string", "minLength": 1, "description": "Executor 可指定宿主工作目录的绝对路径，外部目录需只读授权"},
         "path": {"type": "string", "minLength": 1, "description": "Workspace 内相对路径"},
         "offset": {"type": "integer", "minimum": 1, "default": 1, "description": "起始行号"},
         "limit": {"type": "integer", "minimum": 1, "default": 100, "description": "本次最多读取的行数"},
@@ -90,6 +91,7 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "workdir": {"type": "string", "minLength": 1, "description": "Executor 可指定宿主工作目录的绝对路径，外部目录需只读授权"},
         "pattern": {"type": "string", "minLength": 1, "description": "要查找的正则或字面文本"},
         "path": {"type": "string", "minLength": 1, "description": "相对文件或目录，缺省搜索工作目录"},
         "glob": {"type": "string", "minLength": 1, "description": "按文件名或相对路径过滤，如 *.java"},

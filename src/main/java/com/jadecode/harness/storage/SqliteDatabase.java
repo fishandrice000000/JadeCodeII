@@ -51,7 +51,7 @@ import java.util.concurrent.locks.ReentrantLock;
 public final class SqliteDatabase implements AutoCloseable {
 
     /** 当前 SQLite 表结构的版本，用于识别数据库是否属于当前版本。 */
-    private static final int SCHEMA_VERSION = 10;
+    private static final int SCHEMA_VERSION = 11;
 
     /** 将 Executor 和 Verifier 的 Turn 投影到会话历史所用的统一位置。 */
     static final String SESSION_TURNS = """
@@ -1012,7 +1012,7 @@ public final class SqliteDatabase implements AutoCloseable {
                 optionalColumn(rows, "network_tool_call_id"));
         return new Environment(registration, Path.of(rows.getString("working_directory")),
                 readCacheMounts(rows.getString("cache_mounts")),
-                readNetworkTargets(rows.getString("network_targets")));
+                readNetworkTargets(rows.getString("network_targets")), optionalColumn(rows, "external_tool_call_id"));
     }
 
     /**

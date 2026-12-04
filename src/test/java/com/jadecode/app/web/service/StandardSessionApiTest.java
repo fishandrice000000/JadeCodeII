@@ -1,5 +1,7 @@
 package com.jadecode.app.web.service;
 
+import com.jadecode.harness.storage.ExternalWorkspaceStore.Choice;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -175,10 +177,11 @@ class StandardSessionApiTest {
             assertEquals("shell", pending.toolName());
             assertEquals("make test", pending.arguments().get("command").asText());
 
-            DecisionResult approved = api.decideToolCall("call-1", Decision.APPROVED);
+            DecisionResult approved = api.decideToolCall("call-1", Decision.APPROVED, Choice.DIRECTORY_ONCE);
             assertEquals(Decision.APPROVED, approved.decision());
             assertEquals("shell", approved.toolName());
-            assertThrows(StateConflictException.class, () -> api.decideToolCall("call-1", Decision.DENIED));
+            assertThrows(StateConflictException.class,
+                    () -> api.decideToolCall("call-1", Decision.DENIED, Choice.DIRECTORY_ONCE));
         }
     }
 
@@ -195,7 +198,8 @@ class StandardSessionApiTest {
         TaskStore tasks = database.taskStore();
         HistoryReader history = database.historyReader();
         return new StandardSessionApi(store, tasks, authorizations, history, verifications,
-                new StubRuntime(store, authorizations), sessionId -> true);
+                new StubRuntime(store, authorizations), sessionId -> true, reg -> {
+                });
     }
 
     /** 将消息受理、取消和审批决定交给真实存储的 Runtime 替身。 */
@@ -229,8 +233,9 @@ class StandardSessionApiTest {
         }
 
         @Override
-        public ToolAuthorizationStore.Approval decideToolCall(String toolCallId, Decision decision) {
-            return authorizations.saveDecision(toolCallId, decision);
+        public ToolAuthorizationStore.Approval decideToolCall(String toolCallId, Decision decision,
+                Choice directoryChoice) {
+            return authorizations.saveDecision(toolCallId, decision, directoryChoice);
         }
 
         @Override

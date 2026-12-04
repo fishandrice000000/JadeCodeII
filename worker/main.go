@@ -20,11 +20,14 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
 // Request 表示一次工具调用的输入包络，由 Java 服务随标准输入传入。
 type Request struct {
+	RootIdentity string          `json:"rootIdentity,omitempty"`
+	CwdIdentity  string          `json:"cwdIdentity,omitempty"`
 	ToolCallID   string          `json:"toolCallId"`
 	Name         string          `json:"name"`
 	Arguments    json.RawMessage `json:"arguments"`
@@ -53,6 +56,13 @@ const (
 func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
+		case "-workspace-identity":
+			var st syscall.Stat_t
+			if syscall.Stat("/workspace", &st) != nil {
+				os.Exit(4)
+			}
+			fmt.Printf("%d:%d\n", st.Dev, st.Ino)
+			return
 		case "-check-offline":
 			interfaces, err := net.Interfaces()
 			if err != nil || len(interfaces) != 1 || interfaces[0].Name != "lo" {
@@ -102,6 +112,22 @@ func main() {
 	if err := json.Unmarshal(data, &request); err != nil {
 		emit(Receipt{Status: statusInvalidArguments, Payload: "请求不是有效的 JSON 包络: " + err.Error()})
 		return
+	}
+	if request.RootIdentity != "" || request.CwdIdentity != "" {
+		for path, want := range map[string]string{"/workspace": request.RootIdentity, ".": request.CwdIdentity} {
+			var st syscall.Stat_t
+			if err := syscall.Stat(path, &st); err != nil || fmt.Sprintf("%d:%d", st.Dev, st.Ino) != want {
+				emit(Receipt{Status: statusFailure, Payload: "外部目录挂载身份与授权不符"})
+				return
+			}
+		}
+		if request.Name == "shell" {
+			if err := restrictExternalShell(); err != nil {
+				emit(Receipt{Status: statusFailure, Payload: "外部 Shell 本机套接字隔离失败: " + err.Error()})
+				return
+			}
+		}
+
 	}
 	emit(dispatch(request))
 }
