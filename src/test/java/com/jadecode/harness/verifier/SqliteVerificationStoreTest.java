@@ -98,7 +98,7 @@ class SqliteVerificationStoreTest {
                                     List.of(), List.of())),
                             List.of(), Optional.empty(), Optional.empty()));
             assertThrows(NoSuchElementException.class,
-                    () -> fixture.verifications().readHistory("verification-missing"));
+                    () -> fixture.history().readVerifierHistory("verification-missing"));
         } catch (Exception failure) {
             throw new AssertionError(failure);
         }

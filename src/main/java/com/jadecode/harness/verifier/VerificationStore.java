@@ -3,7 +3,6 @@ package com.jadecode.harness.verifier;
 import com.jadecode.harness.session.Run;
 import com.jadecode.harness.storage.ExecutionStore.ModelProgress;
 import com.jadecode.harness.storage.HistoryReader.Evidence;
-import com.jadecode.harness.storage.HistoryReader.ModelTurn;
 import com.jadecode.harness.tool.ToolResult;
 import com.jadecode.harness.verifier.VerificationWorkspace.Copy;
 import java.util.List;
@@ -112,15 +111,6 @@ public interface VerificationStore {
      * @param verificationId 正式验收 ID
      */
     void markCopyCleaned(String verificationId);
-
-    /**
-     * 按单次正式验收的模型请求位置读取其独立历史。
-     *
-     * @param verificationId 正式验收 ID
-     * @return 该次验收的模型回复及按调用位置排列的工具结果
-     * @throws java.util.NoSuchElementException 验收不存在
-     */
-    List<ModelTurn> readHistory(String verificationId);
 
     /**
      * 读取该次验收位置最近的模型请求及其已提交断点，包括尚待取得回复的请求。

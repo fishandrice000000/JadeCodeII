@@ -32,7 +32,9 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
@@ -718,38 +720,47 @@ public final class SqliteDatabase implements AutoCloseable {
                     return Optional.empty();
                 }
                 String replyId = rows.getString("id");
-                StoredModelReply reply = new StoredModelReply(replyId, requestId,
-                        readReplyMessage(jdbc, replyId, rows.getString("content_blocks")), toolCallsOf(jdbc, replyId));
+                StoredModelReply reply = readReply(jdbc, replyId, requestId, rows.getString("content_blocks"));
                 return Optional.of(new ReplyRow(rows.getLong("evidence_sequence"), reply));
             }
         }
     }
 
     /**
-     * 加载工具块并按回复中的占位位置复原完整助手消息。
+     * 按工具块下标读取该回复的调用，一次还原持久引用和助手消息中的协议内容块。
      *
-     * @param jdbc 读取连接
+     * @param jdbc 读取使用的连接
      * @param replyId 回复 ID
+     * @param requestId 生成该回复的模型请求 ID
      * @param content 含工具占位的有序内容
-     * @return 复原的助手消息
-     * @throws SQLException 工具指令无法读取
+     * @return 完整回复及其有序调用引用
+     * @throws SQLException 调用查询失败或参数 JSON 无法解析
+     * @throws IllegalStateException 回复内容无效或占位缺少工具记录
      */
-    private Message readReplyMessage(Connection jdbc, String replyId, String content) throws SQLException {
-        var blocks = new java.util.HashMap<Integer, ToolCallBlock>();
-        try (PreparedStatement find = jdbc.prepareStatement(
-                "SELECT block_index, provider_call_id, tool_name, arguments_json FROM agent_tool_calls"
-                        + " WHERE model_reply_id = ?")) {
+    private static StoredModelReply readReply(Connection jdbc, String replyId, String requestId, String content)
+            throws SQLException {
+        List<ToolCall> calls = new ArrayList<>();
+        Map<Integer, ToolCallBlock> blocks = new HashMap<>();
+        try (PreparedStatement find = jdbc.prepareStatement("""
+                SELECT id, model_reply_id, block_index, provider_call_id, tool_name, arguments_json
+                FROM agent_tool_calls
+                WHERE model_reply_id = ?
+                ORDER BY block_index
+                """)) {
             find.setString(1, replyId);
             try (ResultSet rows = find.executeQuery()) {
                 while (rows.next()) {
-                    blocks.put(rows.getInt("block_index"), new ToolCallBlock(rows.getString("provider_call_id"),
+                    ToolCall call = mapToolCall(rows);
+                    calls.add(call);
+                    blocks.put(call.blockIndex(), new ToolCallBlock(rows.getString("provider_call_id"),
                             rows.getString("tool_name"), (ObjectNode) JSON.readTree(rows.getString("arguments_json"))));
                 }
-            } catch (com.fasterxml.jackson.core.JsonProcessingException failure) {
+            } catch (JsonProcessingException failure) {
                 throw new SQLException("工具调用参数无法读取 " + replyId, failure);
             }
         }
-        return ModelJson.readReplyContent(content, blocks);
+        Message message = ModelJson.readReplyContent(content, blocks);
+        return new StoredModelReply(replyId, requestId, message, calls);
     }
 
     /**
@@ -861,28 +872,6 @@ public final class SqliteDatabase implements AutoCloseable {
             find.setString(1, sandboxId);
             try (ResultSet rows = find.executeQuery()) {
                 return rows.next() ? Optional.of(mapSandboxRegistration(rows)) : Optional.empty();
-            }
-        }
-    }
-
-    /**
-     * 读取一个模型回复的全部调用引用。
-     *
-     * @param jdbc 读取使用的连接
-     * @param replyId 模型回复 ID
-     * @return 按内容块下标排列的调用引用，回复没有调用块时为空列表
-     * @throws SQLException 查询失败
-     */
-    List<ToolCall> toolCallsOf(Connection jdbc, String replyId) throws SQLException {
-        try (PreparedStatement find = jdbc
-                .prepareStatement("SELECT * FROM agent_tool_calls WHERE model_reply_id = ? ORDER BY block_index")) {
-            find.setString(1, replyId);
-            try (ResultSet rows = find.executeQuery()) {
-                List<ToolCall> calls = new ArrayList<>();
-                while (rows.next()) {
-                    calls.add(mapToolCall(rows));
-                }
-                return calls;
             }
         }
     }

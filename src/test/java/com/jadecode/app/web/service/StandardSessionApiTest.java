@@ -28,7 +28,6 @@ import com.jadecode.harness.storage.ExecutionStore.MessageAcceptance;
 import com.jadecode.harness.storage.ExecutionStore.MessageReceipt;
 import com.jadecode.harness.storage.HistoryReader;
 import com.jadecode.harness.storage.HistoryReader.Evidence;
-import com.jadecode.harness.storage.HistoryReader.ModelTurn;
 import com.jadecode.harness.storage.HistoryReader.SessionHistory;
 import com.jadecode.harness.storage.SqliteDatabase;
 import com.jadecode.harness.storage.StateConflictException;
@@ -316,11 +315,6 @@ class StandardSessionApiTest {
 
         @Override
         public void markCopyCleaned(String verificationId) {
-        }
-
-        @Override
-        public List<ModelTurn> readHistory(String verificationId) {
-            return List.of();
         }
 
         @Override

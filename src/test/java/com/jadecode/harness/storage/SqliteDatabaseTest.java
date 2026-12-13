@@ -7,6 +7,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.jadecode.harness.model.ContentBlock.TextBlock;
+import com.jadecode.harness.model.ContentBlock.ThinkingBlock;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
 import com.jadecode.harness.model.Message;
 import com.jadecode.harness.model.ModelInput;
@@ -18,6 +20,7 @@ import com.jadecode.harness.session.SessionMessage;
 import com.jadecode.harness.storage.ExecutionStore.MessageReceipt;
 import com.jadecode.harness.storage.ExecutionStore.ModelProgress;
 import com.jadecode.harness.storage.ExecutionStore.ToolProgress;
+import com.jadecode.harness.storage.HistoryReader.Evidence;
 import com.jadecode.harness.storage.HistoryReader.SessionHistory;
 import com.jadecode.harness.tool.ToolCall;
 import java.nio.file.Files;
@@ -109,51 +112,121 @@ class SqliteDatabaseTest {
     }
 
     /**
-     * 同一版本重新打开数据库后，已提交的 run、输入快照、模型回复和工具断点仍可读取。
+     * 核对回复和工具断点重开后仍保留内容、证据以及原块下标，尚未回复的请求保持为空。
      *
      * @throws Exception 建库、写入或重新打开失败
      */
     @Test
     void reopenedDatabaseReadsCommittedRunSnapshotsAndBreakpoints() throws Exception {
         Path databaseFile = folder.resolve("store.db");
-        Path workspace = folder.resolve("workspace");
-        Files.createDirectories(workspace);
+        Path workspace = Files.createDirectories(folder.resolve("workspace"));
         ModelInput input = new ModelInput(
                 new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64, Optional.empty()),
                 "固定输入", List.of(), List.of());
+        var nodes = JsonNodeFactory.instance;
+        String replyId = "reply-run-1-t2";
+        var text = new StoredModelReply("reply-run-1-t1", "mr-run-1-t1",
+                new Message(Message.Role.ASSISTANT, List.of(new TextBlock("开始检查")), Optional.empty()), List.of());
+        var mixed = new StoredModelReply(replyId, "mr-run-1-t2", new Message(Message.Role.ASSISTANT,
+                List.of(new ThinkingBlock(nodes.objectNode().put("text", "先读取文件")),
+                        new ToolCallBlock("provider-read", "read_file", nodes.objectNode().put("path", "notes.txt")),
+                        new TextBlock("继续检查"),
+                        new ToolCallBlock("provider-list", "list_files", nodes.objectNode().put("path", "."))),
+                Optional.empty()),
+                List.of(new ToolCall("stored-read", replyId, 1),
+                        new ToolCall("stored-list", replyId, 3)));
         String sessionId;
         String runId;
+        List<Evidence<StoredModelReply>> committed;
         try (SqliteDatabase database = SqliteDatabase.open(databaseFile)) {
             ExecutionStore store = database.executionStore();
             Session session = TaskSessions.create(database, workspace);
             sessionId = session.id();
-            MessageReceipt receipt = (MessageReceipt) store.acceptUserMessage(session.id(), "request-1",
+            MessageReceipt receipt = (MessageReceipt) store.acceptUserMessage(sessionId, "request-1",
                     "读取 notes.txt。", 8);
             runId = receipt.runId();
             assertEquals(ExecutionStore.StartResult.STARTED, store.tryStartRun(runId));
             SessionMessage message = store.readPendingExecutorMessages(runId).getFirst();
-            store.saveExecutorTurn(new ModelRequest("mr-run-1-t1", runId, Optional.empty(), 1, input),
+            store.saveExecutorTurn(new ModelRequest(text.requestId(), runId, Optional.empty(), 1, input),
                     List.of(message.id()), Optional.empty(), Optional.empty());
-            Message reply = new Message(Message.Role.ASSISTANT, List.of(new ToolCallBlock("provider-read", "read_file",
-                    JsonNodeFactory.instance.objectNode().put("path", "notes.txt"))), Optional.empty());
-            ModelAttemptFixture.saveReply(database, new StoredModelReply("reply-run-1-t1", "mr-run-1-t1", reply,
-                    List.of(new ToolCall("call-run-1-t1-b0", "reply-run-1-t1", 0))), Optional.empty());
+            ModelAttemptFixture.saveReply(database, text, Optional.empty());
+            store.saveExecutorTurn(new ModelRequest(mixed.requestId(), runId, Optional.empty(), 2, input),
+                    List.of(), Optional.empty(), Optional.empty());
+            ModelAttemptFixture.saveReply(database, mixed, Optional.empty());
+            store.saveExecutorTurn(new ModelRequest("mr-run-1-t3", runId, Optional.empty(), 3, input),
+                    List.of(), Optional.empty(), Optional.empty());
+            assertTrue(store.readTurnProgress("mr-run-1-t3").orElseThrow().reply().isEmpty());
+            var turns = database.historyReader().readHistory(sessionId).orElseThrow().turns();
+            committed = List.of(turns.get(0).reply().orElseThrow(), turns.get(1).reply().orElseThrow());
+            assertEquals(List.of(text, mixed), committed.stream().map(Evidence::value).toList());
+            assertTrue(committed.get(0).sequence() < committed.get(1).sequence());
         }
         try (SqliteDatabase reopened = SqliteDatabase.open(databaseFile)) {
             ExecutionStore store = reopened.executionStore();
             assertEquals(Run.Status.RUNNING, store.findRun(runId).orElseThrow().run().status());
-            ModelProgress progress = store.readTurnProgress("mr-run-1-t1").orElseThrow();
-            assertEquals(1, progress.request().turnNumber());
+            ModelProgress progress = store.readTurnProgress(mixed.requestId()).orElseThrow();
+            assertEquals(2, progress.request().turnNumber());
             assertEquals(input, progress.request().input());
-            assertEquals(1, progress.reply().orElseThrow().toolCalls().size());
-            List<ToolProgress> tools = store.readToolProgress("reply-run-1-t1");
-            assertEquals(1, tools.size());
-            assertEquals("call-run-1-t1-b0", tools.getFirst().call().id());
-            assertTrue(tools.getFirst().attempts().isEmpty());
-            assertTrue(tools.getFirst().result().isEmpty());
+            assertEquals(mixed, progress.reply().orElseThrow());
+            assertTrue(store.readToolProgress(text.id()).isEmpty());
+            List<ToolProgress> tools = store.readToolProgress(replyId);
+            assertEquals(mixed.toolCalls(), tools.stream().map(ToolProgress::call).toList());
+            assertTrue(tools.stream().allMatch(tool -> tool.attempts().isEmpty() && tool.result().isEmpty()));
             SessionHistory history = reopened.historyReader().readHistory(sessionId).orElseThrow();
             assertEquals(1, history.runs().size());
-            assertEquals(1, history.turns().size());
+            assertEquals(3, history.turns().size());
+            assertEquals(committed, List.of(history.turns().get(0).reply().orElseThrow(),
+                    history.turns().get(1).reply().orElseThrow()));
+            assertTrue(history.turns().getLast().reply().isEmpty());
+            assertTrue(store.readTurnProgress("mr-run-1-t3").orElseThrow().reply().isEmpty());
+        }
+    }
+
+    /**
+     * 直接损坏已提交的调用表，确认重开后原回复的参数解析错误和缺失占位指令仍可区分。
+     *
+     * @throws Exception 写入或重开测试数据库失败
+     */
+    @Test
+    void reopenedReplyRejectsMalformedArgumentsAndMissingPlaceholderTarget() throws Exception {
+        Path databaseFile = folder.resolve("corrupt.db");
+        Path workspace = Files.createDirectories(folder.resolve("workspace"));
+        String requestId = "request-with-tool";
+        String replyId = "reply-with-tool";
+        try (SqliteDatabase database = SqliteDatabase.open(databaseFile)) {
+            ExecutionStore store = database.executionStore();
+            Session session = TaskSessions.create(database, workspace);
+            MessageReceipt receipt = (MessageReceipt) store.acceptUserMessage(session.id(), "request", "读取文件", 8);
+            assertEquals(ExecutionStore.StartResult.STARTED, store.tryStartRun(receipt.runId()));
+            ModelInput input = new ModelInput(
+                    new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64, Optional.empty()),
+                    "固定输入", List.of(), List.of());
+            store.saveExecutorTurn(new ModelRequest(requestId, receipt.runId(), Optional.empty(), 1, input),
+                    List.of(receipt.messageId()), Optional.empty(), Optional.empty());
+            var arguments = JsonNodeFactory.instance.objectNode().put("path", "notes.txt");
+            Message message = new Message(Message.Role.ASSISTANT,
+                    List.of(new ToolCallBlock("provider-read", "read_file", arguments)), Optional.empty());
+            ModelAttemptFixture.saveReply(database,
+                    new StoredModelReply(replyId, requestId, message, List.of(new ToolCall("stored-read", replyId, 0))),
+                    Optional.empty());
+        }
+        try (Connection jdbc = DriverManager.getConnection("jdbc:sqlite:" + databaseFile);
+                Statement statement = jdbc.createStatement()) {
+            assertEquals(1, statement.executeUpdate("UPDATE agent_tool_calls SET arguments_json = '{'"));
+        }
+        try (SqliteDatabase reopened = SqliteDatabase.open(databaseFile)) {
+            StorageException failure = assertThrows(StorageException.class,
+                    () -> reopened.executionStore().readTurnProgress(requestId));
+            assertEquals("工具调用参数无法读取 " + replyId, failure.getCause().getMessage());
+        }
+        try (Connection jdbc = DriverManager.getConnection("jdbc:sqlite:" + databaseFile);
+                Statement statement = jdbc.createStatement()) {
+            assertEquals(1, statement.executeUpdate("DELETE FROM agent_tool_calls"));
+        }
+        try (SqliteDatabase reopened = SqliteDatabase.open(databaseFile)) {
+            IllegalStateException failure = assertThrows(IllegalStateException.class,
+                    () -> reopened.executionStore().readTurnProgress(requestId));
+            assertEquals("回复工具占位缺少对应记录", failure.getMessage());
         }
     }
 

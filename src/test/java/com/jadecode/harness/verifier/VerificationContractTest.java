@@ -22,6 +22,8 @@ import com.jadecode.harness.session.Run;
 import com.jadecode.harness.session.Session;
 import com.jadecode.harness.session.SessionMessage;
 import com.jadecode.harness.storage.ExecutionStore.MessageReceipt;
+import com.jadecode.harness.storage.HistoryReader.ModelTurn;
+import com.jadecode.harness.storage.SqliteDatabase;
 import com.jadecode.harness.tool.ToolResult;
 import com.jadecode.harness.verifier.VerificationCoordinator.CompletionDecision;
 import com.jadecode.harness.verifier.VerificationStore.VerificationReport;
@@ -126,7 +128,7 @@ class VerificationContractTest {
     }
 
     /**
-     * 验收期间收到新目标，旧候选通过或退回都只留在旧验收历史，新回复按新目标重新送验。
+     * 验收期间替换目标时归档旧报告。重开数据库后，同一 Run 两次验收的历史仍按验收 ID 隔离。
      *
      * @param passed 旧目标验收是否通过
      * @throws Exception 测试目录、执行调度或数据库操作失败
@@ -134,6 +136,10 @@ class VerificationContractTest {
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = { true, false })
     void changedGoalArchivesOldReportAndVerifiesTheNextReply(boolean passed) throws Exception {
+        String oldId;
+        String currentId;
+        List<ModelTurn> oldHistory;
+        List<ModelTurn> currentHistory;
         try (VerificationFixture fixture = new VerificationFixture(folder, Map.of())) {
             Session session = fixture.createSession();
             MessageReceipt first = (MessageReceipt) fixture.store()
@@ -162,6 +168,23 @@ class VerificationContractTest {
             assertEquals(replyId, current.executorFinalReplyId());
             assertEquals(second.messageId(), current.goalMessageId());
             assertEquals("新目标", current.goal());
+            oldId = old.id();
+            currentId = current.id();
+            oldHistory = fixture.history().readVerifierHistory(oldId);
+            assertEquals(1, oldHistory.size());
+            assertEquals(Optional.of(oldId), oldHistory.getFirst().verificationId());
+            assertEquals(result, oldHistory.getFirst().results().getFirst().value());
+            assertTrue(fixture.history().readVerifierHistory(currentId).isEmpty());
+            fixture.seedVerifierReport(run, currentId, 1, "report-new-first", true);
+            fixture.seedVerifierReport(run, currentId, 2, "report-new-second", true);
+            currentHistory = fixture.history().readVerifierHistory(currentId);
+            assertEquals(List.of(1L, 2L), currentHistory.stream().map(ModelTurn::turnNumber).toList());
+            assertTrue(currentHistory.stream().allMatch(turn -> turn.verificationId().equals(Optional.of(currentId))));
+            assertTrue(currentHistory.stream().allMatch(turn -> turn.results().isEmpty()));
+        }
+        try (SqliteDatabase reopened = SqliteDatabase.open(folder.resolve("store.db"))) {
+            assertEquals(oldHistory, reopened.historyReader().readVerifierHistory(oldId));
+            assertEquals(currentHistory, reopened.historyReader().readVerifierHistory(currentId));
         }
     }
 

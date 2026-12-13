@@ -7,7 +7,6 @@ import com.jadecode.harness.model.StoredModelReply;
 import com.jadecode.harness.session.Run;
 import com.jadecode.harness.storage.ExecutionStore.ModelProgress;
 import com.jadecode.harness.storage.HistoryReader.Evidence;
-import com.jadecode.harness.storage.HistoryReader.ModelTurn;
 import com.jadecode.harness.storage.SqliteDatabase.RunRow;
 import com.jadecode.harness.storage.SqliteExecutionStore.ToolCallSite;
 import com.jadecode.harness.tool.ToolCall;
@@ -373,20 +372,6 @@ public final class SqliteVerificationStore implements VerificationStore {
             }
             return null;
         });
-    }
-
-    /**
-     * 按单次正式验收读取其独立模型历史。
-     *
-     * @param verificationId 正式验收 ID
-     * @return 该次验收的模型请求、回复和工具结果
-     * @throws NoSuchElementException 验收不存在
-     */
-    @Override
-    public List<ModelTurn> readHistory(String verificationId) {
-        Objects.requireNonNull(verificationId, "verificationId");
-        requireVerificationExists(verificationId);
-        return new SqliteHistoryReader(database).readVerifierHistory(verificationId);
     }
 
     /**
@@ -829,19 +814,6 @@ public final class SqliteVerificationStore implements VerificationStore {
                         rows.getString("copy_state"));
             }
         }
-    }
-
-    /**
-     * 确认验收存在。
-     *
-     * @param verificationId 正式验收 ID
-     * @throws NoSuchElementException 验收不存在
-     */
-    private void requireVerificationExists(String verificationId) {
-        database.read(db -> {
-            requireVerificationExists(db.jdbc(), verificationId);
-            return null;
-        });
     }
 
     /**
