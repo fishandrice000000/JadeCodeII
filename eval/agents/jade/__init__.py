@@ -61,11 +61,13 @@ class JadeAgent:
 
 
 class JadeTrial:
-    def __init__(self, agent, case, archive, workspace, db, process, address):
+    def __init__(self, agent, case, archive, workspace, db, process, address, *, task=None, resume_session=None,
+                 prior_runs=()):
         self.agent, self.case, self.archive, self.workspace = agent, case, archive, workspace
         self.db, self.process, self.address = db, process, address
-        self.task = None
-        self.ids = set()
+        self.task = task
+        self.resume_session = resume_session
+        self.ids = set(prior_runs)
         self.observer = None
         if agent.run_timeout is None:
             activity = {"trialId": archive.name}
@@ -78,16 +80,26 @@ class JadeTrial:
             self.observer.session = number
         entry = {"number": number}
         path = self.archive / f"session-{number}.json"
-        task = ({"existingTaskId": self.task} if self.task else
-                {"newTask": {"goal": self.case["goal"], "constraints": self.case.get("constraints", [])}})
-        session = service.create_session(self.address, self.workspace, task, self.db, entry,
-                                         lambda: write_json(path, entry))
+        if self.resume_session and self.resume_session[0] == number:
+            identifier = self.resume_session[1]
+            matches = [row for row in service.workspace_sessions(self.db, self.workspace)
+                       if row["sessionId"] == identifier]
+            if len(matches) != 1:
+                raise ValueError("当前工作区无法唯一确认待续接的原 Session")
+            session = matches[0]
+            entry["receiptSource"] = "checkpoint"
+        else:
+            task = ({"existingTaskId": self.task} if self.task else
+                    {"newTask": {"goal": self.case["goal"], "constraints": self.case.get("constraints", [])}})
+            session = service.create_session(self.address, self.workspace, task, self.db, entry,
+                                             lambda: write_json(path, entry))
         if self.task and self.task != session["taskId"]:
             raise ValueError("Jade returned a different Task for the continuation")
         self.task = session["taskId"]
         entry.update(session)
         write_json(path, entry)
-        service.request(self.address, "PUT", f"/sessions/{session['sessionId']}/mode", {"mode": "YOLO"})
+        if entry.get("receiptSource") != "checkpoint":
+            service.request(self.address, "PUT", f"/sessions/{session['sessionId']}/mode", {"mode": "YOLO"})
         active = JadeSession(self, session["sessionId"])
         yield active
         if number == self.case.get("publishAfterSession") and active.last:
