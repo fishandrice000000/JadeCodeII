@@ -61,7 +61,7 @@ def record_build(output, image, sandbox_image):
         "driverSha256": driver_digest(),
         "experimentSources": {p.relative_to(ROOT).as_posix(): file_digest(p) for p in sorted([
             *HERE.glob("*.py"), *(EVAL / "cases/sandbox-sdk").glob("*.py"), EVAL / "java/SandboxPoolGc.java", EVAL / "testing/fixtures.py",
-            EVAL / "reports/sandbox_pool.py", ROOT / JAVA / "tool/SessionSandbox.java",
+            ROOT / JAVA / "tool/SessionSandbox.java",
             ROOT / JAVA / "storage/ExecutorEnvironmentStore.java"])},
         "patches": {p.name: file_digest(p) for p in sorted(HERE.glob("*.patch"))},
         "workerImage": image, "sandboxImage": sandbox_image,

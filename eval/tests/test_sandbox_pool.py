@@ -4,14 +4,28 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from eval.engine.files import file_digest, write_json
+from eval.engine.files import ROOT, driver_digest, file_digest, read_json, write_json
+from eval.experiments.sandbox_pool import build
 from eval.experiments.sandbox_pool.__main__ import schedule
 from eval.experiments.sandbox_pool.workload import SCENARIOS, SDK, TOOLS, check_contract, workload
-from eval.reports.sandbox_pool import summarize
+from eval.experiments.sandbox_pool.report import summarize
 
 
 class SandboxPoolTest(unittest.TestCase):
+    def test_report_belongs_only_to_pool_build(self):
+        report = build.HERE / "report.py"
+        baseline = driver_digest()
+        with patch("eval.engine.files.file_digest",
+                   side_effect=lambda path: "changed" if path == report else file_digest(path)):
+            self.assertEqual(driver_digest(), baseline)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(build.subprocess, "check_output", return_value="test"):
+            output = Path(tmp)
+            build.record_build(output, "worker", "sandbox")
+            sources = read_json(output / "build.json")["experimentSources"]
+            self.assertEqual(sources[report.relative_to(ROOT).as_posix()], file_digest(report))
+
     def test_sdk_and_locality_denominators(self):
         runs = workload("sdk")
         self.assertEqual([0, 1, 2, 0, 1, 2], [r.session for r in runs])

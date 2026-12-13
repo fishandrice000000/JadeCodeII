@@ -2,7 +2,7 @@
 import statistics
 
 from eval.engine.files import file_digest, read_json, write_json
-from eval.experiments.sandbox_pool.workload import TOOLS
+from .workload import TOOLS
 
 
 def summarize(directory):

@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from eval.engine.files import write_json
-from eval.reports.sandbox_pool import summarize
+from .report import summarize
 from .build import STRATEGIES, build_variants, record_build
 from .trial import run_arm
 from .workload import SCENARIOS, TOOLS

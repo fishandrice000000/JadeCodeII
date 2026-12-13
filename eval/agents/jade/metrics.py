@@ -20,11 +20,11 @@ def snapshot(source, destination):
         live.backup(saved)
 
 
-def snapshot_after_exit(source, destination, *, preserve_raw=True):
-    """服务退出后保留原始文件，允许 SQLite 在临时副本上恢复热日志。"""
+def snapshot_after_exit(source, destination):
+    """服务退出后备份数据库。存在旁文件时保留现场，在临时副本上恢复热日志。"""
     sidecars = [source.with_name(source.name + suffix) for suffix in ("-journal", "-wal", "-shm")]
     files = [source, *(path for path in sidecars if path.is_file())]
-    if not preserve_raw and len(files) == 1:
+    if len(files) == 1:
         snapshot(source, destination)
         return
     raw = destination.with_suffix(".raw")
@@ -196,20 +196,6 @@ def read_token_usage(db):
         "byAttemptKind": token_usage_groups(attempts, ("kind",)),
         "executorBoundaries": token_usage_groups(
             (attempt for attempt in attempts if attempt["boundary"] is not None), ("boundary",)),
-    }
-
-
-def batch_token_usage(reports):
-    """汇总各试次的加法项。各组的命中率均从对应的合格 token 复算。"""
-    return {
-        "total": token_usage_totals(report["total"] for report in reports),
-        "byProviderModelPurpose": token_usage_groups(
-            (group for report in reports for group in report["byProviderModelPurpose"]),
-            ("provider", "model", "purpose")),
-        "byAttemptKind": token_usage_groups(
-            (group for report in reports for group in report["byAttemptKind"]), ("kind",)),
-        "executorBoundaries": token_usage_groups(
-            (group for report in reports for group in report["executorBoundaries"]), ("boundary",)),
     }
 
 

@@ -54,7 +54,7 @@ class JadeAgent:
                     if db.is_file():
                         try:
                             trace = archive / "trace.sqlite"
-                            metrics.snapshot_after_exit(db, trace, preserve_raw=False)
+                            metrics.snapshot_after_exit(db, trace)
                             write_json(archive / "metrics.json", metrics.collect(trace))
                         finally:
                             service.remove_sandbox_registrations(db, log)
@@ -91,7 +91,7 @@ class JadeTrial:
         active = JadeSession(self, session["sessionId"])
         yield active
         if number == self.case.get("publishAfterSession") and active.last:
-            gate = service.observe_publication(self.db, [active.last], self.agent.publication_timeout)
+            gate = service.observe_publication(self.db, active.last, self.agent.publication_timeout)
             write_json(self.archive / f"publication-{number}.json", gate)
             if gate["status"] != "COVERED":
                 raise RuntimeError("Required Task evidence was not published")

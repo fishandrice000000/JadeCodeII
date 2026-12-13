@@ -155,23 +155,22 @@ def send_message(process, address, database, receipt, body, persist):
     raise ReceiptUnconfirmed("重复原受理请求后仍无法从回执或数据库确认消息") from failure
 
 
-def observe_publication(database, runs, seconds):
+def observe_publication(database, run, seconds):
     """在独立时限内等待已完成 Session 的证据被发布版本覆盖。"""
     started = time.monotonic()
     with closing(metrics.open_trace(database)) as db:
-        targets = [(run["sessionId"], metrics.evidence_end(db, run["runId"])) for run in runs]
+        session = run["sessionId"]
+        cutoff = metrics.evidence_end(db, run["runId"])
+        if cutoff is None:
+            return {"observedMs": round((time.monotonic() - started) * 1000),
+                    "coverage": [], "status": "NO_EVIDENCE"}
         while True:
-            coverage = [{"sessionId": session, "targetEvidence": cutoff,
-                         **metrics.task_coverage(db, session, cutoff)}
-                        for session, cutoff in targets if cutoff is not None]
+            coverage = metrics.task_coverage(db, session, cutoff)
             elapsed = time.monotonic() - started
-            covered = all(item["coveredTarget"] for item in coverage)
-            if covered or elapsed >= seconds:
-                status = "NO_EVIDENCE"
-                if coverage:
-                    status = "COVERED" if covered else "UNOBSERVED"
-                return {"observedMs": round(elapsed * 1000), "coverage": coverage,
-                        "status": status}
+            if coverage["coveredTarget"] or elapsed >= seconds:
+                return {"observedMs": round(elapsed * 1000),
+                        "coverage": [{"sessionId": session, "targetEvidence": cutoff, **coverage}],
+                        "status": "COVERED" if coverage["coveredTarget"] else "UNOBSERVED"}
             time.sleep(min(0.2, seconds - elapsed))
 
 

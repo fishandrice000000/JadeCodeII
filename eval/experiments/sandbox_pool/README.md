@@ -37,7 +37,7 @@ python3 -m eval.experiments.sandbox_pool report eval/results/pool-full
 | [逐次删除](per-call.patch)、[Session 隔离](session.patch) | 两个可审阅的对照差异。逐次删除只处理本次外部容器，Session 组给外部归属键增加 Session ID。Task 组沿用当前实现。所有策略使用同一套目录授权、停机及物理身份检查。 |
 | [可信镜像选择](probe-image.patch)与[Worker 计时](worker.patch) | 三组使用同一份按镜像 ID 固定的探针，时间戳和只读核对结果进入本次调用的结构化工具结果正文。源码补丁只应用于独立构建目录，构建探针镜像不替换服务镜像标签。 |
 | [工作负载](workload.py)、[服务试次](trial.py)、[证据核验](evidence.py) | 生成固定回复，提交消息及目录授权，关联原生 Run 和工具回执，核对工作区、时钟及 Docker 事件。 |
-| [配对报告](../../reports/sandbox_pool.py)与[离线测试](../../tests/test_sandbox_pool.py) | 核对证据摘要、配对编号及工作负载，再计算组别中位数、配对差值中位数与更快场数。 |
+| [配对报告](report.py)与[离线测试](../../tests/test_sandbox_pool.py) | 核对证据摘要、配对编号及工作负载，再计算组别中位数、配对差值中位数与更快场数。 |
 | [包入口说明](__init__.py) | 标识本专项实验包。 |
 
 批次根目录的 `plan.json` 保存预定的每个场次，`build.json` 保存版本、源码与补丁摘要和镜像 ID。场次的 `model.json`、`workload.json`、逐条消息和 `trace.sqlite` 记录输入、授权与服务执行。SDK 场另存通过宿主检查的 `adapter.py` 和 `grader.log`，使用[版本化的 SDK 题目](../../cases/sandbox-sdk/README.md)。从 `calls.json` 可回查每次调用的 Docker ID、代次和时刻。用 `events.json` 对应物理生命周期，再看 `result.json` 的单场指标。离线 `report` 重新生成 `summary.json`，未完成的批次标记为 `INCOMPLETE`，缺少一侧的配对不进入相应比较。
