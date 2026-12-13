@@ -32,7 +32,6 @@ import com.jadecode.harness.model.ScriptedModelAdapter;
 import com.jadecode.harness.model.StoredModelReply;
 import com.jadecode.harness.model.TokenUsage;
 import com.jadecode.harness.runtime.AgentLoop.Execution;
-import com.jadecode.harness.runtime.AgentRole;
 import com.jadecode.harness.storage.SqliteDatabase;
 import com.jadecode.harness.tool.ToolCall;
 import com.jadecode.harness.tool.ToolResult;
@@ -104,9 +103,11 @@ class StandardContextCompactorTest {
             // 摘要输入固定为旧摘要与新增的完整 turn 前缀，保留最近两个完整 turn
             ModelRequest request = adapter.requests().getFirst();
             assertEquals("compact-session-1-mr-run-1-t4", request.id());
-            assertEquals(fixture.settings().modelOptions().base().provider(), request.input().options().provider());
-            assertEquals(fixture.settings().modelOptions().base().model(), request.input().options().model());
-            assertEquals(fixture.settings().modelOptions().base().providerSessionId(),
+            assertEquals(fixture.settings().executor().modelOptions().base().provider(),
+                    request.input().options().provider());
+            assertEquals(fixture.settings().executor().modelOptions().base().model(),
+                    request.input().options().model());
+            assertEquals(fixture.settings().executor().modelOptions().base().providerSessionId(),
                     request.input().options().providerSessionId());
             assertEquals(ContextExecutionFixture.SUMMARY_OUTPUT_TOKENS, request.input().options().maxOutputTokens());
             assertTrue(request.input().tools().isEmpty());
@@ -431,12 +432,12 @@ class StandardContextCompactorTest {
             assertThrows(IllegalArgumentException.class, () -> compactor.compact(run.execution(), 0));
             Execution verifier = new Execution(run.execution().sessionId(), run.run().id(),
                     Optional.of("verification-1"), fixture.workspace(), 8, fixture.workspace(),
-                    fixture.settings().toolCatalog(AgentRole.EXECUTOR));
+                    fixture.settings().verifier());
             assertThrows(NoSuchElementException.class, () -> compactor.compact(verifier, 1));
             assertThrows(IllegalArgumentException.class,
                     () -> new StandardContextCompactor(fixture.history(), fixture.summaries(),
                             new ModelCalls(adapter, fixture.database().modelAttemptStore()),
-                            fixture.settings().modelOptions(), ContextExecutionFixture.SUMMARY_OUTPUT_TOKENS,
+                            ContextExecutionFixture.SUMMARY_OUTPUT_TOKENS,
                             "压缩", LIMITS, -1));
         }
     }
@@ -468,7 +469,7 @@ class StandardContextCompactorTest {
             Limits limits, int retainedCompleteTurns) {
         return new StandardContextCompactor(fixture.history(), fixture.summaries(),
                 new ModelCalls(adapter, fixture.database().modelAttemptStore()),
-                fixture.settings().modelOptions(), ContextExecutionFixture.SUMMARY_OUTPUT_TOKENS,
+                ContextExecutionFixture.SUMMARY_OUTPUT_TOKENS,
                 ContextExecutionFixture.SUMMARY_INSTRUCTIONS, limits, retainedCompleteTurns);
     }
 

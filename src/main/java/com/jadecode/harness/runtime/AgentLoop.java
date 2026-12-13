@@ -1,7 +1,7 @@
 package com.jadecode.harness.runtime;
 
 import com.jadecode.harness.model.ModelAdapter.StreamUpdate;
-import com.jadecode.harness.tool.ToolCatalog;
+import com.jadecode.harness.runtime.AgentRuntimeSettings.RoleSettings;
 import java.nio.file.Path;
 import java.util.Objects;
 import java.util.Optional;
@@ -43,13 +43,13 @@ public interface AgentLoop {
      * @param workingDirectory Executor 使用 Workspace，Verifier 使用已登记的验收副本
      * @param replyLimit 当前角色的完整回复额度，恢复时沿用已保存的值
      * @param workspace 原 Session 的 Workspace，用于按项目查找预授权命令和重映射副本缓存
-     * @param toolCatalog 当前角色提供给模型的工具目录和验收动作分派入口
+     * @param roleSettings Runtime 为当前执行选定的角色设置
      */
     record Execution(String sessionId, String runId, Optional<String> verificationId, Path workingDirectory,
-            int replyLimit, Path workspace, ToolCatalog toolCatalog) {
+            int replyLimit, Path workspace, RoleSettings roleSettings) {
 
         /**
-         * 保存一段循环使用的角色、历史和工具目录。
+         * 保存一段循环使用的角色设置、持久历史身份、工作目录和回复额度。
          *
          * @param sessionId 原 Session ID
          * @param runId 原 run ID
@@ -57,7 +57,7 @@ public interface AgentLoop {
          * @param workingDirectory Executor 使用 Workspace，Verifier 使用已登记的验收副本
          * @param replyLimit 当前角色的完整回复额度，恢复时沿用已保存的值
          * @param workspace 原 Session 的 Workspace
-         * @param toolCatalog 当前角色的工具目录
+         * @param roleSettings Runtime 为当前执行选定的角色设置
          * @throws IllegalArgumentException 回复额度小于一
          */
         public Execution {
@@ -66,7 +66,7 @@ public interface AgentLoop {
             Objects.requireNonNull(verificationId, "verificationId");
             Objects.requireNonNull(workingDirectory, "workingDirectory");
             Objects.requireNonNull(workspace, "workspace");
-            Objects.requireNonNull(toolCatalog, "toolCatalog");
+            Objects.requireNonNull(roleSettings, "roleSettings");
             if (replyLimit < 1) {
                 throw new IllegalArgumentException("Reply limit must be positive");
             }

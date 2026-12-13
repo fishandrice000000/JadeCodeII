@@ -12,7 +12,7 @@ import com.jadecode.app.LocalService.ModelSource;
 import com.jadecode.app.LocalService.Provider;
 import com.jadecode.app.LocalService.ScriptedModel;
 import com.jadecode.app.LocalService.Settings;
-import com.jadecode.harness.model.ExecutionModelOptions.RequestRole;
+import com.jadecode.app.ExecutionSettings.OutputLimits;
 import com.jadecode.harness.runtime.WorkspaceExecution;
 import com.jadecode.harness.tool.Sandbox.CacheMount;
 import java.io.IOException;
@@ -21,10 +21,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.EnumMap;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -169,9 +167,8 @@ public final class LocalServiceConfig {
         ArrayNode delays = node.putArray("stopRetryDelaysSeconds");
         execution.stopRetryDelays().forEach(delay -> delays.add(delay.toSeconds()));
         ObjectNode outputLimits = node.putObject("maxOutputTokens");
-        for (RequestRole role : RequestRole.values()) {
-            outputLimits.put(role.name().toLowerCase(Locale.ROOT), execution.maxOutputTokens().get(role));
-        }
+        outputLimits.put("executor", execution.maxOutputTokens().executor());
+        outputLimits.put("verifier", execution.maxOutputTokens().verifier());
         node.put("summaryOutputTokens", execution.summaryOutputTokens());
         node.put("toolResultExcerptChars", execution.toolResultExcerptChars());
         node.put("retainedCompleteTurns", execution.retainedCompleteTurns());
@@ -329,10 +326,10 @@ public final class LocalServiceConfig {
      *
      * @param node maxOutputTokens 对象
      * @param defaults 各请求用途的默认上限
-     * @return 应用显式覆盖后的完整映射
-     * @throws IllegalArgumentException 配置不是对象、存在未知用途或上限不是整数
+     * @return 应用显式覆盖后的两种角色上限
+     * @throws IllegalArgumentException 配置不是对象、存在未知字段或显式上限不是正整数
      */
-    private static Map<RequestRole, Integer> readOutputLimits(JsonNode node, Map<RequestRole, Integer> defaults) {
+    private static OutputLimits readOutputLimits(JsonNode node, OutputLimits defaults) {
         if (node == null) {
             return defaults;
         }
@@ -340,14 +337,9 @@ public final class LocalServiceConfig {
             throw new IllegalArgumentException("execution.maxOutputTokens 必须是 JSON 对象");
         }
         requireAllowed(node, Set.of("executor", "verifier"), "execution.maxOutputTokens");
-        Map<RequestRole, Integer> limits = new EnumMap<>(defaults);
-        for (RequestRole role : RequestRole.values()) {
-            String key = role.name().toLowerCase(Locale.ROOT);
-            if (node.has(key)) {
-                limits.put(role, optionalInt(node, key, 0));
-            }
-        }
-        return limits;
+        int executor = node.has("executor") ? optionalInt(node, "executor", 0) : defaults.executor();
+        int verifier = node.has("verifier") ? optionalInt(node, "verifier", 0) : defaults.verifier();
+        return new OutputLimits(executor, verifier);
     }
 
     /**

@@ -7,7 +7,6 @@ import com.jadecode.harness.context.ContextSummaryStore.SummaryAppendix;
 import com.jadecode.harness.model.ContentBlock;
 import com.jadecode.harness.model.ContentBlock.TextBlock;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
-import com.jadecode.harness.model.ExecutionModelOptions;
 import com.jadecode.harness.model.Message;
 import com.jadecode.harness.model.ModelAdapter.AttemptResult;
 import com.jadecode.harness.model.ModelAdapter.Failure;
@@ -72,9 +71,6 @@ public final class StandardContextCompactor implements ContextCompactor {
     /** 登记并发送摘要请求的入口。 */
     private final ModelCalls modelCalls;
 
-    /** 为当前角色派生供应商、模型与会话身份的配置。 */
-    private final ExecutionModelOptions roleOptions;
-
     /** 摘要回复独立使用的输出 token 上限。 */
     private final int summaryOutputTokens;
 
@@ -93,7 +89,6 @@ public final class StandardContextCompactor implements ContextCompactor {
      * @param history 读取已提交 History 的读取器
      * @param summaries 读取与发布摘要的存储
      * @param modelCalls 登记并发送摘要请求的入口
-     * @param roleOptions 用于派生当前角色请求路由的配置
      * @param summaryOutputTokens 摘要请求独立使用的输出 token 上限
      * @param instructions 摘要请求使用的专用系统指令
      * @param limits 摘要输入窗口与工具结果片段限制
@@ -101,14 +96,13 @@ public final class StandardContextCompactor implements ContextCompactor {
      * @throws IllegalArgumentException 输出上限、保留数或窗口限制不合要求
      */
     public StandardContextCompactor(HistoryReader history, ContextSummaryStore summaries, ModelCalls modelCalls,
-            ExecutionModelOptions roleOptions, int summaryOutputTokens, String instructions,
+            int summaryOutputTokens, String instructions,
             ContextAssembler.Limits limits, int retainedCompleteTurns) {
         this.history = Objects.requireNonNull(history, "history");
         this.summaries = Objects.requireNonNull(summaries, "summaries");
         this.modelCalls = Objects.requireNonNull(modelCalls, "modelCalls");
         this.instructions = Objects.requireNonNull(instructions, "instructions");
         this.limits = Objects.requireNonNull(limits, "limits");
-        this.roleOptions = Objects.requireNonNull(roleOptions, "roleOptions");
         if (summaryOutputTokens < 1) {
             throw new IllegalArgumentException("摘要输出上限必须为正数");
         }
@@ -217,7 +211,7 @@ public final class StandardContextCompactor implements ContextCompactor {
     }
 
     /**
-     * 组装专用系统指令及包含新增历史、可选旧正文和写作要求的单条用户消息。
+     * 沿用当前执行的模型路由和供应商会话身份，使用摘要专用输出上限、系统指令和历史材料。
      *
      * @param execution 摘要所属的 Executor 或 Verifier 执行
      * @param latest 最近已提交的摘要
@@ -244,7 +238,8 @@ public final class StandardContextCompactor implements ContextCompactor {
         body.append(focus).append("\n\n").append(SUMMARY_SECTIONS);
         Message message = new Message(Message.Role.USER, List.of(new TextBlock(body.toString())),
                 Optional.of(SessionMessage.Source.HARNESS));
-        ModelInput.Options role = roleOptions.forRole(execution.sessionId(), execution.verificationId());
+        ModelInput.Options role = execution.roleSettings().modelOptions()
+                .forRole(execution.sessionId(), execution.verificationId());
         ModelInput.Options options = new ModelInput.Options(role.provider(), role.model(), role.providerSessionId(),
                 summaryOutputTokens, role.reasoningEffort());
         return new ModelInput(options, system, List.of(message), List.of());

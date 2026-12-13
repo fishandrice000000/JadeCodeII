@@ -94,7 +94,8 @@ class SqliteVerificationStoreTest {
             assertThrows(IllegalStateException.class,
                     () -> fixture.store().saveExecutorTurn(new com.jadecode.harness.model.ModelRequest(requestId,
                             started.runId, Optional.empty(), 2,
-                            new com.jadecode.harness.model.ModelInput(fixture.settings().modelOptions().base(), "固定输入",
+                            new com.jadecode.harness.model.ModelInput(
+                                    fixture.settings().executor().modelOptions().base(), "固定输入",
                                     List.of(), List.of())),
                             List.of(), Optional.empty(), Optional.empty()));
             assertThrows(NoSuchElementException.class,

@@ -1,6 +1,7 @@
 package com.jadecode.harness.runtime;
 
 import com.jadecode.harness.model.ExecutionModelOptions;
+import com.jadecode.harness.runtime.AgentRuntimeSettings.RoleSettings;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -44,35 +45,37 @@ class AgentRuntimeSettingsTest {
                 new ToolCatalog.Entry(task, ToolRoute.TASK),
                 new ToolCatalog.Entry(VerificationTools.reportDefinition(), ToolRoute.SUBMIT_VERIFICATION_REPORT)));
 
-        assertDoesNotThrow(() -> settings(Map.of(AgentRole.EXECUTOR, executor, AgentRole.VERIFIER, report)));
+        assertDoesNotThrow(() -> settings(executor, report));
         assertThrows(IllegalArgumentException.class,
-                () -> settings(Map.of(AgentRole.EXECUTOR, executor)));
+                () -> settings(executor, null));
         assertThrows(IllegalArgumentException.class,
-                () -> settings(Map.of(AgentRole.VERIFIER, report)));
+                () -> settings(null, report));
         assertThrows(IllegalArgumentException.class,
-                () -> settings(Map.of(AgentRole.EXECUTOR, executor, AgentRole.VERIFIER, plainVerifier)));
+                () -> settings(executor, plainVerifier));
         assertThrows(IllegalArgumentException.class,
-                () -> settings(Map.of(AgentRole.EXECUTOR, reportOnExecutor, AgentRole.VERIFIER, report)));
-        assertDoesNotThrow(() -> settings(Map.of(AgentRole.EXECUTOR, taskOnExecutor, AgentRole.VERIFIER, report)));
+                () -> settings(reportOnExecutor, report));
+        assertDoesNotThrow(() -> settings(taskOnExecutor, report));
         assertThrows(IllegalArgumentException.class,
-                () -> settings(Map.of(AgentRole.EXECUTOR, taskWithWrongRoute, AgentRole.VERIFIER, report)));
+                () -> settings(taskWithWrongRoute, report));
         assertThrows(IllegalArgumentException.class,
-                () -> settings(Map.of(AgentRole.EXECUTOR, executor, AgentRole.VERIFIER, taskOnVerifier)));
+                () -> settings(executor, taskOnVerifier));
     }
 
     /**
-     * 用指定目录创建最小设置。
+     * 用指定目录创建最小设置，让角色设置缺失的情况交由 Runtime 设置校验。
      *
-     * @param catalogs 角色目录
+     * @param executor Executor 目录，缺失时为空
+     * @param verifier Verifier 目录，缺失时为空
      * @return 运行设置
      */
-    private static AgentRuntimeSettings settings(Map<AgentRole, ToolCatalog> catalogs) {
+    private static AgentRuntimeSettings settings(ToolCatalog executor, ToolCatalog verifier) {
+        ExecutionModelOptions options = new ExecutionModelOptions(
+                new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64, Optional.empty()),
+                "test-database");
+        var limits = new ContextAssembler.Limits(1000, 800, 100);
         return new AgentRuntimeSettings(8, 2,
-                new ExecutionModelOptions(
-                        new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64, Optional.empty()),
-                        "test-database", ExecutionModelOptions.uniformOutputLimits(64)),
-                "执行角色", new ContextAssembler.Limits(1000, 800, 100), new ContextAssembler.Limits(1000, 800, 100),
-                "test-image", Map.of(),
-                Duration.ofSeconds(30), 10, "验收角色", catalogs);
+                executor == null ? null : new RoleSettings("执行角色", limits, options, executor),
+                verifier == null ? null : new RoleSettings("验收角色", limits, options, verifier),
+                "test-image", Map.of(), Duration.ofSeconds(30), 10);
     }
 }

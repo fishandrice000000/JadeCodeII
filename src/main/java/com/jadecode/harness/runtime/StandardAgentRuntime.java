@@ -384,11 +384,13 @@ public final class StandardAgentRuntime implements AgentRuntime {
     }
 
     /**
-     * 从已提交断点驱动一个 run 的执行循环。
+     * 从已提交断点读取 Run 阶段，选定对应角色设置、工作目录和持久回复额度，再驱动执行循环。
      *
      * @param runId 待推进的 run ID
      * @return 本次推进停止的原因
      * @throws InterruptedException 模型、工具或环境操作中线程被中断
+     * @throws NoSuchElementException 指定的 Run 或其 Session 不存在
+     * @throws IllegalStateException 处于验收阶段但缺少在途验收
      */
     private StopReason driveLoop(String runId) throws InterruptedException {
         RunProgress progress = store.findRun(runId)
@@ -401,10 +403,10 @@ public final class StandardAgentRuntime implements AgentRuntime {
                     .orElseThrow(() -> new IllegalStateException("验收阶段缺少在途验收: " + runId));
             execution = new Execution(session.id(), runId, Optional.of(verification.id()),
                     verification.copy().directory(), verification.replyLimit(), session.workspace(),
-                    settings.toolCatalog(AgentRole.VERIFIER));
+                    settings.verifier());
         } else {
             execution = new Execution(session.id(), runId, Optional.empty(), session.workspace(),
-                    progress.executorReplyLimit(), session.workspace(), settings.toolCatalog(AgentRole.EXECUTOR));
+                    progress.executorReplyLimit(), session.workspace(), settings.executor());
         }
         return loop.run(execution, this::broadcastUpdate);
     }

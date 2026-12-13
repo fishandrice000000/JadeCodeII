@@ -12,12 +12,11 @@ import com.jadecode.harness.context.HarnessContextTools;
 import com.jadecode.harness.context.StandardContextAssembler;
 import com.jadecode.harness.context.StandardContextCompactor;
 import com.jadecode.harness.model.ExecutionModelOptions;
-import com.jadecode.harness.model.ExecutionModelOptions.RequestRole;
 import com.jadecode.harness.model.ModelAdapter;
 import com.jadecode.harness.model.ModelCalls;
 import com.jadecode.harness.model.ModelInput;
-import com.jadecode.harness.runtime.AgentRole;
 import com.jadecode.harness.runtime.AgentRuntimeSettings;
+import com.jadecode.harness.runtime.AgentRuntimeSettings.RoleSettings;
 import com.jadecode.harness.runtime.EnvironmentStopper;
 import com.jadecode.harness.runtime.StandardAgentLoop;
 import com.jadecode.harness.runtime.StandardAgentRuntime;
@@ -48,7 +47,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -278,8 +276,7 @@ public final class StandardLocalService implements LocalService {
             Files.createDirectories(settings.stateDirectory());
             Files.createDirectories(settings.verificationCopies());
             ExecutionSettings execution = settings.execution();
-            ServiceModel model = ServiceModel.create(settings.modelSource(),
-                    execution.maxOutputTokens().get(RequestRole.EXECUTOR));
+            ServiceModel model = ServiceModel.create(settings.modelSource());
             String defaultImage = sandbox.resolveImageIdentity(settings.defaultSandboxImage());
             Map<Path, WorkspaceExecution> workspaces = resolveWorkspaceImages(
                     normalizeWorkspaces(settings.workspaces()), sandbox);
@@ -303,8 +300,7 @@ public final class StandardLocalService implements LocalService {
             HarnessContextTools contextTools = new HarnessContextTools(database.historyReader());
             ModelBudgets budgets = ModelBudgets.derive(execution, settings.taskMaintenance(),
                     ServiceModel.TOKEN_LIMITS);
-            TaskMaintenanceSettings taskSettings = taskSettings(model.baseOptions(), execution,
-                    settings.taskMaintenance(), budgets);
+            TaskMaintenanceSettings taskSettings = taskSettings(model, execution, settings.taskMaintenance(), budgets);
             ModelCalls modelCalls = new ModelCalls(decorateModel.apply(model.adapter()), database.modelAttemptStore());
             StandardTaskMaintainer maintainer = taskMaintainer(database, modelCalls, taskSettings);
             TaskMaintainer executorMemory = executorMemoryView.apply(maintainer);
@@ -312,8 +308,7 @@ public final class StandardLocalService implements LocalService {
             ToolCatalog executorCatalog = StandardToolCatalogs.executor(coding, contextTools, taskTools);
             ToolCatalog verifierCatalog = StandardToolCatalogs.verifier(coding, contextTools);
             AgentRuntimeSettings wiredSettings = runtimeSettings(settings, model, database.databaseId(), workspaces,
-                    defaultImage, budgets,
-                    Map.of(AgentRole.EXECUTOR, executorCatalog, AgentRole.VERIFIER, verifierCatalog));
+                    defaultImage, budgets, executorCatalog, verifierCatalog);
             SessionSandbox sessions = new SessionSandbox(sandbox, new ExecutorEnvironmentStore(database),
                     Duration.ofSeconds(Long.getLong("jadecode.sandbox.idleSeconds", 3600L)),
                     Long.getLong("jadecode.sandbox.retainedBytes", 2L * 1024 * 1024 * 1024), faultHook);
@@ -340,7 +335,7 @@ public final class StandardLocalService implements LocalService {
                     execution.toolResultExcerptChars());
             StandardContextCompactor compactor = new StandardContextCompactor(
                     database.historyReader(), database.contextSummaryStore(), modelCalls,
-                    wiredSettings.modelOptions(), compaction.maxOutputTokens(), SUMMARY_INSTRUCTIONS,
+                    compaction.maxOutputTokens(), SUMMARY_INSTRUCTIONS,
                     summaryLimits, execution.retainedCompleteTurns());
             StandardVerificationCoordinator coordinator = new StandardVerificationCoordinator(
                     database.executionStore(), database.verificationStore(),
@@ -538,7 +533,7 @@ public final class StandardLocalService implements LocalService {
     }
 
     /**
-     * 组装 Runtime 配置，为 Executor 和 Verifier 使用已推导的上下文限制和工具目录。
+     * 组装 Runtime 配置，为 Executor 和 Verifier 分别组合角色指令、上下文限制、模型选项和工具目录。
      *
      * @param settings 服务设置
      * @param model 已创建的模型来源
@@ -546,48 +541,44 @@ public final class StandardLocalService implements LocalService {
      * @param workspaces 已解析镜像的 Workspace 配置
      * @param defaultImage 已解析的默认镜像 ID
      * @param budgets 已展开的模型预算
-     * @param catalogs 角色工具目录
+     * @param executorCatalog Executor 的工具目录
+     * @param verifierCatalog Verifier 的工具目录
      * @return 正式 Runtime 设置
      */
     private static AgentRuntimeSettings runtimeSettings(Settings settings, ServiceModel model, String databaseId,
             Map<Path, WorkspaceExecution> workspaces, String defaultImage, ModelBudgets budgets,
-            Map<AgentRole, ToolCatalog> catalogs) {
+            ToolCatalog executorCatalog, ToolCatalog verifierCatalog) {
         ExecutionSettings execution = settings.execution();
-        return new AgentRuntimeSettings(execution.executorReplyLimit(), execution.modelAttempts(),
-                new ExecutionModelOptions(model.baseOptions(), databaseId,
-                        Map.of(RequestRole.EXECUTOR, budgets.executor().maxOutputTokens(),
-                                RequestRole.VERIFIER, budgets.verifier().maxOutputTokens())),
-                EXECUTOR_INSTRUCTIONS,
-                budgets.executor().contextLimits(), budgets.verifier().contextLimits(),
-                defaultImage, workspaces, execution.toolTimeout(),
-                execution.verifierReplyLimit(), VERIFIER_INSTRUCTIONS,
-                catalogs);
+        RoleSettings executor = new RoleSettings(EXECUTOR_INSTRUCTIONS, budgets.executor().contextLimits(),
+                new ExecutionModelOptions(model.options(budgets.executor().maxOutputTokens()), databaseId),
+                executorCatalog);
+        RoleSettings verifier = new RoleSettings(VERIFIER_INSTRUCTIONS, budgets.verifier().contextLimits(),
+                new ExecutionModelOptions(model.options(budgets.verifier().maxOutputTokens()), databaseId),
+                verifierCatalog);
+        return new AgentRuntimeSettings(execution.executorReplyLimit(), execution.modelAttempts(), executor, verifier,
+                defaultImage, workspaces, execution.toolTimeout(), execution.verifierReplyLimit());
     }
 
     /**
      * 为 Task 维护器展开提炼和整理的独立模型选项，并保留执行配置的单请求尝试上限。
      *
-     * @param base 服务模型基础配置
+     * @param model 提供模型路由及思考档位的服务来源
      * @param execution 执行数值配置
      * @param maintenance Task 等待时间、材料和回执限制
      * @param budgets 已展开的五类模型预算，采用 Task 提炼及整理的结果
      * @return Task 维护配置
      */
-    private static TaskMaintenanceSettings taskSettings(ModelInput.Options base, ExecutionSettings execution,
+    private static TaskMaintenanceSettings taskSettings(ServiceModel model, ExecutionSettings execution,
             TaskMaintenanceConfig maintenance, ModelBudgets budgets) {
         ModelBudgets.RequestBudget rollout = budgets.rollout();
         ModelBudgets.RequestBudget curator = budgets.curator();
-        ModelInput.Options extractionOptions = new ModelInput.Options(base.provider(), base.model(),
-                Optional.empty(), rollout.maxOutputTokens(), base.reasoningEffort());
-        ModelInput.Options curationOptions = new ModelInput.Options(base.provider(), base.model(),
-                Optional.empty(), curator.maxOutputTokens(), base.reasoningEffort());
         ExtractionSettings extraction = new ExtractionSettings(execution.modelAttempts(),
                 rollout.inputWindowTokens(), maintenance.extractionToolResultExcerptChars(),
                 maintenance.extractionExistingTopicBudgetTokens(), maintenance.extractionMaxSummaryItems(),
-                EXTRACTION_INSTRUCTIONS, extractionOptions);
+                EXTRACTION_INSTRUCTIONS, model.options(rollout.maxOutputTokens()));
         CurationSettings curation = new CurationSettings(maintenance.curationTurnLimit(), execution.modelAttempts(),
                 curator.inputWindowTokens(), maintenance.curationToolCallLimit(), maintenance.curationReadChars(),
-                maintenance.curationMaxEdits(), CURATION_INSTRUCTIONS, curationOptions);
+                maintenance.curationMaxEdits(), CURATION_INSTRUCTIONS, model.options(curator.maxOutputTokens()));
         return new TaskMaintenanceSettings(Duration.ofSeconds(maintenance.contextWaitSeconds()), extraction, curation);
     }
 

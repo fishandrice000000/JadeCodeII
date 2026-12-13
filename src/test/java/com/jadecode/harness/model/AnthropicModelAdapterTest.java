@@ -20,7 +20,6 @@ import com.jadecode.harness.model.ContentBlock.TextBlock;
 import com.jadecode.harness.model.ContentBlock.ThinkingBlock;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
 import com.jadecode.harness.model.ContentBlock.ToolResultContent;
-import com.jadecode.harness.model.ExecutionModelOptions.RequestRole;
 import com.jadecode.harness.model.ModelAdapter.AttemptResult;
 import com.jadecode.harness.model.ModelAdapter.Failure;
 import com.jadecode.harness.model.ModelAdapter.FailureKind;
@@ -33,7 +32,6 @@ import java.net.ServerSocket;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -225,10 +223,13 @@ class AnthropicModelAdapterTest {
     void sendsOpenCodeGoRoleIdentityAndRetriesSavedRequest() throws Exception {
         stub = AnthropicStubServer.start();
         AnthropicModelAdapter adapter = openCodeGoAdapter(stub);
-        ExecutionModelOptions options = new ExecutionModelOptions(
+        ExecutionModelOptions executorOptions = new ExecutionModelOptions(
                 new ModelInput.Options("opencode-go", "deepseek-v4.1-flash", Optional.empty(), 64, Optional.of("high")),
-                "test-database", Map.of(RequestRole.EXECUTOR, 64, RequestRole.VERIFIER, 96));
-        ModelRequest request = executorRequest(options.forRole("session-1", Optional.empty()));
+                "test-database");
+        ExecutionModelOptions verifierOptions = new ExecutionModelOptions(
+                new ModelInput.Options("opencode-go", "deepseek-v4.1-flash", Optional.empty(), 96, Optional.of("high")),
+                "test-database");
+        ModelRequest request = executorRequest(executorOptions.forRole("session-1", Optional.empty()));
 
         stub.enqueue(new StubResponse(429, "application/json", errorBody("rate_limit_error", "too many requests")));
         Failure limited = assertInstanceOf(Failure.class, adapter.complete(request, 1, update -> {
@@ -260,7 +261,7 @@ class AnthropicModelAdapterTest {
 
         Optional<String> verificationId = Optional.of("verification-2");
         ModelRequest verification = new ModelRequest("verification-request", request.runId(), verificationId, 1,
-                new ModelInput(options.forRole("session-1", verificationId), "独立检查交付。",
+                new ModelInput(verifierOptions.forRole("session-1", verificationId), "独立检查交付。",
                         List.of(new Message(Message.Role.USER, List.of(new TextBlock("检查 notes.txt")),
                                 Optional.of(Source.HARNESS))),
                         List.of()));

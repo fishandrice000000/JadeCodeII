@@ -1,7 +1,6 @@
 package com.jadecode.app;
 
 import com.jadecode.harness.context.ContextAssembler;
-import com.jadecode.harness.model.ExecutionModelOptions.RequestRole;
 
 /**
  * 将服务配置展开为五类请求可用的模型预算。Executor 和 Verifier 另有自动压缩门限。
@@ -48,9 +47,9 @@ record ModelBudgets(RoleBudget executor, RoleBudget verifier, RequestBudget comp
         int threshold = execution.compactionThresholdTokens()
                 .orElseGet(() -> model.compactionThreshold(execution.compactionThresholdPercent()));
         RequestBudget executor = request(execution, model, configuredInput,
-                execution.maxOutputTokens().get(RequestRole.EXECUTOR));
+                execution.maxOutputTokens().executor());
         RequestBudget verifier = request(execution, model, configuredInput,
-                execution.maxOutputTokens().get(RequestRole.VERIFIER));
+                execution.maxOutputTokens().verifier());
         return new ModelBudgets(
                 role(executor, threshold, execution.toolResultExcerptChars()),
                 role(verifier, threshold, execution.toolResultExcerptChars()),

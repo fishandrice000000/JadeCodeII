@@ -45,38 +45,47 @@ public final class ServiceModel {
     /** 模型适配器。 */
     private final ModelAdapter adapter;
 
-    /** 新请求的基础路由和输出上限。 */
-    private final ModelInput.Options baseOptions;
+    /** 新请求使用的供应商标识。 */
+    private final String provider;
+
+    /** 新请求使用的供应商模型 ID。 */
+    private final String model;
+
+    /** 服务为新请求配置的可选思考档位。 */
+    private final Optional<String> reasoningEffort;
 
     /**
-     * 保存模型来源、适配器和新请求基础选项。
+     * 保存模型来源、适配器和用于构造新请求选项的模型身份。
      *
      * @param sourceId 不含凭据的来源标识
      * @param adapter 模型适配器
-     * @param baseOptions 新请求的基础选项
+     * @param provider 供应商的请求标识
+     * @param model 供应商的模型 ID
+     * @param reasoningEffort 显式配置的思考档位，缺省时为空
      */
-    private ServiceModel(String sourceId, ModelAdapter adapter, ModelInput.Options baseOptions) {
+    private ServiceModel(String sourceId, ModelAdapter adapter, String provider, String model,
+            Optional<String> reasoningEffort) {
         this.sourceId = Objects.requireNonNull(sourceId, "sourceId");
         this.adapter = Objects.requireNonNull(adapter, "adapter");
-        this.baseOptions = Objects.requireNonNull(baseOptions, "baseOptions");
+        this.provider = Objects.requireNonNull(provider, "provider");
+        this.model = Objects.requireNonNull(model, "model");
+        this.reasoningEffort = Objects.requireNonNull(reasoningEffort, "reasoningEffort");
     }
 
     /**
      * 按服务设置读取固定脚本或创建匹配所选供应商端点的客户端。真实来源优先使用本机配置中的凭据，其次读取供应商环境变量。
      *
      * @param source 服务选择的模型来源
-     * @param maxOutputTokens Executor 的单请求输出 token 上限
      * @return 可用于新请求和重启来源核对的模型来源
      * @throws IOException 脚本文件无法读取或解析
      * @throws IllegalArgumentException 请求的模型来源或凭据配置无效
      */
-    static ServiceModel create(ModelSource source, int maxOutputTokens) throws IOException {
+    static ServiceModel create(ModelSource source) throws IOException {
         Objects.requireNonNull(source, "source");
         if (source instanceof ScriptedModel scripted) {
             ScriptedModelScript script = ScriptedModelScript.load(scripted.scriptFile());
-            ModelInput.Options options = new ModelInput.Options("scripted", "scripted-model", Optional.empty(),
-                    maxOutputTokens, Optional.empty());
-            return new ServiceModel(SCRIPT_SOURCE_PREFIX + script.digest(), script, options);
+            return new ServiceModel(SCRIPT_SOURCE_PREFIX + script.digest(), script, "scripted", "scripted-model",
+                    Optional.empty());
         }
         DeepSeekModel deepSeek = (DeepSeekModel) source;
         Provider provider = deepSeek.provider();
@@ -91,9 +100,8 @@ public final class ServiceModel {
         Auth auth = provider == Provider.DEEPSEEK_OFFICIAL ? Auth.API_KEY : Auth.OPENCODE_GO;
         AnthropicModelAdapter adapter = new AnthropicModelAdapter(
                 new Endpoint(providerId, baseUrl, apiKey, auth));
-        ModelInput.Options options = new ModelInput.Options(providerId, modelId, Optional.empty(),
-                maxOutputTokens, deepSeek.reasoningEffort());
-        return new ServiceModel("deepseek:" + providerId + ":" + modelId, adapter, options);
+        return new ServiceModel("deepseek:" + providerId + ":" + modelId, adapter, providerId, modelId,
+                deepSeek.reasoningEffort());
     }
 
     /**
@@ -155,12 +163,14 @@ public final class ServiceModel {
     }
 
     /**
-     * 返回新请求使用的基础路由。OpenCode Go 的会话身份由执行配置派生。
+     * 将指定用途的输出上限与模型身份组合成选项模板，实际会话身份由各用途在新建请求时派生。
      *
-     * @return 基础模型选项
+     * @param maxOutputTokens 该用途的单请求输出上限
+     * @return 未绑定具体会话的模型选项
+     * @throws IllegalArgumentException 输出上限小于一
      */
-    ModelInput.Options baseOptions() {
-        return baseOptions;
+    ModelInput.Options options(int maxOutputTokens) {
+        return new ModelInput.Options(provider, model, Optional.empty(), maxOutputTokens, reasoningEffort);
     }
 
 }

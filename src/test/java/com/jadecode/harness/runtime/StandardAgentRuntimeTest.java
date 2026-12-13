@@ -4,6 +4,7 @@ import com.jadecode.harness.FaultHook;
 import com.jadecode.harness.fixture.TaskSessions;
 import com.jadecode.harness.fixture.TaskTestSupport;
 import com.jadecode.harness.model.ExecutionModelOptions;
+import com.jadecode.harness.runtime.AgentRuntimeSettings.RoleSettings;
 import com.jadecode.harness.model.ModelCalls;
 import com.jadecode.harness.storage.ExternalWorkspaceStore.Choice;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -588,6 +589,15 @@ class StandardAgentRuntimeTest {
             this(script, replyLimit, file, executor, TaskTestSupport.maintainer());
         }
 
+        /**
+         * 在指定数据库上用固定模型和环境替身装配分角色 Runtime。
+         *
+         * @param script 按请求 ID 提供的固定模型结果
+         * @param replyLimit 新 Run 的 Executor 回复额度
+         * @param file SQLite 文件
+         * @param executor 推进 Run 的执行器
+         * @param taskMaintainer 测试注入的 Task 维护器
+         */
         private RuntimeFixture(Map<String, List<AttemptResult>> script, int replyLimit, Path file, Executor executor,
                 TaskMaintainer taskMaintainer) {
             this.file = file;
@@ -599,18 +609,16 @@ class StandardAgentRuntimeTest {
                     wait -> {
                     });
             StandardCodingTools tools = new StandardCodingTools(3600);
+            ExecutionModelOptions modelOptions = new ExecutionModelOptions(
+                    new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64, Optional.empty()),
+                    "test-database");
+            var limits = new com.jadecode.harness.context.ContextAssembler.Limits(100000, 80000, 4000);
             AgentRuntimeSettings settings = new AgentRuntimeSettings(replyLimit, 2,
-                    new ExecutionModelOptions(
-                            new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64,
-                                    Optional.empty()),
-                            "test-database", ExecutionModelOptions.uniformOutputLimits(64)),
-                    "在当前 Workspace 内处理用户请求。",
-                    new com.jadecode.harness.context.ContextAssembler.Limits(100000, 80000, 4000),
-                    new com.jadecode.harness.context.ContextAssembler.Limits(100000, 80000, 4000),
-                    "test-image",
-                    Map.of(), Duration.ofSeconds(30), 10, "独立 Verifier。",
-                    Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(tools.definitions()), AgentRole.VERIFIER,
-                            TestCatalogs.verifier(tools.definitions())));
+                    new RoleSettings("在当前 Workspace 内处理用户请求。", limits, modelOptions,
+                            TestCatalogs.executor(tools.definitions())),
+                    new RoleSettings("独立 Verifier。", limits, modelOptions,
+                            TestCatalogs.verifier(tools.definitions())),
+                    "test-image", Map.of(), Duration.ofSeconds(30), 10);
             StandardAgentLoop loop = new StandardAgentLoop(store, database.toolAuthorizationStore(),
                     new ModelCalls(new ScriptedModelAdapter(script, new Success(
                             new Message(Message.Role.ASSISTANT, List.of(new TextBlock("已完成。")), Optional.empty()),

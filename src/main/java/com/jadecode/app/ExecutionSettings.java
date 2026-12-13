@@ -2,12 +2,8 @@ package com.jadecode.app;
 
 import java.time.Duration;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.OptionalInt;
-
-import com.jadecode.harness.model.ExecutionModelOptions;
-import com.jadecode.harness.model.ExecutionModelOptions.RequestRole;
 
 /**
  * 保存本地服务用于受理、推理和工具执行的数值配置。
@@ -33,11 +29,11 @@ public record ExecutionSettings(int executorReplyLimit, int verifierReplyLimit,
         int modelAttempts, int inputWindowTokens, int outputReservePercent, int estimationMarginPercent,
         int compactionThresholdPercent, OptionalInt compactionThresholdTokens,
         Duration toolTimeout, int maxShellTimeoutSeconds, Duration stopAttemptTimeout,
-        List<Duration> stopRetryDelays, Map<RequestRole, Integer> maxOutputTokens, int summaryOutputTokens,
+        List<Duration> stopRetryDelays, OutputLimits maxOutputTokens, int summaryOutputTokens,
         int toolResultExcerptChars, int retainedCompleteTurns) {
 
     /**
-     * 校验运行参数并固定停止确认的重试等待序列。
+     * 校验运行参数，保存两种角色的输出上限及停止确认的重试等待序列。
      *
      * @param executorReplyLimit 新 run 的 Executor 回复额度
      * @param verifierReplyLimit 每次正式验收可提交的 Verifier 完整回复条数上限
@@ -82,12 +78,34 @@ public record ExecutionSettings(int executorReplyLimit, int verifierReplyLimit,
                 || stopRetryDelays.stream().anyMatch(delay -> delay.isZero() || delay.isNegative())) {
             throw new IllegalArgumentException("执行与停止确认时限必须为正数");
         }
-        maxOutputTokens = ExecutionModelOptions.validatedOutputLimits(maxOutputTokens);
+        Objects.requireNonNull(maxOutputTokens, "maxOutputTokens");
         if (summaryOutputTokens < 1 || toolResultExcerptChars < 1) {
             throw new IllegalArgumentException("模型输出上限和工具结果片段额度必须为正数");
         }
         if (retainedCompleteTurns < 0) {
             throw new IllegalArgumentException("压缩保留的完整 turn 数不能为负");
+        }
+    }
+
+    /**
+     * 保存两种主角色的单请求输出上限。
+     *
+     * @param executor 每次 Executor 请求的输出 token 上限
+     * @param verifier 每次 Verifier 请求的输出 token 上限
+     */
+    public record OutputLimits(int executor, int verifier) {
+
+        /**
+         * 校验并保存两种角色独立的输出额度。
+         *
+         * @param executor Executor 的单请求输出上限
+         * @param verifier Verifier 的单请求输出上限
+         * @throws IllegalArgumentException 任一角色的输出上限小于一
+         */
+        public OutputLimits {
+            if (executor < 1 || verifier < 1) {
+                throw new IllegalArgumentException("Executor 和 Verifier 的输出上限必须为正数");
+            }
         }
     }
 
@@ -105,6 +123,6 @@ public record ExecutionSettings(int executorReplyLimit, int verifierReplyLimit,
                 Duration.ofSeconds(120), 3600,
                 Duration.ofSeconds(5), List.of(Duration.ofSeconds(5), Duration.ofSeconds(10),
                         Duration.ofSeconds(20), Duration.ofSeconds(40), Duration.ofSeconds(80)),
-                ExecutionModelOptions.uniformOutputLimits(32_768), 32_768, toolResultExcerptChars, 2);
+                new OutputLimits(32_768, 32_768), 32_768, toolResultExcerptChars, 2);
     }
 }

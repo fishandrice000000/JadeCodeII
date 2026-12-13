@@ -31,6 +31,9 @@ import com.jadecode.harness.task.TaskStore.Publication;
 import com.jadecode.harness.task.TaskStore.TaskDefinition;
 import com.jadecode.harness.task.TaskStore.TaskSnapshot;
 import com.jadecode.harness.tool.ToolCall;
+import com.jadecode.harness.context.ContextAssembler.Limits;
+import com.jadecode.harness.model.ExecutionModelOptions;
+import com.jadecode.harness.runtime.AgentRuntimeSettings.RoleSettings;
 import com.jadecode.harness.tool.ToolCatalog;
 import com.jadecode.harness.tool.ToolResult;
 import java.nio.file.Files;
@@ -142,7 +145,7 @@ class TaskToolsTest {
         try (Fixture fixture = new Fixture(folder)) {
             Execution verifier = new Execution(fixture.session().id(), fixture.runId(),
                     Optional.of("verification-1"), fixture.workspace(), 8, fixture.workspace(),
-                    new ToolCatalog(List.of()));
+                    roleWithoutTools());
             ToolResult result = fixture.tools().execute("call-read", readCall(1, "shared", "主题"), verifier, 4000,
                     OptionalLong.empty());
             assertEquals(ToolResult.Status.FAILURE, result.status());
@@ -401,7 +404,7 @@ class TaskToolsTest {
          */
         private Execution execution() {
             return new Execution(session.id(), runId, Optional.empty(), workspace, 8, workspace,
-                    new ToolCatalog(List.of()));
+                    roleWithoutTools());
         }
 
         /**
@@ -536,6 +539,16 @@ class TaskToolsTest {
         public CompletionStage<TaskSnapshot> maintain(String taskId) {
             return CompletableFuture.completedFuture(store.findLatest(taskId).orElseThrow());
         }
+    }
+
+    /**
+     * 为直接调用 Task 工具的夹具提供空目录的角色设置。
+     *
+     * @return 固定的指令、模型选项和输入限制
+     */
+    private static RoleSettings roleWithoutTools() {
+        return new RoleSettings("处理测试请求。", new Limits(1000, 800, 400),
+                new ExecutionModelOptions(options(), "test-database"), new ToolCatalog(List.of()));
     }
 
     /**

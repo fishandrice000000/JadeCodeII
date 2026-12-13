@@ -18,6 +18,7 @@ import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.model.StoredModelReply;
 import com.jadecode.harness.session.Run;
 import com.jadecode.harness.session.SessionMessage;
+import com.jadecode.harness.runtime.AgentRuntimeSettings.RoleSettings;
 import com.jadecode.harness.storage.ExecutionStore.ModelProgress;
 import com.jadecode.harness.storage.ExecutionStore.RunGoal;
 import com.jadecode.harness.storage.ExecutionStore.RunProgress;
@@ -384,7 +385,7 @@ public final class StandardAgentLoop implements AgentLoop {
         String runId = execution.runId();
         ToolCall call = callProgress.call();
         ToolCallBlock block = reply.resolveToolCall(call);
-        Optional<ToolCatalog.Entry> entry = execution.toolCatalog().find(block.name());
+        Optional<ToolCatalog.Entry> entry = execution.roleSettings().toolCatalog().find(block.name());
         if (entry.isEmpty()) {
             saveFailureIfAbsent(execution, block.name(), call.id(), "当前工具目录没有 `" + block.name() + "`");
             return null;
@@ -397,7 +398,7 @@ public final class StandardAgentLoop implements AgentLoop {
             // 幂等的 Harness 工具在同一调用下重新执行。
             store.recordInProcessToolAttempt(call.id());
             saveToolResult(execution, block.name(), harnessTools.execute(call.id(), block, execution,
-                    settings.contextLimits(execution.verificationId()).toolResultExcerptChars()));
+                    execution.roleSettings().contextLimits().toolResultExcerptChars()));
             return null;
         }
         if (route == ToolRoute.TASK) {
@@ -410,7 +411,7 @@ public final class StandardAgentLoop implements AgentLoop {
                         ? store.readTaskDirectoryVersion(reply.requestId())
                         : OptionalLong.empty();
                 result = taskTools.execute(call.id(), block, execution,
-                        settings.contextLimits(execution.verificationId()).toolResultExcerptChars(), visibleVersion);
+                        execution.roleSettings().contextLimits().toolResultExcerptChars(), visibleVersion);
             } catch (RuntimeException failure) {
                 result = new ToolResult(call.id(), ToolResult.Status.FAILURE,
                         "Task 工具执行失败: " + failure.getMessage(), ToolResult.Source.HARNESS, Optional.empty());
@@ -722,7 +723,7 @@ public final class StandardAgentLoop implements AgentLoop {
      */
     private WorkerResult executeWorker(Execution execution, ToolCall call, ToolCallBlock block,
             Environment environment, Duration timeout) throws IOException, TimeoutException, InterruptedException {
-        int budget = settings.contextLimits(execution.verificationId()).toolResultExcerptChars();
+        int budget = execution.roleSettings().contextLimits().toolResultExcerptChars();
         long start = System.nanoTime();
         WorkerResult prepared = sandbox.execute(environment.registration(), call.id(), block, timeout, budget,
                 Optional.empty());
@@ -1033,7 +1034,7 @@ public final class StandardAgentLoop implements AgentLoop {
         if (!ToolResultOutput.isBoundedRead(name) || result.status() == ToolResult.Status.SUCCESS) {
             return result;
         }
-        int budget = settings.contextLimits(execution.verificationId()).toolResultExcerptChars();
+        int budget = execution.roleSettings().contextLimits().toolResultExcerptChars();
         if (result.output().length() <= budget) {
             return result;
         }
@@ -1241,7 +1242,7 @@ public final class StandardAgentLoop implements AgentLoop {
         if (assembly.windowStatus() == WindowStatus.OVER_LIMIT) {
             return Optional.of(abortRun(execution, "上下文超过模型窗口限制: 估算 "
                     + assembly.estimatedInputTokens() + " tokens，窗口 "
-                    + settings.contextLimits(execution.verificationId()).inputWindowTokens() + " tokens"));
+                    + execution.roleSettings().contextLimits().inputWindowTokens() + " tokens"));
         }
         ModelRequest request = new ModelRequest(requestId(execution, nextTurn), runId,
                 execution.verificationId(), nextTurn, assembly.input());
@@ -1254,7 +1255,7 @@ public final class StandardAgentLoop implements AgentLoop {
     }
 
     /**
-     * 用当前角色设置组装一次新请求的输入。
+     * 用 Runtime 已选定的角色指令、工具目录、上下文限制和供应商会话身份组装新请求。
      *
      * @param execution 本次推进使用的会话、角色历史、工作目录和回复额度
      * @param pending 本次可纳入的待处理消息
@@ -1265,13 +1266,11 @@ public final class StandardAgentLoop implements AgentLoop {
      */
     private Assembly assemble(Execution execution, List<SessionMessage> pending,
             Optional<VerificationRun> verification, Optional<TaskContextSnapshot> taskMemory, Optional<RunGoal> goal) {
-        String instructions = verification.isPresent()
-                ? settings.verifierSystemInstructions()
-                : settings.executorSystemInstructions();
+        RoleSettings role = execution.roleSettings();
         return assembler.assemble(new ContextAssembler.Request(execution,
-                settings.modelOptions().forRole(execution.sessionId(), execution.verificationId()),
-                instructions, execution.toolCatalog().definitions(), pending, taskMemory,
-                settings.contextLimits(execution.verificationId()), verification, goal));
+                role.modelOptions().forRole(execution.sessionId(), execution.verificationId()),
+                role.systemInstructions(), role.toolCatalog().definitions(), pending, taskMemory,
+                role.contextLimits(), verification, goal));
     }
 
     /**

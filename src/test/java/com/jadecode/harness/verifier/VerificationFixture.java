@@ -18,6 +18,7 @@ import com.jadecode.harness.fixture.TestCatalogs;
 import com.jadecode.harness.model.ContentBlock.TextBlock;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
 import com.jadecode.harness.model.ExecutionModelOptions;
+import com.jadecode.harness.runtime.AgentRuntimeSettings.RoleSettings;
 import com.jadecode.harness.model.Message;
 import com.jadecode.harness.model.ModelAdapter.AttemptResult;
 import com.jadecode.harness.model.ModelAdapter.Success;
@@ -26,7 +27,6 @@ import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.model.ScriptedModelAdapter;
 import com.jadecode.harness.model.StoredModelReply;
 import com.jadecode.harness.model.TokenUsage;
-import com.jadecode.harness.runtime.AgentRole;
 import com.jadecode.harness.runtime.AgentRuntimeSettings;
 import com.jadecode.harness.runtime.EnvironmentStopper;
 import com.jadecode.harness.runtime.StandardAgentLoop;
@@ -160,23 +160,24 @@ final class VerificationFixture implements AutoCloseable {
         executorTools.addAll(harness.definitions());
         ContextAssembler.Limits limits = new ContextAssembler.Limits(200000, 160000, 4000);
         ToolCatalog executorCatalog = TestCatalogs.executor(executorTools);
-        Map<AgentRole, ToolCatalog> catalogs = Map.of(AgentRole.EXECUTOR, executorCatalog, AgentRole.VERIFIER,
-                TestCatalogs.verifier(verifierTools));
+        ExecutionModelOptions modelOptions = new ExecutionModelOptions(
+                new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 512, Optional.empty()),
+                "test-database");
         this.settings = new AgentRuntimeSettings(20, 2,
-                new ExecutionModelOptions(
-                        new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 512, Optional.empty()),
-                        "test-database", ExecutionModelOptions.uniformOutputLimits(512)),
-                "在当前 Workspace 内处理用户请求。完工后直接答复。", limits, limits,
+                new RoleSettings("在当前 Workspace 内处理用户请求。完工后直接答复。", limits, modelOptions,
+                        executorCatalog),
+                new RoleSettings("你是独立 Verifier，只检查副本中的代码、Diff、构建与测试证据。", limits, modelOptions,
+                        TestCatalogs.verifier(verifierTools)),
                 "test-image",
                 Map.of(workspace,
                         new WorkspaceExecution("test-image",
                                 List.of(new Sandbox.CacheMount(workspace.resolve("cache"), "/cache")),
                                 preapprovedCommands)),
-                Duration.ofSeconds(30), 10, "你是独立 Verifier，只检查副本中的代码、Diff、构建与测试证据。", catalogs);
+                Duration.ofSeconds(30), 10);
         this.adapter = new ScriptedModelAdapter(script, text("已完成。"));
         StandardContextAssembler assembler = new StandardContextAssembler(history, database.contextSummaryStore());
         StandardContextCompactor compactor = new StandardContextCompactor(history, database.contextSummaryStore(),
-                new ModelCalls(adapter, database.modelAttemptStore()), settings.modelOptions(), 128, "压缩上下文", limits,
+                new ModelCalls(adapter, database.modelAttemptStore()), 128, "压缩上下文", limits,
                 2);
         this.copyWorkspace = new FileSystemVerificationWorkspace(copyRoot,
                 List.of(databaseFile, Path.of(databaseFile + "-wal"), Path.of(databaseFile + "-shm"),
@@ -279,7 +280,7 @@ final class VerificationFixture implements AutoCloseable {
     String seedFinalReply(String runId, List<String> messageIds, long turn, String body) {
         String requestId = "mr-" + runId + "-t" + turn;
         var goal = store.readExecutorInputGoal(runId, messageIds);
-        ModelInput input = new ModelInput(settings.modelOptions().base(), "固定输入", List.of(), List.of());
+        ModelInput input = new ModelInput(settings.executor().modelOptions().base(), "固定输入", List.of(), List.of());
         store.saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), turn, input),
                 messageIds, goal, Optional.empty());
         String replyId = "reply-" + runId + "-t" + turn;
@@ -303,7 +304,7 @@ final class VerificationFixture implements AutoCloseable {
     String seedExecutorTool(String runId, List<String> messageIds, long turn, String callId, String toolName,
             ObjectNode arguments) {
         String requestId = "mr-" + runId + "-t" + turn;
-        ModelInput input = new ModelInput(settings.modelOptions().base(), "固定输入", List.of(), List.of());
+        ModelInput input = new ModelInput(settings.executor().modelOptions().base(), "固定输入", List.of(), List.of());
         store.saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), turn, input),
                 messageIds, Optional.empty(), Optional.empty());
         Message message = new Message(Message.Role.ASSISTANT,
@@ -343,7 +344,7 @@ final class VerificationFixture implements AutoCloseable {
     String seedVerifierTool(String runId, String verificationId, long turn, String callId, String toolName,
             ObjectNode arguments) {
         String requestId = "vr-" + verificationId + "-t" + turn;
-        ModelInput input = new ModelInput(settings.modelOptions().base(), "固定输入", List.of(), List.of());
+        ModelInput input = new ModelInput(settings.verifier().modelOptions().base(), "固定输入", List.of(), List.of());
         store.saveVerifierTurn(new ModelRequest(requestId, runId, Optional.of(verificationId), turn, input));
 
         Message message = new Message(Message.Role.ASSISTANT,
@@ -365,7 +366,7 @@ final class VerificationFixture implements AutoCloseable {
      */
     void seedVerifierText(String runId, String verificationId, long turn, String text) {
         String requestId = "vr-" + verificationId + "-t" + turn;
-        ModelInput input = new ModelInput(settings.modelOptions().base(), "固定输入", List.of(), List.of());
+        ModelInput input = new ModelInput(settings.verifier().modelOptions().base(), "固定输入", List.of(), List.of());
         store.saveVerifierTurn(new ModelRequest(requestId, runId, Optional.of(verificationId), turn, input));
 
         ModelAttemptFixture.saveReply(database,

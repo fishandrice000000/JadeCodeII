@@ -37,7 +37,6 @@ import com.jadecode.harness.model.StoredModelReply;
 import com.jadecode.harness.model.TokenUsage;
 import com.jadecode.harness.runtime.AgentLoop.Execution;
 import com.jadecode.harness.runtime.AgentLoop.StopReason;
-import com.jadecode.harness.runtime.AgentRole;
 import com.jadecode.harness.session.SessionMessage;
 import com.jadecode.harness.storage.ExecutionStore.ModelProgress;
 import com.jadecode.harness.tool.Sandbox.WorkerResult;
@@ -217,12 +216,12 @@ class StandardContextAssemblerTest {
                     () -> assemble(fixture, started.execution(), pending, new Limits(100, 50, 0)));
             Execution verifier = new Execution(started.execution().sessionId(), started.run().id(),
                     Optional.of("verification-1"), fixture.workspace(), 8, fixture.workspace(),
-                    fixture.settings().toolCatalog(AgentRole.EXECUTOR));
+                    fixture.settings().verifier());
             assertThrows(IllegalArgumentException.class,
                     () -> assemble(fixture, verifier, pending, wide));
             Execution unknownSession = new Execution("session-missing", started.run().id(), Optional.empty(),
                     fixture.workspace(), 8, fixture.workspace(),
-                    fixture.settings().toolCatalog(AgentRole.EXECUTOR));
+                    fixture.settings().executor());
             assertThrows(NoSuchElementException.class,
                     () -> assemble(fixture, unknownSession, List.of(), wide));
         }
@@ -296,9 +295,9 @@ class StandardContextAssemblerTest {
      */
     private static Assembly assemble(ContextExecutionFixture fixture, Execution execution,
             List<SessionMessage> pending, Limits limits) {
-        return fixture.assembler().assemble(new Request(execution, fixture.settings().modelOptions().base(),
-                fixture.settings().executorSystemInstructions(),
-                fixture.settings().toolCatalog(AgentRole.EXECUTOR).definitions(), pending,
+        return fixture.assembler().assemble(new Request(execution, fixture.settings().executor().modelOptions().base(),
+                fixture.settings().executor().systemInstructions(),
+                fixture.settings().executor().toolCatalog().definitions(), pending,
                 Optional.empty(), limits, Optional.empty(), Optional.empty()));
     }
 
@@ -336,8 +335,8 @@ class StandardContextAssemblerTest {
 
             // 系统指令变化时对整份新输入重新估算
             Assembly changed = fixture.assembler().assemble(new Request(run.execution(),
-                    fixture.settings().modelOptions().base(), "另一套指令",
-                    fixture.settings().toolCatalog(AgentRole.EXECUTOR).definitions(), List.of(),
+                    fixture.settings().executor().modelOptions().base(), "另一套指令",
+                    fixture.settings().executor().toolCatalog().definitions(), List.of(),
                     Optional.empty(), wide, Optional.empty(), Optional.empty()));
             assertEquals(ModelInputTokenEstimator.estimateInput(changed.input()), changed.estimatedInputTokens());
             // 摘要替换历史前缀后同样重新估算整份输入
@@ -395,7 +394,7 @@ class StandardContextAssemblerTest {
     private static void seedRequestWithoutReply(ContextExecutionFixture fixture, String runId) {
         List<SessionMessage> pending = fixture.store().readPendingExecutorMessages(runId);
         String inputBody = pending.isEmpty() ? "" : pending.getFirst().body();
-        ModelInput input = new ModelInput(fixture.settings().modelOptions().base(), "固定输入",
+        ModelInput input = new ModelInput(fixture.settings().executor().modelOptions().base(), "固定输入",
                 List.of(new Message(Message.Role.USER, List.of(new TextBlock(inputBody)),
                         Optional.of(SessionMessage.Source.USER))),
                 List.of());

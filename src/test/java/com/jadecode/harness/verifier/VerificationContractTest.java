@@ -11,13 +11,14 @@ import com.jadecode.harness.context.ContextSummaryStore.SummaryAppendix;
 import com.jadecode.harness.context.StandardContextAssembler;
 import com.jadecode.harness.context.StandardContextCompactor;
 import com.jadecode.harness.model.ContentBlock.TextBlock;
+import com.jadecode.harness.model.ExecutionModelOptions;
 import com.jadecode.harness.model.Message;
 import com.jadecode.harness.model.ModelAdapter;
 import com.jadecode.harness.model.ModelAdapter.Success;
 import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.TokenUsage;
 import com.jadecode.harness.runtime.AgentLoop.Execution;
-import com.jadecode.harness.runtime.AgentRole;
+import com.jadecode.harness.runtime.AgentRuntimeSettings.RoleSettings;
 import com.jadecode.harness.session.Run;
 import com.jadecode.harness.session.Session;
 import com.jadecode.harness.session.SessionMessage;
@@ -86,12 +87,13 @@ class VerificationContractTest {
                     fixture.database().contextSummaryStore());
             Execution verifierExecution = new Execution(session.id(), first.runId(),
                     Optional.of(verification.id()), verification.copy().directory(), verification.replyLimit(),
-                    session.workspace(), fixture.settings().toolCatalog(AgentRole.VERIFIER));
+                    session.workspace(), fixture.settings().verifier());
             ContextAssembler.Assembly verifierAssembly = assembler.assemble(new ContextAssembler.Request(
-                    verifierExecution, fixture.settings().modelOptions().base(),
-                    fixture.settings().verifierSystemInstructions(),
-                    fixture.settings().toolCatalog(AgentRole.VERIFIER).definitions(), List.of(),
-                    Optional.empty(), fixture.settings().contextLimits(), Optional.of(verification), Optional.empty()));
+                    verifierExecution, fixture.settings().verifier().modelOptions().base(),
+                    fixture.settings().verifier().systemInstructions(),
+                    fixture.settings().verifier().toolCatalog().definitions(), List.of(),
+                    Optional.empty(), fixture.settings().verifier().contextLimits(), Optional.of(verification),
+                    Optional.empty()));
             String verifierText = textOf(verifierAssembly.input());
             assertTrue(verifierText.contains("实现 notes.txt。"));
             assertFalse(verifierText.contains("说明文档"));
@@ -111,13 +113,13 @@ class VerificationContractTest {
 
             Execution executorExecution = new Execution(session.id(), first.runId(), Optional.empty(),
                     session.workspace(), 20, session.workspace(),
-                    fixture.settings().toolCatalog(AgentRole.EXECUTOR));
+                    fixture.settings().executor());
             List<SessionMessage> next = fixture.store().readPendingExecutorMessages(first.runId());
             ContextAssembler.Assembly executorAssembly = assembler.assemble(new ContextAssembler.Request(
-                    executorExecution, fixture.settings().modelOptions().base(),
-                    fixture.settings().executorSystemInstructions(),
-                    fixture.settings().toolCatalog(AgentRole.EXECUTOR).definitions(), next,
-                    Optional.empty(), fixture.settings().contextLimits(), Optional.empty(),
+                    executorExecution, fixture.settings().executor().modelOptions().base(),
+                    fixture.settings().executor().systemInstructions(),
+                    fixture.settings().executor().toolCatalog().definitions(), next,
+                    Optional.empty(), fixture.settings().verifier().contextLimits(), Optional.empty(),
                     fixture.store().readRunGoal(first.runId())));
             String executorText = textOf(executorAssembly.input());
             assertTrue(executorText.contains("说明文档"));
@@ -218,7 +220,7 @@ class VerificationContractTest {
     }
 
     /**
-     * Verifier 从独立历史生成摘要，重启后正式请求仍在冻结题面之后使用已提交的文件清单。
+     * Verifier 沿用本角色的供应商会话身份，从独立历史生成摘要。重启后正式请求在冻结题面之后使用已提交的文件清单。
      *
      * @throws InterruptedException 启动恢复时测试线程被中断
      */
@@ -245,7 +247,16 @@ class VerificationContractTest {
             fixture.store().saveToolResult(new ToolResult("verifier-read", ToolResult.Status.SUCCESS, "读到 hello",
                     ToolResult.Source.HARNESS, Optional.empty()));
             fixture.seedVerifierText(runId, verificationId, 2, "验收第二轮");
+            ModelInput.Options verifierRoute = new ModelInput.Options("opencode-go", "deepseek-v4.1-flash",
+                    Optional.empty(), 512, Optional.of("high"));
+            String databaseId = fixture.database().databaseId();
+            RoleSettings verifier = fixture.settings().verifier();
+            RoleSettings goVerifier = new RoleSettings(verifier.systemInstructions(), verifier.contextLimits(),
+                    new ExecutionModelOptions(verifierRoute, databaseId), verifier.toolCatalog());
             ModelAdapter summaryAdapter = (request, attempt, onUpdate) -> {
+                assertEquals(new ModelInput.Options("opencode-go", "deepseek-v4.1-flash",
+                        Optional.of("jadecodeii-" + databaseId + "-verification-" + verification.id()),
+                        128, Optional.of("high")), request.input().options());
                 assertTrue(request.input().systemInstructions().contains("接手本次独立验收的 Verifier"));
                 assertTrue(request.input().tools().isEmpty());
                 assertTrue(textOf(request.input()).contains("哪些验收条件已核对"));
@@ -256,11 +267,9 @@ class VerificationContractTest {
             StandardContextCompactor compactor = new StandardContextCompactor(fixture.history(),
                     fixture.database().contextSummaryStore(),
                     new ModelCalls(summaryAdapter, fixture.database().modelAttemptStore()),
-                    fixture.settings().modelOptions(),
-                    128, "压缩验收历史", fixture.settings().contextLimits(), 0);
+                    128, "压缩验收历史", verifier.contextLimits(), 0);
             Execution execution = new Execution(session.id(), first.runId(), Optional.of(verification.id()),
-                    verification.copy().directory(), verification.replyLimit(), session.workspace(),
-                    fixture.settings().toolCatalog(AgentRole.VERIFIER));
+                    verification.copy().directory(), verification.replyLimit(), session.workspace(), goVerifier);
             ContextCompactor.Result result = compactor.compact(execution, 1);
             assertEquals(ContextCompactor.Status.COMMITTED, result.status());
             var summary = fixture.database().contextSummaryStore()

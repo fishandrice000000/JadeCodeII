@@ -5,6 +5,7 @@ import com.jadecode.harness.fixture.ModelAttemptFixture;
 import com.jadecode.harness.fixture.TaskSessions;
 import com.jadecode.harness.fixture.TaskTestSupport;
 import com.jadecode.harness.model.ExecutionModelOptions;
+import com.jadecode.harness.runtime.AgentRuntimeSettings.RoleSettings;
 import com.jadecode.harness.model.ModelCalls;
 import com.jadecode.harness.storage.ExternalWorkspaceStore.Choice;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -212,7 +213,7 @@ class StandardAgentLoopToolTimeoutTest {
         String callId = "call-" + runId + "-t1-b0";
         List<SessionMessage> pending = fixture.store.readPendingExecutorMessages(runId);
         fixture.store.saveExecutorTurn(new ModelRequest("mr-" + runId + "-t1", runId, Optional.empty(), 1,
-                new ModelInput(fixture.settings.modelOptions().base(), "固定输入", List.of(), List.of())),
+                new ModelInput(fixture.settings.executor().modelOptions().base(), "固定输入", List.of(), List.of())),
                 pending.stream().map(SessionMessage::id).toList(), Optional.empty(), Optional.empty());
         String replyId = "reply-" + runId + "-t1";
         ObjectNode arguments = args("{\"command\":\"cat notes.txt\",\"timeoutSeconds\":" + timeoutSeconds + "}");
@@ -333,15 +334,16 @@ class StandardAgentLoopToolTimeoutTest {
             tools = new StandardCodingTools(maxShellTimeoutSeconds);
             Map<Path, List<String>> preapproved = preapprovedCommands.isEmpty() ? Map.of()
                     : Map.of(workspace, preapprovedCommands);
+            ExecutionModelOptions modelOptions = new ExecutionModelOptions(
+                    new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64, Optional.empty()),
+                    "test-database");
+            var limits = new Limits(100000, 80000, 4000);
             settings = new AgentRuntimeSettings(8, 2,
-                    new ExecutionModelOptions(
-                            new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64,
-                                    Optional.empty()),
-                            "test-database", ExecutionModelOptions.uniformOutputLimits(64)),
-                    "在当前 Workspace 内处理用户请求。", new Limits(100000, 80000, 4000), new Limits(100000, 80000, 4000),
-                    "test-image", Map.of(), DEFAULT_TIMEOUT, 10, "独立 Verifier。",
-                    Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(tools.definitions()), AgentRole.VERIFIER,
-                            TestCatalogs.verifier(tools.definitions())));
+                    new RoleSettings("在当前 Workspace 内处理用户请求。", limits, modelOptions,
+                            TestCatalogs.executor(tools.definitions())),
+                    new RoleSettings("独立 Verifier。", limits, modelOptions,
+                            TestCatalogs.verifier(tools.definitions())),
+                    "test-image", Map.of(), DEFAULT_TIMEOUT, 10);
             ScriptedModelAdapter adapter = new ScriptedModelAdapter(script, textReply("默认回复"));
             loop = new StandardAgentLoop(store, authorizations,
                     new ModelCalls(adapter, database.modelAttemptStore()),
@@ -366,7 +368,7 @@ class StandardAgentLoopToolTimeoutTest {
                     body, 8));
             assertEquals(StartResult.STARTED, store.tryStartRun(receipt.runId()));
             return new StartedRun(receipt.runId(), new Execution(session.id(), receipt.runId(), Optional.empty(),
-                    workspace, 8, workspace, settings.toolCatalog(AgentRole.EXECUTOR)));
+                    workspace, 8, workspace, settings.executor()));
         }
 
         /**

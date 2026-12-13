@@ -8,7 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.jadecode.app.LocalService.DeepSeekModel;
 import com.jadecode.app.LocalService.Provider;
 import com.jadecode.app.LocalService.Settings;
-import com.jadecode.harness.model.ExecutionModelOptions.RequestRole;
+import com.jadecode.app.ExecutionSettings.OutputLimits;
 import com.jadecode.harness.runtime.WorkspaceExecution;
 import com.jadecode.harness.tool.Sandbox.CacheMount;
 import java.nio.charset.StandardCharsets;
@@ -45,7 +45,7 @@ class LocalServiceConfigTest {
                 new ExecutionSettings(12, 5, 4, 200_000, 10, 4, 75, OptionalInt.of(150_000),
                         Duration.ofSeconds(30), 120,
                         Duration.ofSeconds(3), List.of(Duration.ofSeconds(1), Duration.ofSeconds(2)),
-                        Map.of(RequestRole.EXECUTOR, 6144, RequestRole.VERIFIER, 4096),
+                        new OutputLimits(6144, 4096),
                         1024, 256, 0),
                 new TaskMaintenanceConfig(0, OptionalInt.of(100_000), 1024, 14_000, 6_000, 25,
                         OptionalInt.of(200_000), 3072, 5, 7, 500, 2),
@@ -79,7 +79,7 @@ class LocalServiceConfigTest {
         assertEquals(folder.resolve("nested/state"), loaded.stateDirectory());
         assertEquals(ExecutionSettings.defaults(), loaded.execution());
         assertEquals(TaskMaintenanceConfig.defaults(), loaded.taskMaintenance());
-        assertEquals(Map.of(RequestRole.EXECUTOR, 32_768, RequestRole.VERIFIER, 32_768),
+        assertEquals(new OutputLimits(32_768, 32_768),
                 loaded.execution().maxOutputTokens());
         assertEquals(160, loaded.execution().executorReplyLimit());
         assertEquals(80, loaded.execution().verifierReplyLimit());
@@ -184,8 +184,7 @@ class LocalServiceConfigTest {
                 }
                 """, StandardCharsets.UTF_8);
         Settings settings = LocalServiceConfig.load(config);
-        assertEquals(Map.of(RequestRole.EXECUTOR, 32_768, RequestRole.VERIFIER, 6000),
-                settings.execution().maxOutputTokens());
+        assertEquals(new OutputLimits(32_768, 6000), settings.execution().maxOutputTokens());
         assertEquals(32_768, settings.execution().summaryOutputTokens());
         assertEquals(200_000, settings.execution().inputWindowTokens());
         assertEquals(ServiceModel.TOKEN_LIMITS.contextWindowTokens() / 100,

@@ -9,12 +9,12 @@ import com.jadecode.harness.context.StandardContextAssembler;
 import com.jadecode.harness.context.StandardContextCompactor;
 import com.jadecode.coding.tool.StandardCodingTools;
 import com.jadecode.harness.model.ExecutionModelOptions;
+import com.jadecode.harness.runtime.AgentRuntimeSettings.RoleSettings;
 import com.jadecode.harness.model.ModelAdapter;
 import com.jadecode.harness.model.ModelCalls;
 import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.runtime.AgentLoop.Execution;
 import com.jadecode.harness.runtime.AgentLoop.StopReason;
-import com.jadecode.harness.runtime.AgentRole;
 import com.jadecode.harness.runtime.AgentRuntimeSettings;
 import com.jadecode.harness.runtime.EnvironmentStopper;
 import com.jadecode.harness.runtime.StandardAgentLoop;
@@ -193,8 +193,6 @@ public final class ContextExecutionFixture implements AutoCloseable {
         assembler = new StandardContextAssembler(history, summaries);
         compactor = new StandardContextCompactor(history, summaries,
                 new ModelCalls(adapter, database.modelAttemptStore()),
-                new ExecutionModelOptions(SUMMARY_OPTIONS, "test-database",
-                        ExecutionModelOptions.uniformOutputLimits(SUMMARY_OPTIONS.maxOutputTokens())),
                 SUMMARY_OUTPUT_TOKENS,
                 SUMMARY_INSTRUCTIONS, limits, retainedCompleteTurns);
         harnessTools = new HarnessContextTools(history);
@@ -203,13 +201,11 @@ public final class ContextExecutionFixture implements AutoCloseable {
         List<ModelInput.ToolDefinition> tools = new ArrayList<>(codingTools.definitions());
         tools.addAll(harnessTools.definitions());
         tools.addAll(taskTools.definitions());
-        settings = new AgentRuntimeSettings(8, 2, new ExecutionModelOptions(SUMMARY_OPTIONS, "test-database",
-                ExecutionModelOptions.uniformOutputLimits(SUMMARY_OPTIONS.maxOutputTokens())),
-                "在当前 Workspace 内处理用户请求。",
-                limits, limits,
-                "test-image", Map.of(), Duration.ofSeconds(30), 10,
-                "独立 Verifier。", Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(List.copyOf(tools)),
-                        AgentRole.VERIFIER, TestCatalogs.verifier(List.copyOf(tools))));
+        ExecutionModelOptions modelOptions = new ExecutionModelOptions(SUMMARY_OPTIONS, "test-database");
+        settings = new AgentRuntimeSettings(8, 2,
+                new RoleSettings("在当前 Workspace 内处理用户请求。", limits, modelOptions, TestCatalogs.executor(tools)),
+                new RoleSettings("独立 Verifier。", limits, modelOptions, TestCatalogs.verifier(tools)),
+                "test-image", Map.of(), Duration.ofSeconds(30), 10);
         loop = new StandardAgentLoop(store, database.toolAuthorizationStore(),
                 new ModelCalls(adapter, database.modelAttemptStore()),
                 assembler, compactor,
@@ -241,7 +237,7 @@ public final class ContextExecutionFixture implements AutoCloseable {
     }
 
     /**
-     * 替换上下文限制并重建执行实例，用于按探针估算配置窗口后继续推进同一 run。
+     * 替换上下文限制并重建角色设置。调用 execution 重新取得本次推进的描述时才使用新限制。
      *
      * @param newLimits 新的窗口与片段限制
      */
@@ -261,9 +257,10 @@ public final class ContextExecutionFixture implements AutoCloseable {
     public ContextAssembler.Assembly estimate(Execution execution,
             List<com.jadecode.harness.session.SessionMessage> pending,
             ContextAssembler.Limits probeLimits) {
-        return assembler.assemble(new ContextAssembler.Request(execution, settings.modelOptions().base(),
-                settings.executorSystemInstructions(),
-                settings.toolCatalog(AgentRole.EXECUTOR).definitions(), pending, Optional.empty(), probeLimits,
+        RoleSettings role = execution.roleSettings();
+        return assembler.assemble(new ContextAssembler.Request(execution,
+                role.modelOptions().forRole(execution.sessionId(), execution.verificationId()),
+                role.systemInstructions(), role.toolCatalog().definitions(), pending, Optional.empty(), probeLimits,
                 Optional.empty(), Optional.empty()));
     }
 
@@ -311,7 +308,7 @@ public final class ContextExecutionFixture implements AutoCloseable {
     }
 
     /**
-     * 构造指定 run 的推进描述。
+     * 为指定 Run 构造带有当前 Executor 角色设置的推进描述。
      *
      * @param runId run ID
      * @param replyLimit 本次推进使用的回复额度
@@ -320,7 +317,7 @@ public final class ContextExecutionFixture implements AutoCloseable {
     public Execution execution(String runId, int replyLimit) {
         requireSession();
         return new Execution(session.id(), runId, Optional.empty(), workspace, replyLimit, workspace,
-                settings.toolCatalog(AgentRole.EXECUTOR));
+                settings.executor());
     }
 
     /**

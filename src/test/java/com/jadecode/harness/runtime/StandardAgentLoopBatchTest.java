@@ -5,6 +5,7 @@ import com.jadecode.harness.fixture.ModelAttemptFixture;
 import com.jadecode.harness.fixture.TaskSessions;
 import com.jadecode.harness.fixture.TaskTestSupport;
 import com.jadecode.harness.model.ExecutionModelOptions;
+import com.jadecode.harness.runtime.AgentRuntimeSettings.RoleSettings;
 import com.jadecode.harness.model.ModelCalls;
 import com.jadecode.harness.storage.ExternalWorkspaceStore.Choice;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -333,7 +334,7 @@ class StandardAgentLoopBatchTest {
         try (BatchFixture fixture = new BatchFixture(script(Map.of()), file)) {
             Execution execution = new Execution(sessionId, runId, Optional.empty(),
                     folder.resolve("workspace"), 8, folder.resolve("workspace"),
-                    fixture.settings().toolCatalog(AgentRole.EXECUTOR));
+                    fixture.settings().executor());
             assertEquals(StopReason.FINAL_REPLY, fixture.loop().run(execution, update -> {
             }));
             // 旧环境确认停止并清理，写入按声明内容核对成功且不重复执行
@@ -680,6 +681,13 @@ class StandardAgentLoopBatchTest {
             this(adapter, folder.resolve("store.db"), preapprovedCommands);
         }
 
+        /**
+         * 打开指定数据库，装配 Executor 和 Verifier 目录、环境替身及执行循环。
+         *
+         * @param adapter 固定回复适配器
+         * @param file SQLite 数据库路径
+         * @param preapprovedCommands 按 Workspace 索引的预授权命令
+         */
         private BatchFixture(RecordingScriptedAdapter adapter, Path file, Map<Path, List<String>> preapprovedCommands) {
             this.file = file;
             this.adapter = adapter;
@@ -691,18 +699,16 @@ class StandardAgentLoopBatchTest {
                     });
             preapproved = preapprovedCommands;
             StandardCodingTools tools = new StandardCodingTools(3600);
+            ExecutionModelOptions modelOptions = new ExecutionModelOptions(
+                    new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64, Optional.empty()),
+                    "test-database");
+            var limits = new com.jadecode.harness.context.ContextAssembler.Limits(100000, 80000, 4000);
             settings = new AgentRuntimeSettings(8, 2,
-                    new ExecutionModelOptions(
-                            new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64,
-                                    Optional.empty()),
-                            "test-database", ExecutionModelOptions.uniformOutputLimits(64)),
-                    "在当前 Workspace 内处理用户请求。",
-                    new com.jadecode.harness.context.ContextAssembler.Limits(100000, 80000, 4000),
-                    new com.jadecode.harness.context.ContextAssembler.Limits(100000, 80000, 4000),
-                    "test-image",
-                    Map.of(), Duration.ofSeconds(30), 10, "独立 Verifier。",
-                    Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(tools.definitions()), AgentRole.VERIFIER,
-                            TestCatalogs.verifier(tools.definitions())));
+                    new RoleSettings("在当前 Workspace 内处理用户请求。", limits, modelOptions,
+                            TestCatalogs.executor(tools.definitions())),
+                    new RoleSettings("独立 Verifier。", limits, modelOptions,
+                            TestCatalogs.verifier(tools.definitions())),
+                    "test-image", Map.of(), Duration.ofSeconds(30), 10);
             loop = new StandardAgentLoop(store, database.toolAuthorizationStore(),
                     new ModelCalls(adapter, database.modelAttemptStore()),
                     new LinearContextAssembler(database.historyReader()), unusedCompactor(),
@@ -733,7 +739,7 @@ class StandardAgentLoopBatchTest {
             String runId = receipt.runId();
             assertEquals(StartResult.STARTED, store.tryStartRun(runId));
             Execution execution = new Execution(session.id(), runId, Optional.empty(), workspace, 8, workspace,
-                    settings.toolCatalog(AgentRole.EXECUTOR));
+                    settings.executor());
             return new StartedRun(session.id(), runId, execution);
         }
 
@@ -758,7 +764,7 @@ class StandardAgentLoopBatchTest {
             String runId = receipt.runId();
             assertEquals(StartResult.STARTED, store.tryStartRun(runId));
             Execution execution = new Execution(session.id(), runId, Optional.empty(), workspace, 8, workspace,
-                    settings.toolCatalog(AgentRole.EXECUTOR));
+                    settings.executor());
             return new StartedRun(session.id(), runId, execution);
         }
 

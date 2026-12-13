@@ -6,6 +6,7 @@ import com.jadecode.harness.FaultHook;
 import com.jadecode.harness.fixture.TaskTestSupport;
 import com.jadecode.harness.fixture.TaskSessions;
 import com.jadecode.harness.model.ExecutionModelOptions;
+import com.jadecode.harness.runtime.AgentRuntimeSettings.RoleSettings;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -302,6 +303,55 @@ class StandardAgentLoopTest {
     }
 
     /**
+     * 中断后重开数据库时，重试沿用完整输入及旧额度，同一 Run 的下一轮才使用新额度。
+     *
+     * @throws Exception 受理、模型推进或读取数据库失败
+     */
+    @Test
+    void retryUsesSavedOutputLimitAfterRestartAndNextTurnUsesCurrentLimit() throws Exception {
+        StartedRun started;
+        ModelRequest savedRequest;
+        try (RuntimeFixture first = new RuntimeFixture((request, attempt, onUpdate) -> {
+            assertEquals(32_768, request.input().options().maxOutputTokens());
+            assertEquals(1, attempt);
+            throw new InterruptedException("测试中断");
+        }, 32_768)) {
+            started = first.startRun("处理文件。", 8);
+            assertThrows(InterruptedException.class, () -> first.loop().run(started.execution(), update -> {
+            }));
+            savedRequest = first.store().readLatestExecutorTurn(started.runId()).orElseThrow().request();
+        }
+
+        List<ModelRequest> sent = new ArrayList<>();
+        List<Integer> attempts = new ArrayList<>();
+        try (RuntimeFixture restarted = new RuntimeFixture((request, attempt, onUpdate) -> {
+            sent.add(request);
+            attempts.add(attempt);
+            if (request.turnNumber() == 1) {
+                // 此工具不在目录中，Loop 会交回失败结果并生成同一个 Run 的下一份请求。
+                return new Success(new Message(Message.Role.ASSISTANT,
+                        List.of(new ToolCallBlock("test-call", "unavailable_tool",
+                                JsonNodeFactory.instance.objectNode())),
+                        Optional.empty()), TokenUsage.UNKNOWN, Optional.empty());
+            }
+            return textReply("已处理。");
+        }, 16_384)) {
+            Execution execution = new Execution(started.sessionId(), started.runId(), Optional.empty(),
+                    started.workspace(), started.execution().replyLimit(), started.workspace(),
+                    restarted.settings().executor());
+            assertEquals(StopReason.FINAL_REPLY, restarted.loop().run(execution, update -> {
+            }));
+            assertEquals(2, sent.size());
+            assertEquals(savedRequest, sent.get(0));
+            assertEquals(32_768, sent.get(0).input().options().maxOutputTokens());
+            assertEquals(16_384, sent.get(1).input().options().maxOutputTokens());
+            assertEquals(List.of(2, 1), attempts);
+            assertEquals(sent.get(1),
+                    restarted.store().readLatestExecutorTurn(started.runId()).orElseThrow().request());
+        }
+    }
+
+    /**
      * 重启后已有无调用的完整回复时直接按最终答复返回，不再发起模型调用。
      */
     @Test
@@ -445,19 +495,33 @@ class StandardAgentLoopTest {
          * @param adapter 测试使用的模型适配器
          */
         private RuntimeFixture(ModelAdapter adapter) {
+            this(adapter, 64);
+        }
+
+        /**
+         * 用指定输出上限和适配器打开测试数据库并装配 Loop。
+         *
+         * @param adapter 测试使用的模型适配器
+         * @param executorOutput Executor 当前配置的单请求输出上限
+         */
+        private RuntimeFixture(ModelAdapter adapter, int executorOutput) {
             database = SqliteDatabase.open(folder.resolve("store.db"));
             store = database.executionStore();
             assembler = new LinearContextAssembler(database.historyReader());
+            ExecutionModelOptions executorOptions = new ExecutionModelOptions(
+                    new ModelInput.Options("scripted", "scripted-model", Optional.empty(), executorOutput,
+                            Optional.empty()),
+                    database.databaseId());
+            ExecutionModelOptions verifierOptions = new ExecutionModelOptions(
+                    new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64, Optional.empty()),
+                    database.databaseId());
+            var limits = new Limits(100000, 80000, 4000);
             settings = new AgentRuntimeSettings(8, 2,
-                    new ExecutionModelOptions(
-                            new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64,
-                                    Optional.empty()),
-                            "test-database", ExecutionModelOptions.uniformOutputLimits(64)),
-                    "在当前 Workspace 内处理用户请求。", new Limits(100000, 80000, 4000), new Limits(100000, 80000, 4000),
-                    "test-image",
-                    Map.of(), Duration.ofSeconds(30), 10, "独立 Verifier。",
-                    Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(List.of()), AgentRole.VERIFIER,
-                            TestCatalogs.verifier(List.of())));
+                    new RoleSettings("在当前 Workspace 内处理用户请求。", limits, executorOptions,
+                            TestCatalogs.executor(List.of())),
+                    new RoleSettings("独立 Verifier。", limits, verifierOptions,
+                            TestCatalogs.verifier(List.of())),
+                    "test-image", Map.of(), Duration.ofSeconds(30), 10);
             stopper = new EnvironmentStopper(unusedSandbox, Duration.ofSeconds(5), List.of(Duration.ofMillis(1)),
                     wait -> {
                     });
@@ -491,7 +555,7 @@ class StandardAgentLoopTest {
             assertEquals(StartResult.STARTED, store.tryStartRun(runId));
             Execution execution = new Execution(session.id(), runId, Optional.empty(),
                     folder.resolve("workspace"), replyLimit, folder.resolve("workspace"),
-                    settings.toolCatalog(AgentRole.EXECUTOR));
+                    settings.executor());
             return new StartedRun(session.id(), runId, receipt.messageId(), folder.resolve("workspace"), execution);
         }
 

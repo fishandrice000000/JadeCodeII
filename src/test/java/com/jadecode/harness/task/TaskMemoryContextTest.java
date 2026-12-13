@@ -563,7 +563,8 @@ class TaskMemoryContextTest {
             int beforeTask = fixture.estimate(run.execution(), pending, fixture.limits()).estimatedInputTokens();
             fixture.applyLimits(new ContextAssembler.Limits(beforeTask + 1000, beforeTask + 500, 4000));
 
-            assertEquals(StopReason.ABORTED, fixture.advance(run.execution()));
+            assertEquals(StopReason.ABORTED,
+                    fixture.advance(fixture.execution(run.run().id(), run.execution().replyLimit())));
             assertTrue(fixture.store().readTurnProgress("mr-run-1-t1").isEmpty());
             assertTrue(fixture.history().readTaskContextInjections(session.id(), Optional.empty()).isEmpty());
             var history = fixture.history().readHistory(session.id()).orElseThrow();

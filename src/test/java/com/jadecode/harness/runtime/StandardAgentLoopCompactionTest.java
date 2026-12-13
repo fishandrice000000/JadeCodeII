@@ -205,7 +205,8 @@ class StandardAgentLoopCompactionTest {
             // 摘要只覆盖 t1 时能放进窗口；强制覆盖 t3 会放不下
             fixture.applyLimits(new Limits(window, window, 40));
 
-            assertEquals(StopReason.FINAL_REPLY, fixture.advance(run.execution()));
+            assertEquals(StopReason.FINAL_REPLY,
+                    fixture.advance(fixture.execution(run.run().id(), run.execution().replyLimit())));
             var summary = fixture.summaries().findLatest(fixture.session().id(), Optional.empty()).orElseThrow();
             assertEquals("mr-run-1-t1", summary.coveredThroughRequestId());
             assertEquals(1, ((CountingAdapter) counting).compactionRequests().size());
@@ -231,7 +232,8 @@ class StandardAgentLoopCompactionTest {
             // 首个请求放得下，工具结果进入后的组装超过窗口
             fixture.applyLimits(new Limits(firstInput + 100, 1, 40));
 
-            assertEquals(StopReason.ABORTED, fixture.advance(run.execution()));
+            assertEquals(StopReason.ABORTED,
+                    fixture.advance(fixture.execution(run.run().id(), run.execution().replyLimit())));
             Run aborted = fixture.store().findRun(run.run().id()).orElseThrow().run();
             assertEquals(Run.Status.ABORTED, aborted.status());
             assertTrue(aborted.reason().orElseThrow().contains("上下文超过模型窗口限制"));
@@ -261,7 +263,8 @@ class StandardAgentLoopCompactionTest {
             fixture.applyLimits(new Limits(firstInput + 100, 1, 40));
             fixture.sandbox().failStops(5);
 
-            assertEquals(StopReason.WAITING_FOR_SANDBOX_STOP, fixture.advance(run.execution()));
+            assertEquals(StopReason.WAITING_FOR_SANDBOX_STOP,
+                    fixture.advance(fixture.execution(run.run().id(), run.execution().replyLimit())));
             Run waiting = fixture.store().findRun(run.run().id()).orElseThrow().run();
             assertEquals(Run.Status.RUNNING, waiting.status());
             assertTrue(waiting.reason().orElseThrow().contains("等待 Sandbox 停止确认"));
@@ -316,7 +319,7 @@ class StandardAgentLoopCompactionTest {
         String messageId = fixture.appendUserMessage(body);
         String requestId = "mr-" + runId + "-t" + turn;
         fixture.store().saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), turn,
-                new ModelInput(fixture.settings().modelOptions().base(), "固定输入", List.of(), List.of())),
+                new ModelInput(fixture.settings().executor().modelOptions().base(), "固定输入", List.of(), List.of())),
                 List.of(messageId), Optional.empty(), Optional.empty());
         ModelAttemptFixture.saveReply(fixture.database(),
                 new StoredModelReply("reply-" + runId + "-t" + turn, requestId,
@@ -337,7 +340,7 @@ class StandardAgentLoopCompactionTest {
         String messageId = fixture.appendUserMessage(body);
         String requestId = "mr-" + runId + "-t" + turn;
         fixture.store().saveExecutorTurn(new ModelRequest(requestId, runId, Optional.empty(), turn,
-                new ModelInput(fixture.settings().modelOptions().base(), "固定输入", List.of(), List.of())),
+                new ModelInput(fixture.settings().executor().modelOptions().base(), "固定输入", List.of(), List.of())),
                 List.of(messageId), Optional.empty(), Optional.empty());
         String replyId = "reply-" + runId + "-t" + turn;
         Message message = new Message(Message.Role.ASSISTANT, List.of(new ToolCallBlock("provider-compact",
