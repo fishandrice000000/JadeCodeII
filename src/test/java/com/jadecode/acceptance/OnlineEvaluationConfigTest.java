@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.jadecode.app.LocalService.DeepSeekModel;
 import com.jadecode.app.LocalService.Provider;
 import com.jadecode.app.LocalServiceConfig;
 import java.nio.charset.StandardCharsets;
@@ -12,6 +13,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 /**
  * 在线评估的显式开关、配置路径、Provider 选择和缺凭据分支。
@@ -44,18 +47,24 @@ class OnlineEvaluationConfigTest {
     }
 
     /**
-     * 配置选择 OpenCode Go 时读取对应凭据变量，缺失时指出实际变量名。
+     * 配置选择的供应商决定凭据变量，缺失时指出实际变量名和供应商。
      *
+     * @param provider 正式配置使用的供应商值
+     * @param keyName 供应商的凭据环境变量
+     * @param label 供应商展示名称
      * @throws Exception 配置写入失败
      */
-    @Test
-    void missingProviderCredentialNamesActualEnvironmentVariable() throws Exception {
-        Path config = writeConfig("opencode-go");
+    @ParameterizedTest
+    @CsvSource({ "opencode-go, OPENCODE_GO_API_KEY, OpenCode Go",
+            "deepseek-official, DEEPSEEK_API_KEY, DeepSeek 官方" })
+    void missingProviderCredentialNamesActualEnvironmentVariable(String provider, String keyName, String label)
+            throws Exception {
+        Path config = writeConfig(provider);
         IllegalStateException error = assertThrows(IllegalStateException.class,
                 () -> OnlineEvaluationConfig.load(config, folder.resolve("state"),
                         Files.createDirectories(folder.resolve("workspace")), key -> null));
-        assertTrue(error.getMessage().contains("OPENCODE_GO_API_KEY"), error.getMessage());
-        assertTrue(error.getMessage().contains("OpenCode Go"), error.getMessage());
+        assertTrue(error.getMessage().contains(keyName), error.getMessage());
+        assertTrue(error.getMessage().contains(label), error.getMessage());
     }
 
     /**
@@ -75,6 +84,29 @@ class OnlineEvaluationConfigTest {
         assertEquals(OnlineEvaluationConfig.IMAGE, loaded.settings().defaultSandboxImage());
         assertEquals(OnlineEvaluationConfig.IMAGE, loaded.settings().workspaces().get(workspace).image());
         assertEquals(workspace, loaded.settings().workspaces().keySet().iterator().next());
+    }
+
+    /**
+     * 显式配置的凭据优先，加载时无需查询任何供应商环境变量。
+     *
+     * @throws Exception 配置写入或读取失败
+     */
+    @Test
+    void explicitApiKeyTakesPrecedenceOverEnvironment() throws Exception {
+        Path config = Files.writeString(folder.resolve("explicit-service.json"), """
+                {
+                  "stateDirectory": "state",
+                  "model": {"type": "deepseek", "provider": "opencode-go", "apiKey": "configured-test-key"}
+                }
+                """, StandardCharsets.UTF_8);
+        Path workspace = Files.createDirectories(folder.resolve("workspace"));
+        OnlineEvaluationConfig.Loaded loaded = OnlineEvaluationConfig.load(config, folder.resolve("state"), workspace,
+                key -> {
+                    throw new AssertionError("已有显式凭据，无需读取 " + key);
+                });
+        assertEquals(Provider.OPENCODE_GO, loaded.provider());
+        assertEquals("deepseek-v4.1-flash", loaded.modelId());
+        assertEquals("configured-test-key", ((DeepSeekModel) loaded.settings().modelSource()).apiKey().orElseThrow());
     }
 
     /**

@@ -99,6 +99,15 @@ final class AnthropicStubServer implements AutoCloseable {
     }
 
     /**
+     * 检查尚未由测试读取的请求记录。
+     *
+     * @return 已捕获但尚未读取请求时为 true
+     */
+    boolean hasCapturedRequests() {
+        return !requests.isEmpty();
+    }
+
+    /**
      * 返回桩服务的 Base URL，不带末尾斜杠。
      *
      * @return 适配器应使用的 Base URL

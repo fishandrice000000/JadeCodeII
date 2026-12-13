@@ -20,6 +20,8 @@ import java.util.Map;
 import java.util.OptionalInt;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * 验收服务 JSON 配置的默认值、相对路径和错误处理。
@@ -31,7 +33,7 @@ class LocalServiceConfigTest {
     Path folder;
 
     /**
-     * 写出再读取后保持状态目录、模型来源、执行参数、Task 预算和 Workspace 配置。
+     * 写出再读取后保持状态目录、模型来源、执行参数、Task 预算和 Workspace 配置，包括预授权命令原文。
      *
      * @throws Exception 文件读写失败
      */
@@ -49,7 +51,8 @@ class LocalServiceConfigTest {
                         OptionalInt.of(200_000), 3072, 5, 7, 500, 2),
                 "image:test",
                 Map.of(workspace, new WorkspaceExecution("image:project",
-                        List.of(new CacheMount(workspace.resolve("cache"), "/cache")), List.of("make test"))));
+                        List.of(new CacheMount(workspace.resolve("cache"), "/cache")),
+                        List.of("  make test  ", "./gradlew test"))));
         Path config = folder.resolve("service.json");
         LocalServiceConfig.write(config, original);
         Settings loaded = LocalServiceConfig.load(config);
@@ -95,6 +98,69 @@ class LocalServiceConfigTest {
         assertTrue(archived.apiKey().isEmpty());
         assertEquals(LocalServiceConfig.DEFAULT_SANDBOX_IMAGE, loaded.defaultSandboxImage());
         assertEquals(Map.of(), loaded.workspaces());
+    }
+
+    /**
+     * 模型类型使用精确拼写，拒绝旧别名与形式不同的名称。
+     *
+     * @param type 非正式的模型类型值
+     * @throws Exception 文件写入失败
+     */
+    @ParameterizedTest
+    @ValueSource(strings = { "script", "SCRIPTED", "Scripted", "DEEPSEEK", "DeepSeek", " scripted " })
+    void rejectsNoncanonicalModelType(String type) throws Exception {
+        Path config = Files.writeString(folder.resolve("noncanonical-type.json"), """
+                {
+                  "stateDirectory": "state",
+                  "model": {"type": "%s", "scriptFile": "script.json"}
+                }
+                """.formatted(type), StandardCharsets.UTF_8);
+        IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                () -> LocalServiceConfig.load(config));
+        assertEquals("未知的模型来源类型: " + type, failure.getMessage());
+    }
+
+    /**
+     * 真实模型供应商只接受精确配置值，拒绝历史别名、大小写变体、下划线和首尾空格。
+     *
+     * @param provider 非正式的供应商配置值
+     * @throws Exception 文件写入失败
+     */
+    @ParameterizedTest
+    @ValueSource(strings = { "deepseek", "official", "opencode", "go", "OPENCODE-GO", "DeepSeek-Official",
+            "opencode_go", "deepseek_official", " opencode-go ", " deepseek-official " })
+    void rejectsNoncanonicalProvider(String provider) throws Exception {
+        Path config = Files.writeString(folder.resolve("noncanonical-provider.json"), """
+                {
+                  "stateDirectory": "state",
+                  "model": {"type": "deepseek", "provider": "%s"}
+                }
+                """.formatted(provider), StandardCharsets.UTF_8);
+        IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                () -> LocalServiceConfig.load(config));
+        assertEquals("未知的模型供应商: " + provider, failure.getMessage());
+    }
+
+    /**
+     * 拒绝数组之外的预授权命令配置和数组中的非字符串、空白项，并指明出错的 Workspace。
+     *
+     * @param commands 无效的预授权命令 JSON
+     * @throws Exception 文件写入失败
+     */
+    @ParameterizedTest
+    @ValueSource(strings = { "null", "\"make test\"", "[1]", "[null]", "[\"\"]", "[\"make test\", \"  \"]" })
+    void rejectsInvalidPreapprovedShellCommands(String commands) throws Exception {
+        Path config = Files.writeString(folder.resolve("invalid-commands.json"), """
+                {
+                  "stateDirectory": "state",
+                  "model": {"type": "scripted", "scriptFile": "script.json"},
+                  "workspaces": {"workspace": {"preapprovedShellCommands": %s}}
+                }
+                """.formatted(commands), StandardCharsets.UTF_8);
+        IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                () -> LocalServiceConfig.load(config));
+        assertTrue(failure.getMessage().startsWith("preapprovedShellCommands "));
+        assertTrue(failure.getMessage().endsWith(": workspace"));
     }
 
     /**

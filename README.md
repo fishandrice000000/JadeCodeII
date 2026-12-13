@@ -25,7 +25,15 @@ mvn -B clean verify
 scripts/build-sandbox-image.sh
 ```
 
-复制 [local-service.example.json](local-service.example.json) 并填写实际配置。本机 JSON 可通过 `model.apiKey` 提供凭据。缺省时，OpenCode Go 读取 `OPENCODE_GO_API_KEY`，DeepSeek 官方读取 `DEEPSEEK_API_KEY`。真实模型可用 `model.reasoningEffort` 显式设置 `low`、`high` 或 `max`。运行以下命令启动服务。
+复制 [local-service.example.json](local-service.example.json) 并填写实际配置。每个服务实例绑定一个模型来源，`model.type` 和 `model.provider` 使用表中的精确拼写。
+
+| 模型来源 | `model.type` | `model.provider` | 凭据或脚本 |
+| --- | --- | --- | --- |
+| OpenCode Go | `deepseek` | `opencode-go` | `model.apiKey`，缺省读 `OPENCODE_GO_API_KEY` |
+| DeepSeek 官方 | `deepseek` | `deepseek-official` | `model.apiKey`，缺省读 `DEEPSEEK_API_KEY` |
+| 固定回复 | `scripted` | 省略 | `model.scriptFile` |
+
+真实模型可用 `model.reasoningEffort` 显式设置 `low`、`high` 或 `max`。运行以下命令启动服务。
 
 ```sh
 mvn -q -DskipTests package dependency:build-classpath -Dmdep.outputFile=target/test-classpath.txt

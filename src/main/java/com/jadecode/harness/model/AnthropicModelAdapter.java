@@ -40,10 +40,8 @@ import com.jadecode.harness.model.ModelAdapter.TextDelta;
 import com.jadecode.harness.model.ModelAdapter.ToolArgumentsDelta;
 import java.io.InterruptedIOException;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -52,7 +50,7 @@ import java.util.Set;
 import java.util.function.Consumer;
 
 /**
- * 按 Anthropic Messages 协议访问 DeepSeek V4.1 Flash 的真实适配器。
+ * 通过一个固定端点按 Anthropic Messages 协议访问 DeepSeek V4.1 Flash。
  * 供应商端点决定 Base URL、认证与请求头：DeepSeek 官方 API 使用 x-api-key，
  * OpenCode Go 使用 Bearer 认证、独立的 User-Agent 和每次请求携带的稳定 x-opencode-session 会话头。
  * 请求按快照中的供应商、模型与设置发送，相邻用户角色消息按原块顺序合并，
@@ -68,34 +66,24 @@ public final class AnthropicModelAdapter implements ModelAdapter {
     /** 构造思考载荷使用的节点工厂。 */
     private static final JsonNodeFactory NODES = JsonNodeFactory.instance;
 
-    /** 各供应商的端点配置，按请求快照中的供应商标识取用。 */
-    private final Map<String, Endpoint> endpoints;
+    /** 当前实例固定使用的供应商端点。 */
+    private final Endpoint endpoint;
 
-    /** 各供应商已构建的 SDK 客户端，认证与固定请求头在客户端上设置。 */
-    private final Map<String, AnthropicClient> clients;
+    /** 按端点配置的 SDK 客户端，固定 Base URL、认证和专用请求头。 */
+    private final AnthropicClient client;
 
     /**
-     * 按端点配置创建适配器，每个供应商构建一个独立客户端。
+     * 固定一个供应商端点并创建对应的 SDK 客户端。
      *
-     * @param configured 供应商端点列表，供应商标识唯一
-     * @throws IllegalArgumentException 出现重复的供应商标识
+     * @param endpoint 供应商端点及认证配置
      */
-    public AnthropicModelAdapter(List<Endpoint> configured) {
-        Objects.requireNonNull(configured, "configured");
-        Map<String, Endpoint> endpointMap = new LinkedHashMap<>();
-        Map<String, AnthropicClient> clientMap = new LinkedHashMap<>();
-        for (Endpoint endpoint : configured) {
-            if (endpointMap.put(endpoint.provider(), endpoint) != null) {
-                throw new IllegalArgumentException("供应商端点重复: " + endpoint.provider());
-            }
-            clientMap.put(endpoint.provider(), buildClient(endpoint));
-        }
-        this.endpoints = Collections.unmodifiableMap(endpointMap);
-        this.clients = Collections.unmodifiableMap(clientMap);
+    public AnthropicModelAdapter(Endpoint endpoint) {
+        this.endpoint = Objects.requireNonNull(endpoint, "endpoint");
+        this.client = buildClient(endpoint);
     }
 
     /**
-     * 向所选供应商发送一次流式请求并组装完整回复。
+     * 向当前实例的供应商发送一次流式请求并组装完整回复。
      * 展示片段按收到的顺序交给回调；工具参数片段在内容块结束时校验为单个完整 JSON 对象。
      * 响应缺少结束标记、断流、参数不完整或服务拒绝时返回对应的 {@link Failure}。
      *
@@ -103,7 +91,7 @@ public final class AnthropicModelAdapter implements ModelAdapter {
      * @param attemptNumber Runtime 本次发起前已提交的尝试序号，从一开始
      * @param onUpdate 接收本次尝试的展示片段，回调发生在本次调用返回之前
      * @return 组装完成的完整回复或可识别的模型错误
-     * @throws IllegalArgumentException 尝试序号小于一、供应商标识未配置，
+     * @throws IllegalArgumentException 尝试序号小于一、请求的供应商与端点不一致，
      *         或 OpenCode Go 请求缺少稳定的会话标识
      * @throws InterruptedException 在等待或接收模型回复时执行线程被中断
      */
@@ -118,26 +106,25 @@ public final class AnthropicModelAdapter implements ModelAdapter {
     }
 
     /**
-     * 校验供应商端点和会话头，并按固定输入构造 SDK 请求。
+     * 比对请求快照和实例的供应商标识，校验会话头，再按固定输入构造 SDK 请求。
      *
      * @param request 由 Harness 固定的请求位置和输入
      * @return 准备完成、可在尝试登记后发送的请求
-     * @throws IllegalArgumentException 请求缺少所需的端点或会话头，或无法转换为协议参数
+     * @throws IllegalArgumentException 请求的供应商与端点不一致，OpenCode Go 请求缺少会话头，或无法转换为协议参数
      */
     @Override
     public PreparedCall prepare(ModelRequest request) {
         Objects.requireNonNull(request, "request");
         ModelInput input = request.input();
         ModelInput.Options options = input.options();
-        Endpoint endpoint = endpoints.get(options.provider());
-        if (endpoint == null) {
-            throw new IllegalArgumentException("未配置的模型供应商: " + options.provider());
+        if (!endpoint.provider().equals(options.provider())) {
+            throw new IllegalArgumentException("请求模型供应商与当前端点不一致: " + options.provider());
         }
         if (endpoint.auth() == Auth.OPENCODE_GO && options.providerSessionId().isEmpty()) {
             throw new IllegalArgumentException("OpenCode Go 请求需要稳定的会话标识: " + request.id());
         }
         MessageCreateParams params = toParams(endpoint, input);
-        return (attempt, onUpdate) -> send(clients.get(endpoint.provider()), params, onUpdate);
+        return (attempt, onUpdate) -> send(client, params, onUpdate);
     }
 
     /**

@@ -11,7 +11,6 @@ import com.jadecode.harness.model.ModelAdapter;
 import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.ScriptedModelScript;
 import java.io.IOException;
-import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -63,7 +62,7 @@ public final class ServiceModel {
     }
 
     /**
-     * 按服务设置创建模型来源。真实来源优先使用本机配置中的凭据，其次读取供应商环境变量。
+     * 按服务设置读取固定脚本或创建匹配所选供应商端点的客户端。真实来源优先使用本机配置中的凭据，其次读取供应商环境变量。
      *
      * @param source 服务选择的模型来源
      * @param maxOutputTokens Executor 的单请求输出 token 上限
@@ -91,7 +90,7 @@ public final class ServiceModel {
         }
         Auth auth = provider == Provider.DEEPSEEK_OFFICIAL ? Auth.API_KEY : Auth.OPENCODE_GO;
         AnthropicModelAdapter adapter = new AnthropicModelAdapter(
-                List.of(new Endpoint(providerId, baseUrl, apiKey, auth)));
+                new Endpoint(providerId, baseUrl, apiKey, auth));
         ModelInput.Options options = new ModelInput.Options(providerId, modelId, Optional.empty(),
                 maxOutputTokens, deepSeek.reasoningEffort());
         return new ServiceModel("deepseek:" + providerId + ":" + modelId, adapter, options);

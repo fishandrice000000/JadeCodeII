@@ -224,19 +224,20 @@ public final class LocalServiceConfig {
     }
 
     /**
-     * 解析模型来源，并验证 DeepSeek 可选的思考档位。
+     * 按正式配置值解析模型来源，并验证 DeepSeek 可选的思考档位。
      *
      * @param node 模型来源节点
      * @param base 配置文件所在目录
      * @return 模型来源
+     * @throws IllegalArgumentException 缺少模型对象或必填值，存在未知字段，或类型、供应商、思考档位无效
      */
     private static ModelSource readModel(JsonNode node, Path base) {
         if (node == null || !node.isObject()) {
             throw new IllegalArgumentException("服务配置缺少 model 对象");
         }
-        String type = requireText(node, "type", "model").toLowerCase(Locale.ROOT);
+        String type = requireText(node, "type", "model");
         return switch (type) {
-            case "scripted", "script" -> {
+            case "scripted" -> {
                 requireAllowed(node, Set.of("type", "scriptFile"), "model");
                 yield new ScriptedModel(resolve(base, requireText(node, "scriptFile", "model")));
             }
@@ -254,16 +255,16 @@ public final class LocalServiceConfig {
     }
 
     /**
-     * 解析真实模型供应商名称。
+     * 按 JSON 中的原文解析正式供应商名称。
      *
      * @param text JSON 中的供应商名称
-     * @return 首版支持的供应商
+     * @return 与配置值对应的供应商
+     * @throws IllegalArgumentException 供应商名称不是 deepseek-official 或 opencode-go
      */
     private static Provider parseProvider(String text) {
-        String normalized = text.trim().toLowerCase(Locale.ROOT).replace('_', '-');
-        return switch (normalized) {
-            case "deepseek-official", "deepseek", "official" -> Provider.DEEPSEEK_OFFICIAL;
-            case "opencode-go", "opencode", "go" -> Provider.OPENCODE_GO;
+        return switch (text) {
+            case "deepseek-official" -> Provider.DEEPSEEK_OFFICIAL;
+            case "opencode-go" -> Provider.OPENCODE_GO;
             default -> throw new IllegalArgumentException("未知的模型供应商: " + text);
         };
     }
@@ -385,7 +386,7 @@ public final class LocalServiceConfig {
     }
 
     /**
-     * 解析 Workspace 配置。键按配置文件目录解析为绝对路径。
+     * 解析 Workspace 配置。键按配置文件目录解析为绝对路径，预授权命令保留原文。
      *
      * @param node Workspace 对象，可以为空
      * @param base 配置文件所在目录
@@ -412,8 +413,8 @@ public final class LocalServiceConfig {
                     "Workspace " + entry.getKey());
             String image = optionalText(value, "image", defaultImage);
             List<CacheMount> mounts = readMounts(value.get("cacheMounts"), base, workspace, entry.getKey());
-            List<String> commands = readStringArray(value.get("preapprovedShellCommands"),
-                    "preapprovedShellCommands", entry.getKey());
+            List<String> commands = readPreapprovedShellCommands(value.get("preapprovedShellCommands"),
+                    entry.getKey());
             WorkspaceExecution project = new WorkspaceExecution(image, mounts, commands);
             if (workspaces.put(workspace, project) != null) {
                 throw new IllegalArgumentException("Workspace 重复配置: " + workspace);
@@ -455,24 +456,24 @@ public final class LocalServiceConfig {
     }
 
     /**
-     * 解析字符串数组，缺省时返回空列表。
+     * 读取 Workspace 的预授权 Shell 命令，缺省时返回空列表。
      *
-     * @param node 字符串数组节点
-     * @param field 字段名
-     * @param label 错误说明使用的对象标识
-     * @return 保持原顺序的字符串列表
+     * @param node preapprovedShellCommands 节点
+     * @param workspace 配置中的 Workspace 键，用于定位错误
+     * @return 按原顺序和原文保存的完整命令
+     * @throws IllegalArgumentException 字段不是数组，或其中一项不是非空白字符串
      */
-    private static List<String> readStringArray(JsonNode node, String field, String label) {
+    private static List<String> readPreapprovedShellCommands(JsonNode node, String workspace) {
         if (node == null) {
             return List.of();
         }
         if (!node.isArray()) {
-            throw new IllegalArgumentException(field + " 必须是字符串数组: " + label);
+            throw new IllegalArgumentException("preapprovedShellCommands 必须是字符串数组: " + workspace);
         }
         List<String> values = new ArrayList<>();
         for (JsonNode item : node) {
             if (!item.isTextual() || item.asText().isBlank()) {
-                throw new IllegalArgumentException(field + " 不能包含空白项: " + label);
+                throw new IllegalArgumentException("preapprovedShellCommands 不能包含空白项: " + workspace);
             }
             values.add(item.asText());
         }
