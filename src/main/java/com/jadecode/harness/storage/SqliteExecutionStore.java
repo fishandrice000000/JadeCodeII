@@ -1237,10 +1237,10 @@ public final class SqliteExecutionStore implements ExecutionStore {
             }
             RunRow row = db.requireRunRow(jdbc, site.runId());
             requireRunningWithoutAbort(row, "登记工具启动");
-            if (db.findToolResult(jdbc, call.id()).isPresent()) {
+            if (ToolExecutionSql.findToolResult(jdbc, call.id()).isPresent()) {
                 throw new IllegalStateException("调用已有最终结果: " + call.id());
             }
-            int expected = nextAttemptNumber(jdbc, call.id());
+            int expected = ToolExecutionSql.nextAttemptNumber(jdbc, call.id());
             if (attempt.number() != expected) {
                 throw new IllegalStateException("尝试序号冲突，期望 " + expected + " 但提交 " + attempt.number());
             }
@@ -1269,30 +1269,13 @@ public final class SqliteExecutionStore implements ExecutionStore {
             Connection jdbc = db.jdbc();
             ToolCallSite site = requireToolCallSite(jdbc, toolCallId);
             requireRunningWithoutAbort(db.requireRunRow(jdbc, site.runId()), "登记进程内工具尝试");
-            if (db.findToolResult(jdbc, toolCallId).isPresent()) {
+            if (ToolExecutionSql.findToolResult(jdbc, toolCallId).isPresent()) {
                 throw new IllegalStateException("调用已有最终结果: " + toolCallId);
             }
-            finishOpenToolAttempt(jdbc, toolCallId, "INTERRUPTED", null);
-            insertInProcessToolAttempt(jdbc, toolCallId);
+            ToolExecutionSql.finishOpenToolAttempt(jdbc, toolCallId, "INTERRUPTED", null);
+            ToolExecutionSql.insertInProcessToolAttempt(jdbc, toolCallId);
             return null;
         });
-    }
-
-    /**
-     * 在当前事务追加无 Sandbox 的执行尝试。
-     *
-     * @param jdbc 写事务连接
-     * @param toolCallId 工具调用 ID
-     * @throws SQLException 启动记录无法保存
-     */
-    static void insertInProcessToolAttempt(Connection jdbc, String toolCallId) throws SQLException {
-        try (PreparedStatement insert = jdbc.prepareStatement(
-                "INSERT INTO agent_tool_attempts(tool_call_id, attempt_no, started_at) VALUES(?, ?, ?)")) {
-            insert.setString(1, toolCallId);
-            insert.setInt(2, nextAttemptNumber(jdbc, toolCallId));
-            insert.setLong(3, System.currentTimeMillis());
-            insert.executeUpdate();
-        }
     }
 
     /**
@@ -1305,34 +1288,9 @@ public final class SqliteExecutionStore implements ExecutionStore {
     @Override
     public void finishToolAttempt(String toolCallId, String outcome, String reason) {
         database.write(db -> {
-            finishOpenToolAttempt(db.jdbc(), toolCallId, outcome, reason);
+            ToolExecutionSql.finishOpenToolAttempt(db.jdbc(), toolCallId, outcome, reason);
             return null;
         });
-    }
-
-    /**
-     * 在给定事务中结束调用最新的一次未结算尝试。
-     *
-     * @param jdbc 写事务连接
-     * @param toolCallId 工具调用 ID
-     * @param outcome 本次尝试结局
-     * @param reason 可用的结束原因
-     * @throws SQLException 无法写入结局
-     */
-    static void finishOpenToolAttempt(Connection jdbc, String toolCallId, String outcome, String reason)
-            throws SQLException {
-        try (PreparedStatement update = jdbc.prepareStatement("""
-                UPDATE agent_tool_attempts SET finished_at = ?, outcome = ?, outcome_reason = ?
-                WHERE tool_call_id = ? AND finished_at IS NULL AND attempt_no = (
-                    SELECT MAX(attempt_no) FROM agent_tool_attempts WHERE tool_call_id = ?)
-                """)) {
-            update.setLong(1, System.currentTimeMillis());
-            update.setString(2, outcome);
-            update.setString(3, reason);
-            update.setString(4, toolCallId);
-            update.setString(5, toolCallId);
-            update.executeUpdate();
-        }
     }
 
     /**
@@ -1352,11 +1310,11 @@ public final class SqliteExecutionStore implements ExecutionStore {
         database.write(db -> {
             Connection jdbc = db.jdbc();
             ToolCall call = ModelReplySql.requireToolCall(jdbc, result.toolCallId());
-            if (db.findToolResult(jdbc, call.id()).isPresent()) {
+            if (ToolExecutionSql.findToolResult(jdbc, call.id()).isPresent()) {
                 throw new IllegalStateException("调用已有最终结果: " + call.id());
             }
             long evidenceSequence = db.nextCounter(jdbc, "evidence-sequence");
-            insertToolResult(jdbc, result, evidenceSequence);
+            ToolExecutionSql.insertToolResult(jdbc, result, evidenceSequence);
             logResultTurnView(db, jdbc, call.id(), List.of(new Evidence<>(evidenceSequence, result)));
             if (result.source() == ToolResult.Source.RECONCILIATION) {
                 db.reachFault(CrashPoint.BEFORE_RECOVERED_TOOL_RESULT_COMMIT, call.id());
@@ -1391,10 +1349,10 @@ public final class SqliteExecutionStore implements ExecutionStore {
             }
             ToolCall unknownCall = ModelReplySql.requireToolCall(jdbc, unknown.toolCallId());
             ToolCallSite unknownSite = requireToolCallSite(jdbc, unknownCall.id());
-            if (attemptCount(jdbc, unknownCall.id()) == 0) {
+            if (ToolExecutionSql.attemptCount(jdbc, unknownCall.id()) == 0) {
                 throw new IllegalStateException("原调用缺少启动记录: " + unknownCall.id());
             }
-            if (db.findToolResult(jdbc, unknownCall.id()).isPresent()) {
+            if (ToolExecutionSql.findToolResult(jdbc, unknownCall.id()).isPresent()) {
                 throw new IllegalStateException("原调用已有最终结果: " + unknownCall.id());
             }
             List<String> tailIds = new ArrayList<>();
@@ -1409,10 +1367,10 @@ public final class SqliteExecutionStore implements ExecutionStore {
                     throw new IllegalArgumentException("尾部调用未按批次顺序排列: " + tailCall.id());
                 }
                 previousBlockIndex = tailCall.blockIndex();
-                if (attemptCount(jdbc, tailCall.id()) > 0) {
+                if (ToolExecutionSql.attemptCount(jdbc, tailCall.id()) > 0) {
                     throw new IllegalStateException("尾部调用已有启动记录: " + tailCall.id());
                 }
-                if (db.findToolResult(jdbc, tailCall.id()).isPresent()) {
+                if (ToolExecutionSql.findToolResult(jdbc, tailCall.id()).isPresent()) {
                     throw new IllegalStateException("尾部调用已有结果: " + tailCall.id());
                 }
                 tailIds.add(tailCall.id());
@@ -1423,11 +1381,11 @@ public final class SqliteExecutionStore implements ExecutionStore {
             }
             List<Evidence<ToolResult>> saved = new ArrayList<>();
             long unknownEvidence = db.nextCounter(jdbc, "evidence-sequence");
-            insertToolResult(jdbc, unknown, unknownEvidence);
+            ToolExecutionSql.insertToolResult(jdbc, unknown, unknownEvidence);
             saved.add(new Evidence<>(unknownEvidence, unknown));
             for (ToolResult result : tail) {
                 long evidenceSequence = db.nextCounter(jdbc, "evidence-sequence");
-                insertToolResult(jdbc, result, evidenceSequence);
+                ToolExecutionSql.insertToolResult(jdbc, result, evidenceSequence);
                 saved.add(new Evidence<>(evidenceSequence, result));
             }
             logResultTurnView(db, jdbc, unknownCall.id(), saved);
@@ -1461,7 +1419,8 @@ public final class SqliteExecutionStore implements ExecutionStore {
             List<ToolCall> calls = ModelReplySql.toolCallsOf(jdbc, replyId);
             List<ToolProgress> progress = new ArrayList<>();
             for (ToolCall call : calls) {
-                progress.add(new ToolProgress(call, attemptsOf(jdbc, call.id()), db.findToolResult(jdbc, call.id())));
+                progress.add(new ToolProgress(call, ToolExecutionSql.attemptsOf(jdbc, call.id()),
+                        ToolExecutionSql.findToolResult(jdbc, call.id())));
             }
             return progress;
         });
@@ -1565,38 +1524,6 @@ public final class SqliteExecutionStore implements ExecutionStore {
         }
         return new SessionMessage(messageId, sessionId, runId, messageNumber, source, body, clientRequestId,
                 includedRequestId);
-    }
-
-    /**
-     * 保存最终回执，并在同一事务中把已开放的 Executor 联网登记转到撤权阶段。
-     *
-     * @param jdbc 事务使用的连接
-     * @param result 对应原调用的最终结果
-     * @param evidenceSequence 结果写入时分配的证据序号
-     * @throws SQLException 结果写入失败
-     */
-    static void insertToolResult(Connection jdbc, ToolResult result, long evidenceSequence) throws SQLException {
-        String attemptOutcome = result.source() == ToolResult.Source.RECONCILIATION ? "OUTCOME_UNKNOWN"
-                : result.status() == ToolResult.Status.NOT_EXECUTED ? "INTERRUPTED" : result.status().name();
-        finishOpenToolAttempt(jdbc, result.toolCallId(), attemptOutcome, null);
-        try (var revoke = jdbc.prepareStatement(
-                "UPDATE executor_environment_uses SET phase='REVOKING' WHERE phase='ACTIVE' AND registration_id IN (SELECT id FROM sandbox_registrations WHERE network_tool_call_id=?)")) {
-            revoke.setString(1, result.toolCallId());
-            revoke.executeUpdate();
-        }
-        try (PreparedStatement insert = jdbc.prepareStatement(
-                "INSERT INTO agent_tool_results(tool_call_id, status, output, source, evidence, evidence_sequence, committed_at, exit_code) "
-                        + "VALUES(?, ?, ?, ?, ?, ?, ?, ?)")) {
-            insert.setString(1, result.toolCallId());
-            insert.setString(2, result.status().name());
-            insert.setString(3, result.output());
-            insert.setString(4, result.source().name());
-            insert.setString(5, result.evidence().orElse(null));
-            insert.setLong(6, evidenceSequence);
-            insert.setLong(7, System.currentTimeMillis());
-            insert.setObject(8, result.exitCode().isPresent() ? result.exitCode().getAsInt() : null);
-            insert.executeUpdate();
-        }
     }
 
     /**
@@ -1964,66 +1891,6 @@ public final class SqliteExecutionStore implements ExecutionStore {
                         rows.getString("reply_id"), rows.getString("request_id"), rows.getString("run_id"),
                         rows.getLong("run_number"), rows.getLong("turn_number"),
                         Optional.ofNullable(rows.getString("verification_id")));
-            }
-        }
-    }
-
-    /**
-     * 读取调用已登记的启动记录，按尝试序号排列。
-     *
-     * @param jdbc 读取使用的连接
-     * @param toolCallId Tool Call ID
-     * @return 该调用已保存的启动记录
-     * @throws SQLException 查询失败
-     */
-    private List<ToolAttempt> attemptsOf(Connection jdbc, String toolCallId) throws SQLException {
-        try (PreparedStatement list = jdbc.prepareStatement(
-                "SELECT * FROM agent_tool_attempts WHERE tool_call_id = ? ORDER BY attempt_no")) {
-            list.setString(1, toolCallId);
-            try (ResultSet rows = list.executeQuery()) {
-                List<ToolAttempt> attempts = new ArrayList<>();
-                while (rows.next()) {
-                    attempts.add(SqliteDatabase.mapToolAttempt(rows));
-                }
-                return attempts;
-            }
-        }
-    }
-
-    /**
-     * 统计调用已登记的启动记录数。
-     *
-     * @param jdbc 读取使用的连接
-     * @param toolCallId Tool Call ID
-     * @return 该调用已保存的启动记录数
-     * @throws SQLException 统计失败
-     */
-    private long attemptCount(Connection jdbc, String toolCallId) throws SQLException {
-        try (PreparedStatement count = jdbc
-                .prepareStatement("SELECT COUNT(*) FROM agent_tool_attempts WHERE tool_call_id = ?")) {
-            count.setString(1, toolCallId);
-            try (ResultSet rows = count.executeQuery()) {
-                rows.next();
-                return rows.getLong(1);
-            }
-        }
-    }
-
-    /**
-     * 读取调用的下一个尝试序号。
-     *
-     * @param jdbc 读取使用的连接
-     * @param toolCallId Tool Call ID
-     * @return 该调用的下一个尝试序号，从一开始递增
-     * @throws SQLException 查询失败
-     */
-    private static int nextAttemptNumber(Connection jdbc, String toolCallId) throws SQLException {
-        try (PreparedStatement find = jdbc.prepareStatement(
-                "SELECT COALESCE(MAX(attempt_no), 0) + 1 FROM agent_tool_attempts WHERE tool_call_id = ?")) {
-            find.setString(1, toolCallId);
-            try (ResultSet rows = find.executeQuery()) {
-                rows.next();
-                return (int) rows.getLong(1);
             }
         }
     }

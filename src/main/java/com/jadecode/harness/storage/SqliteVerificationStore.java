@@ -495,7 +495,7 @@ public final class SqliteVerificationStore implements VerificationStore {
                 throw new IllegalStateException("验收已经不能推进原 run: " + verification.id());
             }
             if (reportResult.isPresent()) {
-                validateReportResult(db, jdbc, report.verificationId(), reportResult.orElseThrow());
+                validateReportResult(jdbc, report.verificationId(), reportResult.orElseThrow());
             }
             boolean superseded = !candidateCurrent(jdbc, verification.runId(), verification.executorFinalReplyId(),
                     verification.goalMessageId(), verification.goal());
@@ -522,7 +522,7 @@ public final class SqliteVerificationStore implements VerificationStore {
             if (reportResult.isPresent()) {
                 long resultSequence = db.nextCounter(jdbc, "evidence-sequence");
                 ToolResult result = reportResult.orElseThrow();
-                SqliteExecutionStore.insertToolResult(jdbc, result, resultSequence);
+                ToolExecutionSql.insertToolResult(jdbc, result, resultSequence);
                 SqliteExecutionStore.logResultTurnView(db, jdbc, result.toolCallId(),
                         List.of(new Evidence<>(resultSequence, result)));
             }
@@ -556,13 +556,12 @@ public final class SqliteVerificationStore implements VerificationStore {
     /**
      * 核对模型报告动作的归属、独占批次、结果类型以及该调用既有状态。
      *
-     * @param db 当前写事务所属数据库
      * @param jdbc 当前写事务的连接
      * @param verificationId 正式验收 ID
      * @param reportResult 报告调用的最终结果
      * @throws SQLException 查询调用或批次失败
      */
-    private static void validateReportResult(SqliteDatabase db, Connection jdbc, String verificationId,
+    private static void validateReportResult(Connection jdbc, String verificationId,
             ToolResult reportResult) throws SQLException {
         ToolCallSite site = SqliteExecutionStore.requireToolCallSite(jdbc, reportResult.toolCallId());
         if (!site.verificationId().equals(Optional.of(verificationId))) {
@@ -578,7 +577,7 @@ public final class SqliteVerificationStore implements VerificationStore {
                 || reportResult.source() != ToolResult.Source.HARNESS) {
             throw new IllegalArgumentException("验收报告结果必须是由 Harness 记录的成功结果");
         }
-        if (db.findToolResult(jdbc, reportResult.toolCallId()).isPresent()) {
+        if (ToolExecutionSql.findToolResult(jdbc, reportResult.toolCallId()).isPresent()) {
             throw new IllegalStateException("报告调用已有最终结果，但未登记报告");
         }
     }

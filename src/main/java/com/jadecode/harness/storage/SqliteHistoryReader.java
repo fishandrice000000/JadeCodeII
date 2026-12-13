@@ -236,7 +236,7 @@ public final class SqliteHistoryReader implements HistoryReader {
     @Override
     public Optional<ToolResult> readToolResult(String toolCallId) {
         Objects.requireNonNull(toolCallId, "toolCallId");
-        return database.read(db -> db.findToolResult(db.jdbc(), toolCallId));
+        return database.read(db -> ToolExecutionSql.findToolResult(db.jdbc(), toolCallId));
     }
 
     /**
@@ -592,7 +592,7 @@ public final class SqliteHistoryReader implements HistoryReader {
                 List<Evidence<ToolResult>> results = new ArrayList<>();
                 while (rows.next()) {
                     results.add(new Evidence<>(rows.getLong("evidence_sequence"),
-                            SqliteDatabase.mapToolResult(rows)));
+                            ToolExecutionSql.mapToolResult(rows)));
                 }
                 return results;
             }

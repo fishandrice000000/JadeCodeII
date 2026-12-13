@@ -77,7 +77,8 @@ public final class SqliteCuratorRunStore implements CuratorRunStore {
                         Map<String, ToolResult> results = new LinkedHashMap<>();
                         for (var call : turn.flatMap(ModelProgress::reply).map(StoredModelReply::toolCalls)
                                 .orElseGet(List::of)) {
-                            db.findToolResult(jdbc, call.id()).ifPresent(result -> results.put(call.id(), result));
+                            ToolExecutionSql.findToolResult(jdbc, call.id())
+                                    .ifPresent(result -> results.put(call.id(), result));
                         }
                         return new Checkpoint(runId, readSettings(rows.getString("settings_snapshot")),
                                 new TaskMemoryDraft(rows.getLong("draft_revision"),
@@ -173,8 +174,8 @@ public final class SqliteCuratorRunStore implements CuratorRunStore {
         database.write(db -> {
             Connection jdbc = db.jdbc();
             callTurn(jdbc, runId, toolCallId);
-            SqliteExecutionStore.finishOpenToolAttempt(jdbc, toolCallId, "INTERRUPTED", null);
-            SqliteExecutionStore.insertInProcessToolAttempt(jdbc, toolCallId);
+            ToolExecutionSql.finishOpenToolAttempt(jdbc, toolCallId, "INTERRUPTED", null);
+            ToolExecutionSql.insertInProcessToolAttempt(jdbc, toolCallId);
             return null;
         });
     }
@@ -195,7 +196,7 @@ public final class SqliteCuratorRunStore implements CuratorRunStore {
             Connection jdbc = db.jdbc();
             CallTurn callTurn = callTurn(jdbc, runId, result.toolCallId());
             long evidence = db.nextCounter(jdbc, "evidence-sequence");
-            SqliteExecutionStore.insertToolResult(jdbc, result, evidence);
+            ToolExecutionSql.insertToolResult(jdbc, result, evidence);
             saveProgress(jdbc, runId, progress);
             long position = nextPosition(jdbc, runId);
             long createdAt = System.currentTimeMillis();

@@ -21,6 +21,7 @@ import com.jadecode.harness.model.Message;
 import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.model.ModelRequest;
 import com.jadecode.harness.model.StoredModelReply;
+import com.jadecode.harness.runtime.ToolAuthorizationStore.Decision;
 import com.jadecode.harness.session.Run;
 import com.jadecode.harness.session.Session;
 import com.jadecode.harness.session.SessionMessage;
@@ -32,7 +33,11 @@ import com.jadecode.harness.storage.ExecutionStore.RunGoal;
 import com.jadecode.harness.storage.ExecutionStore.RunProgress;
 import com.jadecode.harness.storage.ExecutionStore.StartResult;
 import com.jadecode.harness.storage.ExecutionStore.ToolProgress;
+import com.jadecode.harness.storage.ExternalWorkspaceStore.Choice;
+import com.jadecode.harness.storage.HistoryReader.Evidence;
+import com.jadecode.harness.storage.HistoryReader.HistorySnapshot;
 import com.jadecode.harness.tool.Sandbox.Environment;
+import com.jadecode.harness.tool.Sandbox.Registration;
 import com.jadecode.harness.tool.ToolAttempt;
 import com.jadecode.harness.tool.ToolCall;
 import com.jadecode.harness.tool.ToolResult;
@@ -44,6 +49,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -271,85 +277,137 @@ class SqliteExecutionStoreTest {
     }
 
     /**
-     * 在保存未知结果与批次未执行项的边界注入事务失败，核对整组生效且前序已存结果仍可读。
+     * 在恢复批次登记回放后注入失败，核对重开后结果、尝试和撤权状态一起回滚，随后按单组提交。
      */
     @Test
     void unknownBatchCommitsAsOneGroupAndKeepsEarlierResultsReadable() {
         Path workspace = folder.resolve("workspace");
         Path file = folder.resolve("store.db");
-        try (SqliteDatabase database = SqliteDatabase.open(file)) {
+        String firstReplyId = "model-reply-1";
+        String secondReplyId = "model-reply-2";
+        String registrationId = "network-use";
+        ToolResult unknownWrite = scenario.unknownBatch().getFirst();
+        ToolResult skippedRead = scenario.unknownBatch().get(1);
+        ToolResult priorResult = new ToolResult("tool-call-1", ToolResult.Status.SUCCESS, "命令已完成。",
+                ToolResult.Source.WORKER, Optional.empty(), OptionalInt.of(0));
+        HistorySnapshot before;
+        AtomicBoolean faultReached = new AtomicBoolean();
+        try (SqliteDatabase database = SqliteDatabase.open(file, (point, subjectId) -> {
+            if (point == CrashPoint.BEFORE_RECOVERED_TOOL_RESULT_COMMIT) {
+                assertEquals(unknownWrite.toolCallId(), subjectId);
+                faultReached.set(true);
+                throw new IllegalStateException("恢复批次提交失败");
+            }
+        })) {
             SqliteExecutionStore store = database.executionStore();
             Session session = TaskSessions.create(database, workspace);
             MessageReceipt firstMessage = receipt(store.acceptUserMessage(session.id(), "request-1",
                     scenario.active().firstMessage().body(), 16));
             String runId = firstMessage.runId();
             assertEquals(StartResult.STARTED, store.tryStartRun(runId));
-            // 第一轮：单调用批次完成执行并保存成功结果
-            ObjectNode arguments = JsonNodeFactory.instance.objectNode().put("path", "notes.txt")
-                    .put("content", "hello\n");
-            Message singleCall = new Message(Message.Role.ASSISTANT,
-                    List.of(new ToolCallBlock("provider-first", "write_file", arguments)), Optional.empty());
-            String firstReplyId = "model-reply-1";
-            ToolCall firstCall = new ToolCall("tool-call-1", firstReplyId, 0);
+            var arguments = JsonNodeFactory.instance.objectNode().put("command", "true");
+            Message first = new Message(Message.Role.ASSISTANT,
+                    List.of(new ToolCallBlock("provider-first", "shell", arguments)), Optional.empty());
+            ToolCall firstCall = new ToolCall(priorResult.toolCallId(), firstReplyId, 0);
             store.saveExecutorTurn(new ModelRequest("model-request-1", runId, Optional.empty(), 1,
                     scenario.modelProgress().request().input()), List.of(firstMessage.messageId()), Optional.empty(),
                     Optional.empty());
-            ModelAttemptFixture.saveReply(database, new StoredModelReply(firstReplyId, "model-request-1", singleCall,
+            ModelAttemptFixture.saveReply(database, new StoredModelReply(firstReplyId, "model-request-1", first,
                     List.of(firstCall)), Optional.empty());
             store.saveSandboxRegistration(StorageStory.environment("sandbox-1", runId, workspace));
             store.recordToolAttempt(new ToolAttempt(firstCall.id(), Optional.of("sandbox-1"), 1,
                     Instant.parse("2026-01-01T00:00:00Z")));
-            store.saveToolResult(new ToolResult(firstCall.id(), ToolResult.Status.SUCCESS, "已写入。",
-                    ToolResult.Source.WORKER, Optional.empty()));
-            // 第二轮：写入调用已有启动记录且结果缺失，构成未知结果断点
-            String secondReplyId = "model-reply-2";
+            store.saveToolResult(priorResult);
+
             store.saveExecutorTurn(new ModelRequest("model-request-2", runId, Optional.empty(), 2,
                     scenario.modelProgress().request().input()), List.of(), Optional.empty(), Optional.empty());
             StoredModelReply secondReply = StorageStory.reply(secondReplyId, "model-request-2", scenario);
             ModelAttemptFixture.saveReply(database, secondReply, Optional.empty());
-            store.saveSandboxRegistration(StorageStory.environment("sandbox-2", runId, workspace));
-            store.recordToolAttempt(
-                    new ToolAttempt(secondReply.toolCalls().getFirst().id(), Optional.of("sandbox-2"), 1,
-                            Instant.parse("2026-01-01T00:00:01Z")));
-            ToolResult unknownWrite = scenario.unknownBatch().getFirst();
-            ToolResult skippedRead = scenario.unknownBatch().get(1);
             assertEquals(secondReply.toolCalls().getFirst().id(), unknownWrite.toolCallId());
-            database.armCommitInterceptor(() -> {
-                throw new IllegalStateException("提交边界注入失败");
-            });
+            List<String> targets = List.of("repo.example:443");
+            var authorizations = database.toolAuthorizationStore();
+            authorizations.requestApproval(unknownWrite.toolCallId(), targets);
+            authorizations.saveDecision(unknownWrite.toolCallId(), Decision.APPROVED, Choice.DIRECTORY_ONCE);
+            var registration = new Registration(registrationId, runId, "execution-id", "network-container",
+                    "test-image", Optional.of(unknownWrite.toolCallId()));
+            var environment = new Environment(registration, workspace, List.of(), targets, Optional.empty());
+            store.saveSandboxRegistration(environment);
+            var environments = new ExecutorEnvironmentStore(database);
+            var use = environments.claim(environment, null, "test-image", 100, "main:" + session.id());
+            environments.mark(use, "ACTIVE", "docker-id");
+            store.recordToolAttempt(new ToolAttempt(unknownWrite.toolCallId(), Optional.of(registrationId), 1,
+                    Instant.parse("2026-01-01T00:00:01Z")));
+            before = database.historyReader().readSnapshot(session.id()).orElseThrow();
             assertThrows(IllegalStateException.class,
                     () -> store.saveUnknownToolBatch(unknownWrite, List.of(skippedRead)));
-            // 回滚后未知与未执行结果均未保存，第一轮成功结果仍可读
-            List<ToolProgress> breakpoint = store.readToolProgress(secondReplyId);
-            assertTrue(breakpoint.getFirst().result().isEmpty());
-            assertTrue(breakpoint.getLast().result().isEmpty());
-            assertEquals(ToolResult.Status.SUCCESS,
-                    store.readToolProgress(firstReplyId).getFirst().result().orElseThrow().status());
-            // 单独保存 OUTCOME_UNKNOWN 或缺少启动记录、尾部集合不符时拒绝
-            assertThrows(IllegalArgumentException.class, () -> store.saveToolResult(unknownWrite));
-            assertThrows(IllegalStateException.class, () -> store.saveUnknownToolBatch(
-                    new ToolResult(secondReply.toolCalls().getLast().id(), ToolResult.Status.OUTCOME_UNKNOWN,
-                            "没有启动记录。", ToolResult.Source.HARNESS, Optional.empty()),
-                    List.of()));
-            assertThrows(IllegalArgumentException.class,
-                    () -> store.saveUnknownToolBatch(unknownWrite, List.of()));
-            // 整组提交后，未知结果与同批未执行结果同时生效，批次随之结束
-            store.saveUnknownToolBatch(unknownWrite, List.of(skippedRead));
-            List<ToolProgress> settled = store.readToolProgress(secondReplyId);
-            assertEquals(ToolResult.Status.OUTCOME_UNKNOWN, settled.getFirst().result().orElseThrow().status());
-            assertEquals(ToolResult.Status.NOT_EXECUTED, settled.getLast().result().orElseThrow().status());
-            assertThrows(IllegalStateException.class, () -> store.recordToolAttempt(
-                    new ToolAttempt(secondReply.toolCalls().getLast().id(), Optional.of("sandbox-2"), 1,
-                            Instant.parse("2026-01-01T00:00:02Z"))));
+            assertTrue(faultReached.get());
         }
         try (SqliteDatabase reopened = SqliteDatabase.open(file)) {
             SqliteExecutionStore store = reopened.executionStore();
-            // 重新打开数据库后整组结果与前序成功结果同时可读
-            assertEquals(ToolResult.Status.SUCCESS,
-                    store.readToolProgress("model-reply-1").getFirst().result().orElseThrow().status());
-            assertEquals(ToolResult.Status.OUTCOME_UNKNOWN,
-                    store.readToolProgress("model-reply-2").getFirst().result().orElseThrow().status());
+            var reader = reopened.historyReader();
+            assertEquals(before, reader.readSnapshot(before.cursor().sessionId()).orElseThrow());
+            assertTrue(reader.readUpdatesAfter(before.cursor()).isEmpty());
+            assertEquals(priorResult, store.readToolProgress(firstReplyId).getFirst().result().orElseThrow());
+            List<ToolProgress> breakpoint = store.readToolProgress(secondReplyId);
+            assertTrue(breakpoint.stream().allMatch(tool -> tool.result().isEmpty()));
+            assertEquals(List.of(Optional.empty()), attemptOutcomes(reopened, unknownWrite.toolCallId()));
+            assertTrue(breakpoint.getLast().attempts().isEmpty());
+            assertEquals("ACTIVE", new ExecutorEnvironmentStore(reopened).find(registrationId).orElseThrow().phase());
+            assertThrows(IllegalArgumentException.class, () -> store.saveToolResult(unknownWrite));
+            assertThrows(IllegalStateException.class, () -> store.saveUnknownToolBatch(
+                    new ToolResult(skippedRead.toolCallId(), ToolResult.Status.OUTCOME_UNKNOWN,
+                            "没有启动记录。", ToolResult.Source.HARNESS, Optional.empty()),
+                    List.of()));
+            assertThrows(IllegalArgumentException.class, () -> store.saveUnknownToolBatch(unknownWrite, List.of()));
+            store.saveUnknownToolBatch(unknownWrite, List.of(skippedRead));
         }
+        try (SqliteDatabase reopened = SqliteDatabase.open(file)) {
+            var store = reopened.executionStore();
+            var reader = reopened.historyReader();
+            assertEquals(priorResult, reader.readToolResult(priorResult.toolCallId()).orElseThrow());
+            List<ToolProgress> settled = store.readToolProgress(secondReplyId);
+            assertEquals(unknownWrite, settled.getFirst().result().orElseThrow());
+            assertEquals(skippedRead, settled.getLast().result().orElseThrow());
+            assertEquals(List.of(Optional.of("OUTCOME_UNKNOWN")), attemptOutcomes(reopened, unknownWrite.toolCallId()));
+            assertTrue(settled.getLast().attempts().isEmpty());
+            assertEquals("REVOKING", new ExecutorEnvironmentStore(reopened).find(registrationId).orElseThrow().phase());
+            assertThrows(IllegalStateException.class, () -> store.recordInProcessToolAttempt(skippedRead.toolCallId()));
+
+            var snapshot = reader.readSnapshot(before.cursor().sessionId()).orElseThrow();
+            List<Evidence<ToolResult>> batch = snapshot.timelineEvents().turns().getLast().results();
+            assertEquals(List.of(unknownWrite, skippedRead), batch.stream().map(Evidence::value).toList());
+            assertTrue(batch.getFirst().sequence() < batch.getLast().sequence());
+            var replay = reader.readUpdatesAfter(before.cursor());
+            assertEquals(1, replay.size());
+            assertEquals(snapshot.cursor(), replay.getFirst().cursor());
+            assertEquals(before.cursor().commitPosition() + 1, snapshot.cursor().commitPosition());
+            assertEquals(batch, replay.getFirst().changes().turns().getFirst().results());
+            assertTrue(reader.readUpdatesAfter(snapshot.cursor()).isEmpty());
+        }
+    }
+
+    /**
+     * 读取同一调用各次尝试的持久结局，保留尚未结束时的空值。
+     *
+     * @param database 测试数据库
+     * @param toolCallId 调用的持久 ID
+     * @return 按尝试序号排列的结局
+     */
+    private static List<Optional<String>> attemptOutcomes(SqliteDatabase database, String toolCallId) {
+        return database.read(db -> {
+            try (var select = db.jdbc().prepareStatement("""
+                    SELECT outcome FROM agent_tool_attempts WHERE tool_call_id = ? ORDER BY attempt_no
+                    """)) {
+                select.setString(1, toolCallId);
+                try (var rows = select.executeQuery()) {
+                    List<Optional<String>> outcomes = new ArrayList<>();
+                    while (rows.next()) {
+                        outcomes.add(Optional.ofNullable(rows.getString("outcome")));
+                    }
+                    return outcomes;
+                }
+            }
+        });
     }
 
     /**

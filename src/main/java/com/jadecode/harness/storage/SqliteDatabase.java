@@ -15,8 +15,6 @@ import com.jadecode.harness.session.SessionMessage;
 import com.jadecode.harness.tool.Sandbox;
 import com.jadecode.harness.tool.Sandbox.CacheMount;
 import com.jadecode.harness.tool.Sandbox.Environment;
-import com.jadecode.harness.tool.ToolAttempt;
-import com.jadecode.harness.tool.ToolResult;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -26,13 +24,11 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.OptionalInt;
 import java.util.UUID;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -696,24 +692,6 @@ public final class SqliteDatabase implements AutoCloseable {
     }
 
     /**
-     * 按 Tool Call ID 查询已提交的最终结果。
-     *
-     * @param jdbc 读取使用的连接
-     * @param toolCallId Tool Call ID
-     * @return 已提交的最终结果，尚无结果时为空
-     * @throws SQLException 查询失败
-     */
-    Optional<ToolResult> findToolResult(Connection jdbc, String toolCallId) throws SQLException {
-        try (PreparedStatement find = jdbc
-                .prepareStatement("SELECT * FROM agent_tool_results WHERE tool_call_id = ?")) {
-            find.setString(1, toolCallId);
-            try (ResultSet rows = find.executeQuery()) {
-                return rows.next() ? Optional.of(mapToolResult(rows)) : Optional.empty();
-            }
-        }
-    }
-
-    /**
      * 按持久 ID 查询 Sandbox 登记及其环境定义。
      *
      * @param jdbc 读取使用的连接
@@ -803,33 +781,6 @@ public final class SqliteDatabase implements AutoCloseable {
         return new ModelRequest(rows.getString("id"), rows.getString("run_id"),
                 optionalColumn(rows, "verification_id"), rows.getLong("turn_no"),
                 ModelJson.readInput(rows.getString("input_snapshot")));
-    }
-
-    /**
-     * 从结果集还原工具启动记录。
-     *
-     * @param rows 启动记录表当前行
-     * @return 关联原调用和 Sandbox 的启动记录
-     * @throws SQLException 列读取失败
-     */
-    static ToolAttempt mapToolAttempt(ResultSet rows) throws SQLException {
-        return new ToolAttempt(rows.getString("tool_call_id"), optionalColumn(rows, "sandbox_id"),
-                rows.getInt("attempt_no"), Instant.ofEpochMilli(rows.getLong("started_at")));
-    }
-
-    /**
-     * 从结果集还原工具最终结果。
-     *
-     * @param rows 工具结果表当前行
-     * @return 调用的状态、输出、来源和核对依据
-     * @throws SQLException 列读取失败
-     */
-    static ToolResult mapToolResult(ResultSet rows) throws SQLException {
-        int exit = rows.getInt("exit_code");
-        OptionalInt exitCode = rows.wasNull() ? OptionalInt.empty() : OptionalInt.of(exit);
-        return new ToolResult(rows.getString("tool_call_id"), enumColumn(rows, "status", ToolResult.Status.class),
-                rows.getString("output"), enumColumn(rows, "source", ToolResult.Source.class),
-                optionalColumn(rows, "evidence"), exitCode);
     }
 
     /**
@@ -966,7 +917,7 @@ public final class SqliteDatabase implements AutoCloseable {
      * @return 列的文本值，SQL NULL 时为空
      * @throws SQLException 列读取失败
      */
-    private static Optional<String> optionalColumn(ResultSet rows, String column) throws SQLException {
+    static Optional<String> optionalColumn(ResultSet rows, String column) throws SQLException {
         String value = rows.getString(column);
         return value == null ? Optional.empty() : Optional.of(value);
     }
@@ -982,7 +933,7 @@ public final class SqliteDatabase implements AutoCloseable {
      * @throws SQLException 列读取失败
      * @throws IllegalStateException 列取值不属于声明的枚举
      */
-    private static <E extends Enum<E>> E enumColumn(ResultSet rows, String column, Class<E> type)
+    static <E extends Enum<E>> E enumColumn(ResultSet rows, String column, Class<E> type)
             throws SQLException {
         String name = rows.getString(column);
         try {

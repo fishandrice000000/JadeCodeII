@@ -146,7 +146,7 @@ public final class SqliteToolAuthorizationStore implements ToolAuthorizationStor
                 }
                 return existing.approval();
             }
-            if (attemptCount(jdbc, toolCallId) > 0) {
+            if (ToolExecutionSql.attemptCount(jdbc, toolCallId) > 0) {
                 throw new IllegalStateException("Tool call " + toolCallId + " 已有启动记录，不能登记授权");
             }
             if (resultPresent(jdbc, toolCallId)) {
@@ -335,25 +335,6 @@ public final class SqliteToolAuthorizationStore implements ToolAuthorizationStor
         return new Approval(rows.getString("tool_call_id"), rows.getString("run_id"),
                 SqliteDatabase.readNetworkTargets(rows.getString("network_targets")),
                 Optional.ofNullable(decision).map(Decision::valueOf));
-    }
-
-    /**
-     * 统计调用已登记的启动记录数。
-     *
-     * @param jdbc 读取使用的连接
-     * @param toolCallId Tool Call ID
-     * @return 该调用已保存的启动记录数
-     * @throws SQLException 统计失败
-     */
-    private static long attemptCount(Connection jdbc, String toolCallId) throws SQLException {
-        try (PreparedStatement count = jdbc
-                .prepareStatement("SELECT COUNT(*) FROM agent_tool_attempts WHERE tool_call_id = ?")) {
-            count.setString(1, toolCallId);
-            try (ResultSet rows = count.executeQuery()) {
-                rows.next();
-                return rows.getLong(1);
-            }
-        }
     }
 
     /**

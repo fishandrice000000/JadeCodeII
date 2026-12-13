@@ -161,6 +161,11 @@ class SqliteToolAuthorizationStoreTest {
                     ToolResult.Source.WORKER, Optional.empty()));
             assertThrows(IllegalStateException.class,
                     () -> authorizations.requestApproval(fresh.firstCall(), List.of()));
+            store.saveToolResult(new ToolResult(fresh.secondCall(), ToolResult.Status.NOT_EXECUTED, "未启动。",
+                    ToolResult.Source.HARNESS, Optional.empty()));
+            IllegalStateException ended = assertThrows(IllegalStateException.class,
+                    () -> authorizations.requestApproval(fresh.secondCall(), List.of()));
+            assertTrue(ended.getMessage().contains("已有最终结果"));
             assertTrue(authorizations.findPendingApproval(fresh.runId()).isEmpty());
             // 排队中的 run 没有可处理的请求
             Session contender = TaskSessions.create(database, folder.resolve("ws"));
