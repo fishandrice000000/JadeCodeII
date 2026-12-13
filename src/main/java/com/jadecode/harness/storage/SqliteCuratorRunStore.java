@@ -73,7 +73,7 @@ public final class SqliteCuratorRunStore implements CuratorRunStore {
                         }
                         String runId = rows.getString("id");
                         String submission = rows.getString("submission_snapshot");
-                        Optional<ModelProgress> turn = latestTurn(db, jdbc, runId);
+                        Optional<ModelProgress> turn = latestTurn(jdbc, runId);
                         Map<String, ToolResult> results = new LinkedHashMap<>();
                         for (var call : turn.flatMap(ModelProgress::reply).map(StoredModelReply::toolCalls)
                                 .orElseGet(List::of)) {
@@ -154,7 +154,8 @@ public final class SqliteCuratorRunStore implements CuratorRunStore {
         database.write(db -> {
             Connection jdbc = db.jdbc();
             long turn = turnNumber(jdbc, runId, reply.requestId());
-            long evidence = db.insertReply(jdbc, reply, attemptId, inputTokens, "curator_turn_id");
+            long evidence = db.nextCounter(jdbc, "evidence-sequence");
+            ModelReplySql.insertReply(jdbc, reply, attemptId, inputTokens, "curator_turn_id", evidence);
             append(jdbc, runId, "model_turn", reply.requestId(), CommitLogJson.writeReplyTurnView(
                     runId, 1, Optional.empty(), reply.requestId(), turn, new Evidence<>(evidence, reply)));
             return null;
@@ -371,13 +372,12 @@ public final class SqliteCuratorRunStore implements CuratorRunStore {
     /**
      * 查询最近的逻辑请求断点和完整回复。
      *
-     * @param db 数据库
      * @param jdbc 读取连接
      * @param runId 整理轮 ID
      * @return 最近一条请求进度
      * @throws SQLException 读取失败
      */
-    private static Optional<ModelProgress> latestTurn(SqliteDatabase db, Connection jdbc, String runId)
+    private static Optional<ModelProgress> latestTurn(Connection jdbc, String runId)
             throws SQLException {
         try (PreparedStatement find = jdbc.prepareStatement(
                 "SELECT * FROM curator_turns WHERE curator_run_id = ? ORDER BY turn_no DESC LIMIT 1")) {
@@ -390,7 +390,7 @@ public final class SqliteCuratorRunStore implements CuratorRunStore {
                 ModelRequest request = new ModelRequest(id, runId, Optional.empty(), rows.getLong("turn_no"),
                         ModelJson.readInput(rows.getString("input_snapshot")));
                 return Optional.of(new ModelProgress(request, rows.getInt("attempt_count"),
-                        db.findReply(jdbc, id).map(SqliteDatabase.ReplyRow::reply)));
+                        ModelReplySql.findReply(jdbc, id).map(ModelReplySql.ReplyRow::reply)));
             }
         }
     }

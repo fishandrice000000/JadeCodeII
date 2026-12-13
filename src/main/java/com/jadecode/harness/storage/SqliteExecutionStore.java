@@ -852,8 +852,8 @@ public final class SqliteExecutionStore implements ExecutionStore {
                     attempts = rows.getInt("attempt_count");
                 }
             }
-            Optional<StoredModelReply> reply = db.findReply(jdbc, requestId)
-                    .map(SqliteDatabase.ReplyRow::reply);
+            Optional<StoredModelReply> reply = ModelReplySql.findReply(jdbc, requestId)
+                    .map(ModelReplySql.ReplyRow::reply);
             return Optional.of(new ModelProgress(request, attempts, reply));
         });
     }
@@ -885,8 +885,8 @@ public final class SqliteExecutionStore implements ExecutionStore {
                     attempts = rows.getInt("attempt_count");
                 }
             }
-            Optional<StoredModelReply> reply = db.findReply(jdbc, request.id())
-                    .map(SqliteDatabase.ReplyRow::reply);
+            Optional<StoredModelReply> reply = ModelReplySql.findReply(jdbc, request.id())
+                    .map(ModelReplySql.ReplyRow::reply);
             return Optional.of(new ModelProgress(request, attempts, reply));
         });
     }
@@ -1025,7 +1025,7 @@ public final class SqliteExecutionStore implements ExecutionStore {
         database.write(db -> {
             Connection jdbc = db.jdbc();
             ModelRequest request = db.requireSessionTurn(jdbc, reply.requestId());
-            if (db.findReply(jdbc, reply.requestId()).isPresent()) {
+            if (ModelReplySql.findReply(jdbc, reply.requestId()).isPresent()) {
                 throw new IllegalStateException("模型请求已有已提交的完整回复: " + reply.requestId());
             }
             try (PreparedStatement taken = jdbc
@@ -1039,12 +1039,13 @@ public final class SqliteExecutionStore implements ExecutionStore {
                 }
             }
             for (ToolCall call : reply.toolCalls()) {
-                if (db.findToolCall(jdbc, call.id()).isPresent()) {
+                if (ModelReplySql.findToolCall(jdbc, call.id()).isPresent()) {
                     throw new IllegalStateException("工具调用身份已登记: " + call.id());
                 }
             }
-            long evidenceSequence = db.insertReply(jdbc, reply, attemptId, inputTokens,
-                    request.verificationId().isPresent() ? "verifier_turn_id" : "executor_turn_id");
+            String turnColumn = request.verificationId().isPresent() ? "verifier_turn_id" : "executor_turn_id";
+            long evidenceSequence = db.nextCounter(jdbc, "evidence-sequence");
+            ModelReplySql.insertReply(jdbc, reply, attemptId, inputTokens, turnColumn, evidenceSequence);
             RunRow row = db.requireRunRow(jdbc, request.runId());
             String sessionId = row.run().sessionId();
             long position = db.nextSessionCommitPosition(jdbc, sessionId);
@@ -1079,7 +1080,7 @@ public final class SqliteExecutionStore implements ExecutionStore {
                 }
             }
             if (registration.networkToolCallId().isPresent()) {
-                ToolCall linked = db.requireToolCall(jdbc, registration.networkToolCallId().get());
+                ToolCall linked = ModelReplySql.requireToolCall(jdbc, registration.networkToolCallId().get());
                 ToolCallSite site = requireToolCallSite(jdbc, linked.id());
                 if (!site.runId().equals(registration.runId()) || !site.verificationId().equals(verificationId)) {
                     throw new IllegalArgumentException("联网调用的归属与 Sandbox 登记不符: " + linked.id());
@@ -1213,7 +1214,7 @@ public final class SqliteExecutionStore implements ExecutionStore {
                 .orElseThrow(() -> new IllegalArgumentException("Sandbox 执行尝试必须登记环境"));
         database.write(db -> {
             Connection jdbc = db.jdbc();
-            ToolCall call = db.requireToolCall(jdbc, attempt.toolCallId());
+            ToolCall call = ModelReplySql.requireToolCall(jdbc, attempt.toolCallId());
             Environment sandbox = db.findSandboxRegistration(jdbc, sandboxId)
                     .orElseThrow(() -> new NoSuchElementException("Sandbox " + sandboxId));
             ToolCallSite site = requireToolCallSite(jdbc, call.id());
@@ -1350,7 +1351,7 @@ public final class SqliteExecutionStore implements ExecutionStore {
         }
         database.write(db -> {
             Connection jdbc = db.jdbc();
-            ToolCall call = db.requireToolCall(jdbc, result.toolCallId());
+            ToolCall call = ModelReplySql.requireToolCall(jdbc, result.toolCallId());
             if (db.findToolResult(jdbc, call.id()).isPresent()) {
                 throw new IllegalStateException("调用已有最终结果: " + call.id());
             }
@@ -1388,7 +1389,7 @@ public final class SqliteExecutionStore implements ExecutionStore {
                     throw new IllegalArgumentException("批次尾部必须是 NOT_EXECUTED 结果: " + result.toolCallId());
                 }
             }
-            ToolCall unknownCall = db.requireToolCall(jdbc, unknown.toolCallId());
+            ToolCall unknownCall = ModelReplySql.requireToolCall(jdbc, unknown.toolCallId());
             ToolCallSite unknownSite = requireToolCallSite(jdbc, unknownCall.id());
             if (attemptCount(jdbc, unknownCall.id()) == 0) {
                 throw new IllegalStateException("原调用缺少启动记录: " + unknownCall.id());
@@ -1399,7 +1400,7 @@ public final class SqliteExecutionStore implements ExecutionStore {
             List<String> tailIds = new ArrayList<>();
             int previousBlockIndex = unknownCall.blockIndex();
             for (ToolResult result : tail) {
-                ToolCall tailCall = db.requireToolCall(jdbc, result.toolCallId());
+                ToolCall tailCall = ModelReplySql.requireToolCall(jdbc, result.toolCallId());
                 ToolCallSite site = requireToolCallSite(jdbc, tailCall.id());
                 if (!site.replyId().equals(unknownSite.replyId())) {
                     throw new IllegalArgumentException("尾部调用与原调用不属于同一批次: " + tailCall.id());
@@ -1457,16 +1458,7 @@ public final class SqliteExecutionStore implements ExecutionStore {
                     }
                 }
             }
-            List<ToolCall> calls = new ArrayList<>();
-            try (PreparedStatement list = jdbc
-                    .prepareStatement("SELECT * FROM agent_tool_calls WHERE model_reply_id = ? ORDER BY block_index")) {
-                list.setString(1, replyId);
-                try (ResultSet rows = list.executeQuery()) {
-                    while (rows.next()) {
-                        calls.add(SqliteDatabase.mapToolCall(rows));
-                    }
-                }
-            }
+            List<ToolCall> calls = ModelReplySql.toolCallsOf(jdbc, replyId);
             List<ToolProgress> progress = new ArrayList<>();
             for (ToolCall call : calls) {
                 progress.add(new ToolProgress(call, attemptsOf(jdbc, call.id()), db.findToolResult(jdbc, call.id())));
@@ -1494,10 +1486,10 @@ public final class SqliteExecutionStore implements ExecutionStore {
             } catch (NoSuchElementException missing) {
                 return Optional.empty();
             }
-            ToolCall call = db.findToolCall(jdbc, toolCallId).orElseThrow(
+            ToolCall call = ModelReplySql.findToolCall(jdbc, toolCallId).orElseThrow(
                     () -> new IllegalStateException("Tool call 引用缺失: " + toolCallId));
-            StoredModelReply reply = db.findReply(jdbc, site.requestId())
-                    .map(SqliteDatabase.ReplyRow::reply)
+            StoredModelReply reply = ModelReplySql.findReply(jdbc, site.requestId())
+                    .map(ModelReplySql.ReplyRow::reply)
                     .orElseThrow(() -> new IllegalStateException("模型回复缺失: " + site.replyId()));
             ToolCallBlock block = reply.resolveToolCall(call);
             return Optional.of(new ToolCallDetails(toolCallId, site.runId(), site.verificationId(), site.replyId(),

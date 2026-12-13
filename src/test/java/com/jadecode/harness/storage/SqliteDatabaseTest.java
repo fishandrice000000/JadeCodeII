@@ -215,6 +215,8 @@ class SqliteDatabaseTest {
             assertEquals(1, statement.executeUpdate("UPDATE agent_tool_calls SET arguments_json = '{'"));
         }
         try (SqliteDatabase reopened = SqliteDatabase.open(databaseFile)) {
+            assertEquals(new ToolCall("stored-read", replyId, 0),
+                    reopened.executionStore().readToolProgress(replyId).getFirst().call());
             StorageException failure = assertThrows(StorageException.class,
                     () -> reopened.executionStore().readTurnProgress(requestId));
             assertEquals("工具调用参数无法读取 " + replyId, failure.getCause().getMessage());

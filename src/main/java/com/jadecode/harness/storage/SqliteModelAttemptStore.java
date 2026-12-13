@@ -155,7 +155,7 @@ public final class SqliteModelAttemptStore implements ModelAttemptStore {
             ownerColumn = start.purpose() == Purpose.VERIFIER ? "verifier_run_id" : "executor_run_id";
             ownerId = saved.verificationId().orElse(saved.runId());
         }
-        if (db.findReply(jdbc, request.id()).isPresent()) {
+        if (ModelReplySql.findReply(jdbc, request.id()).isPresent()) {
             throw new IllegalStateException("模型请求已有已提交的完整回复: " + request.id());
         }
         try (PreparedStatement update = jdbc.prepareStatement(

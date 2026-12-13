@@ -4,10 +4,10 @@ import com.jadecode.harness.model.StoredModelReply;
 import com.jadecode.harness.session.Run;
 import com.jadecode.harness.session.SessionMessage;
 import com.jadecode.harness.storage.CommitLogJson.TurnView;
+import com.jadecode.harness.storage.ModelReplySql.ReplyRow;
 import com.jadecode.harness.storage.RunTimelineEvents.TaskContextWait;
 import com.jadecode.harness.storage.RunTimelineEvents.VerificationRequested;
 import com.jadecode.harness.storage.RunTimelineEvents.VerificationResult;
-import com.jadecode.harness.storage.SqliteDatabase.ReplyRow;
 import com.jadecode.harness.task.TaskContextSnapshot;
 import com.jadecode.harness.tool.ToolResult;
 import com.jadecode.harness.tool.LineReadWindow;
@@ -60,7 +60,7 @@ public final class SqliteHistoryReader implements HistoryReader {
             if (db.findSession(jdbc, sessionId).isEmpty()) {
                 return Optional.<SessionHistory>empty();
             }
-            return Optional.of(buildHistory(db, jdbc, sessionId, 0, Long.MAX_VALUE, false));
+            return Optional.of(buildHistory(jdbc, sessionId, 0, Long.MAX_VALUE, false));
         });
     }
 
@@ -100,7 +100,7 @@ public final class SqliteHistoryReader implements HistoryReader {
             }
             List<ModelTurn> turns = new ArrayList<>();
             for (RequestFrame frame : frames) {
-                Optional<Evidence<StoredModelReply>> reply = db.findReply(jdbc, frame.requestId())
+                Optional<Evidence<StoredModelReply>> reply = ModelReplySql.findReply(jdbc, frame.requestId())
                         .map(row -> new Evidence<>(row.evidenceSequence(), row.reply()));
                 List<Evidence<ToolResult>> results = resultsInRange(jdbc, frame.requestId(), 0, Long.MAX_VALUE);
                 turns.add(new ModelTurn(frame.runId(), Optional.of(verificationId), frame.requestId(),
@@ -183,7 +183,7 @@ public final class SqliteHistoryReader implements HistoryReader {
             if (db.findSession(jdbc, sessionId).isEmpty()) {
                 return Optional.<SessionHistory>empty();
             }
-            return Optional.of(buildHistory(db, jdbc, sessionId, afterEvidenceSequence, throughEvidenceSequence,
+            return Optional.of(buildHistory(jdbc, sessionId, afterEvidenceSequence, throughEvidenceSequence,
                     true));
         });
     }
@@ -292,7 +292,7 @@ public final class SqliteHistoryReader implements HistoryReader {
             if (db.findSession(jdbc, sessionId).isEmpty()) {
                 return Optional.<HistorySnapshot>empty();
             }
-            SessionHistory history = buildHistory(db, jdbc, sessionId, 0, Long.MAX_VALUE, false);
+            SessionHistory history = buildHistory(jdbc, sessionId, 0, Long.MAX_VALUE, false);
             Optional<Run> latestRun = Optional.empty();
             try (PreparedStatement find = jdbc.prepareStatement(
                     "SELECT * FROM executor_runs WHERE session_id = ? ORDER BY run_no DESC LIMIT 1")) {
@@ -401,7 +401,6 @@ public final class SqliteHistoryReader implements HistoryReader {
     /**
      * 按证据范围组装会话历史。
      *
-     * @param db 提供共享查询设施的数据句柄
      * @param jdbc 读取使用的连接
      * @param sessionId 读取的会话 ID
      * @param afterEvidenceSequence 排除的证据序号下界
@@ -410,14 +409,14 @@ public final class SqliteHistoryReader implements HistoryReader {
      * @return 组装完成的会话历史
      * @throws SQLException 查询失败
      */
-    private SessionHistory buildHistory(SqliteDatabase db, Connection jdbc, String sessionId,
+    private SessionHistory buildHistory(Connection jdbc, String sessionId,
             long afterEvidenceSequence, long throughEvidenceSequence, boolean evidenceScoped) throws SQLException {
         List<Run> runs = evidenceScoped
                 ? runsOwningEvidence(jdbc, sessionId, afterEvidenceSequence, throughEvidenceSequence)
                 : runsOfSession(jdbc, sessionId);
         List<Evidence<SessionMessage>> messages = messagesInRange(jdbc, sessionId, afterEvidenceSequence,
                 throughEvidenceSequence);
-        List<ModelTurn> turns = executorTurns(db, jdbc, sessionId, afterEvidenceSequence, throughEvidenceSequence,
+        List<ModelTurn> turns = executorTurns(jdbc, sessionId, afterEvidenceSequence, throughEvidenceSequence,
                 evidenceScoped);
         return new SessionHistory(runs, messages, turns);
     }
@@ -525,7 +524,6 @@ public final class SqliteHistoryReader implements HistoryReader {
     /**
      * 组装会话的 Executor 模型 turn，按 run 序号和请求位置排列。
      *
-     * @param db 提供共享查询设施的数据句柄
      * @param jdbc 读取使用的连接
      * @param sessionId 会话 ID
      * @param afterEvidenceSequence 排除的证据序号下界
@@ -534,7 +532,7 @@ public final class SqliteHistoryReader implements HistoryReader {
      * @return 组装完成的模型 turn 列表
      * @throws SQLException 查询失败
      */
-    private List<ModelTurn> executorTurns(SqliteDatabase db, Connection jdbc, String sessionId,
+    private List<ModelTurn> executorTurns(Connection jdbc, String sessionId,
             long afterEvidenceSequence, long throughEvidenceSequence, boolean evidenceScoped) throws SQLException {
         List<RequestFrame> frames = new ArrayList<>();
         try (PreparedStatement list = jdbc.prepareStatement(
@@ -552,7 +550,7 @@ public final class SqliteHistoryReader implements HistoryReader {
         List<ModelTurn> turns = new ArrayList<>();
         for (RequestFrame frame : frames) {
             Optional<Evidence<StoredModelReply>> reply = Optional.empty();
-            Optional<ReplyRow> replyRow = db.findReply(jdbc, frame.requestId());
+            Optional<ReplyRow> replyRow = ModelReplySql.findReply(jdbc, frame.requestId());
             if (replyRow.isPresent()
                     && inRange(replyRow.get().evidenceSequence(), afterEvidenceSequence, throughEvidenceSequence)) {
                 ReplyRow row = replyRow.get();

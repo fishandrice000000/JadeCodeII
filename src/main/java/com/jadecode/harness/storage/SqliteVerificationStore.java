@@ -401,8 +401,8 @@ public final class SqliteVerificationStore implements VerificationStore {
                     attempts = rows.getInt("attempt_count");
                 }
             }
-            Optional<com.jadecode.harness.model.StoredModelReply> reply = db.findReply(jdbc, request.id())
-                    .map(SqliteDatabase.ReplyRow::reply);
+            Optional<com.jadecode.harness.model.StoredModelReply> reply = ModelReplySql.findReply(jdbc, request.id())
+                    .map(ModelReplySql.ReplyRow::reply);
             return Optional.of(new ModelProgress(request, attempts, reply));
         });
     }
@@ -568,7 +568,7 @@ public final class SqliteVerificationStore implements VerificationStore {
         if (!site.verificationId().equals(Optional.of(verificationId))) {
             throw new IllegalArgumentException("报告工具结果不属于该次验收");
         }
-        if (!VerificationTools.SUBMIT_VERIFICATION_REPORT.equals(toolName(db, jdbc, site))) {
+        if (!VerificationTools.SUBMIT_VERIFICATION_REPORT.equals(toolName(jdbc, site))) {
             throw new IllegalArgumentException("验收报告调用不是报告动作");
         }
         if (toolCallCount(jdbc, site.replyId()) != 1) {
@@ -760,16 +760,15 @@ public final class SqliteVerificationStore implements VerificationStore {
     /**
      * 读取工具调用在原模型回复中的名称。
      *
-     * @param db 提供共享查询设施的数据句柄
      * @param jdbc 读取使用的连接
      * @param site 工具调用在回复和请求中的位置
      * @return 原调用块中的工具名
      * @throws SQLException 查询失败
      * @throws NoSuchElementException 模型回复或调用不存在
      */
-    private static String toolName(SqliteDatabase db, Connection jdbc, ToolCallSite site) throws SQLException {
-        ToolCall call = db.requireToolCall(jdbc, site.toolCallId());
-        StoredModelReply reply = db.findReply(jdbc, site.requestId())
+    private static String toolName(Connection jdbc, ToolCallSite site) throws SQLException {
+        ToolCall call = ModelReplySql.requireToolCall(jdbc, site.toolCallId());
+        StoredModelReply reply = ModelReplySql.findReply(jdbc, site.requestId())
                 .orElseThrow(() -> new NoSuchElementException("回复 " + site.replyId()))
                 .reply();
         return reply.resolveToolCall(call).name();
