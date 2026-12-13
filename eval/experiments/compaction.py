@@ -4,13 +4,14 @@ import json
 import sqlite3
 from contextlib import closing
 
-from . import metrics
+from eval.agents.jade import metrics
 
 
 SUMMARY_PREFIX = "上下文摘要:\n"
 
 
 def install_capture(path):
+    """Install capture on an initialized trial database before its first Run is accepted."""
     # 摘要表每个作用域只保留最新版本。两种写入都在发布的同一事务记录历史。
     publications = """
         INSERT INTO benchmark_compaction_publications(session_id, verifier_run_id, covered_through_turn_id,
@@ -24,9 +25,11 @@ def install_capture(path):
             ORDER BY rowid DESC LIMIT 1
         ));
     """
-    with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db:
+    with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, autocommit=True)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("SELECT 1 FROM executor_runs LIMIT 1").fetchone():
+            raise ValueError("摘要采集需要尚未受理 Run 的新试次库")
         db.executescript(f"""
-            BEGIN IMMEDIATE;
             CREATE TABLE benchmark_compaction_generations (
                 request_id TEXT PRIMARY KEY,
                 previous_turn_id TEXT
@@ -184,6 +187,7 @@ def scope_report(db, role, run_id, session_id):
 
 
 def collect(path):
+    """Read the saved trace and correlate publications with later model inputs."""
     with closing(metrics.open_trace(path)) as db:
         capture = db.execute("""
             SELECT count(*) FROM sqlite_schema WHERE type = 'table'

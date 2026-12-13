@@ -1,18 +1,15 @@
 package com.jadecode.eval;
 
+import com.jadecode.acceptance.BenchmarkServiceSettings;
 import com.jadecode.acceptance.FileFaultHook;
 import com.jadecode.app.LocalService.DeepSeekModel;
-import com.jadecode.app.InventoryHandoffService;
 import com.jadecode.app.LocalService.Settings;
 import com.jadecode.app.LocalServiceConfig;
 import com.jadecode.app.LocalServiceMain;
 import com.jadecode.app.StandardLocalService;
-import com.jadecode.harness.runtime.WorkspaceExecution;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.List;
-import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 
 /** 为单个 Benchmark 试次展开完整服务设置，再启动正式本地服务。 */
@@ -23,43 +20,25 @@ public final class BenchmarkServiceMain {
     }
 
     /**
-     * 读取服务模板，为试次分配独立状态目录和 Workspace，并保存展开后的配置供归档。
+     * 首次启动时展开模板并保存配置，重启时读取原试次有效配置继续使用同一状态目录和 Workspace。
      *
-     * @param args 服务模板、展开配置、源仓库、试次 Workspace、镜像、真实模型开关、故障目录、重启开关及可选的库存接手配置
-     * @throws Exception 参数不完整、真实模型未启用、配置读取或服务启动失败
+     * @param args 服务模板、展开配置、源仓库、试次 Workspace、镜像覆盖、真实模型许可、故障目录、重启开关
+     * @throws Exception 参数数量错误、未许可真实模型、配置读写失败、服务启动失败或等待被中断
      */
     public static void main(String[] args) throws Exception {
-        if (args.length != 8 && args.length != 9) {
+        if (args.length != 8) {
             throw new IllegalArgumentException("用法: BenchmarkServiceMain <template> <output> <repository>"
-                    + " <workspace> <image-or-empty> <allow-real-model> <fault-directory-or-empty> <resume> [handoff-config]");
+                    + " <workspace> <image-or-empty> <allow-real-model> <fault-directory-or-empty> <resume>");
         }
-        Settings template = LocalServiceConfig.load(Path.of(args[0]));
-        if (template.modelSource() instanceof DeepSeekModel && !Boolean.parseBoolean(args[5])) {
-            throw new IllegalArgumentException("真实模型试次需要 --allow-real-model");
-        }
+        Settings template = BenchmarkServiceSettings.loadTemplate(Path.of(args[0]), Boolean.parseBoolean(args[5]));
         Path config = Path.of(args[1]).toAbsolutePath().normalize();
-        if (args.length == 9 && (!args[6].isEmpty() || Boolean.parseBoolean(args[7]))) {
-            throw new IllegalArgumentException("库存接手试次需要新的服务进程和独立断点");
-        }
         if (Boolean.parseBoolean(args[7])) {
             launch(restoredSettings(config, template), args[6]);
             return;
         }
-        Path repository = Path.of(args[2]).toRealPath();
-        Path workspace = Path.of(args[3]).toRealPath();
-        WorkspaceExecution original = template.workspaces().getOrDefault(repository,
-                new WorkspaceExecution(template.defaultSandboxImage(), List.of(), List.of()));
-        String image = args[4].isEmpty() ? original.image() : args[4];
-        WorkspaceExecution environment = new WorkspaceExecution(image, original.cacheMounts(),
-                original.preapprovedShellCommands());
-        Settings trial = new Settings(config.resolveSibling("state"), 0, template.modelSource(), template.execution(),
-                template.taskMaintenance(), image, Map.of(workspace, environment));
-        LocalServiceConfig.write(config, trial);
-        if (args.length == 9) {
-            InventoryHandoffService.run(trial, Path.of(args[8]));
-        } else {
-            launch(trial, args[6]);
-        }
+        Settings trial = BenchmarkServiceSettings.prepare(config, template, Path.of(args[2]), Path.of(args[3]),
+                args[4]);
+        launch(trial, args[6]);
     }
 
     /**

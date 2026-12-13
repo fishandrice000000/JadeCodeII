@@ -25,15 +25,17 @@ python3 -m eval.benchmark regrade --trial path/to/trial --stage final \
 | [工作区](engine/workspace.py)与[归档](engine/archive.py) | 创建独立工作区、导出补丁、核对交付与消息。Jade 的同 Task 续接、/goal 以及发布门槛由 Jade 适配器执行。 |
 | [判分](grading/__init__.py)与[报告](reports/trial.py) | `judge` 根据新归档复判，`judge_patch` 接收独立补丁、来源标识及预期 SHA256。判据版本包含命令、声明资源、题目来源和判分执行代码的摘要。命令退出码 0、1 分别对应通过与测试失败，其他退出码对应判分错误。 |
 | [SlopCodeBench](suites/slopcodebench/grader.py) | 提供资源校验、候选容器隔离、上游 pytest/JUnit 逐例结果和[参考程序验收](suites/slopcodebench/reference.py)。每题的 `rules.json` 定义入口、阶段表、静态资源和参考程序文件。 |
-| [专项实验](experiments/README.md) | Python 脚本可直接调用工作区、原生适配器和判分入口，自行定义分组、干预及停止条件。 |
+| [专项实验](experiments/README.md) | 固定补丁验收、外部容器对照、库存接手服务与压缩证据采集。 |
 | [测试](tests/test_trial.py)与[固定回复](testing/fixtures.py) | 常规回归使用临时 Git 和 SQLite。正式服务及容器的固定回复验收见[集成入口](testing/native_smoke.py)。 |
-| [镜像](images/README.md)、[服务模板](profiles/README.md)、[Java 入口](java/) | 执行试次使用的本机环境和研究探针。 |
+| [镜像](images/README.md)、[服务模板](profiles/README.md)与[标准 Java 入口](java/BenchmarkServiceMain.java) | 标准 Java 入口接收服务模板、展开配置、源仓库、试次 Workspace、可选镜像覆盖、真实模型许可、可选故障目录和重启标记。库存接手使用独立入口。 |
 
 ## 从分数追回证据
 
 `grades/<stage>/grade.json` 给出判据摘要、交付 ID、补丁 SHA256 和日志；支持逐例判分的题目还提供 `details/summary.json`。`deliveries/<stage>/delivery.json` 给出起始提交、消息序号、请求标识和适配器的原生执行引用。同目录的 `patch.diff` 为实际交付物。
 
 `messages/<序号>.json` 和 `manifest.json` 对应本次消息与固定题面。Jade 可由请求 ID 在 `trace.sqlite` 对上 Session、用户消息和原始 Run；Pi 可在会话的 `events.jsonl` 中对上 RPC 受理及结束行。Jade 的运行期 Verifier 报告归入 Trace。`report` 读取成绩时核对消息、原生证据、补丁及判分回执。
+
+Jade 的 `jade.json` 保存展开后的脱敏配置、启动入口与配置展开代码的摘要。标准 Python 驱动摘要包含 `benchmark.py`、`engine`、`agents`、`grading` 和 `reports` 中的源码。[压缩采集器](experiments/compaction.py)由专项调用方单独登记文件摘要。
 
 `result.json` 记录各阶段状态。尚未到达的交付点显示 `NOT_REACHED`，已到达但补丁采集失败显示 `CAPTURE_ERROR`，提前结束时可从 `partial.diff` 查看现场。使用已有交付复判可更换判据，同时保留原判分回执。重新运行 Agent 会获得一个新的试次 ID 和执行记录。模型输出、外部命令与环境均可能影响两次试次的结果。
 

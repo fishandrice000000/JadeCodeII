@@ -12,4 +12,22 @@ python3 -m eval.experiments.verifier_replay --offline --service /path/to/scripte
 
 [外部容器池配对实验](sandbox_pool/README.md)使用脚本模型和真实 Docker 对比逐调用删除、Session 内复用和 Task 内复用，归档整场任务、工具派发与容器回收的原始证据。
 
+[库存接手服务](../cases/inventory-replay/README.md#现行专项启动)在隔离分支中选择已发布或空记忆视图，并在 Verifier 首次请求前封存候选。第 27 批配对流程用原提交复核。
+
+## 压缩证据采集
+
+专项驱动可导入下列函数，基于一个 Executor Run 核对压缩生成、发布和后续模型输入。在专用状态库初始化后、受理首个 Run 前调用 `install_capture`。服务停止并封存 Trace 后，用 `collect` 只读复核。两处路径均为绝对 `Path`。
+
+```python
+from eval.experiments.compaction import collect, install_capture
+
+install_capture(trial_database)
+# 发送指定用户消息，等待 Run 结束并封存 Trace。
+evidence = collect(trace_database)
+```
+
+证据包含各次压缩尝试、摘要正文、文件清单和覆盖端点，并区分摘要首次进入准备输入、首次实际发送和首次收到回复。新专项的源码清单登记 `eval/experiments/compaction.py` 与 `eval/agents/jade/metrics.py` 的路径和 SHA-256。标准试次的 Python 驱动摘要按标准包的文件计算，压缩采集表和触发器由专项显式安装。[压缩采集器](compaction.py)
+
+## 历史定位
+
 [历史实验](history/README.md)收录旧研究设计、冻结脚本和既有数据的来源。

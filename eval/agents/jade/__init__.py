@@ -9,6 +9,10 @@ from eval.engine.files import EVAL, ROOT, file_digest, read_json, write_json
 from . import metrics, observation, service
 
 
+SERVICE_MAIN = EVAL / "java/BenchmarkServiceMain.java"
+SERVICE_SETTINGS = ROOT / "src/test/java/com/jadecode/acceptance/BenchmarkServiceSettings.java"
+
+
 @dataclass
 class JadeAgent:
     template: Path
@@ -26,7 +30,7 @@ class JadeAgent:
         config = scratch / "service.json"
         db = scratch / "state/jadecodeii.db"
         log = archive / "service.log"
-        command = self.java_command(EVAL / "java/BenchmarkServiceMain.java", self.template, config,
+        command = self.java_command(SERVICE_MAIN, self.template, config,
                                     case["repository"], workspace, case.get("image", ""),
                                     str(self.allow_real_model).lower(), "", "false")
         with log.open("ab") as output:
@@ -36,7 +40,8 @@ class JadeAgent:
                 address = service.service_address(process, log, self.startup_timeout)
                 settings = read_json(config)
                 settings.get("model", {}).pop("apiKey", None)
-                evidence = {"settings": settings, "serviceMainSha256": file_digest(EVAL / "java/BenchmarkServiceMain.java")}
+                evidence = {"settings": settings, "serviceMainSha256": file_digest(SERVICE_MAIN),
+                            "serviceSettingsSha256": file_digest(SERVICE_SETTINGS)}
                 script = settings.get("model", {}).get("scriptFile")
                 if script:
                     evidence["scriptSha256"] = file_digest(config.parent / script)
