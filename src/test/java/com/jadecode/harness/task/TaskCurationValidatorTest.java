@@ -163,6 +163,31 @@ class TaskCurationValidatorTest {
     }
 
     /**
+     * 核对提交校验返回的完整证据定位与缺失目标提示。
+     */
+    @Test
+    void explainsUnsupportedEvidenceAndMissingEditTarget() {
+        CurationContext context = context();
+        String material = TaskMaterialIds.rollout("rollout-a");
+        var unsupported = new CurationSubmission(1,
+                List.of(MemoryEdit.add("共享事实", Scope.shared(), "核对时读", "正文", List.of(99L),
+                        List.of(material))),
+                List.of(material));
+        var evidenceFailure = assertThrows(IllegalArgumentException.class,
+                () -> TaskCurationValidator.validate(context, unsupported, Set.of(material), 0));
+        assertEquals("shared / 共享事实 的 evidenceSequences 引用了未呈现的证据 [99]，sourceMaterials=[rollout:rollout-a]。"
+                + "请用 read_task_memory 核对基线，或用 read_material 核对材料。", evidenceFailure.getMessage());
+
+        var missing = new CurationSubmission(1,
+                List.of(MemoryEdit.remove("缺少的主题", Scope.shared(), "移除", List.of(3L), List.of(material))),
+                List.of(material));
+        var missingFailure = assertThrows(IllegalArgumentException.class,
+                () -> TaskCurationValidator.validate(context, missing, Set.of(material), 0));
+        assertEquals("记忆改动无效: 记忆条目不存在，topic=缺少的主题，scope=shared。请用 read_task_memory 核对基线目标。",
+                missingFailure.getMessage());
+    }
+
+    /**
      * 提交基线版本过期或没有任何改动与材料时拒绝。
      */
     @Test

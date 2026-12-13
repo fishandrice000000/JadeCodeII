@@ -22,9 +22,6 @@ public final class TaskMemoryEditor {
     /** 单个条目正文允许的 Unicode 码点数。 */
     static final int MAX_TEXT_CODE_POINTS = 1_500;
 
-    /** 生成模型可据此修正调用的错误回执。 */
-    private static final TaskCurationDiagnostics DIAGNOSTICS = new StandardTaskCurationDiagnostics();
-
     /** 工具类隐藏构造器。 */
     private TaskMemoryEditor() {
     }
@@ -99,7 +96,7 @@ public final class TaskMemoryEditor {
                 case UPDATE -> {
                     if (index < 0) {
                         throw new IllegalArgumentException(
-                                DIAGNOSTICS.missingTarget(edit.topic(), edit.scope()));
+                                TaskCurationDiagnostics.missingTarget(edit.topic(), edit.scope()));
                     }
                     memory.set(index, new MemoryItem(edit.topic(), edit.scope(), edit.readWhen(), edit.text(),
                             edit.evidenceSequences()));
@@ -107,7 +104,7 @@ public final class TaskMemoryEditor {
                 case REMOVE -> {
                     if (index < 0) {
                         throw new IllegalArgumentException(
-                                DIAGNOSTICS.missingTarget(edit.topic(), edit.scope()));
+                                TaskCurationDiagnostics.missingTarget(edit.topic(), edit.scope()));
                     }
                     memory.remove(index);
                 }

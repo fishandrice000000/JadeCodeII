@@ -3,36 +3,45 @@ package com.jadecode.harness.task;
 import com.jadecode.harness.task.TaskStore.Scope;
 import java.util.List;
 
-/**
- * 将 Curator 已判定的材料或证据错误说明为可修正的工具回执。
- * 调用方保持材料范围、已呈现进度和基线条目校验，在失败回执中展示对应的参数和下一步读取入口。
- */
-interface TaskCurationDiagnostics {
+/** 为材料范围、证据归属和目标条目错误给出可执行的修正提示。 */
+final class TaskCurationDiagnostics {
+
+    /** 工具类只提供静态的错误说明格式。 */
+    private TaskCurationDiagnostics() {
+    }
 
     /**
-     * 说明读取请求引用了本轮冻结集合之外的材料，提示从 list_materials 获取本轮标识。
+     * 提示从本轮材料索引获取可读标识。
      *
-     * @param materialId 读取调用提交的材料标识
-     * @return 包含无效标识和查询入口的失败说明
+     * @param materialId 无效的材料标识
+     * @return 带查询入口的说明
      */
-    String unknownMaterial(String materialId);
+    static String unknownMaterial(String materialId) {
+        return "材料不属于本轮范围: " + materialId + "。请用 list_materials 核对本轮材料 ID。";
+    }
 
     /**
-     * 指出某项改动引用了基线和已声明来源都无法支持的证据，提示核对或续读来源材料。
+     * 提示核对改动引用的证据及来源。
      *
      * @param target 草稿中的作用域和主题
-     * @param unsupportedSequences 未通过当前改动归属校验的具体证据序号
-     * @param sourceMaterials 此项改动实际声明的来源材料标识
-     * @return 包含字段位置、无效序号和已声明来源的失败说明
+     * @param unsupportedSequences 无法支持的证据序号
+     * @param sourceMaterials 原改动引用的材料
+     * @return 含字段路径及对应查询入口的说明
      */
-    String unsupportedEvidence(String target, List<Long> unsupportedSequences, List<String> sourceMaterials);
+    static String unsupportedEvidence(String target, List<Long> unsupportedSequences, List<String> sourceMaterials) {
+        return target + " 的 evidenceSequences 引用了未呈现的证据 " + unsupportedSequences
+                + "，sourceMaterials=" + sourceMaterials + "。请用 read_task_memory 核对基线，或用 read_material 核对材料。";
+    }
 
     /**
-     * 指出更新或移除操作的基线目标缺失，提示用 read_task_memory 核对条目身份。
+     * 提示按完整作用域核对更新或移除的目标。
      *
-     * @param topic 用于定位的主题
-     * @param scope 用于定位的共享或 Workspace 作用域
-     * @return 包含目标身份和查询入口的失败说明
+     * @param topic 目标条目的主题
+     * @param scope 目标条目的作用域
+     * @return 指明目标和基线读取入口的说明
      */
-    String missingTarget(String topic, Scope scope);
+    static String missingTarget(String topic, Scope scope) {
+        return "记忆条目不存在，topic=" + topic + "，scope="
+                + scope.workspace().map(Object::toString).orElse("shared") + "。请用 read_task_memory 核对基线目标。";
+    }
 }

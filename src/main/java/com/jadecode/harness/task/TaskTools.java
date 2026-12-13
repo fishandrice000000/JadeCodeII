@@ -55,7 +55,7 @@ public final class TaskTools {
      */
     public TaskTools(TaskStore store, TaskMaintainer maintainer) {
         this.store = Objects.requireNonNull(store, "store");
-        this.pageReader = new StandardTaskMemoryPageReader(Objects.requireNonNull(maintainer, "maintainer"));
+        this.pageReader = new TaskMemoryPageReader(Objects.requireNonNull(maintainer, "maintainer"));
     }
 
     /**

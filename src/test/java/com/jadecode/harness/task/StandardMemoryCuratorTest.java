@@ -480,6 +480,9 @@ class StandardMemoryCuratorTest {
             tools.execute(readCall(id, "note:" + id));
         }
         tools.promotePendingReads();
+        ToolResult unknownMaterial = tools.execute(readCall("unknown-material", "note:unknown"));
+        assertEquals(ToolResult.Status.FAILURE, unknownMaterial.status());
+        assertEquals("材料不属于本轮范围: note:unknown。请用 list_materials 核对本轮材料 ID。", unknownMaterial.output());
         ObjectNode add = JsonNodeFactory.instance.objectNode().put("kind", "add").put("scope", "shared")
                 .put("topic", "发布规则").put("readWhen", "核对时读").put("text", "发布前检查");
         add.putArray("evidenceSequences").add(1).add(2).add(3);

@@ -34,9 +34,6 @@ import java.util.function.IntFunction;
  */
 final class TaskCuratorTools {
 
-    /** 生成模型可据此修正调用的错误回执。 */
-    private static final TaskCurationDiagnostics DIAGNOSTICS = new StandardTaskCurationDiagnostics();
-
     /** 保存一个主题的草稿编辑。 */
     static final String EDIT_TASK_MEMORY = "edit_task_memory";
 
@@ -327,7 +324,7 @@ final class TaskCuratorTools {
         SummaryMaterial summary = summaries.get(materialId);
         MemoryNote note = notes.get(materialId);
         if (summary == null && note == null) {
-            throw new IllegalArgumentException(DIAGNOSTICS.unknownMaterial(materialId));
+            throw new IllegalArgumentException(TaskCurationDiagnostics.unknownMaterial(materialId));
         }
         List<MemoryFact> items = summary == null ? List.of(note.candidate()) : summary.summary().items();
         Cursor start = readCursor(arguments);

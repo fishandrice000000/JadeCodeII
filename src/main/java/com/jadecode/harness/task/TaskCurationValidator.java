@@ -18,9 +18,6 @@ import java.util.Set;
  */
 public final class TaskCurationValidator {
 
-    /** 生成模型可据此修正调用的错误回执。 */
-    private static final TaskCurationDiagnostics DIAGNOSTICS = new StandardTaskCurationDiagnostics();
-
     /** 工具类隐藏构造器。 */
     private TaskCurationValidator() {
     }
@@ -54,7 +51,7 @@ public final class TaskCurationValidator {
         TaskCurationEvidence evidence = new TaskCurationEvidence(context);
         for (String materialId : reviewed) {
             if (!evidence.containsMaterial(materialId)) {
-                throw new IllegalArgumentException(DIAGNOSTICS.unknownMaterial(materialId));
+                throw new IllegalArgumentException(TaskCurationDiagnostics.unknownMaterial(materialId));
             }
         }
         if (presentedMaterials != null) {
@@ -73,7 +70,7 @@ public final class TaskCurationValidator {
             for (String materialId : edit.sourceMaterials()) {
                 if (!evidence.containsMaterial(materialId)) {
                     throw new IllegalArgumentException(
-                            change + ".sourceMaterials: " + DIAGNOSTICS.unknownMaterial(materialId));
+                            change + ".sourceMaterials: " + TaskCurationDiagnostics.unknownMaterial(materialId));
                 }
                 if (!reviewed.contains(materialId)) {
                     throw new IllegalArgumentException(change + ".sourceMaterials 未列入 reviewedMaterials: " + materialId
@@ -83,8 +80,9 @@ public final class TaskCurationValidator {
             }
             TaskCurationEvidence.Support support = evidence.check(edit, edit.sourceMaterials());
             if (!support.missing().isEmpty()) {
-                throw new IllegalArgumentException(DIAGNOSTICS.unsupportedEvidence(change, support.missing(),
-                        edit.sourceMaterials()));
+                throw new IllegalArgumentException(
+                        TaskCurationDiagnostics.unsupportedEvidence(change, support.missing(),
+                                edit.sourceMaterials()));
             }
             if (!support.scopeSupported()) {
                 if (edit.scope().workspace().isEmpty()) {

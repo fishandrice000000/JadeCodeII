@@ -204,6 +204,10 @@ class TaskToolsTest {
             fixture.store().publish(new Publication(taskId, 2, List.of(remote),
                     List.of(MemoryEdit.remove(oldTopic, here, "主题合并", List.of(2223L), List.of())),
                     List.of(), List.of(), List.of(), "条目移除")).orElseThrow();
+            assertEquals(first.output(), search(fixture, query, OptionalLong.of(2)).output());
+            assertEquals(page.output(), fixture.tools().execute("read-old-again",
+                    new ToolCallBlock("read-old-again", TaskToolNames.READ_TASK_MEMORY, locator),
+                    fixture.execution(), 520, OptionalLong.of(3)).output());
             StringBuilder body = new StringBuilder(page.output());
             do {
                 ObjectNode next = locator.deepCopy().put("charOffset", Integer.parseInt(match.group(1)));
