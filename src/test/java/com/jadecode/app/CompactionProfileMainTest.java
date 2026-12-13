@@ -15,6 +15,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** 从离线预检的实际 JSON 核对现行模板覆盖的请求额度。 */
 class CompactionProfileMainTest {
@@ -31,43 +33,117 @@ class CompactionProfileMainTest {
     @Test
     @ResourceLock(Resources.SYSTEM_OUT)
     void expandsExactlyFiveRequestBudgets() throws Exception {
-        assertBudgets(readRoles("local-service.example.json"), 964_689, 943_718, 964_689);
-        assertBudgets(readRoles("eval/profiles/compaction-window-1m.json"), 964_689, 943_718, 964_689);
-        assertBudgets(readRoles("eval/profiles/compaction-window-128k.json"), 94_371, 94_371, 94_371);
-        assertBudgets(readRoles("eval/cases/campus-transfer/profile.json"), 30_801, 30_801, 348_651);
+        assertBudgets(readRoles(Path.of("local-service.example.json")), 964_689, 943_718, 964_689);
+        assertBudgets(readRoles(Path.of("eval/profiles/compaction-window-1m.json")), 964_689, 943_718, 964_689);
+        assertBudgets(readRoles(Path.of("eval/profiles/compaction-window-128k.json")), 94_371, 94_371, 94_371);
+        assertBudgets(readRoles(Path.of("eval/cases/campus-transfer/profile.json")), 30_801, 30_801, 348_651);
     }
 
     /**
-     * 离线预检拒绝超出模型输出上限的配置。
+     * Executor 覆盖的输出仅缩小自身输入窗口和自动压缩门限。
      *
-     * @throws Exception 写入临时模板失败
+     * @throws Exception 模板读写或 JSON 解析失败
      */
     @Test
-    void rejectsOutputBeyondModelLimit() throws Exception {
-        Path template = Files.writeString(folder.resolve("too-large.json"), """
-                {
-                  "stateDirectory": "state",
-                  "model": {"type": "deepseek", "provider": "opencode-go"},
-                  "execution": {"maxOutputTokens": {"verifier": 393217}}
+    @ResourceLock(Resources.SYSTEM_OUT)
+    void singleOutputOverrideOnlyChangesThatRole() throws Exception {
+        Path template = writeTemplate("""
+                "execution": {"maxOutputTokens": {"executor": 131072}}
+                """);
+        JsonNode roles = readRoles(template);
+        assertEquals(886_046, roles.path("executor").path("inputWindowTokens").asInt());
+        assertEquals(886_046, roles.path("executor").path("compactionThresholdTokens").asInt());
+        assertEquals(131_072, roles.path("executor").path("maxOutputTokens").asInt());
+        assertEquals(943_718, roles.path("verifier").path("compactionThresholdTokens").asInt());
+        for (String name : Set.of("verifier", "compaction", "rollout", "curator")) {
+            assertEquals(964_689, roles.path(name).path("inputWindowTokens").asInt(), name);
+            assertEquals(32_768, roles.path(name).path("maxOutputTokens").asInt(), name);
+        }
+    }
+
+    /**
+     * 显式门限按角色窗口截断，提炼继承原始执行输入上限，Curator 可独立覆盖。
+     *
+     * @throws Exception 模板读写或 JSON 解析失败
+     */
+    @Test
+    @ResourceLock(Resources.SYSTEM_OUT)
+    void derivesEachWindowFromItsOwnOutputAndConfiguredInput() throws Exception {
+        Path template = writeTemplate("""
+                "execution": {
+                  "inputWindowTokens": 900000,
+                  "compactionThresholdTokens": 890000,
+                  "maxOutputTokens": {"executor": 131072},
+                  "summaryOutputTokens": 160000
+                },
+                "taskMaintenance": {
+                  "extractionOutputTokens": 60000,
+                  "curationInputWindowTokens": 950000,
+                  "curationOutputTokens": 64000
                 }
-                """, StandardCharsets.UTF_8);
+                """);
+        JsonNode roles = readRoles(template);
+        assertEquals(886_046, roles.path("executor").path("compactionThresholdTokens").asInt());
+        assertEquals(890_000, roles.path("verifier").path("compactionThresholdTokens").asInt());
+        assertEquals(857_118, roles.path("compaction").path("inputWindowTokens").asInt());
+        assertEquals(160_000, roles.path("compaction").path("maxOutputTokens").asInt());
+        assertEquals(900_000, roles.path("rollout").path("inputWindowTokens").asInt());
+        assertEquals(60_000, roles.path("rollout").path("maxOutputTokens").asInt());
+        assertEquals(950_000, roles.path("curator").path("inputWindowTokens").asInt());
+        assertEquals(64_000, roles.path("curator").path("maxOutputTokens").asInt());
+    }
+
+    /**
+     * 任一用途输出超限或窗口预留耗尽时，离线预检拒绝配置。
+     *
+     * @param fields 路由之外的模板字段
+     * @throws Exception 写入临时模板失败
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "\"execution\": {\"maxOutputTokens\": {\"executor\": 393217}}",
+            "\"execution\": {\"maxOutputTokens\": {\"verifier\": 393217}}",
+            "\"execution\": {\"summaryOutputTokens\": 393217}",
+            "\"taskMaintenance\": {\"extractionOutputTokens\": 393217}",
+            "\"taskMaintenance\": {\"curationOutputTokens\": 393217}",
+            "\"execution\": {\"outputReservePercent\": 0, \"estimationMarginPercent\": 99}"
+    })
+    void rejectsOutputBeyondModelLimitOrExhaustedWindow(String fields) throws Exception {
+        Path template = writeTemplate(fields);
         assertThrows(IllegalArgumentException.class,
                 () -> CompactionProfileMain.main(new String[] { template.toString() }));
     }
 
     /**
+     * 写出一个带有指定执行或 Task 字段的 DeepSeek 服务模板。
+     *
+     * @param fields 要填入的 JSON 字段
+     * @return 临时模板的路径
+     * @throws Exception 写入临时模板失败
+     */
+    private Path writeTemplate(String fields) throws Exception {
+        return Files.writeString(folder.resolve("template.json"), """
+                {
+                  "stateDirectory": "state",
+                  "model": {"type": "deepseek", "provider": "opencode-go"},
+                  %s
+                }
+                """.formatted(fields), StandardCharsets.UTF_8);
+    }
+
+    /**
      * 执行离线入口并读取标准输出中的 JSON，结束后恢复标准输出。
      *
-     * @param template 相对于项目根目录的服务模板路径
+     * @param template 服务模板路径
      * @return 展开的各用途额度
      * @throws Exception 无法读取模板或解析预检输出
      */
-    private static JsonNode readRoles(String template) throws Exception {
+    private static JsonNode readRoles(Path template) throws Exception {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         PrintStream original = System.out;
         try (PrintStream output = new PrintStream(bytes, true, StandardCharsets.UTF_8)) {
             System.setOut(output);
-            CompactionProfileMain.main(new String[] { template });
+            CompactionProfileMain.main(new String[] { template.toString() });
         } finally {
             System.setOut(original);
         }

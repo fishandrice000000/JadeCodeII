@@ -301,8 +301,10 @@ public final class StandardLocalService implements LocalService {
             }
             StandardCodingTools coding = new StandardCodingTools(execution.maxShellTimeoutSeconds());
             HarnessContextTools contextTools = new HarnessContextTools(database.historyReader());
+            ModelBudgets budgets = ModelBudgets.derive(execution, settings.taskMaintenance(),
+                    ServiceModel.TOKEN_LIMITS);
             TaskMaintenanceSettings taskSettings = taskSettings(model.baseOptions(), execution,
-                    settings.taskMaintenance());
+                    settings.taskMaintenance(), budgets);
             ModelCalls modelCalls = new ModelCalls(decorateModel.apply(model.adapter()), database.modelAttemptStore());
             StandardTaskMaintainer maintainer = taskMaintainer(database, modelCalls, taskSettings);
             TaskMaintainer executorMemory = executorMemoryView.apply(maintainer);
@@ -310,7 +312,8 @@ public final class StandardLocalService implements LocalService {
             ToolCatalog executorCatalog = StandardToolCatalogs.executor(coding, contextTools, taskTools);
             ToolCatalog verifierCatalog = StandardToolCatalogs.verifier(coding, contextTools);
             AgentRuntimeSettings wiredSettings = runtimeSettings(settings, model, database.databaseId(), workspaces,
-                    defaultImage, Map.of(AgentRole.EXECUTOR, executorCatalog, AgentRole.VERIFIER, verifierCatalog));
+                    defaultImage, budgets,
+                    Map.of(AgentRole.EXECUTOR, executorCatalog, AgentRole.VERIFIER, verifierCatalog));
             SessionSandbox sessions = new SessionSandbox(sandbox, new ExecutorEnvironmentStore(database),
                     Duration.ofSeconds(Long.getLong("jadecode.sandbox.idleSeconds", 3600L)),
                     Long.getLong("jadecode.sandbox.retainedBytes", 2L * 1024 * 1024 * 1024), faultHook);
@@ -330,10 +333,15 @@ public final class StandardLocalService implements LocalService {
                     EnvironmentStopper.Delayer::sleep);
             StandardContextAssembler assembler = new StandardContextAssembler(
                     database.historyReader(), database.contextSummaryStore(), configureInput);
+            ModelBudgets.RequestBudget compaction = budgets.compaction();
+            int summaryWindow = compaction.inputWindowTokens();
+            // 摘要请求只用输入窗口和片段字符额度，不对摘要输入再触发压缩。
+            ContextAssembler.Limits summaryLimits = new ContextAssembler.Limits(summaryWindow, summaryWindow,
+                    execution.toolResultExcerptChars());
             StandardContextCompactor compactor = new StandardContextCompactor(
                     database.historyReader(), database.contextSummaryStore(), modelCalls,
-                    wiredSettings.modelOptions(), execution.summaryOutputTokens(), SUMMARY_INSTRUCTIONS,
-                    contextLimits(execution, execution.summaryOutputTokens()), execution.retainedCompleteTurns());
+                    wiredSettings.modelOptions(), compaction.maxOutputTokens(), SUMMARY_INSTRUCTIONS,
+                    summaryLimits, execution.retainedCompleteTurns());
             StandardVerificationCoordinator coordinator = new StandardVerificationCoordinator(
                     database.executionStore(), database.verificationStore(),
                     new FileSystemVerificationWorkspace(settings.verificationCopies(), databaseExclusions(settings)),
@@ -530,88 +538,55 @@ public final class StandardLocalService implements LocalService {
     }
 
     /**
-     * 组装 Runtime 配置，分别为 Executor 和 Verifier 计算有效输入窗口及压缩门限。
+     * 组装 Runtime 配置，为 Executor 和 Verifier 使用已推导的上下文限制和工具目录。
      *
      * @param settings 服务设置
      * @param model 已创建的模型来源
      * @param databaseId 数据库持久身份
      * @param workspaces 已解析镜像的 Workspace 配置
      * @param defaultImage 已解析的默认镜像 ID
+     * @param budgets 已展开的模型预算
      * @param catalogs 角色工具目录
      * @return 正式 Runtime 设置
-     * @throws IllegalArgumentException 输出上限超出模型能力或无法为输入保留空间
      */
     private static AgentRuntimeSettings runtimeSettings(Settings settings, ServiceModel model, String databaseId,
-            Map<Path, WorkspaceExecution> workspaces, String defaultImage,
+            Map<Path, WorkspaceExecution> workspaces, String defaultImage, ModelBudgets budgets,
             Map<AgentRole, ToolCatalog> catalogs) {
         ExecutionSettings execution = settings.execution();
         return new AgentRuntimeSettings(execution.executorReplyLimit(), execution.modelAttempts(),
-                new ExecutionModelOptions(model.baseOptions(), databaseId, execution.maxOutputTokens()),
+                new ExecutionModelOptions(model.baseOptions(), databaseId,
+                        Map.of(RequestRole.EXECUTOR, budgets.executor().maxOutputTokens(),
+                                RequestRole.VERIFIER, budgets.verifier().maxOutputTokens())),
                 EXECUTOR_INSTRUCTIONS,
-                contextLimits(execution, execution.maxOutputTokens().get(RequestRole.EXECUTOR)),
-                contextLimits(execution, execution.maxOutputTokens().get(RequestRole.VERIFIER)),
+                budgets.executor().contextLimits(), budgets.verifier().contextLimits(),
                 defaultImage, workspaces, execution.toolTimeout(),
                 execution.verifierReplyLimit(), VERIFIER_INSTRUCTIONS,
                 catalogs);
     }
 
     /**
-     * 根据请求输出上限和模型额度计算有效输入窗口与压缩门限。
-     *
-     * @param execution 服务的输入窗口、压缩门限和工具结果片段设置
-     * @param outputTokens 本类模型请求的输出上限
-     * @return 当前请求类别的上下文组装限制
-     * @throws IllegalArgumentException 输出上限超出模型能力或无法为输入保留空间
-     */
-    static ContextAssembler.Limits contextLimits(ExecutionSettings execution, int outputTokens) {
-        int window = inputWindow(execution, execution.inputWindowTokens(), outputTokens);
-        int threshold = execution.compactionThresholdTokens()
-                .orElseGet(() -> ServiceModel.TOKEN_LIMITS.compactionThreshold(execution.compactionThresholdPercent()));
-        return new ContextAssembler.Limits(window, Math.min(window, threshold), execution.toolResultExcerptChars());
-    }
-
-    /**
-     * 使用服务配置的预留比例为一类请求计算有效输入上限。
-     *
-     * @param execution 服务配置的输出预留与估算余量比例
-     * @param configuredInputTokens 当前请求类别配置的输入上限
-     * @param outputTokens 当前请求类别配置的输出上限
-     * @return 当前请求类别可用的输入 token 数
-     * @throws IllegalArgumentException 输出超出模型上限或模型窗口不足以容纳输入
-     */
-    static int inputWindow(ExecutionSettings execution, int configuredInputTokens, int outputTokens) {
-        return ServiceModel.TOKEN_LIMITS.inputWindow(configuredInputTokens, outputTokens,
-                execution.outputReservePercent(), execution.estimationMarginPercent());
-    }
-
-    /**
-     * 为执行循环和 Task 维护器构造共用设置。提炼和整理的窗口缺省时继承执行窗口，两类请求均按各自
-     * 的输出预算计算有效输入上限，并使用执行配置的单请求尝试次数。
+     * 为 Task 维护器展开提炼和整理的独立模型选项，并保留执行配置的单请求尝试上限。
      *
      * @param base 服务模型基础配置
      * @param execution 执行数值配置
-     * @param maintenance Task 等待和模型预算
+     * @param maintenance Task 等待时间、材料和回执限制
+     * @param budgets 已展开的五类模型预算，采用 Task 提炼及整理的结果
      * @return Task 维护配置
-     * @throws IllegalArgumentException 输出上限超出模型能力或无法为输入保留空间
      */
     private static TaskMaintenanceSettings taskSettings(ModelInput.Options base, ExecutionSettings execution,
-            TaskMaintenanceConfig maintenance) {
+            TaskMaintenanceConfig maintenance, ModelBudgets budgets) {
+        ModelBudgets.RequestBudget rollout = budgets.rollout();
+        ModelBudgets.RequestBudget curator = budgets.curator();
         ModelInput.Options extractionOptions = new ModelInput.Options(base.provider(), base.model(),
-                Optional.empty(), maintenance.extractionOutputTokens(), base.reasoningEffort());
+                Optional.empty(), rollout.maxOutputTokens(), base.reasoningEffort());
         ModelInput.Options curationOptions = new ModelInput.Options(base.provider(), base.model(),
-                Optional.empty(), maintenance.curationOutputTokens(), base.reasoningEffort());
-        int extractionWindow = inputWindow(execution,
-                maintenance.extractionInputWindowTokens().orElse(execution.inputWindowTokens()),
-                maintenance.extractionOutputTokens());
-        int curationWindow = inputWindow(execution,
-                maintenance.curationInputWindowTokens().orElse(execution.inputWindowTokens()),
-                maintenance.curationOutputTokens());
+                Optional.empty(), curator.maxOutputTokens(), base.reasoningEffort());
         ExtractionSettings extraction = new ExtractionSettings(execution.modelAttempts(),
-                extractionWindow, maintenance.extractionToolResultExcerptChars(),
+                rollout.inputWindowTokens(), maintenance.extractionToolResultExcerptChars(),
                 maintenance.extractionExistingTopicBudgetTokens(), maintenance.extractionMaxSummaryItems(),
                 EXTRACTION_INSTRUCTIONS, extractionOptions);
         CurationSettings curation = new CurationSettings(maintenance.curationTurnLimit(), execution.modelAttempts(),
-                curationWindow, maintenance.curationToolCallLimit(), maintenance.curationReadChars(),
+                curator.inputWindowTokens(), maintenance.curationToolCallLimit(), maintenance.curationReadChars(),
                 maintenance.curationMaxEdits(), CURATION_INSTRUCTIONS, curationOptions);
         return new TaskMaintenanceSettings(Duration.ofSeconds(maintenance.contextWaitSeconds()), extraction, curation);
     }
