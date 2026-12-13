@@ -209,7 +209,7 @@ class StandardAgentLoopTest {
                     (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(), fixture.tools(),
                     fixture.tools(), fixture.stopper(), fixture.settings(), fixture.database().verificationStore(),
                     TaskTestSupport.maintainer(),
-                    TaskTestSupport.tools(fixture.database()), TaskTestSupport.DEFAULT_SETTINGS, FaultHook.NONE);
+                    TaskTestSupport.tools(fixture.database()), Duration.ZERO, FaultHook.NONE);
             assertEquals(StopReason.ABORTED, loop.run(started.execution(), update -> {
             }));
             assertTrue(attempted.isEmpty());
@@ -521,7 +521,7 @@ class StandardAgentLoopTest {
                             TestCatalogs.executor(List.of())),
                     new RoleSettings("独立 Verifier。", limits, verifierOptions,
                             TestCatalogs.verifier(List.of())),
-                    "test-image", Map.of(), Duration.ofSeconds(30), 10);
+                    "test-image", Map.of(), Duration.ofSeconds(30));
             stopper = new EnvironmentStopper(unusedSandbox, Duration.ofSeconds(5), List.of(Duration.ofMillis(1)),
                     wait -> {
                     });
@@ -532,7 +532,7 @@ class StandardAgentLoopTest {
                     (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(), tools, tools, stopper,
                     settings, database.verificationStore(), TaskTestSupport.maintainer(),
                     TaskTestSupport.tools(database),
-                    TaskTestSupport.DEFAULT_SETTINGS, FaultHook.NONE);
+                    Duration.ZERO, FaultHook.NONE);
         }
 
         @Override

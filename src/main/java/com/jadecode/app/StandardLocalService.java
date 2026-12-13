@@ -39,8 +39,11 @@ import com.jadecode.harness.verifier.FileSystemVerificationWorkspace;
 import com.jadecode.harness.verifier.StandardVerificationCoordinator;
 import java.io.IOException;
 import java.net.URI;
+import java.nio.channels.FileChannel;
+import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -194,7 +197,7 @@ public final class StandardLocalService implements LocalService {
     /** 本次启动打开的数据库。 */
     private SqliteDatabase database;
     /** 同一数据库同时只允许一个服务进程变更其容器。关闭通道后释放锁。 */
-    private java.nio.channels.FileChannel lifecycleLock;
+    private FileChannel lifecycleLock;
 
     /** Web 入口。 */
     private LocalWebServer webServer;
@@ -253,7 +256,7 @@ public final class StandardLocalService implements LocalService {
     }
 
     /**
-     * 装配本地服务。评测入口可以在固定输入组装和模型发送边界接入试次专用行为。
+     * 装配本地服务，安排 Task 补扫和 Run 恢复后再启动 HTTP。评测入口可以在输入组装和模型发送边界注入行为。
      *
      * @param settings 本次服务的本地设置
      * @param decorateModel 模型适配器的包装函数
@@ -282,20 +285,7 @@ public final class StandardLocalService implements LocalService {
                     normalizeWorkspaces(settings.workspaces()), sandbox);
             runtimeExecutor = Executors.newVirtualThreadPerTaskExecutor();
             maintenanceExecutor = Executors.newVirtualThreadPerTaskExecutor();
-            lifecycleLock = java.nio.channels.FileChannel.open(settings.stateDirectory().resolve("sandbox.lock"),
-                    java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE);
-            try {
-                if (lifecycleLock.tryLock() == null)
-                    throw new IOException("状态目录已有活跃的 Harness");
-            } catch (java.nio.channels.OverlappingFileLockException occupied) {
-                throw new IOException("状态目录已有活跃的 Harness", occupied);
-            }
-            database = SqliteDatabase.open(settings.databaseFile(), faultHook);
-            try {
-                database.bindModelSource(model.sourceId());
-            } catch (IllegalStateException conflict) {
-                throw new IOException("模型来源与未结束的 run 冲突", conflict);
-            }
+            openState(settings, model);
             StandardCodingTools coding = new StandardCodingTools(execution.maxShellTimeoutSeconds());
             HarnessContextTools contextTools = new HarnessContextTools(database.historyReader());
             ModelBudgets budgets = ModelBudgets.derive(execution, settings.taskMaintenance(),
@@ -312,17 +302,7 @@ public final class StandardLocalService implements LocalService {
             SessionSandbox sessions = new SessionSandbox(sandbox, new ExecutorEnvironmentStore(database),
                     Duration.ofSeconds(Long.getLong("jadecode.sandbox.idleSeconds", 3600L)),
                     Long.getLong("jadecode.sandbox.retainedBytes", 2L * 1024 * 1024 * 1024), faultHook);
-            sandboxCollector = Executors.newSingleThreadScheduledExecutor();
-            sandboxCollector.scheduleWithFixedDelay(() -> {
-                try {
-                    sessions.collectIdle();
-                } catch (InterruptedException interrupted) {
-                    Thread.currentThread().interrupt();
-                } catch (Exception failure) {
-                    System.getLogger(StandardLocalService.class.getName()).log(System.Logger.Level.WARNING, "闲置容器回收失败",
-                            failure);
-                }
-            }, 0, 30, java.util.concurrent.TimeUnit.SECONDS);
+            scheduleSandboxCollection(sessions);
             EnvironmentStopper stopper = new EnvironmentStopper(sessions,
                     execution.stopAttemptTimeout(), execution.stopRetryDelays(),
                     EnvironmentStopper.Delayer::sleep);
@@ -340,12 +320,12 @@ public final class StandardLocalService implements LocalService {
             StandardVerificationCoordinator coordinator = new StandardVerificationCoordinator(
                     database.executionStore(), database.verificationStore(),
                     new FileSystemVerificationWorkspace(settings.verificationCopies(), databaseExclusions(settings)),
-                    wiredSettings);
+                    execution.verifierReplyLimit());
             StandardAgentLoop loop = new StandardAgentLoop(database.executionStore(),
                     database.toolAuthorizationStore(), modelCalls, assembler, compactor, contextTools, sessions,
                     new CodingToolAuthorizationPolicy(coding, wiredSettings.preapprovedShellCommands()), coding,
                     coding, stopper, wiredSettings, database.verificationStore(),
-                    executorMemory, taskTools, taskSettings, faultHook);
+                    executorMemory, taskTools, taskSettings.contextWait(), faultHook);
             StandardAgentRuntime runtime = new StandardAgentRuntime(database.executionStore(),
                     database.toolAuthorizationStore(), loop, stopper, coordinator, database.verificationStore(),
                     wiredSettings, maintainer, runtimeExecutor, faultHook);
@@ -354,6 +334,7 @@ public final class StandardLocalService implements LocalService {
             webServer = new LocalWebServer(new StandardSessionApi(database.executionStore(), database.taskStore(),
                     database.toolAuthorizationStore(), database.historyReader(), database.verificationStore(),
                     runtime, sessions::reset, sessions::stopRevoked), updates);
+            // 先调度待办记忆维护，再恢复 Run；完成恢复安排后才开放 HTTP。
             maintainer.recoverPendingMaintenance();
             runtime.recoverAfterRestart();
             URI address = webServer.start(settings.port());
@@ -367,6 +348,51 @@ public final class StandardLocalService implements LocalService {
             cleanup();
             throw failure;
         }
+    }
+
+    /**
+     * 取得状态目录锁后打开 SQLite，并为可恢复执行绑定当前模型来源。
+     * 锁通道和数据库由服务持有，启动失败时沿用服务的关闭流程。
+     *
+     * @param settings 提供状态目录与数据库路径
+     * @param model 当前选定的模型来源
+     * @throws IOException 状态目录已经被占用、锁文件无法打开，或未结束执行已绑定其他模型来源
+     */
+    private void openState(Settings settings, ServiceModel model) throws IOException {
+        lifecycleLock = FileChannel.open(settings.stateDirectory().resolve("sandbox.lock"),
+                StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+        try {
+            if (lifecycleLock.tryLock() == null) {
+                throw new IOException("状态目录已有活跃的 Harness");
+            }
+        } catch (OverlappingFileLockException occupied) {
+            throw new IOException("状态目录已有活跃的 Harness", occupied);
+        }
+        database = SqliteDatabase.open(settings.databaseFile(), faultHook);
+        try {
+            database.bindModelSource(model.sourceId());
+        } catch (IllegalStateException conflict) {
+            throw new IOException("模型来源与未结束的 run 冲突", conflict);
+        }
+    }
+
+    /**
+     * 启动服务持有的容器回收执行器，首次立即调度，随后在每次检查结束 30 秒后再次调度。
+     *
+     * @param sessions 管理 Session 容器生命周期的 Sandbox
+     */
+    private void scheduleSandboxCollection(SessionSandbox sessions) {
+        sandboxCollector = Executors.newSingleThreadScheduledExecutor();
+        sandboxCollector.scheduleWithFixedDelay(() -> {
+            try {
+                sessions.collectIdle();
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            } catch (Exception failure) {
+                System.getLogger(StandardLocalService.class.getName()).log(System.Logger.Level.WARNING,
+                        "闲置容器回收失败", failure);
+            }
+        }, 0, 30, TimeUnit.SECONDS);
     }
 
     /**
@@ -556,7 +582,7 @@ public final class StandardLocalService implements LocalService {
                 new ExecutionModelOptions(model.options(budgets.verifier().maxOutputTokens()), databaseId),
                 verifierCatalog);
         return new AgentRuntimeSettings(execution.executorReplyLimit(), execution.modelAttempts(), executor, verifier,
-                defaultImage, workspaces, execution.toolTimeout(), execution.verifierReplyLimit());
+                defaultImage, workspaces, execution.toolTimeout());
     }
 
     /**

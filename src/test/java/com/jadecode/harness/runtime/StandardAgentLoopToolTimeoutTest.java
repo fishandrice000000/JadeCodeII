@@ -343,7 +343,7 @@ class StandardAgentLoopToolTimeoutTest {
                             TestCatalogs.executor(tools.definitions())),
                     new RoleSettings("独立 Verifier。", limits, modelOptions,
                             TestCatalogs.verifier(tools.definitions())),
-                    "test-image", Map.of(), DEFAULT_TIMEOUT, 10);
+                    "test-image", Map.of(), DEFAULT_TIMEOUT);
             ScriptedModelAdapter adapter = new ScriptedModelAdapter(script, textReply("默认回复"));
             loop = new StandardAgentLoop(store, authorizations,
                     new ModelCalls(adapter, database.modelAttemptStore()),
@@ -351,7 +351,7 @@ class StandardAgentLoopToolTimeoutTest {
                     new HarnessContextTools(database.historyReader()), sandbox,
                     new CodingToolAuthorizationPolicy(tools, preapproved), tools, tools, stopper, settings,
                     database.verificationStore(),
-                    TaskTestSupport.maintainer(), TaskTestSupport.tools(database), TaskTestSupport.DEFAULT_SETTINGS,
+                    TaskTestSupport.maintainer(), TaskTestSupport.tools(database), Duration.ZERO,
                     FaultHook.NONE);
         }
 

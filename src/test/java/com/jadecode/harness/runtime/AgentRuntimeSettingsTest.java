@@ -76,6 +76,6 @@ class AgentRuntimeSettingsTest {
         return new AgentRuntimeSettings(8, 2,
                 executor == null ? null : new RoleSettings("执行角色", limits, options, executor),
                 verifier == null ? null : new RoleSettings("验收角色", limits, options, verifier),
-                "test-image", Map.of(), Duration.ofSeconds(30), 10);
+                "test-image", Map.of(), Duration.ofSeconds(30));
     }
 }

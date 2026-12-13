@@ -33,7 +33,7 @@ public interface ModelAttemptStore {
         VERIFIER,
         /** Curator 的模型 Turn。 */
         CURATOR,
-        /** 对本批用户消息进行交付判定。 */
+        /** SQLite v11 审计结构保留的旧交付判定用途，正式服务已停止发起此类请求。 */
         DELIVERY,
         /** 从指定历史区间提炼 Task 记忆。 */
         ROLLOUT,

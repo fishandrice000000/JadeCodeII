@@ -240,7 +240,7 @@ class VerificationFlowTest {
             originalDigest = copies.contentDigest(first.workspace());
             var copy = copies.location(oldReply);
             VerificationRun candidate = new VerificationRun("verification-" + oldReply, runId, oldReply,
-                    receipt.messageId(), "发布 notes.txt", originalDigest, copy, 10);
+                    receipt.messageId(), "发布 notes.txt", originalDigest, copy, 7);
             assertTrue(first.verifications().beginPreparation(candidate).isPresent());
             if (published) {
                 assertTrue(copies.prepare(first.workspace(), copy, originalDigest));
@@ -257,6 +257,7 @@ class VerificationFlowTest {
             recovered.awaitStatus(runId, Run.Status.COMPLETED);
             var last = recovered.verifications().findLatest(runId).orElseThrow();
             assertEquals(expectedReply, last.executorFinalReplyId());
+            assertEquals(published ? 7 : 10, last.replyLimit());
             assertEquals(published, originalDigest.equals(last.contentDigest()));
             assertEquals(published ? 1 : 2, recovered.store().countCommittedExecutorReplies(runId));
             assertEquals(1, recovered.verifications().readReports(runId).size());

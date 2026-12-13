@@ -618,7 +618,7 @@ class StandardAgentRuntimeTest {
                             TestCatalogs.executor(tools.definitions())),
                     new RoleSettings("独立 Verifier。", limits, modelOptions,
                             TestCatalogs.verifier(tools.definitions())),
-                    "test-image", Map.of(), Duration.ofSeconds(30), 10);
+                    "test-image", Map.of(), Duration.ofSeconds(30));
             StandardAgentLoop loop = new StandardAgentLoop(store, database.toolAuthorizationStore(),
                     new ModelCalls(new ScriptedModelAdapter(script, new Success(
                             new Message(Message.Role.ASSISTANT, List.of(new TextBlock("已完成。")), Optional.empty()),
@@ -628,7 +628,7 @@ class StandardAgentRuntimeTest {
                     new CodingToolAuthorizationPolicy(tools, Map.of()), tools, tools, stopper, settings,
                     database.verificationStore(),
                     taskMaintainer, new TaskTools(database.taskStore(), taskMaintainer),
-                    TaskTestSupport.DEFAULT_SETTINGS, FaultHook.NONE);
+                    Duration.ZERO, FaultHook.NONE);
             runtime = new StandardAgentRuntime(store, database.toolAuthorizationStore(), loop, stopper,
                     new ConstantCoordinator(), database.verificationStore(), settings, taskMaintainer, executor,
                     FaultHook.NONE);

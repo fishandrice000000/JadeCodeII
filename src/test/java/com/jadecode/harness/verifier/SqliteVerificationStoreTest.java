@@ -325,7 +325,7 @@ class SqliteVerificationStoreTest {
                 }
             };
             StandardVerificationCoordinator coordinator = new StandardVerificationCoordinator(fixture.store(),
-                    fixture.verifications(), failing, fixture.settings());
+                    fixture.verifications(), failing, 10);
             coordinator.cleanupEnded(started.runId);
             assertEquals(List.of(verification), fixture.verifications().listPendingCleanup());
             fixture.coordinator().cleanupEnded(started.runId);

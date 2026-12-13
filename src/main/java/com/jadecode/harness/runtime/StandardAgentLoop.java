@@ -31,7 +31,6 @@ import com.jadecode.harness.task.TaskContextSnapshot;
 import com.jadecode.harness.task.TaskMaintainer.ContextRefresh;
 import com.jadecode.harness.task.TaskMaintainer.WaitOutcome;
 import com.jadecode.harness.task.TaskMaintainer;
-import com.jadecode.harness.task.TaskMaintenanceSettings;
 import com.jadecode.harness.task.TaskMemoryText;
 import com.jadecode.harness.task.TaskStore.TaskSnapshot;
 import com.jadecode.harness.task.TaskToolNames;
@@ -143,8 +142,8 @@ public final class StandardAgentLoop implements AgentLoop {
     /** 由 Harness 直接执行的 Task 读写工具。 */
     private final TaskTools taskTools;
 
-    /** Task 等待和提炼配置。 */
-    private final TaskMaintenanceSettings taskSettings;
+    /** 上下文重组时等待 Task 新版本的最长时间，零表示立即读取。 */
+    private final Duration contextWait;
 
     /** 通知验收需要观测的工具执行边界。 */
     private final FaultHook faultHook;
@@ -170,15 +169,16 @@ public final class StandardAgentLoop implements AgentLoop {
      * @param verifications 提供验收历史、额度和报告提交
      * @param taskMaintainer 按 Task 刷新和维护共享记忆
      * @param taskTools 由 Harness 直接执行的 Task 读写工具
-     * @param taskSettings Task 等待和提炼配置
+     * @param contextWait 上下文重组时等待 Task 快照的最长时间，零表示立即读取
      * @param faultHook 同步接收工具执行边界的回调
+     * @throws IllegalArgumentException Task 快照等待时间为负
      */
     public StandardAgentLoop(ExecutionStore store, ToolAuthorizationStore authorizations, ModelCalls modelCalls,
             ContextAssembler assembler, ContextCompactor compactor, HarnessContextTools harnessTools,
             Sandbox sandbox, ToolAuthorizationPolicy policy, ToolRecovery toolRecovery,
             ToolTimeoutPolicy timeoutPolicy, EnvironmentStopper stopper, AgentRuntimeSettings settings,
             VerificationStore verifications,
-            TaskMaintainer taskMaintainer, TaskTools taskTools, TaskMaintenanceSettings taskSettings,
+            TaskMaintainer taskMaintainer, TaskTools taskTools, Duration contextWait,
             FaultHook faultHook) {
         this.store = Objects.requireNonNull(store, "store");
         this.authorizations = Objects.requireNonNull(authorizations, "authorizations");
@@ -195,7 +195,10 @@ public final class StandardAgentLoop implements AgentLoop {
         this.verifications = Objects.requireNonNull(verifications, "verifications");
         this.taskMaintainer = Objects.requireNonNull(taskMaintainer, "taskMaintainer");
         this.taskTools = Objects.requireNonNull(taskTools, "taskTools");
-        this.taskSettings = Objects.requireNonNull(taskSettings, "taskSettings");
+        this.contextWait = Objects.requireNonNull(contextWait, "contextWait");
+        if (contextWait.isNegative()) {
+            throw new IllegalArgumentException("Task 快照等待时间不能为负");
+        }
         this.faultHook = Objects.requireNonNull(faultHook, "faultHook");
     }
 
@@ -1274,7 +1277,7 @@ public final class StandardAgentLoop implements AgentLoop {
     }
 
     /**
-     * 刷新 Task 记忆并记录实际等待结果和选定版本。未读到快照时先沿用本实例已选的版本，
+     * 按配置时间等待 Task 记忆刷新并记录该等待上限、实际结果和选定版本。未读到快照时先沿用本实例已选的版本，
      * 再尝试复用已提交摘要之后仍保留的自动快照。两处皆空时由下一个新请求继续尝试刷新。
      *
      * @param execution 当前 Executor 执行描述
@@ -1288,7 +1291,7 @@ public final class StandardAgentLoop implements AgentLoop {
         long started = System.nanoTime();
         ContextRefresh refresh;
         try {
-            refresh = taskMaintainer.refreshForContext(execution.sessionId(), taskSettings.contextWait());
+            refresh = taskMaintainer.refreshForContext(execution.sessionId(), contextWait);
         } catch (RuntimeException failure) {
             long waitedMs = Duration.ofNanos(System.nanoTime() - started).toMillis();
             LOGGER.log(Level.WARNING, "Task 记忆读取失败: " + execution.sessionId(), failure);
@@ -1307,7 +1310,7 @@ public final class StandardAgentLoop implements AgentLoop {
         }
         try {
             store.recordTaskContextWait(new TaskContextWait(UUID.randomUUID().toString(), execution.runId(),
-                    turnNumber, trigger, refresh.taskId(), taskSettings.contextWait().toMillis(), refresh.waitedMs(),
+                    turnNumber, trigger, refresh.taskId(), contextWait.toMillis(), refresh.waitedMs(),
                     refresh.outcome(), used.map(TaskContextSnapshot::version).orElse(null),
                     used.map(TaskContextSnapshot::contentVersion).orElse(null)));
         } catch (RuntimeException failure) {

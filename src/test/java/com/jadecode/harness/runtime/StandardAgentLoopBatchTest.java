@@ -708,14 +708,14 @@ class StandardAgentLoopBatchTest {
                             TestCatalogs.executor(tools.definitions())),
                     new RoleSettings("独立 Verifier。", limits, modelOptions,
                             TestCatalogs.verifier(tools.definitions())),
-                    "test-image", Map.of(), Duration.ofSeconds(30), 10);
+                    "test-image", Map.of(), Duration.ofSeconds(30));
             loop = new StandardAgentLoop(store, database.toolAuthorizationStore(),
                     new ModelCalls(adapter, database.modelAttemptStore()),
                     new LinearContextAssembler(database.historyReader()), unusedCompactor(),
                     new HarnessContextTools(database.historyReader()), sandbox,
                     new CodingToolAuthorizationPolicy(tools, preapproved), tools, tools, stopper, settings,
                     database.verificationStore(),
-                    TaskTestSupport.maintainer(), TaskTestSupport.tools(database), TaskTestSupport.DEFAULT_SETTINGS,
+                    TaskTestSupport.maintainer(), TaskTestSupport.tools(database), Duration.ZERO,
                     FaultHook.NONE);
         }
 

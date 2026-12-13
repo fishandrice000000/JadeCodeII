@@ -20,29 +20,27 @@ import java.util.Objects;
  * 与工具结果丢失后能否自动重试的恢复清单相互独立。
  *
  * @param defaultExecutorReplyLimit 新建 run 时使用的 Executor 完整回复额度
- * @param modelRetryLimit 同一个逻辑模型请求允许的最大尝试次数，跨重启累计
+ * @param modelRetryLimit 本次服务对同一逻辑请求的尝试上限，已登记的尝试次数跨重启累计
  * @param executor 指令、上下文限制、模型选项和工具目录组成的 Executor 设置
  * @param verifier 指令、上下文限制、模型选项和工具目录组成的 Verifier 设置
  * @param defaultSandboxImage 未登记 Workspace 使用的基础镜像
  * @param workspaces 按原 Workspace 实际路径指定的项目执行配置
  * @param toolTimeout 未显式指定时限时等待单次工具执行回执的时限
- * @param verifierReplyLimit 每次新验收可提交的 Verifier 完整回复条数上限
  */
 public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetryLimit,
         RoleSettings executor, RoleSettings verifier, String defaultSandboxImage,
-        Map<Path, WorkspaceExecution> workspaces, Duration toolTimeout, int verifierReplyLimit) {
+        Map<Path, WorkspaceExecution> workspaces, Duration toolTimeout) {
 
     /**
      * 固定 Runtime 与执行循环使用的本地设置，并校验验收动作和 Task 工具的角色归属。
      *
      * @param defaultExecutorReplyLimit 新建 run 时使用的 Executor 完整回复额度
-     * @param modelRetryLimit 同一个逻辑模型请求允许的最大尝试次数，跨重启累计
+     * @param modelRetryLimit 本次服务对同一逻辑请求的尝试上限，已登记的尝试次数跨重启累计
      * @param executor Executor 的指令、窗口、模型选项和工具目录
      * @param verifier Verifier 的指令、窗口、模型选项和工具目录
      * @param defaultSandboxImage 未登记 Workspace 使用的基础镜像
      * @param workspaces 按原 Workspace 实际路径指定的项目执行配置
      * @param toolTimeout 未显式指定时限时等待单次工具执行回执的时限
-     * @param verifierReplyLimit 每次新验收可提交的 Verifier 完整回复条数上限
      * @throws IllegalArgumentException 额度、尝试次数或时限非正，基础镜像为空白，缺少角色设置，
      *         Verifier 未登记报告动作，Executor 登记了验收报告动作，或 Task 工具使用了不适用的执行路径或角色
      */
@@ -55,7 +53,7 @@ public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetry
             throw new IllegalArgumentException("基础 Sandbox 镜像不能为空");
         }
         workspaces = Map.copyOf(workspaces);
-        if (defaultExecutorReplyLimit < 1 || verifierReplyLimit < 1 || modelRetryLimit < 1) {
+        if (defaultExecutorReplyLimit < 1 || modelRetryLimit < 1) {
             throw new IllegalArgumentException("回复额度和模型尝试次数必须为正数");
         }
         if (toolTimeout.isZero() || toolTimeout.isNegative()) {

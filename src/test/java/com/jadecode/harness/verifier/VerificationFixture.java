@@ -173,7 +173,7 @@ final class VerificationFixture implements AutoCloseable {
                         new WorkspaceExecution("test-image",
                                 List.of(new Sandbox.CacheMount(workspace.resolve("cache"), "/cache")),
                                 preapprovedCommands)),
-                Duration.ofSeconds(30), 10);
+                Duration.ofSeconds(30));
         this.adapter = new ScriptedModelAdapter(script, text("已完成。"));
         StandardContextAssembler assembler = new StandardContextAssembler(history, database.contextSummaryStore());
         StandardContextCompactor compactor = new StandardContextCompactor(history, database.contextSummaryStore(),
@@ -182,14 +182,14 @@ final class VerificationFixture implements AutoCloseable {
         this.copyWorkspace = new FileSystemVerificationWorkspace(copyRoot,
                 List.of(databaseFile, Path.of(databaseFile + "-wal"), Path.of(databaseFile + "-shm"),
                         Path.of(databaseFile + "-journal")));
-        this.coordinator = new StandardVerificationCoordinator(store, verifications, copyWorkspace, settings);
+        this.coordinator = new StandardVerificationCoordinator(store, verifications, copyWorkspace, 10);
         this.loop = new StandardAgentLoop(store, database.toolAuthorizationStore(),
                 new ModelCalls(adapter, database.modelAttemptStore()), assembler, compactor,
                 harness, sandbox, new CodingToolAuthorizationPolicy(coding, settings.preapprovedShellCommands()),
                 coding, coding, stopper,
                 settings, verifications, TaskTestSupport.maintainer(),
                 TaskTestSupport.tools(database),
-                TaskTestSupport.DEFAULT_SETTINGS, FaultHook.NONE);
+                Duration.ZERO, FaultHook.NONE);
         this.runtime = new StandardAgentRuntime(store, database.toolAuthorizationStore(), loop, stopper, coordinator,
                 verifications, settings, TaskTestSupport.maintainer(), pool, FaultHook.NONE);
     }

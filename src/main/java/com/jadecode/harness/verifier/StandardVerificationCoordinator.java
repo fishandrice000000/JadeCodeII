@@ -1,6 +1,5 @@
 package com.jadecode.harness.verifier;
 
-import com.jadecode.harness.runtime.AgentRuntimeSettings;
 import com.jadecode.harness.session.Run;
 import com.jadecode.harness.session.Session;
 import com.jadecode.harness.storage.ExecutionStore;
@@ -32,27 +31,31 @@ public final class StandardVerificationCoordinator implements VerificationCoordi
     /** 准备和清理验收副本。 */
     private final VerificationWorkspace workspace;
 
-    /** 提供 Verifier 额度计算。 */
-    private final AgentRuntimeSettings settings;
+    /** 新登记的验收候选使用的 Verifier 回复额度。 */
+    private final int verifierReplyLimit;
 
     /**
-     * 创建交付与验收协调器。
+     * 创建交付与验收协调器并保存新候选使用的默认回复额度。
      *
      * @param store 提供 run、消息和工具断点的执行存储
      * @param verifications 保存验收记录、报告和清理状态的存储
      * @param workspace 准备和清理验收副本
-     * @param settings 提供 Verifier 额度计算
+     * @param verifierReplyLimit 新候选受理后允许提交的 Verifier 完整回复条数
+     * @throws IllegalArgumentException 回复额度小于一
      */
     public StandardVerificationCoordinator(ExecutionStore store, VerificationStore verifications,
-            VerificationWorkspace workspace, AgentRuntimeSettings settings) {
+            VerificationWorkspace workspace, int verifierReplyLimit) {
         this.store = Objects.requireNonNull(store, "store");
         this.verifications = Objects.requireNonNull(verifications, "verifications");
         this.workspace = Objects.requireNonNull(workspace, "workspace");
-        this.settings = Objects.requireNonNull(settings, "settings");
+        if (verifierReplyLimit < 1) {
+            throw new IllegalArgumentException("Verifier 回复额度必须为正数");
+        }
+        this.verifierReplyLimit = verifierReplyLimit;
     }
 
     /**
-     * 核对当前目标、最新回复和待处理消息；候选准备前固定内容摘要，副本就绪后才切换阶段。
+     * 核对当前目标、最新回复和待处理消息。新候选保存内容摘要与默认回复额度，已有候选复用原记录，副本就绪后才切换阶段。
      *
      * @param runId 完工回复所属 Run
      * @return 收尾后需要推进的工作
@@ -93,7 +96,7 @@ public final class StandardVerificationCoordinator implements VerificationCoordi
                 VerificationRun proposed = new VerificationRun("verification-" + replyId, runId, replyId,
                         goal.messageId(), goal.body(), workspace.contentDigest(session.workspace()),
                         workspace.location(replyId),
-                        settings.verifierReplyLimit());
+                        verifierReplyLimit);
                 candidate = verifications.beginPreparation(proposed);
             }
             if (candidate.isEmpty()) {

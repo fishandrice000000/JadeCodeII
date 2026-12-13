@@ -12,7 +12,6 @@ import com.jadecode.harness.context.ContextSummaryStore.ContextSummary;
 import com.jadecode.harness.context.ContextSummaryStore.SummaryAppendix;
 import com.jadecode.harness.context.HarnessContextTools;
 import com.jadecode.harness.fixture.ContextExecutionFixture;
-import com.jadecode.harness.fixture.TaskTestSupport;
 import com.jadecode.harness.model.ContentBlock.TextBlock;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
 import com.jadecode.harness.model.ContentBlock.ToolResultContent;
@@ -79,7 +78,7 @@ class TaskMemoryContextTest {
             ContextExecutionFixture.StartedRun started = fixture.startRun("开始。", 8);
             publishMemory(fixture.database().taskStore(), started.session(), "共享内容", "当前内容", "其他内容");
             fixture.configureTask(new StoreMaintainer(fixture.database().taskStore(),
-                    fixture.database().executionStore()), TaskTestSupport.DEFAULT_SETTINGS);
+                    fixture.database().executionStore()), Duration.ZERO);
             StopReason stop = fixture.advance(started.execution());
             assertTrue(stop == StopReason.FINAL_REPLY || stop == StopReason.PHASE_CHANGED);
             ModelInput firstInput = savedInput(fixture, "mr-run-1-t1");
@@ -118,7 +117,7 @@ class TaskMemoryContextTest {
             Session session = first.session();
             SqliteTaskStore store = fixture.database().taskStore();
             publishMemory(store, session, "原先共享正文", "后续删除正文", "始终仅其他 Workspace");
-            fixture.configureTask(new StoreMaintainer(store, fixture.store()), TaskTestSupport.DEFAULT_SETTINGS);
+            fixture.configureTask(new StoreMaintainer(store, fixture.store()), Duration.ZERO);
             assertEquals(StopReason.FINAL_REPLY, fixture.advance(first.execution()));
             fixture.complete(first.run().id());
             ModelInput old = savedInput(fixture, "mr-run-1-t1");
@@ -176,7 +175,7 @@ class TaskMemoryContextTest {
             Session session = first.session();
             SqliteTaskStore store = fixture.database().taskStore();
             publishMemory(store, session, "正文", "局部", "其他");
-            fixture.configureTask(new StoreMaintainer(store, fixture.store()), TaskTestSupport.DEFAULT_SETTINGS);
+            fixture.configureTask(new StoreMaintainer(store, fixture.store()), Duration.ZERO);
             fixture.useAdapter(new PublishingAdapter(script, List.of(() -> publishCoverageOnly(store, session))));
             assertEquals(StopReason.FINAL_REPLY, fixture.advance(first.execution()));
             fixture.complete(first.run().id());
@@ -209,7 +208,7 @@ class TaskMemoryContextTest {
             SqliteTaskStore store = fixture.database().taskStore();
             publishMemory(store, started.session(), "初始内容", "当前内容", "其他内容");
             fixture.configureTask(new StoreMaintainer(store, fixture.database().executionStore()),
-                    TaskTestSupport.DEFAULT_SETTINGS);
+                    Duration.ZERO);
             Map<String, List<AttemptResult>> script = Map.of(
                     "mr-run-1-t1", List.of(readReply(2, "shared", "共享")),
                     "mr-run-1-t2", List.of(readReply(2, "shared", "共享")),
@@ -249,7 +248,7 @@ class TaskMemoryContextTest {
             SqliteTaskStore store = fixture.database().taskStore();
             publishMemory(store, started.session(), "初始内容", "当前内容", "其他内容");
             fixture.configureTask(new StoreMaintainer(store, fixture.database().executionStore()),
-                    TaskTestSupport.DEFAULT_SETTINGS);
+                    Duration.ZERO);
             Map<String, List<AttemptResult>> script = Map.of(
                     "mr-run-1-t1",
                     List.of(new Failure(FailureKind.REQUEST_FAILED, true, "重试", Optional.empty()), textReply("完成")));
@@ -284,6 +283,7 @@ class TaskMemoryContextTest {
             Session session = started.session();
             publishMemory(store, session, "原共享内容", "当前内容", "其他内容");
             TaskSnapshot original = store.findLatest(session.taskId()).orElseThrow();
+            Duration contextWait = Duration.ofMillis(250);
             fixture.configureTask(new StoreMaintainer(store, fixture.database().executionStore()) {
 
                 /** 当前 run 已进入的刷新次数。 */
@@ -298,12 +298,13 @@ class TaskMemoryContextTest {
                  */
                 @Override
                 public ContextRefresh refreshForContext(String sessionId, Duration maxWait) {
+                    assertEquals(contextWait, maxWait);
                     if (++refreshes == 1) {
                         return super.refreshForContext(sessionId, maxWait);
                     }
                     return new ContextRefresh(session.taskId(), 17, WaitOutcome.FAILED, Optional.empty());
                 }
-            }, TaskTestSupport.DEFAULT_SETTINGS);
+            }, contextWait);
             fixture.advance(started.execution());
 
             TaskContextWait wait = fixture.history().readSnapshot(session.id()).orElseThrow().timelineEvents()
@@ -311,6 +312,7 @@ class TaskMemoryContextTest {
                     .findFirst().orElseThrow();
             assertEquals(2, wait.turnNumber());
             assertEquals(WaitOutcome.FAILED, wait.outcome());
+            assertEquals(contextWait.toMillis(), wait.waitLimitMs());
             assertEquals(17, wait.waitedMs());
             assertEquals(original.version(), wait.taskVersionUsed());
             assertEquals(original.contentVersion(), wait.taskContentVersionUsed());
@@ -336,7 +338,7 @@ class TaskMemoryContextTest {
             var first = fixture.startRun("开始", 8);
             Session session = first.session();
             SqliteTaskStore store = fixture.database().taskStore();
-            fixture.configureTask(new StoreMaintainer(store, fixture.store()), TaskTestSupport.DEFAULT_SETTINGS);
+            fixture.configureTask(new StoreMaintainer(store, fixture.store()), Duration.ZERO);
             assertEquals(StopReason.FINAL_REPLY, fixture.advance(first.execution()));
             fixture.complete(first.run().id());
             ModelInput original = savedInput(fixture, "mr-run-1-t1");
@@ -355,7 +357,7 @@ class TaskMemoryContextTest {
                 public ContextRefresh refreshForContext(String sessionId, Duration maxWait) {
                     throw new IllegalStateException("模拟 Task 快照读取失败");
                 }
-            }, TaskTestSupport.DEFAULT_SETTINGS);
+            }, Duration.ZERO);
             var next = fixture.startRun("继续", 8);
             assertEquals(StopReason.FINAL_REPLY, fixture.advance(next.execution()));
             assertPrefix(original, savedInput(fixture, "mr-run-2-t1"));
@@ -381,7 +383,7 @@ class TaskMemoryContextTest {
             var first = fixture.startRun("开始", 8);
             Session session = first.session();
             SqliteTaskStore store = fixture.database().taskStore();
-            fixture.configureTask(new StoreMaintainer(store, fixture.store()), TaskTestSupport.DEFAULT_SETTINGS);
+            fixture.configureTask(new StoreMaintainer(store, fixture.store()), Duration.ZERO);
             assertEquals(StopReason.FINAL_REPLY, fixture.advance(first.execution()));
             fixture.complete(first.run().id());
             publishContentChange(store, session);
@@ -417,7 +419,7 @@ class TaskMemoryContextTest {
             var run = fixture.startRun(quoted, 8);
             Session session = run.session();
             SqliteTaskStore store = fixture.database().taskStore();
-            fixture.configureTask(new StoreMaintainer(store, fixture.store()), TaskTestSupport.DEFAULT_SETTINGS);
+            fixture.configureTask(new StoreMaintainer(store, fixture.store()), Duration.ZERO);
             for (int version = 2; version <= 38; version++) {
                 store.updateDefinition(session.taskId(), new TaskDefinition("版本目标 " + version, List.of()));
                 if (version < 32 || version % 2 != 0) {
@@ -463,7 +465,7 @@ class TaskMemoryContextTest {
             Session session = first.session();
             SqliteTaskStore store = fixture.database().taskStore();
             publishMemory(store, session, "原共享正文", "原局部正文", "另一个工作区");
-            fixture.configureTask(new StoreMaintainer(store, fixture.store()), TaskTestSupport.DEFAULT_SETTINGS);
+            fixture.configureTask(new StoreMaintainer(store, fixture.store()), Duration.ZERO);
             fixture.useAdapter(new PublishingAdapter(script, List.of(() -> changeMemoryScope(store, session))));
             assertEquals(StopReason.FINAL_REPLY, fixture.advance(first.execution()));
             fixture.complete(first.run().id());
@@ -505,7 +507,7 @@ class TaskMemoryContextTest {
             var run = fixture.startRun("起始请求", 8);
             String sessionId = run.session().id();
             fixture.configureTask(new StoreMaintainer(fixture.database().taskStore(), fixture.store()),
-                    TaskTestSupport.DEFAULT_SETTINGS);
+                    Duration.ZERO);
             assertEquals(StopReason.FINAL_REPLY, fixture.advance(run.execution()));
             fixture.appendUserMessage("补充请求");
             assertTrue(fixture.database().contextSummaryStore().publish(
@@ -531,7 +533,7 @@ class TaskMemoryContextTest {
                     }
                     return super.refreshForContext(id, maxWait);
                 }
-            }, TaskTestSupport.DEFAULT_SETTINGS);
+            }, Duration.ZERO);
             assertEquals(StopReason.FINAL_REPLY, fixture.advance(fixture.execution(run.run().id(), 8)));
             var saved = fixture.history().readTaskContextInjections(sessionId, Optional.of("mr-run-1-t1"));
             assertEquals(List.of("mr-run-1-t3"), List.copyOf(saved.keySet()));
@@ -558,7 +560,7 @@ class TaskMemoryContextTest {
             Session session = run.session();
             SqliteTaskStore store = fixture.database().taskStore();
             store.updateDefinition(session.taskId(), new TaskDefinition("大".repeat(30_000), List.of()));
-            fixture.configureTask(new StoreMaintainer(store, fixture.store()), TaskTestSupport.DEFAULT_SETTINGS);
+            fixture.configureTask(new StoreMaintainer(store, fixture.store()), Duration.ZERO);
             var pending = fixture.store().readPendingExecutorMessages(run.run().id());
             int beforeTask = fixture.estimate(run.execution(), pending, fixture.limits()).estimatedInputTokens();
             fixture.applyLimits(new ContextAssembler.Limits(beforeTask + 1000, beforeTask + 500, 4000));
@@ -585,7 +587,7 @@ class TaskMemoryContextTest {
         try (ContextExecutionFixture fixture = fixture(script)) {
             var failed = fixture.startRun("第一次要求", 8);
             fixture.configureTask(new StoreMaintainer(fixture.database().taskStore(), fixture.store()),
-                    TaskTestSupport.DEFAULT_SETTINGS);
+                    Duration.ZERO);
             assertEquals(StopReason.ABORTED, fixture.advance(failed.execution()));
             assertTrue(fixture.store().readTurnProgress("mr-run-1-t1").orElseThrow().reply().isEmpty());
 

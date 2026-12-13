@@ -30,7 +30,6 @@ import com.jadecode.harness.storage.SqliteDatabase;
 import com.jadecode.harness.storage.SqliteExecutionStore;
 import com.jadecode.harness.storage.SqliteHistoryReader;
 import com.jadecode.harness.task.TaskMaintainer;
-import com.jadecode.harness.task.TaskMaintenanceSettings;
 import com.jadecode.harness.task.TaskTools;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -106,8 +105,8 @@ public final class ContextExecutionFixture implements AutoCloseable {
     /** 当前使用的 Task 维护器。 */
     private TaskMaintainer taskMaintainer = TaskTestSupport.maintainer();
 
-    /** 当前使用的 Task 配置。 */
-    private TaskMaintenanceSettings taskSettings = TaskTestSupport.DEFAULT_SETTINGS;
+    /** 当前循环在上下文重组时等待 Task 快照的最长时间。 */
+    private Duration contextWait = Duration.ZERO;
 
     /** 当前使用的 Task 工具。 */
     private TaskTools taskTools;
@@ -205,13 +204,13 @@ public final class ContextExecutionFixture implements AutoCloseable {
         settings = new AgentRuntimeSettings(8, 2,
                 new RoleSettings("在当前 Workspace 内处理用户请求。", limits, modelOptions, TestCatalogs.executor(tools)),
                 new RoleSettings("独立 Verifier。", limits, modelOptions, TestCatalogs.verifier(tools)),
-                "test-image", Map.of(), Duration.ofSeconds(30), 10);
+                "test-image", Map.of(), Duration.ofSeconds(30));
         loop = new StandardAgentLoop(store, database.toolAuthorizationStore(),
                 new ModelCalls(adapter, database.modelAttemptStore()),
                 assembler, compactor,
                 harnessTools, sandbox, (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(),
                 codingTools, codingTools, stopper, settings, database.verificationStore(), taskMaintainer, taskTools,
-                taskSettings, FaultHook.NONE);
+                contextWait, FaultHook.NONE);
     }
 
     /**
@@ -225,14 +224,14 @@ public final class ContextExecutionFixture implements AutoCloseable {
     }
 
     /**
-     * 更换 Task 维护器和配置并重建执行循环。
+     * 更换 Task 维护器与上下文等待时间，并重建执行循环。
      *
      * @param maintainer Task 维护器
-     * @param settings Task 等待与提炼配置
+     * @param timeout 等待 Task 快照的最长时间
      */
-    public void configureTask(TaskMaintainer maintainer, TaskMaintenanceSettings settings) {
+    public void configureTask(TaskMaintainer maintainer, Duration timeout) {
         this.taskMaintainer = Objects.requireNonNull(maintainer, "maintainer");
-        this.taskSettings = Objects.requireNonNull(settings, "settings");
+        this.contextWait = Objects.requireNonNull(timeout, "timeout");
         buildRuntime();
     }
 
