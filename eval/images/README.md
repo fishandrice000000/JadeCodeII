@@ -33,9 +33,9 @@ bash eval/images/build-90min.sh
 
 scikit-learn 的 Cython 扩展保存在官方镜像的源码目录。构建时核对该目录与固定起始提交的文件内容一致，只导出编译后的 `.so` 文件。沙箱通过 [Worker 启动脚本](worker-entrypoint.sh)将这些 Git 忽略的扩展补入独立 Workspace。Python 从 Workspace 导入可编辑的源码。
 
-## Task 上下文等待对照
+## Task 上下文场景
 
-三个离线场景和独立判分共用 [Python Worker 镜像定义](Dockerfile.python)。准备基础评测镜像后，从根目录构建对照批次的镜像标签。
+配置合并、日报与备份保留策略题的执行和独立判分共用一个镜像标签。准备基础评测镜像后，从仓库根目录构建。[Python Worker 镜像定义](Dockerfile.python)
 
 ```sh
 docker build --network none -f eval/images/Dockerfile.python -t jadecodeii-context-wait:local .

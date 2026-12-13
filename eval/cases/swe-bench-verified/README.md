@@ -21,4 +21,4 @@ Agent 在从起始提交导出的独立 Workspace 中执行。用 [Worker 镜像
 eval/local/swebench-venv/bin/python eval/cases/swe-bench-verified/prepare_90min.py
 ```
 
-[准备脚本](prepare_90min.py)用官方数据集 test split 的固定修订版导出三个完整实例到 `eval/local/verified-90min.json`，核对固定摘要，获取对应的起始提交。使用上一轮的 `swebench==4.1.0` 环境。准备 [官方判分镜像和 Worker 镜像](../../images/README.md#90-分钟扩展采集)后按 [90 分钟运行方式](../../README.md#90-分钟扩展采集)启动。
+[准备脚本](prepare_90min.py)用官方数据集 test split 的固定修订版导出三个完整实例到 `eval/local/verified-90min.json`，核对固定摘要，获取对应的起始提交。使用 `swebench==4.1.0` 环境。准备镜像后，用各题的 JSON 作为标准入口的 `--case`。[官方判分镜像和 Worker 镜像](../../images/README.md#90-分钟扩展采集) · [标准运行](../../README.md#运行与复判)

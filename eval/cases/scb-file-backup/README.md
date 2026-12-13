@@ -42,14 +42,3 @@ python3 -m eval.benchmark regrade --trial "$trial" --stage 11 --output "$regrade
 复判选择 `5`、`11`、`15` 或 `final`，依据已封存的阶段交付核对起始提交和补丁摘要。可加 `--case` 选择同题的替代判据。固定补丁送入正式 Verifier 使用[固定候选回放](../../experiments/README.md)，另行提供题目、补丁、预期 SHA-256 和用户目标。
 
 阶段交付位于 `deliveries/<stage>`。`grades/<stage>/details/summary.json` 保存用例 ID、收集和执行结果、退出码和补丁摘要。`pytest.log` 与 `junit.xml` 保存原始输出。判分器、镜像或收集流程出错时，查看 `grades/<stage>/grader.log` 和 `details/` 中的日志。
-
-## 历史实验定位
-
-旧版 `--checkpoint`、`--patch`、`--restart-at-r16` 和 `long-report` 对应原评测驱动。第 09 批 A1、A2 和 B 的试次清单登记 `9c655b4`。原版路径包括 `eval/benchmark.py`、`eval/test_scb_file_backup.py` 和 `eval/cases/scb-file-backup/check_grader.py`。用对应提交复核该次运行，可查看旧版手册与原脚本。
-
-```sh
-git show 9c655b4:eval/cases/scb-file-backup/README.md
-git show 9c655b4:eval/test_scb_file_backup.py
-```
-
-旧 B 场在 R16 的 Verifier 工具尝试登记后、Worker 调用前触发进程退出。`recovery/` 保存断点回执、SQLite 快照、Workspace 补丁和验收副本，`service-restart.log` 记录接续原 Run 的进程。后续随机中断与固定补丁验收批次各有自己的原提交和清单。[历史实验索引](../../experiments/history/README.md)

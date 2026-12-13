@@ -26,7 +26,7 @@ class CompactionProfileMainTest {
     Path folder;
 
     /**
-     * 核对默认输入、显式压缩门限和校园模板的独立 Curator 窗口。
+     * 核对默认输入、显式压缩门限和 32K 模板的独立 Curator 窗口。
      *
      * @throws Exception 无法读取模板或解析预检输出
      */
@@ -36,7 +36,7 @@ class CompactionProfileMainTest {
         assertBudgets(readRoles(Path.of("local-service.example.json")), 964_689, 943_718, 964_689);
         assertBudgets(readRoles(Path.of("eval/profiles/compaction-window-1m.json")), 964_689, 943_718, 964_689);
         assertBudgets(readRoles(Path.of("eval/profiles/compaction-window-128k.json")), 94_371, 94_371, 94_371);
-        assertBudgets(readRoles(Path.of("eval/cases/campus-transfer/profile.json")), 30_801, 30_801, 348_651);
+        assertBudgets(readRoles(Path.of("eval/profiles/compaction-window-32k.json")), 30_801, 30_801, 348_651);
     }
 
     /**

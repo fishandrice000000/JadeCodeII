@@ -25,9 +25,9 @@ python3 -m eval.benchmark regrade --trial path/to/trial --stage final \
 | [工作区](engine/workspace.py)与[归档](engine/archive.py) | 创建独立工作区、导出补丁、核对交付与消息。Jade 的同 Task 续接、/goal 以及发布门槛由 Jade 适配器执行。 |
 | [判分](grading/__init__.py)与[报告](reports/trial.py) | `judge` 根据新归档复判，`judge_patch` 接收独立补丁、来源标识及预期 SHA256。判据版本包含命令、声明资源、题目来源和判分执行代码的摘要。命令退出码 0、1 分别对应通过与测试失败，其他退出码对应判分错误。 |
 | [SlopCodeBench](suites/slopcodebench/grader.py) | 提供资源校验、候选容器隔离、上游 pytest/JUnit 逐例结果和[参考程序验收](suites/slopcodebench/reference.py)。每题的 `rules.json` 定义入口、阶段表、静态资源和参考程序文件。 |
-| [专项实验](experiments/README.md) | 固定补丁验收、外部容器对照、库存接手服务与压缩证据采集。 |
+| [专项实验](experiments/README.md) | 固定补丁验收、外部容器对照与压缩证据采集。 |
 | [测试](tests/test_trial.py)与[固定回复](testing/fixtures.py) | 常规回归使用临时 Git 和 SQLite。正式服务及容器的固定回复验收见[集成入口](testing/native_smoke.py)。 |
-| [镜像](images/README.md)、[服务模板](profiles/README.md)与[标准 Java 入口](java/BenchmarkServiceMain.java) | 标准 Java 入口接收服务模板、展开配置、源仓库、试次 Workspace、可选镜像覆盖、真实模型许可、可选故障目录和重启标记。库存接手使用独立入口。 |
+| [镜像](images/README.md)、[服务模板](profiles/README.md)与[标准 Java 入口](java/BenchmarkServiceMain.java) | 标准 Java 入口接收服务模板、展开配置、源仓库、试次 Workspace、可选镜像覆盖、真实模型许可、可选故障目录和重启标记。 |
 
 ## 从分数追回证据
 
@@ -43,10 +43,11 @@ Jade 的 `jade.json` 保存展开后的脱敏配置、启动入口与配置展�
 
 ```sh
 python3 -m unittest discover -s eval/tests -v
+python3 -B eval/cases/context-wait/prepare.py
 python3 -m eval.testing.native_smoke --case eval/cases/context-wait/config/case.json \
   --pi-image <本机固定镜像ID> --output path/to/new-smoke
 python3 -m eval.suites.slopcodebench.reference --case path/to/prepared/case.json \
   --output path/to/new-reference-check
 ```
 
-正式进程的固定回复验收需要已编译的 Java 类和 `target/benchmark-classpath.txt`。可先调用 `python3 -c 'from eval.agents.jade.service import build_service; build_service(True)'`。这项验收使用配置合并题的五条原题面，换用检查交付时刻的测试，再用一份新补丁回放 Verifier。既有模型批次仍位于原归档目录。历史研究的脚本与运行约定见[历史实验索引](experiments/history/README.md)。
+正式进程的固定回复验收需要本机 Worker 与 Pi 镜像、已编译的 Java 类和 `target/benchmark-classpath.txt`。可先调用 `python3 -c 'from eval.agents.jade.service import build_service; build_service(True)'`。这项验收使用配置合并题的五条原题面，换用检查交付时刻的测试，再用一份新补丁回放 Verifier。[镜像准备](images/README.md#task-上下文场景)

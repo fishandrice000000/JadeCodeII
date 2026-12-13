@@ -1,9 +1,10 @@
 # 评测服务模板
 
-这里的 JSON 提供现行 JadeCode II 的服务配置。Executor 和 Verifier 的输出上限分别填在 `execution.maxOutputTokens.executor` 和 `execution.maxOutputTokens.verifier`。摘要、Task 提炼和 Curator 各有独立的输出上限。历史试次使用原提交和归档中的模板版本，入口见[历史实验索引](../experiments/history/README.md)。
+这里的 JSON 提供 JadeCode II 的服务配置。Executor 和 Verifier 的输出上限分别填在 `execution.maxOutputTokens.executor` 和 `execution.maxOutputTokens.verifier`。摘要、Task 提炼和 Curator 各有独立的输出上限。
 
 | 模板 | 用途 |
 | --- | --- |
+| [32K 摘要窗口](compaction-window-32k.json) | Executor 和 Verifier 的有效输入上限及压缩门限均为 30,801，Curator 输入上限为 348,651 |
 | [128K 摘要窗口](compaction-window-128k.json) | Executor 和 Verifier 的配置输入上限及压缩门限均为 94,371 |
 | [1M 摘要窗口](compaction-window-1m.json) | 比较全窗口下的上下文压缩行为 |
 | [OpenCode Go 大窗口](opencode-go-deepseek-flash-high-wide.json) | 使用 DeepSeek 高思考档位的大窗口试次 |
