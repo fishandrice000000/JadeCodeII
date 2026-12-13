@@ -43,7 +43,7 @@ class LocalServiceConfigTest {
                 new ExecutionSettings(12, 5, 4, 200_000, 10, 4, 75, OptionalInt.of(150_000),
                         Duration.ofSeconds(30), 120,
                         Duration.ofSeconds(3), List.of(Duration.ofSeconds(1), Duration.ofSeconds(2)),
-                        Map.of(RequestRole.EXECUTOR, 6144, RequestRole.VERIFIER, 4096, RequestRole.DELIVERY, 3072),
+                        Map.of(RequestRole.EXECUTOR, 6144, RequestRole.VERIFIER, 4096),
                         1024, 256, 0),
                 new TaskMaintenanceConfig(0, OptionalInt.of(100_000), 1024, 14_000, 6_000, 25,
                         OptionalInt.of(200_000), 3072, 5, 7, 500, 2),
@@ -76,6 +76,8 @@ class LocalServiceConfigTest {
         assertEquals(folder.resolve("nested/state"), loaded.stateDirectory());
         assertEquals(ExecutionSettings.defaults(), loaded.execution());
         assertEquals(TaskMaintenanceConfig.defaults(), loaded.taskMaintenance());
+        assertEquals(Map.of(RequestRole.EXECUTOR, 32_768, RequestRole.VERIFIER, 32_768),
+                loaded.execution().maxOutputTokens());
         assertEquals(160, loaded.execution().executorReplyLimit());
         assertEquals(80, loaded.execution().verifierReplyLimit());
         assertEquals(0, loaded.taskMaintenance().contextWaitSeconds());
@@ -116,8 +118,8 @@ class LocalServiceConfigTest {
                 }
                 """, StandardCharsets.UTF_8);
         Settings settings = LocalServiceConfig.load(config);
-        assertEquals(Map.of(RequestRole.EXECUTOR, 32_768, RequestRole.VERIFIER, 6000,
-                RequestRole.DELIVERY, 32_768), settings.execution().maxOutputTokens());
+        assertEquals(Map.of(RequestRole.EXECUTOR, 32_768, RequestRole.VERIFIER, 6000),
+                settings.execution().maxOutputTokens());
         assertEquals(32_768, settings.execution().summaryOutputTokens());
         assertEquals(200_000, settings.execution().inputWindowTokens());
         assertEquals(ServiceModel.TOKEN_LIMITS.contextWindowTokens() / 100,
@@ -149,7 +151,7 @@ class LocalServiceConfigTest {
                 "\"execution\": {\"verifierReplyRatio\": 0.5}",
                 "\"execution\": {\"maxOutputTokens\": 0}",
                 "\"execution\": {\"maxOutputTokens\": {\"executor\": 0}}",
-                "\"execution\": {\"maxOutputTokens\": {\"delivery\": 1.5}}",
+                "\"execution\": {\"maxOutputTokens\": {\"executor\": 1.5}}",
                 "\"execution\": {\"maxOutputTokens\": {\"verifier\": null}}",
                 "\"execution\": {\"maxOutputTokens\": {\"unknown\": 4096}}",
                 "\"execution\": {\"summaryOutputTokens\": 0}",
@@ -178,6 +180,25 @@ class LocalServiceConfigTest {
                     """.formatted(fields), StandardCharsets.UTF_8);
             assertThrows(IllegalArgumentException.class, () -> LocalServiceConfig.load(config), fields);
         }
+    }
+
+    /**
+     * 拒绝旧交付判定预算，即使填写的是有效的正整数。
+     *
+     * @throws Exception 文件写入失败
+     */
+    @Test
+    void rejectsRetiredDeliveryOutputLimit() throws Exception {
+        Path config = Files.writeString(folder.resolve("retired-budget.json"), """
+                {
+                  "stateDirectory": "state",
+                  "model": {"type": "scripted", "scriptFile": "script.json"},
+                  "execution": {"maxOutputTokens": {"delivery": 32768}}
+                }
+                """, StandardCharsets.UTF_8);
+        IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                () -> LocalServiceConfig.load(config));
+        assertEquals("execution.maxOutputTokens 含未知字段 delivery", failure.getMessage());
     }
 
     /**

@@ -26,6 +26,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.DriverManager;
 import java.time.Duration;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -135,12 +136,14 @@ class LocalServiceAcceptanceTest {
     }
 
     /**
-     * 通过正式服务核对默认零等待、同值回复额度的独立持久化、分角色输出上限，以及 Curator 的独立输入窗口。
+     * 以同一组固定回复核对普通消息直接完成及显式目标进入独立验收，并检查 Task 发布和实际模型计额。
      *
-     * @throws Exception 启动、HTTP 或轮询失败
+     * @param explicitGoal 是否在用户消息前加上目标命令
+     * @throws Exception 启动、HTTP、轮询或审计数据库查询失败
      */
-    @Test
-    void verifiesDeliveryAndPublishesTaskCoverage() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void verifiesOnlyExplicitGoalsAndPublishesTaskCoverage(boolean explicitGoal) throws Exception {
         Path workspace = Files.createDirectories(folder.resolve("workspace")).toRealPath();
         Path scriptFile = folder.resolve("verification-script.json");
         Files.writeString(scriptFile, verificationScript().toPrettyString(), StandardCharsets.UTF_8);
@@ -175,17 +178,14 @@ class LocalServiceAcceptanceTest {
                             {"workspace":%s,"newTask":{"goal":"验收文件","constraints":[]}}
                             """.formatted(JSON.writeValueAsString(workspace.toString())), 201));
             String sessionId = session.get("sessionId").asText();
+            String message = (explicitGoal ? "/goal " : "") + "创建 app.txt，文件内容为 ok 加换行。";
             JsonNode accepted = json(send(HTTP, address, "POST", "/sessions/" + sessionId + "/messages",
-                    """
-                            {"requestId":"request-1","body":"/goal 创建 app.txt，文件内容为 ok 加换行。"}
-                            """, 202));
+                    JSON.createObjectNode().put("requestId", "request-1").put("body", message).toString(), 202));
             String runId = accepted.get("runId").asText();
             awaitCompleted(HTTP, address, runId);
             JsonNode reports = json(send(HTTP, address, "GET", "/runs/" + runId + "/verification-reports",
                     null, 200));
-            assertEquals(1, reports.size());
-            assertTrue(reports.get(0).get("report").get("passed").asBoolean());
-            assertTrue(reports.get(0).get("report").get("summary").asText().contains("app.txt"));
+            assertEquals(explicitGoal ? 1 : 0, reports.size());
             assertEquals("ok\n", Files.readString(workspace.resolve("app.txt")));
             JsonNode task = awaitTaskVersion(address, 2);
             assertTrue(task.get("coveredHistory").size() > 0);
@@ -196,32 +196,84 @@ class LocalServiceAcceptanceTest {
             assertEquals(1, wait.path("turnNumber").asInt());
             assertEquals("SKIPPED", wait.path("outcome").asText());
             assertEquals(0, wait.path("waitedMs").asLong());
-            JsonNode submission = history.path("verificationRequests").get(0);
-            JsonNode result = history.path("verificationResults").get(0);
-            assertEquals(runId, submission.path("runId").asText());
-            assertEquals(reports.get(0).path("report").path("verificationId").asText(),
-                    submission.path("verificationId").asText());
-            assertEquals(submission.path("verificationId").asText(), result.path("verificationId").asText());
-            assertTrue(result.path("passed").asBoolean());
-            assertFalse(result.path("superseded").asBoolean());
-            assertEquals("reply-run-1-t2", submission.path("executorFinalReplyId").asText());
-            assertEquals(accepted.path("messageId").asText(), submission.path("goalMessageId").asText());
+            if (explicitGoal) {
+                assertTrue(reports.get(0).get("report").get("passed").asBoolean());
+                assertTrue(reports.get(0).get("report").get("summary").asText().contains("app.txt"));
+                JsonNode submission = history.path("verificationRequests").get(0);
+                JsonNode result = history.path("verificationResults").get(0);
+                assertEquals(runId, submission.path("runId").asText());
+                assertEquals(reports.get(0).path("report").path("verificationId").asText(),
+                        submission.path("verificationId").asText());
+                assertEquals(submission.path("verificationId").asText(), result.path("verificationId").asText());
+                assertTrue(result.path("passed").asBoolean());
+                assertFalse(result.path("superseded").asBoolean());
+                assertEquals("reply-run-1-t2", submission.path("executorFinalReplyId").asText());
+                assertEquals(accepted.path("messageId").asText(), submission.path("goalMessageId").asText());
+            } else {
+                assertTrue(history.path("verificationRequests").isEmpty());
+                assertTrue(history.path("verificationResults").isEmpty());
+            }
         }
         try (SqliteDatabase database = SqliteDatabase.open(settings.databaseFile())) {
             assertEquals(8, database.executionStore().findRun("run-1").orElseThrow().executorReplyLimit());
-            assertEquals(8, database.verificationStore().findByReply("reply-run-1-t2")
-                    .orElseThrow().replyLimit());
             assertEquals(6144, database.executionStore().readTurnProgress("mr-run-1-t1")
                     .orElseThrow().request().input().options().maxOutputTokens());
-            assertEquals(4096, database.executionStore().readTurnProgress("vr-verification-reply-run-1-t2-t1")
-                    .orElseThrow().request().input().options().maxOutputTokens());
+            if (explicitGoal) {
+                assertEquals(8, database.verificationStore().findByReply("reply-run-1-t2")
+                        .orElseThrow().replyLimit());
+                assertEquals(4096, database.executionStore().readTurnProgress("vr-verification-reply-run-1-t2-t1")
+                        .orElseThrow().request().input().options().maxOutputTokens());
+            }
         }
-        try (var connection = DriverManager.getConnection("jdbc:sqlite:" + settings.databaseFile());
-                var query = connection.prepareStatement("SELECT COUNT(*) FROM model_attempts WHERE purpose='DELIVERY'");
+        assertModelAttempts(settings.databaseFile(), explicitGoal);
+    }
+
+    /**
+     * 逐条检查固定回复的登记、实际用途、业务关联、使用状态和尝试序号。
+     *
+     * @param databaseFile 本场验收使用的 SQLite 文件
+     * @param explicitGoal 本场是否发送显式目标
+     * @throws Exception 无法读取模型尝试记录
+     */
+    private static void assertModelAttempts(Path databaseFile, boolean explicitGoal) throws Exception {
+        Map<String, String> expected = new HashMap<>(Map.of(
+                "mr-run-1-t1", "EXECUTOR",
+                "mr-run-1-t2", "EXECUTOR",
+                "task-rollout-1", "ROLLOUT",
+                "curation-t1", "CURATOR",
+                "curation-t2", "CURATOR"));
+        if (explicitGoal) {
+            expected.put("vr-verification-reply-run-1-t2-t1", "VERIFIER");
+            expected.put("vr-verification-reply-run-1-t2-t2", "VERIFIER");
+        }
+        try (var connection = DriverManager.getConnection("jdbc:sqlite:" + databaseFile);
+                var query = connection.prepareStatement("""
+                        SELECT a.request_id, a.purpose, a.attempt_no, u.status, a.rollout_request_id,
+                               coalesce(a.executor_turn_id, a.verifier_turn_id, a.curator_turn_id) AS turn_id,
+                               c.turn_no AS curator_turn
+                        FROM model_attempts a
+                        LEFT JOIN model_attempt_usage u USING(attempt_id)
+                        LEFT JOIN curator_turns c ON c.id = a.curator_turn_id
+                        """);
                 var rows = query.executeQuery()) {
-            assertTrue(rows.next());
-            assertEquals(0, rows.getInt(1));
+            while (rows.next()) {
+                String request = rows.getString("request_id");
+                String purpose = rows.getString("purpose");
+                assertEquals(1, rows.getInt("attempt_no"), request);
+                assertEquals("OK", rows.getString("status"), request);
+                String auditKey;
+                if (purpose.equals("ROLLOUT")) {
+                    // 提炼尝试使用独立的逻辑请求 ID，原材料由 rollout 外键定位。
+                    assertTrue(request.startsWith("aux-"), request);
+                    auditKey = "task-" + rows.getString("rollout_request_id");
+                } else {
+                    assertEquals(request, rows.getString("turn_id"));
+                    auditKey = purpose.equals("CURATOR") ? "curation-t" + rows.getInt("curator_turn") : request;
+                }
+                assertEquals(expected.remove(auditKey), purpose, request);
+            }
         }
+        assertTrue(expected.isEmpty(), expected.toString());
     }
 
     /**

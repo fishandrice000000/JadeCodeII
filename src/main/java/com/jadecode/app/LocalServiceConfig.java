@@ -148,7 +148,7 @@ public final class LocalServiceConfig {
     }
 
     /**
-     * 把执行参数转换为 JSON。时长使用秒，避免依赖额外的 Jackson 时间模块。
+     * 把执行参数转换为 JSON，按秒写出时长，分别写出 Executor 和 Verifier 的输出上限。
      *
      * @param execution 执行参数
      * @return 执行参数对象
@@ -324,7 +324,7 @@ public final class LocalServiceConfig {
     }
 
     /**
-     * 读取按请求用途指定的输出上限。省略的用途各自沿用默认值。
+     * 读取 Executor 和 Verifier 的输出上限，省略的键各自沿用默认值。
      *
      * @param node maxOutputTokens 对象
      * @param defaults 各请求用途的默认上限
@@ -338,7 +338,7 @@ public final class LocalServiceConfig {
         if (!node.isObject()) {
             throw new IllegalArgumentException("execution.maxOutputTokens 必须是 JSON 对象");
         }
-        requireAllowed(node, Set.of("executor", "verifier", "delivery"), "execution.maxOutputTokens");
+        requireAllowed(node, Set.of("executor", "verifier"), "execution.maxOutputTokens");
         Map<RequestRole, Integer> limits = new EnumMap<>(defaults);
         for (RequestRole role : RequestRole.values()) {
             String key = role.name().toLowerCase(Locale.ROOT);

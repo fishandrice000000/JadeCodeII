@@ -16,7 +16,7 @@ public final class CompactionProfileMain {
     }
 
     /**
-     * 读取服务模板，输出模型路线、各用途的输入输出额度及可用的压缩门限。
+     * 读取服务模板，输出模型路线和五类请求额度。Executor 和 Verifier 同时输出压缩门限。
      * 只解析配置和计算额度，无需模型凭据或运行中的服务。
      *
      * @param args 单个服务模板文件的路径
@@ -42,7 +42,6 @@ public final class CompactionProfileMain {
                 "roles", Map.of(
                         "executor", compactable(execution, outputs.get(RequestRole.EXECUTOR)),
                         "verifier", compactable(execution, outputs.get(RequestRole.VERIFIER)),
-                        "delivery", window(execution, input, outputs.get(RequestRole.DELIVERY)),
                         "compaction", window(execution, input, execution.summaryOutputTokens()),
                         "rollout", window(execution, maintenance.extractionInputWindowTokens().orElse(input),
                                 maintenance.extractionOutputTokens()),

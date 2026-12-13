@@ -68,7 +68,7 @@ Shell 通过 `networkTargets` 逐次申请目标。批准后，服务停止旧�
 | `estimationMarginPercent` | 3 | 模型总窗口为输入估算误差预留的整数百分比，取值 0 至 99，与输出预留比例合计须小于 100 |
 | `compactionThresholdPercent` | 90 | 缺省压缩门限占模型总窗口的整数百分比，取值 1 至 100 |
 | `compactionThresholdTokens` | 由 `compactionThresholdPercent` 计算 | 显式填写时覆盖比例门限，实际值至多等于该角色的有效输入窗口 |
-| `maxOutputTokens` | 各键 32768 | 运行时使用 `executor`、`verifier` 设置角色单请求输出 token 上限，`delivery` 供独立交付判定器使用（当前未接入运行流程） |
+| `maxOutputTokens` | 各键 32768 | 分别通过 `executor`、`verifier` 设置两种角色的单请求输出 token 上限 |
 | `summaryOutputTokens` | 32768 | 每次上下文摘要请求的输出 token 上限 |
 | `toolResultExcerptChars` | 模型总上下文窗口 token 数的 1%，向下取整且至少为 1（当前为 10485 字符） | 工具结果正文片段和按需回读的回执字符额度，回执页头也占用额度 |
 | `retainedCompleteTurns` | 2 | 压缩时保留在摘要之外的最近完整 turn 数，0 表示允许压缩全部符合条件的完整 turn |
@@ -102,7 +102,7 @@ Extractor 从冻结的历史区间提炼事实。Curator 首轮收到 Task 目�
 | `curationReadChars` | 0 | 每次材料读取、条目精读或搜索回执的字符上限，包含续读或截断说明，0 表示无额外上限 |
 | `curationMaxEdits` | 0 | 相对冻结基线允许提交的净改动条数，0 表示无额外上限 |
 
-`execution.maxOutputTokens` 是按请求用途填写的 JSON 对象，省略的键各自使用默认值。计算有效输入窗口时，从模型总窗口中扣除输出预留和估算余量。输出预留取 `outputReservePercent` 算出的 token 数与该类请求输出上限两者中较大的值。估算余量按 `estimationMarginPercent` 计算，两项预留均向上取整。服务重启后，新组装的请求使用当前配置，重试已保存的请求时沿用原输入快照。
+`execution.maxOutputTokens` 只接受 `executor` 和 `verifier` 两个键，省略的键各自使用默认值。计算有效输入窗口时，从模型总窗口中扣除输出预留和估算余量。输出预留取 `outputReservePercent` 算出的 token 数与该类请求输出上限两者中较大的值。估算余量按 `estimationMarginPercent` 计算，两项预留均向上取整。服务重启后，新组装的请求使用当前配置，重试已保存的请求时沿用原输入快照。
 
 例如使用默认比例，模型总窗口和配置输入上限均为 `1,048,576` token 时，输出上限从 `32,768` 调到 `52,429`，有效输入上限仍为 `964,689`。输出上限超过 `52,429` 后，每增加 1 token，输入空间减少 1 token。若输出上限设为 `131,072`，有效输入上限为 `886,046`，默认压缩门限也随之降至 `886,046`。
 

@@ -193,7 +193,7 @@ class SqliteExecutionStoreTest {
         Path file = folder.resolve("store.db");
         ModelInput.Options route = new ModelInput.Options("opencode-go", "deepseek-v4.1-flash", Optional.empty(), 64,
                 Optional.empty());
-        var outputLimits = Map.of(RequestRole.EXECUTOR, 64, RequestRole.VERIFIER, 96, RequestRole.DELIVERY, 128);
+        var outputLimits = Map.of(RequestRole.EXECUTOR, 64, RequestRole.VERIFIER, 96);
         String databaseId;
         String runId;
         ModelInput.Options executor;
@@ -208,10 +208,7 @@ class SqliteExecutionStoreTest {
             assertNotEquals(executor, new ExecutionModelOptions(route, unrelated.databaseId(), outputLimits)
                     .forRole(session.id(), Optional.empty()));
             assertEquals(64, executor.maxOutputTokens());
-            assertEquals(128, options.forDeliveryJudgement(session.id()).maxOutputTokens());
             assertEquals(96, options.forRole(session.id(), Optional.of("verification-1")).maxOutputTokens());
-            assertNotEquals(executor.providerSessionId(),
-                    options.forDeliveryJudgement(session.id()).providerSessionId());
             assertNotEquals(executor.providerSessionId(),
                     options.forRole(session.id(), Optional.of("verification-1")).providerSessionId());
             assertNotEquals(options.forRole(session.id(), Optional.of("verification-1")),

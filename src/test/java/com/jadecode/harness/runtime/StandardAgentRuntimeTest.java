@@ -607,7 +607,7 @@ class StandardAgentRuntimeTest {
                     "在当前 Workspace 内处理用户请求。",
                     new com.jadecode.harness.context.ContextAssembler.Limits(100000, 80000, 4000),
                     new com.jadecode.harness.context.ContextAssembler.Limits(100000, 80000, 4000),
-                    100_000, "test-image",
+                    "test-image",
                     Map.of(), Duration.ofSeconds(30), 10, "独立 Verifier。",
                     Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(tools.definitions()), AgentRole.VERIFIER,
                             TestCatalogs.verifier(tools.definitions())));

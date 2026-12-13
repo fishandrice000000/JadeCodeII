@@ -454,7 +454,7 @@ class StandardAgentLoopTest {
                                     Optional.empty()),
                             "test-database", ExecutionModelOptions.uniformOutputLimits(64)),
                     "在当前 Workspace 内处理用户请求。", new Limits(100000, 80000, 4000), new Limits(100000, 80000, 4000),
-                    100_000, "test-image",
+                    "test-image",
                     Map.of(), Duration.ofSeconds(30), 10, "独立 Verifier。",
                     Map.of(AgentRole.EXECUTOR, TestCatalogs.executor(List.of()), AgentRole.VERIFIER,
                             TestCatalogs.verifier(List.of())));

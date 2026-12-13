@@ -27,7 +27,7 @@ python3 -m eval.benchmark regrade --trial path/to/trial --stage final \
 | [SlopCodeBench](suites/slopcodebench/grader.py) | 提供资源校验、候选容器隔离、上游 pytest/JUnit 逐例结果和[参考程序验收](suites/slopcodebench/reference.py)。每题的 `rules.json` 定义入口、阶段表、静态资源和参考程序文件。 |
 | [专项实验](experiments/README.md) | Python 脚本可直接调用工作区、原生适配器和判分入口，自行定义分组、干预及停止条件。 |
 | [测试](tests/test_trial.py)与[固定回复](testing/fixtures.py) | 常规回归使用临时 Git 和 SQLite。正式服务及容器的固定回复验收见[集成入口](testing/native_smoke.py)。 |
-| [镜像](images/README.md)、[服务模板](profiles/)、[Java 入口](java/) | 执行试次使用的本机环境和研究探针。 |
+| [镜像](images/README.md)、[服务模板](profiles/README.md)、[Java 入口](java/) | 执行试次使用的本机环境和研究探针。 |
 
 ## 从分数追回证据
 

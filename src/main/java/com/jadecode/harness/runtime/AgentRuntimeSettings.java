@@ -27,7 +27,6 @@ import java.util.Optional;
  * @param executorSystemInstructions Executor 组装输入时使用的系统指令
  * @param contextLimits Executor 上下文组装的窗口与片段限制
  * @param verifierContextLimits Verifier 上下文组装的窗口与片段限制
- * @param deliveryInputWindowTokens 交付判定的输入窗口
  * @param defaultSandboxImage 未登记 Workspace 使用的基础镜像
  * @param workspaces 按原 Workspace 实际路径指定的项目执行配置
  * @param toolTimeout 未显式指定时限时等待单次工具执行回执的时限
@@ -38,7 +37,7 @@ import java.util.Optional;
 public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetryLimit,
         ExecutionModelOptions modelOptions, String executorSystemInstructions,
         ContextAssembler.Limits contextLimits, ContextAssembler.Limits verifierContextLimits,
-        int deliveryInputWindowTokens, String defaultSandboxImage,
+        String defaultSandboxImage,
         Map<Path, WorkspaceExecution> workspaces, Duration toolTimeout, int verifierReplyLimit,
         String verifierSystemInstructions, Map<AgentRole, ToolCatalog> toolCatalogs) {
 
@@ -51,16 +50,14 @@ public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetry
      * @param executorSystemInstructions Executor 组装输入时使用的系统指令
      * @param contextLimits Executor 上下文组装的窗口与片段限制
      * @param verifierContextLimits Verifier 上下文组装的窗口与片段限制
-     * @param deliveryInputWindowTokens 交付判定的输入窗口
      * @param defaultSandboxImage 未登记 Workspace 使用的基础镜像
      * @param workspaces 按原 Workspace 实际路径指定的项目执行配置
      * @param toolTimeout 未显式指定时限时等待单次工具执行回执的时限
      * @param verifierReplyLimit 每次正式验收可提交的 Verifier 完整回复条数上限
      * @param verifierSystemInstructions Verifier 组装输入时使用的系统指令
      * @param toolCatalogs Executor 与 Verifier 的完整工具目录
-     * @throws IllegalArgumentException 额度、尝试次数、交付判定输入窗口或时限非正，基础镜像为空白，缺少角色目录，
-     *         Executor 未登记提交动作，Verifier 未登记报告动作，角色目录登记了另一角色的验收动作，
-     *         Task 工具未使用 TASK 路径或出现在 Verifier 目录
+     * @throws IllegalArgumentException 额度、尝试次数或时限非正，基础镜像为空白，缺少角色目录，Verifier 未登记报告动作，
+     *         Executor 登记了验收报告动作，或 Task 工具未使用 TASK 路径或出现在 Verifier 目录
      */
     public AgentRuntimeSettings {
         Objects.requireNonNull(modelOptions, "modelOptions");
@@ -75,9 +72,8 @@ public record AgentRuntimeSettings(int defaultExecutorReplyLimit, int modelRetry
         }
         workspaces = Map.copyOf(workspaces);
         toolCatalogs = Map.copyOf(toolCatalogs);
-        if (defaultExecutorReplyLimit < 1 || verifierReplyLimit < 1 || modelRetryLimit < 1
-                || deliveryInputWindowTokens < 1) {
-            throw new IllegalArgumentException("回复额度、模型尝试次数和交付判定输入窗口必须为正数");
+        if (defaultExecutorReplyLimit < 1 || verifierReplyLimit < 1 || modelRetryLimit < 1) {
+            throw new IllegalArgumentException("回复额度和模型尝试次数必须为正数");
         }
         if (toolTimeout.isZero() || toolTimeout.isNegative()) {
             throw new IllegalArgumentException("Tool timeout must be positive");

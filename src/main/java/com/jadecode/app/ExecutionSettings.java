@@ -24,7 +24,7 @@ import com.jadecode.harness.model.ExecutionModelOptions.RequestRole;
  * @param maxShellTimeoutSeconds Shell 可显式指定的单次限时上限
  * @param stopAttemptTimeout 单次 Sandbox 停止确认限时
  * @param stopRetryDelays 停止确认失败后各次重试的等待时间
- * @param maxOutputTokens 按请求用途配置 Executor、Verifier 和交付判定的单请求输出 token 上限
+ * @param maxOutputTokens Executor 和 Verifier 各自的单请求输出 token 上限
  * @param summaryOutputTokens 上下文摘要的单请求输出 token 上限
  * @param toolResultExcerptChars 工具结果正文片段和按需回读的回执字符额度
  * @param retainedCompleteTurns 压缩时保留在摘要之外的最近完整 turn 数
@@ -51,7 +51,7 @@ public record ExecutionSettings(int executorReplyLimit, int verifierReplyLimit,
      * @param maxShellTimeoutSeconds Shell 显式限时上限
      * @param stopAttemptTimeout 单次停止确认限时
      * @param stopRetryDelays 按顺序使用的重试等待时间
-     * @param maxOutputTokens 按请求用途配置 Executor、Verifier 和交付判定的单请求输出 token 上限
+     * @param maxOutputTokens Executor 和 Verifier 各自的单请求输出 token 上限
      * @param summaryOutputTokens 上下文摘要的单请求输出 token 上限
      * @param toolResultExcerptChars 工具结果正文片段和按需回读的回执字符额度
      * @param retainedCompleteTurns 压缩时保留在摘要之外的最近完整 turn 数

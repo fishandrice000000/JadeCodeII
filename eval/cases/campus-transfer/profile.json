@@ -16,8 +16,7 @@
     "compactionThresholdTokens": 30801,
     "maxOutputTokens": {
       "executor": 32768,
-      "verifier": 32768,
-      "delivery": 32768
+      "verifier": 32768
     },
     "summaryOutputTokens": 32768,
     "toolResultExcerptChars": 10485,

@@ -530,7 +530,7 @@ public final class StandardLocalService implements LocalService {
     }
 
     /**
-     * 构造 Runtime 数值和执行配置。
+     * 组装 Runtime 配置，分别为 Executor 和 Verifier 计算有效输入窗口及压缩门限。
      *
      * @param settings 服务设置
      * @param model 已创建的模型来源
@@ -550,8 +550,6 @@ public final class StandardLocalService implements LocalService {
                 EXECUTOR_INSTRUCTIONS,
                 contextLimits(execution, execution.maxOutputTokens().get(RequestRole.EXECUTOR)),
                 contextLimits(execution, execution.maxOutputTokens().get(RequestRole.VERIFIER)),
-                inputWindow(execution, execution.inputWindowTokens(),
-                        execution.maxOutputTokens().get(RequestRole.DELIVERY)),
                 defaultImage, workspaces, execution.toolTimeout(),
                 execution.verifierReplyLimit(), VERIFIER_INSTRUCTIONS,
                 catalogs);

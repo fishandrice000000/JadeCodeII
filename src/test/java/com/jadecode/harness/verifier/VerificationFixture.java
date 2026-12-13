@@ -167,7 +167,7 @@ final class VerificationFixture implements AutoCloseable {
                         new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 512, Optional.empty()),
                         "test-database", ExecutionModelOptions.uniformOutputLimits(512)),
                 "在当前 Workspace 内处理用户请求。完工后直接答复。", limits, limits,
-                100_000, "test-image",
+                "test-image",
                 Map.of(workspace,
                         new WorkspaceExecution("test-image",
                                 List.of(new Sandbox.CacheMount(workspace.resolve("cache"), "/cache")),

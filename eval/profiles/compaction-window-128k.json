@@ -14,7 +14,7 @@
     "estimationMarginPercent": 3,
     "compactionThresholdPercent": 90,
     "compactionThresholdTokens": 94371,
-    "maxOutputTokens": {"executor": 32768, "verifier": 32768, "delivery": 32768},
+    "maxOutputTokens": {"executor": 32768, "verifier": 32768},
     "summaryOutputTokens": 32768,
     "toolResultExcerptChars": 10485,
     "retainedCompleteTurns": 2

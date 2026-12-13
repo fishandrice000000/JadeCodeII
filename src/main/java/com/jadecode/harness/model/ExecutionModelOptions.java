@@ -21,10 +21,7 @@ public record ExecutionModelOptions(ModelInput.Options base, String databaseId,
         EXECUTOR,
 
         /** 对提交的工作区副本进行验收。 */
-        VERIFIER,
-
-        /** 判断本次用户请求是否需要交付验收。 */
-        DELIVERY
+        VERIFIER
     }
 
     /**
@@ -44,13 +41,13 @@ public record ExecutionModelOptions(ModelInput.Options base, String databaseId,
     }
 
     /**
-     * 为各类执行请求填入相同的默认上限。
+     * 为 Executor 和 Verifier 填入相同的默认上限。
      *
      * @param tokens 各类请求的默认输出上限
      * @return 按请求用途索引的默认上限
      */
     public static Map<RequestRole, Integer> uniformOutputLimits(int tokens) {
-        return Map.of(RequestRole.EXECUTOR, tokens, RequestRole.VERIFIER, tokens, RequestRole.DELIVERY, tokens);
+        return Map.of(RequestRole.EXECUTOR, tokens, RequestRole.VERIFIER, tokens);
     }
 
     /**
@@ -81,16 +78,6 @@ public record ExecutionModelOptions(ModelInput.Options base, String databaseId,
         return forConversation(verificationId.map(id -> "verification-" + id)
                 .orElseGet(() -> "session-" + sessionId),
                 verificationId.isPresent() ? RequestRole.VERIFIER : RequestRole.EXECUTOR);
-    }
-
-    /**
-     * 为交付判定生成按 Session 稳定的独立会话身份。
-     *
-     * @param sessionId 原 Session ID
-     * @return 交付判定的新请求选项
-     */
-    public ModelInput.Options forDeliveryJudgement(String sessionId) {
-        return forConversation("delivery-" + sessionId, RequestRole.DELIVERY);
     }
 
     /**

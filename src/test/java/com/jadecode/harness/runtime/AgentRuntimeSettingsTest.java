@@ -72,7 +72,7 @@ class AgentRuntimeSettingsTest {
                         new ModelInput.Options("scripted", "scripted-model", Optional.empty(), 64, Optional.empty()),
                         "test-database", ExecutionModelOptions.uniformOutputLimits(64)),
                 "执行角色", new ContextAssembler.Limits(1000, 800, 100), new ContextAssembler.Limits(1000, 800, 100),
-                100_000, "test-image", Map.of(),
+                "test-image", Map.of(),
                 Duration.ofSeconds(30), 10, "验收角色", catalogs);
     }
 }
