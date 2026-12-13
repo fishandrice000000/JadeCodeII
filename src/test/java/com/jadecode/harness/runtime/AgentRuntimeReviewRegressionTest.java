@@ -66,9 +66,13 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Phaser;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -149,16 +153,19 @@ class AgentRuntimeReviewRegressionTest {
 
     /**
      * 审批决定在推进任务尚未退出时提交，任务交回控制权后必须补跑一次并消费该决定。
+     *
+     * @throws Exception 审批、推进或等待异步任务退出失败
      */
     @Test
     void decisionCommittedWhileTaskRunningIsNotLost() throws Exception {
         ExecutorService pool = Executors.newCachedThreadPool();
+        TrackedExecutor tasks = new TrackedExecutor(pool);
         try {
             CountDownLatch entered = new CountDownLatch(1);
             CountDownLatch release = new CountDownLatch(1);
             List<Integer> invocations = new CopyOnWriteArrayList<>();
             ModelAdapter unusedAdapter = (request, attempt, onUpdate) -> textReply("未使用");
-            try (Fixture fixture = new Fixture(Map.of(), 8, pool, folder.resolve("store.db"), unusedAdapter,
+            try (Fixture fixture = new Fixture(Map.of(), 8, tasks, folder.resolve("store.db"), unusedAdapter,
                     (execution, onUpdate) -> {
                         invocations.add(1);
                         if (invocations.size() == 1) {
@@ -172,22 +179,27 @@ class AgentRuntimeReviewRegressionTest {
                         }
                         return StopReason.FINAL_REPLY;
                     })) {
-                Session session = fixture.createSession("workspace");
-                MessageReceipt first = receipt(fixture.store.acceptUserMessage(session.id(), "request-1",
-                        "执行清理。", 8));
-                String runId = first.runId();
-                assertEquals(StartResult.STARTED, fixture.store.tryStartRun(runId));
-                fixture.commitSingleCallReply(runId, "mr-run-1-t1", "reply-run-1-t1", "call-run-1-t1-b0",
-                        shellCall("provider-shell"), List.of(first.messageId()));
-                fixture.authorizations.requestApproval("call-run-1-t1-b0", List.of());
-                // 推进任务进入循环后，审批决定在任务退出前提交
-                fixture.runtime.recoverAfterRestart();
-                assertTrue(entered.await(10, TimeUnit.SECONDS));
-                fixture.runtime.decideToolCall("call-run-1-t1-b0", Decision.APPROVED, Choice.DIRECTORY_ONCE);
-                release.countDown();
-                await(() -> fixture.statusOf(runId) == Run.Status.COMPLETED);
-                // 旧任务退出后补跑一次，唤醒没有被丢弃
-                assertEquals(2, invocations.size());
+                try {
+                    Session session = fixture.createSession("workspace");
+                    MessageReceipt first = receipt(fixture.store.acceptUserMessage(session.id(), "request-1",
+                            "执行清理。", 8));
+                    String runId = first.runId();
+                    assertEquals(StartResult.STARTED, fixture.store.tryStartRun(runId));
+                    fixture.commitSingleCallReply(runId, "mr-run-1-t1", "reply-run-1-t1", "call-run-1-t1-b0",
+                            shellCall("provider-shell"), List.of(first.messageId()));
+                    fixture.authorizations.requestApproval("call-run-1-t1-b0", List.of());
+                    // 推进任务进入循环后，审批决定在任务退出前提交
+                    fixture.runtime.recoverAfterRestart();
+                    assertTrue(entered.await(10, TimeUnit.SECONDS));
+                    fixture.runtime.decideToolCall("call-run-1-t1-b0", Decision.APPROVED, Choice.DIRECTORY_ONCE);
+                    release.countDown();
+                    await(() -> fixture.statusOf(runId) == Run.Status.COMPLETED);
+                    // 旧任务退出后补跑一次，唤醒没有被丢弃
+                    assertEquals(2, invocations.size());
+                } finally {
+                    release.countDown();
+                    tasks.awaitQuiescent();
+                }
             }
         } finally {
             pool.shutdownNow();
@@ -485,10 +497,13 @@ class AgentRuntimeReviewRegressionTest {
 
     /**
      * 完成条件检查抛出异常时仍释放调度槽，随后的取消请求能够调度收尾任务并提交中止终态。
+     *
+     * @throws Exception 取消、推进或等待异步任务退出失败
      */
     @Test
     void completionCheckFailureStillReleasesSchedulingSlot() throws Exception {
         ExecutorService pool = Executors.newCachedThreadPool();
+        TrackedExecutor tasks = new TrackedExecutor(pool);
         try {
             CountDownLatch checked = new CountDownLatch(1);
             java.util.concurrent.atomic.AtomicInteger checks = new java.util.concurrent.atomic.AtomicInteger();
@@ -511,16 +526,20 @@ class AgentRuntimeReviewRegressionTest {
                     // 没有验收副本
                 }
             };
-            try (Fixture fixture = new Fixture(Map.of("mr-run-1-t1", List.of(textReply("已完成。"))), 8, pool,
+            try (Fixture fixture = new Fixture(Map.of("mr-run-1-t1", List.of(textReply("已完成。"))), 8, tasks,
                     failingOnce)) {
-                Session session = fixture.createSession("workspace");
-                String runId = receipt(fixture.runtime.submitMessage(session.id(), "request-1", "处理文件。"))
-                        .runId();
-                assertTrue(checked.await(10, TimeUnit.SECONDS));
-                // 任务因检查异常交回控制权，调度槽已释放：取消请求能够调度收尾任务
-                assertTrue(fixture.runtime.requestAbort(runId, "用户取消").isPresent());
-                await(() -> fixture.statusOf(runId) == Run.Status.ABORTED);
-                assertEquals(1, checks.get());
+                try {
+                    Session session = fixture.createSession("workspace");
+                    String runId = receipt(fixture.runtime.submitMessage(session.id(), "request-1", "处理文件。"))
+                            .runId();
+                    assertTrue(checked.await(10, TimeUnit.SECONDS));
+                    // 任务因检查异常交回控制权，调度槽已释放：取消请求能够调度收尾任务
+                    assertTrue(fixture.runtime.requestAbort(runId, "用户取消").isPresent());
+                    await(() -> fixture.statusOf(runId) == Run.Status.ABORTED);
+                    assertEquals(1, checks.get());
+                } finally {
+                    tasks.awaitQuiescent();
+                }
             }
         } finally {
             pool.shutdownNow();
@@ -1132,6 +1151,60 @@ class AgentRuntimeReviewRegressionTest {
         public void close() {
             stopper.close();
             database.close();
+        }
+    }
+
+    /**
+     * 跟踪已提交但尚未退出的 Runtime 任务，保留线程池原本的并发调度。
+     */
+    private static final class TrackedExecutor implements Executor {
+
+        /** 实际执行 Runtime 任务的线程池。 */
+        private final ExecutorService delegate;
+
+        /** 等待方占一个参与者，每个排队或运行中的任务各占一个参与者。 */
+        private final Phaser tasks = new Phaser(1);
+
+        /**
+         * 包装测试原有的执行器。
+         *
+         * @param delegate 负责调度和执行任务的实际执行器
+         */
+        private TrackedExecutor(ExecutorService delegate) {
+            this.delegate = delegate;
+        }
+
+        /**
+         * 提交前登记任务，任务退出后注销。父任务仍在登记时，其发出的补跑与收尾任务也会登记。
+         *
+         * @param command Runtime 提交的推进或收尾任务
+         * @throws RejectedExecutionException 底层线程池拒绝提交
+         */
+        @Override
+        public void execute(Runnable command) {
+            tasks.register();
+            try {
+                delegate.execute(() -> {
+                    try {
+                        command.run();
+                    } finally {
+                        tasks.arriveAndDeregister();
+                    }
+                });
+            } catch (RejectedExecutionException failure) {
+                tasks.arriveAndDeregister();
+                throw failure;
+            }
+        }
+
+        /**
+         * 等待最后一个已登记的任务退出。等待期间允许在途任务继续提交收尾任务。
+         *
+         * @throws InterruptedException 等待线程被中断
+         * @throws TimeoutException 任务未在十秒内全部退出
+         */
+        private void awaitQuiescent() throws InterruptedException, TimeoutException {
+            tasks.awaitAdvanceInterruptibly(tasks.arrive(), 10, TimeUnit.SECONDS);
         }
     }
 
