@@ -248,7 +248,7 @@ public final class StandardContextCompactor implements ContextCompactor {
     /**
      * 在固定输入上按允许次数生成摘要，收到完整正文后和清单、端点一起发布。
      * 空白正文和可重试错误在同一输入上继续尝试。截断、实际工具调用或不可重试错误立即结束。
-     * 发布基线已被推进时丢弃候选并返回最新已提交摘要。
+     * 审计记录触发压缩的 Run 和覆盖末尾的历史 Turn。发布基线已被推进时丢弃候选并返回最新已提交摘要。
      *
      * @param execution 本次压缩使用的执行描述
      * @param latest 生成摘要时使用的上一份摘要
@@ -268,7 +268,7 @@ public final class StandardContextCompactor implements ContextCompactor {
         String logicalRequestId = "aux-" + UUID.randomUUID();
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
             AttemptResult result = modelCalls.completeAuxiliary(request, Purpose.COMPACTION, logicalRequestId,
-                    Optional.of(boundary.requestId()), attempt);
+                    boundary.requestId(), attempt);
             if (result instanceof Success success) {
                 if (success.truncated()
                         || success.reply().content().stream().anyMatch(ToolCallBlock.class::isInstance)) {

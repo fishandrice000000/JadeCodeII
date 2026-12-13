@@ -173,7 +173,7 @@ public final class SqliteModelAttemptStore implements ModelAttemptStore {
     }
 
     /**
-     * 写入开始记录。压缩引用的是拟覆盖末尾的 Turn，交付判定记录即将准备的 Turn 序号。
+     * 写入开始记录。压缩分别引用触发请求的 Executor Run 与拟覆盖末尾的 Turn。
      *
      * @param jdbc 事务连接
      * @param start 本次调用的身份和业务位置
@@ -186,16 +186,11 @@ public final class SqliteModelAttemptStore implements ModelAttemptStore {
         String verifierTurn = null;
         String curatorTurn = null;
         String executorRun = null;
-        Long candidateTurn = null;
         String rollout = null;
         switch (start.purpose()) {
             case EXECUTOR -> executorTurn = request.id();
             case VERIFIER -> verifierTurn = request.id();
             case CURATOR -> curatorTurn = request.id();
-            case DELIVERY -> {
-                executorRun = request.runId();
-                candidateTurn = request.turnNumber();
-            }
             case ROLLOUT -> rollout = start.relatedId().orElseThrow();
             case COMPACTION -> {
                 executorRun = request.runId();
@@ -208,9 +203,9 @@ public final class SqliteModelAttemptStore implements ModelAttemptStore {
         }
         try (PreparedStatement insert = jdbc.prepareStatement("""
                 INSERT INTO model_attempts(attempt_id, request_id, attempt_no, purpose, executor_turn_id,
-                    verifier_turn_id, curator_turn_id, executor_run_id, candidate_turn_no, rollout_request_id,
+                    verifier_turn_id, curator_turn_id, executor_run_id, rollout_request_id,
                     provider, model, started_at)
-                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """)) {
             insert.setString(1, start.attemptId());
             insert.setString(2, start.requestId());
@@ -220,11 +215,10 @@ public final class SqliteModelAttemptStore implements ModelAttemptStore {
             insert.setString(6, verifierTurn);
             insert.setString(7, curatorTurn);
             insert.setString(8, executorRun);
-            insert.setObject(9, candidateTurn);
-            insert.setString(10, rollout);
-            insert.setString(11, request.input().options().provider());
-            insert.setString(12, request.input().options().model());
-            insert.setLong(13, start.startedAt().toEpochMilli());
+            insert.setString(9, rollout);
+            insert.setString(10, request.input().options().provider());
+            insert.setString(11, request.input().options().model());
+            insert.setLong(12, start.startedAt().toEpochMilli());
             insert.executeUpdate();
         }
     }

@@ -46,6 +46,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.sqlite.SQLiteErrorCode;
+import org.sqlite.SQLiteException;
 
 /** 用真实 SQLite 和可控的模型调用验证审计事务与回复归属。 */
 class SqliteModelAttemptStoreTest {
@@ -161,6 +162,61 @@ class SqliteModelAttemptStoreTest {
     }
 
     /**
+     * 辅助调用缺少业务标识时拒绝登记，模型适配器收不到该请求。
+     *
+     * @param purpose 需要 rollout 请求或压缩端点的辅助用途
+     */
+    @ParameterizedTest
+    @EnumSource(value = Purpose.class, names = { "ROLLOUT", "COMPACTION" })
+    void auxiliaryAttemptRequiresRelatedId(Purpose purpose) {
+        try (SqliteDatabase db = SqliteDatabase.open(folder.resolve("audit.sqlite"))) {
+            ModelRequest request = firstTurn(db);
+            var calls = new ModelCalls((fixed, number, onUpdate) -> {
+                throw new AssertionError("无业务标识的辅助请求已发送");
+            }, db.modelAttemptStore());
+            assertThrows(IllegalArgumentException.class, () -> new Start("attempt", "aux", purpose, request, 1,
+                    Optional.empty(), Instant.now()));
+            assertThrows(IllegalArgumentException.class,
+                    () -> calls.completeAuxiliary(request, purpose, "aux", "", 1));
+            assertThrows(IllegalArgumentException.class,
+                    () -> calls.completeAuxiliary(request, purpose, "aux", " \t", 1));
+            assertEquals(0, scalar(db, "SELECT count(*) FROM model_attempts"));
+        }
+    }
+
+    /** 新版结构拒绝旧用途以及与用途不符的关联，正式 Turn、摘要来源 Run 和 rollout 请求仍受外键约束。 */
+    @Test
+    void schemaRejectsRetiredPurposeAndInvalidAttemptLinks() {
+        try (SqliteDatabase db = SqliteDatabase.open(folder.resolve("audit.sqlite"))) {
+            ModelRequest request = firstTurn(db);
+            db.modelAttemptStore().start(new Start("attempt", request.id(), Purpose.EXECUTOR, request, 0,
+                    Optional.empty(), Instant.now()));
+            assertRejectedUpdate(db, SQLiteErrorCode.SQLITE_CONSTRAINT_CHECK, """
+                    INSERT INTO model_attempts(attempt_id, request_id, attempt_no, purpose, provider, model, started_at)
+                    VALUES('retired', 'retired', 1, 'DELIVERY', 'scripted', 'scripted-model', 0)
+                    """);
+            assertRejectedUpdate(db, SQLiteErrorCode.SQLITE_CONSTRAINT_CHECK,
+                    "UPDATE model_attempts SET request_id = 'another-request'");
+            assertRejectedUpdate(db, SQLiteErrorCode.SQLITE_CONSTRAINT_CHECK, """
+                    UPDATE model_attempts SET executor_run_id = (SELECT executor_run_id FROM executor_turns)
+                    """);
+            assertRejectedUpdate(db, SQLiteErrorCode.SQLITE_CONSTRAINT_CHECK,
+                    "UPDATE model_attempts SET purpose = 'COMPACTION'");
+            assertRejectedUpdate(db, SQLiteErrorCode.SQLITE_CONSTRAINT_FOREIGNKEY, """
+                    UPDATE model_attempts SET executor_turn_id = 'missing-turn', request_id = 'missing-turn'
+                    """);
+            assertRejectedUpdate(db, SQLiteErrorCode.SQLITE_CONSTRAINT_FOREIGNKEY, """
+                    UPDATE model_attempts SET purpose = 'COMPACTION', executor_run_id = 'missing-run'
+                    """);
+            assertRejectedUpdate(db, SQLiteErrorCode.SQLITE_CONSTRAINT_FOREIGNKEY, """
+                    UPDATE model_attempts SET purpose = 'ROLLOUT', executor_turn_id = NULL,
+                        rollout_request_id = 'missing-rollout'
+                    """);
+            assertEquals(1, scalar(db, "SELECT count(*) FROM model_attempts WHERE purpose = 'EXECUTOR'"));
+        }
+    }
+
+    /**
      * 三类正式 Turn 的回复提交失败后，重开仍只有原输入和来源尝试。重新提交后，回复、证据和对应回放一致。
      *
      * @param purpose 保存该回复的正式用途
@@ -181,6 +237,8 @@ class SqliteModelAttemptStoreTest {
             request = saveTurnForRole(db, session, input, purpose);
             Instant time = Instant.ofEpochMilli(1234);
             var attempts = db.modelAttemptStore();
+            assertThrows(IllegalArgumentException.class, () -> new Start(attemptId, request.id(), purpose, request, 0,
+                    Optional.of("auxiliary-target"), time));
             assertEquals(1, attempts.start(new Start(attemptId, request.id(), purpose, request, 0,
                     Optional.empty(), time)));
             attempts.finish(attemptId, time, "OK", REPLY.usage());
@@ -206,6 +264,8 @@ class SqliteModelAttemptStoreTest {
             assertEquals(1, scalar(db, """
                     SELECT count(*) FROM model_attempts a JOIN model_attempt_usage u USING (attempt_id)
                     WHERE a.attempt_id = 'source-attempt' AND a.attempt_no = 1 AND u.status = 'OK'
+                        AND a.request_id = coalesce(a.executor_turn_id, a.verifier_turn_id, a.curator_turn_id)
+                        AND a.executor_run_id IS NULL AND a.rollout_request_id IS NULL
                     """));
             assertTrue(readReplyReplay(db, session, request, purpose, position).isEmpty());
             saveRoleReply(db, request, purpose, reply, attemptId);
@@ -351,6 +411,22 @@ class SqliteModelAttemptStoreTest {
                 return rows.getInt(1);
             }
         });
+    }
+
+    /**
+     * 执行一条非法审计写入并核对 SQLite 拒绝它的具体约束。
+     *
+     * @param db 已启用外键检查的测试数据库
+     * @param expected 预期触发的 SQLite 约束错误
+     * @param sql 待拒绝的写入语句
+     */
+    private static void assertRejectedUpdate(SqliteDatabase db, SQLiteErrorCode expected, String sql) {
+        StorageException failure = assertThrows(StorageException.class, () -> db.write(source -> {
+            try (var statement = source.jdbc().createStatement()) {
+                return statement.executeUpdate(sql);
+            }
+        }));
+        assertEquals(expected, assertInstanceOf(SQLiteException.class, failure.getCause()).getResultCode());
     }
 
     /** 在事务提交前触发一次可重试的 SQLite 写入错误。 */

@@ -33,8 +33,6 @@ public interface ModelAttemptStore {
         VERIFIER,
         /** Curator 的模型 Turn。 */
         CURATOR,
-        /** SQLite v11 审计结构保留的旧交付判定用途，正式服务已停止发起此类请求。 */
-        DELIVERY,
         /** 从指定历史区间提炼 Task 记忆。 */
         ROLLOUT,
         /** 生成覆盖到指定 Turn 的摘要。 */
@@ -58,7 +56,7 @@ public interface ModelAttemptStore {
      * @param purpose 本次调用的用途
      * @param request 提供发送配置和执行归属的固定请求
      * @param attemptNumber 辅助请求的尝试序号，正式 Turn 使用零并由存储分配序号
-     * @param relatedId rollout 请求 ID 或压缩覆盖末尾的 Turn ID，其余用途为空
+     * @param relatedId 辅助请求使用非空白的 rollout 请求 ID 或压缩覆盖末尾的 Turn ID，正式 Turn 为空
      * @param startedAt 准备登记并发送的时间
      */
     record Start(String attemptId, String requestId, Purpose purpose, ModelRequest request,
@@ -72,7 +70,7 @@ public interface ModelAttemptStore {
          * @param purpose 本次调用用途
          * @param request 已固定的模型请求
          * @param attemptNumber 辅助请求的尝试序号，正式 Turn 使用零
-         * @param relatedId 适用时提供 rollout 请求或压缩端点
+         * @param relatedId 辅助请求的 rollout 请求 ID 或压缩端点，正式 Turn 为空
          * @param startedAt 准备发送的时间
          * @throws IllegalArgumentException 用途与尝试序号、逻辑 ID 或业务关联不一致
          */
@@ -83,11 +81,12 @@ public interface ModelAttemptStore {
             Objects.requireNonNull(request, "request");
             Objects.requireNonNull(relatedId, "relatedId");
             Objects.requireNonNull(startedAt, "startedAt");
-            if (purpose.usesTurn() ? attemptNumber != 0 || !requestId.equals(request.id()) : attemptNumber < 1) {
-                throw new IllegalArgumentException("模型尝试的逻辑请求或序号与用途不一致");
-            }
-            if ((purpose == Purpose.ROLLOUT || purpose == Purpose.COMPACTION) != relatedId.isPresent()) {
-                throw new IllegalArgumentException("模型尝试的业务关联与用途不一致");
+            if (purpose.usesTurn()) {
+                if (attemptNumber != 0 || !requestId.equals(request.id()) || relatedId.isPresent()) {
+                    throw new IllegalArgumentException("正式 Turn 使用原请求 ID、序号零且不带辅助关联");
+                }
+            } else if (attemptNumber < 1 || relatedId.orElse("").isBlank()) {
+                throw new IllegalArgumentException("辅助请求必须提供正数尝试序号和非空白的关联 ID");
             }
         }
     }

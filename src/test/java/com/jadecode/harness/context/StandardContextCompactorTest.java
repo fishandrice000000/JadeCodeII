@@ -32,6 +32,7 @@ import com.jadecode.harness.model.ScriptedModelAdapter;
 import com.jadecode.harness.model.StoredModelReply;
 import com.jadecode.harness.model.TokenUsage;
 import com.jadecode.harness.runtime.AgentLoop.Execution;
+import com.jadecode.harness.runtime.AgentLoop.StopReason;
 import com.jadecode.harness.storage.SqliteDatabase;
 import com.jadecode.harness.tool.ToolCall;
 import com.jadecode.harness.tool.ToolResult;
@@ -235,6 +236,45 @@ class StandardContextCompactorTest {
             assertEquals("mr-run-1-t3", result.summary().orElseThrow().coveredThroughRequestId());
             String body = textOf(adapter.requests().getFirst().input().messages().getFirst());
             assertFalse(body.contains("要求 4"));
+        }
+    }
+
+    /**
+     * 后续 Run 触发压缩时，会话摘要和审计记录共同指向前一个 Run 的覆盖末尾。
+     *
+     * @throws Exception 压缩调用或数据库查询失败
+     */
+    @Test
+    void recordsTriggeringRunAndBoundaryFromDifferentRuns() throws Exception {
+        RecordingAdapter adapter = new RecordingAdapter(List.of(textReply("第一轮已完成。")), null);
+        try (ContextExecutionFixture fixture = fixture(LIMITS, 0, adapter)) {
+            StartedRun first = fixture.startRun("第一项工作。", 8);
+            assertEquals(StopReason.FINAL_REPLY, fixture.advance(first.execution()));
+            fixture.complete(first.run().id());
+            StartedRun second = fixture.startRun("下一项工作。", 8);
+            seedToolTurn(fixture, second.run().id(), 1, "工具结果还未提交");
+
+            Result result = compactor(fixture, adapter, LIMITS, 0).compact(second.execution(), 1);
+            assertEquals(Status.COMMITTED, result.status());
+            assertEquals("mr-run-1-t1", result.summary().orElseThrow().coveredThroughRequestId());
+            try (var db = DriverManager.getConnection("jdbc:sqlite:" + fixture.databaseFile().toUri() + "?mode=ro");
+                    var query = db.createStatement();
+                    var row = query.executeQuery("""
+                            SELECT a.executor_run_id, t.executor_run_id AS covered_run_id, a.executor_turn_id,
+                                   a.request_id, a.attempt_no, u.status
+                            FROM model_attempts a JOIN executor_turns t ON t.id = a.executor_turn_id
+                            JOIN model_attempt_usage u USING(attempt_id) WHERE a.purpose = 'COMPACTION'
+                            """)) {
+                assertTrue(row.next());
+                assertEquals(second.run().id(), row.getString("executor_run_id"));
+                assertEquals(first.run().id(), row.getString("covered_run_id"));
+                assertEquals(result.summary().orElseThrow().coveredThroughRequestId(),
+                        row.getString("executor_turn_id"));
+                assertTrue(row.getString("request_id").startsWith("aux-"));
+                assertEquals(1, row.getInt("attempt_no"));
+                assertEquals("OK", row.getString("status"));
+                assertFalse(row.next());
+            }
         }
     }
 

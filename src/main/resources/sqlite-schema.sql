@@ -159,12 +159,11 @@ CREATE TABLE model_attempts (
     attempt_id TEXT PRIMARY KEY NOT NULL,
     request_id TEXT NOT NULL,
     attempt_no INTEGER NOT NULL CHECK(attempt_no>0),
-    purpose TEXT NOT NULL CHECK(purpose IN ('EXECUTOR','VERIFIER','CURATOR','DELIVERY','ROLLOUT','COMPACTION')),
+    purpose TEXT NOT NULL CHECK(purpose IN ('EXECUTOR','VERIFIER','CURATOR','ROLLOUT','COMPACTION')),
     executor_turn_id TEXT REFERENCES executor_turns(id),
     verifier_turn_id TEXT REFERENCES verifier_turns(id),
     curator_turn_id TEXT REFERENCES curator_turns(id),
     executor_run_id TEXT REFERENCES executor_runs(id),
-    candidate_turn_no INTEGER CHECK(candidate_turn_no>0),
     rollout_request_id TEXT REFERENCES task_rollout_requests(id),
     provider TEXT NOT NULL,
     model TEXT NOT NULL,
@@ -179,8 +178,7 @@ CREATE TABLE model_attempts (
         WHEN 'CURATOR' THEN curator_turn_id IS NOT NULL AND request_id=curator_turn_id
         WHEN 'COMPACTION' THEN curator_turn_id IS NULL
         ELSE 1 END),
-    CHECK((executor_run_id IS NOT NULL)=(purpose IN ('DELIVERY','COMPACTION'))),
-    CHECK((candidate_turn_no IS NOT NULL)=(purpose='DELIVERY')),
+    CHECK((executor_run_id IS NOT NULL)=(purpose='COMPACTION')),
     CHECK((rollout_request_id IS NOT NULL)=(purpose='ROLLOUT'))
 );
 

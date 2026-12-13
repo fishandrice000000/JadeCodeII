@@ -55,16 +55,17 @@ public final class ModelCalls {
      * 按辅助流程发起一次模型调用。同一份固定输入的重试沿用传入的逻辑 ID。
      *
      * @param request 固定的辅助模型输入及业务位置
-     * @param purpose 正式服务使用 rollout 提炼或上下文压缩
+     * @param purpose rollout 提炼或上下文压缩
      * @param requestId 此份辅助输入的逻辑 ID
-     * @param relatedId 提炼对应的 rollout 请求 ID 或压缩覆盖的末尾 Turn ID
+     * @param relatedId 非空白的 rollout 请求 ID 或压缩覆盖的末尾 Turn ID
      * @param attemptNumber 在此份输入内从一开始的尝试序号
      * @return 完整回复或适配器识别的错误
      * @throws InterruptedException 调用开始前或接收响应时线程被中断
+     * @throws IllegalArgumentException 用途不是辅助用途、关联标识为空白或尝试序号小于一
      */
     public AttemptResult completeAuxiliary(ModelRequest request, Purpose purpose, String requestId,
-            Optional<String> relatedId, int attemptNumber) throws InterruptedException {
-        return complete(request, purpose, requestId, relatedId, attemptNumber, (attempt, update) -> {
+            String relatedId, int attemptNumber) throws InterruptedException {
+        return complete(request, purpose, requestId, Optional.of(relatedId), attemptNumber, (attempt, update) -> {
         }).result();
     }
 

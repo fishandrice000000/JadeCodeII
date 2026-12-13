@@ -55,7 +55,7 @@ public final class StandardTaskMemoryExtractor implements TaskMemoryExtractor {
     }
 
     /**
-     * 从请求区间的已提交 History 和验收报告提炼语义记忆。
+     * 从请求区间的已提交 History 和验收报告提炼语义记忆。使用该区间的 rollout 请求 ID 关联模型尝试。
      *
      * @param request 待处理的持久 rollout 请求
      * @param context 提炼所用的 Task 基线、来源 Workspace、History 和验收报告
@@ -81,7 +81,7 @@ public final class StandardTaskMemoryExtractor implements TaskMemoryExtractor {
         Set<Long> presentedEvidence = new HashSet<>(prompt.evidenceSequences());
         for (int attempt = 1; attempt <= settings.attemptLimit(); attempt++) {
             AttemptResult result = modelCalls.completeAuxiliary(modelRequest, Purpose.ROLLOUT, logicalRequestId,
-                    Optional.of(request.id()), attempt);
+                    request.id(), attempt);
             if (result instanceof Success success) {
                 if (success.truncated()) {
                     // 截断输出会丢失已提供证据，重试同一输入仍不可靠

@@ -43,7 +43,7 @@ import java.util.concurrent.locks.ReentrantLock;
 public final class SqliteDatabase implements AutoCloseable {
 
     /** 当前 SQLite 表结构的版本，用于识别数据库是否属于当前版本。 */
-    private static final int SCHEMA_VERSION = 11;
+    private static final int SCHEMA_VERSION = 12;
 
     /** 将 Executor 和 Verifier 的 Turn 投影到会话历史所用的统一位置。 */
     static final String SESSION_TURNS = """
@@ -153,9 +153,9 @@ public final class SqliteDatabase implements AutoCloseable {
     }
 
     /**
-     * 在空数据库中原子建立当前表结构。重启时校验结构版本，旧数据库留给调用方选择其他路径。
+     * 在未标版本且没有结构对象的数据库中原子建立当前表结构。重启时检查版本，拒绝打开其他结构。
      *
-     * @throws SQLException 数据库结构过旧、版本未知或初始化失败
+     * @throws SQLException 版本不是当前版本、未标版本的库已有结构或初始化失败
      */
     private void initializeSchema() throws SQLException {
         try (Statement setup = connection.createStatement()) {
@@ -171,9 +171,8 @@ public final class SqliteDatabase implements AutoCloseable {
                     }
                 }
             }
-            try (ResultSet tables = setup.executeQuery(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' LIMIT 1")) {
-                if (tables.next()) {
+            try (ResultSet objects = setup.executeQuery("SELECT 1 FROM sqlite_master LIMIT 1")) {
+                if (objects.next()) {
                     throw new SQLException("数据库表结构版本不匹配，请为当前版本配置新的 SQLite 路径");
                 }
             }

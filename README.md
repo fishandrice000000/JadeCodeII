@@ -54,7 +54,7 @@ Executor 的 `shell`、`read_file` 和 `grep` 接受可选的宿主绝对路径 
 
 Shell 通过 `networkTargets` 逐次申请目标。批准后，服务停止旧进程，给同一工作容器接入本次专属内网。代理只转发批准的 CONNECT 目标，并在调用截止时间自行退出。下一条普通工具执行前，服务确认已撤权、停机，并在离线启动后检查只有回环接口。
 
-该功能使用 Docker 的只读镜像挂载和 isolated 内部网桥，已在 Linux Docker Engine 29.10.1 验证。服务启动时用同一状态目录的文件锁防止两个进程同时操作容器。SQLite 结构为 v11，开发数据可用新的状态目录重建。
+该功能使用 Docker 的只读镜像挂载和 isolated 内部网桥，已在 Linux Docker Engine 29.10.1 验证。服务启动时用同一状态目录的文件锁防止两个进程同时操作容器。SQLite 结构为 v12。服务支持同版重开，拒绝非空旧库。开发时可指定新的状态目录，保留原目录中的数据。
 
 已完成 Run 的可写层默认保留 1 小时，单个服务的闲置可写层默认共用 2 GiB。可用 JVM 参数 `-Djadecode.sandbox.idleSeconds` 和 `-Djadecode.sandbox.retainedBytes` 调整，回收器在启动时和随后每 30 秒检查。向 `DELETE /sessions/{id}/sandbox` 发出请求可重置空闲会话的环境，成功返回 204，会话忙时返回 409。工作区及显式挂载的文件继续保留。
 

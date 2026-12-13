@@ -43,6 +43,7 @@ import com.jadecode.harness.tool.ToolCall;
 import com.jadecode.harness.tool.ToolResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.DriverManager;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -63,9 +64,9 @@ class StandardTaskMemoryExtractorTest {
     Path folder;
 
     /**
-     * 引用其他 Session 的证据序号时提炼失败，引用本区间证据时成功。
+     * 引用其他 Session 的证据序号时提炼失败，引用本区间证据时成功。两次模型调用各自关联同一个 rollout 请求。
      *
-     * @throws Exception 创建目录或写入数据失败
+     * @throws Exception 创建目录、调用模型或查询审计记录失败
      */
     @Test
     void rejectsEvidenceFromOtherSessionAndAcceptsPresentedEvidence() throws Exception {
@@ -82,6 +83,20 @@ class StandardTaskMemoryExtractorTest {
             Optional<RolloutSummary> summary = valid.summarize(request, context);
             assertTrue(summary.isPresent());
             assertEquals(List.of(1L), summary.orElseThrow().items().getFirst().evidenceSequences());
+            try (var db = DriverManager.getConnection("jdbc:sqlite:" + folder.resolve("store.db").toUri() + "?mode=ro");
+                    var query = db.prepareStatement("""
+                            SELECT count(*), count(DISTINCT a.request_id) FROM model_attempts a
+                            JOIN model_attempt_usage u USING(attempt_id)
+                            WHERE a.purpose = 'ROLLOUT' AND a.rollout_request_id = ? AND a.attempt_no = 1
+                                AND a.request_id LIKE 'aux-%' AND a.executor_run_id IS NULL AND u.status = 'OK'
+                            """)) {
+                query.setString(1, request.id());
+                try (var rows = query.executeQuery()) {
+                    assertTrue(rows.next());
+                    assertEquals(2, rows.getInt(1));
+                    assertEquals(2, rows.getInt(2));
+                }
+            }
         }
     }
 

@@ -2,7 +2,9 @@ package com.jadecode.harness.storage;
 
 import com.jadecode.harness.fixture.ModelAttemptFixture;
 import com.jadecode.harness.fixture.TaskSessions;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -36,6 +38,8 @@ import java.util.Optional;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * 用新建的临时数据库核对当前 SQLite 结构与重新打开后的读取结果。
@@ -47,7 +51,7 @@ class SqliteDatabaseTest {
     Path folder;
 
     /**
-     * 新建数据库包含 Run 目标版本、Executor 输入目标归属、Sandbox 验收归属及查询索引。
+     * 新建 v12 数据库包含当前表和索引，模型审计仅保留已使用的关联列。
      *
      * @throws Exception 建库或读取结构失败
      */
@@ -57,6 +61,16 @@ class SqliteDatabaseTest {
         try (SqliteDatabase database = SqliteDatabase.open(databaseFile)) {
             assertTrue(database.executionStore().listSessions().isEmpty());
         }
+        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + databaseFile);
+                Statement statement = connection.createStatement();
+                ResultSet rows = statement.executeQuery("PRAGMA user_version")) {
+            assertTrue(rows.next());
+            assertEquals(12, rows.getInt(1));
+        }
+        assertTrue(tableColumns(databaseFile, "model_attempts").containsAll(
+                Set.of("executor_turn_id", "verifier_turn_id", "curator_turn_id", "executor_run_id",
+                        "rollout_request_id")));
+        assertFalse(tableColumns(databaseFile, "model_attempts").contains("candidate_turn_no"));
         assertTrue(tableColumns(databaseFile, "session_input_messages").containsAll(
                 Set.of("goal_revision", "goal_body")));
         assertTrue(tableColumns(databaseFile, "executor_turns").contains("goal_message_id"));
@@ -81,27 +95,29 @@ class SqliteDatabaseTest {
     }
 
     /**
-     * 拒绝打开未标版本的旧结构及上一版数据库，保留其中所有原始记录。
+     * 拒绝打开非空的未标版本数据库及不匹配的版本，保留原始数据库内容。
      *
-     * @param oldVersion 旧数据库记录的结构版本
+     * @param version 临时数据库记录的结构版本
      * @throws Exception 临时数据库创建或查询失败
      */
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(ints = { 0, 10 })
-    void rejectsPreviousSchemaWithoutChangingItsContents(int oldVersion) throws Exception {
-        Path databaseFile = folder.resolve("old.db");
+    @ParameterizedTest
+    @ValueSource(ints = { 0, 11, 13 })
+    void rejectsForeignSchemaWithoutChangingItsContents(int version) throws Exception {
+        Path databaseFile = folder.resolve("foreign.db");
         try (Connection db = DriverManager.getConnection("jdbc:sqlite:" + databaseFile);
                 Statement statement = db.createStatement()) {
             statement.execute("CREATE TABLE runs (id TEXT PRIMARY KEY)");
             statement.execute("INSERT INTO runs VALUES ('original-run')");
-            statement.execute("PRAGMA user_version = " + oldVersion);
+            statement.execute("PRAGMA user_version = " + version);
         }
+        byte[] original = Files.readAllBytes(databaseFile);
         IllegalStateException failure = assertThrows(IllegalStateException.class,
                 () -> SqliteDatabase.open(databaseFile));
         assertTrue(failure.getCause().getMessage().contains("版本"));
-        if (oldVersion > 0) {
-            assertTrue(failure.getCause().getMessage().contains("版本为 " + oldVersion + "，本服务需要版本 11"));
+        if (version > 0) {
+            assertTrue(failure.getCause().getMessage().contains("版本为 " + version + "，本服务需要版本 12"));
         }
+        assertArrayEquals(original, Files.readAllBytes(databaseFile));
         try (Connection db = DriverManager.getConnection("jdbc:sqlite:" + databaseFile);
                 Statement statement = db.createStatement();
                 ResultSet rows = statement.executeQuery("SELECT id FROM runs")) {
@@ -109,6 +125,23 @@ class SqliteDatabaseTest {
             assertEquals("original-run", rows.getString(1));
         }
         assertTrue(tableColumns(databaseFile, "executor_runs").isEmpty());
+    }
+
+    /**
+     * 未标版本的数据库已有视图时拒绝初始化，保留原始文件。
+     *
+     * @throws Exception 临时数据库创建或读取失败
+     */
+    @Test
+    void rejectsUnversionedDatabaseWithOnlyAView() throws Exception {
+        Path databaseFile = folder.resolve("view.db");
+        try (Connection db = DriverManager.getConnection("jdbc:sqlite:" + databaseFile);
+                Statement statement = db.createStatement()) {
+            statement.execute("CREATE VIEW existing_view AS SELECT 'original' AS value");
+        }
+        byte[] original = Files.readAllBytes(databaseFile);
+        assertThrows(IllegalStateException.class, () -> SqliteDatabase.open(databaseFile));
+        assertArrayEquals(original, Files.readAllBytes(databaseFile));
     }
 
     /**
