@@ -5,9 +5,12 @@ import com.jadecode.harness.storage.ExternalWorkspaceStore;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.jadecode.app.web.SessionApi;
 import com.jadecode.app.web.SessionApi.DecisionResult;
@@ -60,6 +63,9 @@ import org.junit.jupiter.api.io.TempDir;
  * 场景覆盖 SPEC 08 的创建、查询、控制、冲突和本地访问边界。
  */
 class LocalWebServerTest {
+
+    /** 解析测试服务响应的 JSON 映射器。 */
+    private static final JsonMapper JSON = JsonMapper.builder().build();
 
     /** 每次测试独立的临时目录。 */
     @TempDir
@@ -365,6 +371,35 @@ class LocalWebServerTest {
     }
 
     /**
+     * 核对类型化请求对语法、未知字段和正文缺失的处理，以及可省略正文的取消请求。
+     *
+     * @throws Exception 请求失败
+     */
+    @Test
+    void typedRequestsRejectInvalidJsonAndPreserveOptionalAbortBody() throws Exception {
+        String path = "/sessions/session-1/messages";
+        for (String body : List.of("{", "{\"requestId\":\"request-1\",\"body\":\"有效正文\",\"unknown\":true}")) {
+            HttpResponse<String> invalid = send("POST", path, body, null);
+            assertEquals(400, invalid.statusCode());
+            assertEquals("invalid_input", errorCode(invalid));
+            assertEquals("请求正文不是有效的 JSON", json(invalid).get("error").get("message").asText());
+        }
+        for (String body : List.of("", "null")) {
+            HttpResponse<String> missing = send("POST", path, body, null);
+            assertEquals(400, missing.statusCode());
+            assertEquals("invalid_input", errorCode(missing));
+            assertEquals("请求正文不能为空", json(missing).get("error").get("message").asText());
+        }
+
+        HttpResponse<String> emptyAbort = send("POST", "/runs/run-1/abort", "", null);
+        assertEquals(202, emptyAbort.statusCode());
+        assertEquals("用户取消", json(emptyAbort).get("reason").asText());
+        HttpResponse<String> invalidAbort = send("POST", "/runs/run-1/abort", "{\"unknown\":true}", null);
+        assertEquals(400, invalidAbort.statusCode());
+        assertEquals("invalid_input", errorCode(invalidAbort));
+    }
+
+    /**
      * 发送一个测试请求。
      *
      * @param method HTTP 方法
@@ -392,9 +427,16 @@ class LocalWebServerTest {
      *
      * @param response HTTP 响应
      * @return JSON 根节点
+     * @throws AssertionError 响应缺少正文或无法解析
      */
     private static JsonNode json(HttpResponse<String> response) {
-        return JsonCodec.readTree(response.body());
+        try {
+            JsonNode node = JSON.readTree(response.body());
+            assertNotNull(node, "HTTP 响应缺少 JSON 正文");
+            return node;
+        } catch (JsonProcessingException failure) {
+            throw new AssertionError("HTTP 响应不是有效的 JSON", failure);
+        }
     }
 
     /**

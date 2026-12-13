@@ -1,9 +1,7 @@
 package com.jadecode.app.web.http;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.json.JsonMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 
 /**
  * 提供 HTTP 接入层共用的 Jackson 编解码。
@@ -49,40 +47,6 @@ final class JsonCodec {
                 throw ApiException.invalidInput("请求正文不能为空");
             }
             return value;
-        } catch (JsonProcessingException failure) {
-            throw ApiException.invalidInput("请求正文不是有效的 JSON");
-        }
-    }
-
-    /**
-     * 从 JSON 文本读取对象节点。
-     *
-     * @param json 请求正文
-     * @return JSON 对象节点
-     * @throws ApiException JSON 无效或根节点不是对象
-     */
-    static ObjectNode readObject(String json) {
-        JsonNode node = readTree(json);
-        if (!node.isObject()) {
-            throw ApiException.invalidInput("请求正文必须是 JSON 对象");
-        }
-        return (ObjectNode) node;
-    }
-
-    /**
-     * 从 JSON 文本读取任意节点。
-     *
-     * @param json 请求正文
-     * @return JSON 节点
-     * @throws ApiException JSON 无效
-     */
-    static JsonNode readTree(String json) {
-        try {
-            JsonNode node = MAPPER.readTree(json);
-            if (node == null) {
-                throw ApiException.invalidInput("请求正文不能为空");
-            }
-            return node;
         } catch (JsonProcessingException failure) {
             throw ApiException.invalidInput("请求正文不是有效的 JSON");
         }
