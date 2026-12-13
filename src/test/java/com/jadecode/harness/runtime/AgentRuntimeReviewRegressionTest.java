@@ -61,6 +61,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -73,14 +74,16 @@ import java.util.concurrent.Phaser;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 /**
- * 负责人复审补充探针暴露的五个缺陷的回归验收：
- * 最终回复期间收到追加消息、审批决定的唤醒窗口、联网与默认环境的停止确认门槛、
- * 停止尝试不重叠以及重启沿用原环境与已用重放次数。
+ * 验证运行推进和恢复期间的消息追加、审批唤醒、终态检查与环境停止确认。
+ * 重启后沿用原环境及已用重放次数，已终结的 Run 不再进入执行循环。
  */
 class AgentRuntimeReviewRegressionTest {
 
@@ -203,6 +206,53 @@ class AgentRuntimeReviewRegressionTest {
             }
         } finally {
             pool.shutdownNow();
+        }
+    }
+
+    /**
+     * 恢复任务与审批决定唤醒同一个 Run。首个任务提交终态后，已登记的补跑不再进入 Loop，
+     * 也不改变已提交的执行进度和会话回放。
+     *
+     * @param terminal 首个任务提交的完成或中止终态
+     * @throws Exception 恢复、推进或关闭测试资源时失败
+     */
+    @ParameterizedTest
+    @EnumSource(value = Run.Status.class, names = { "COMPLETED", "ABORTED" })
+    void staleWakeAfterTerminalRunSkipsLoop(Run.Status terminal) throws Exception {
+        ArrayDeque<Runnable> tasks = new ArrayDeque<>();
+        try (Fixture fixture = new Fixture(Map.of("mr-run-1-t2", List.of(textReply("已处理。"))), 8,
+                tasks::addLast)) {
+            Session session = fixture.createSession("workspace");
+            MessageReceipt first = receipt(fixture.store.acceptUserMessage(session.id(), "request-1",
+                    "处理临时目录。", 8));
+            String runId = first.runId();
+            String callId = "call-run-1-t1-b0";
+            assertEquals(StartResult.STARTED, fixture.store.tryStartRun(runId));
+            fixture.commitSingleCallReply(runId, "mr-run-1-t1", "reply-run-1-t1", callId,
+                    shellCall("provider-shell"), List.of(first.messageId()));
+            fixture.authorizations.requestApproval(callId, List.of());
+
+            fixture.runtime.recoverAfterRestart();
+            fixture.runtime.decideToolCall(callId, Decision.DENIED, Choice.DIRECTORY_ONCE);
+            if (terminal == Run.Status.ABORTED) {
+                assertEquals(Optional.of("用户取消"), fixture.runtime.requestAbort(runId, "用户取消"));
+            }
+            assertEquals(1, tasks.size());
+            tasks.removeFirst().run();
+            assertEquals(terminal, fixture.statusOf(runId));
+            assertEquals(1, fixture.loopInvocations.get());
+
+            var history = fixture.database.historyReader();
+            var committed = history.readSnapshot(session.id()).orElseThrow();
+            var progress = fixture.store.findRun(runId).orElseThrow();
+            assertEquals(1, tasks.size());
+            tasks.removeFirst().run();
+
+            assertEquals(1, fixture.loopInvocations.get());
+            assertEquals(progress, fixture.store.findRun(runId).orElseThrow());
+            assertEquals(committed, history.readSnapshot(session.id()).orElseThrow());
+            assertTrue(history.readUpdatesAfter(committed.cursor()).isEmpty());
+            assertTrue(tasks.isEmpty());
         }
     }
 
@@ -506,7 +556,7 @@ class AgentRuntimeReviewRegressionTest {
         TrackedExecutor tasks = new TrackedExecutor(pool);
         try {
             CountDownLatch checked = new CountDownLatch(1);
-            java.util.concurrent.atomic.AtomicInteger checks = new java.util.concurrent.atomic.AtomicInteger();
+            AtomicInteger checks = new AtomicInteger();
             VerificationCoordinator failingOnce = new VerificationCoordinator() {
 
                 @Override
@@ -967,6 +1017,9 @@ class AgentRuntimeReviewRegressionTest {
         /** 待验证的执行循环。 */
         private final AgentLoop loop;
 
+        /** Runtime 实际进入执行循环的次数。 */
+        private final AtomicInteger loopInvocations = new AtomicInteger();
+
         /** 待验证的 Runtime。 */
         private final StandardAgentRuntime runtime;
 
@@ -1059,7 +1112,10 @@ class AgentRuntimeReviewRegressionTest {
                     database.verificationStore(), TaskTestSupport.maintainer(),
                     TaskTestSupport.tools(database), Duration.ZERO);
             loop = behavior == null ? standard : behavior::run;
-            runtime = new StandardAgentRuntime(store, authorizations, loop, stopper, coordinator,
+            runtime = new StandardAgentRuntime(store, authorizations, (execution, onUpdate) -> {
+                loopInvocations.incrementAndGet();
+                return loop.run(execution, onUpdate);
+            }, stopper, coordinator,
                     database.verificationStore(), settings, TaskTestSupport.maintainer(), executor, FaultHook.NONE);
         }
 

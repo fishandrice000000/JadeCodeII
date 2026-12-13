@@ -3,6 +3,7 @@ package com.jadecode.harness.task;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.jadecode.harness.fixture.ModelAttemptFixture;
@@ -53,9 +54,13 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
@@ -485,6 +490,148 @@ class StandardTaskMaintainerTest {
             assertTrue(drained.await(5, TimeUnit.SECONDS));
         } finally {
             pool.shutdownNow();
+        }
+    }
+
+    /**
+     * 停机时尚未派发的合并轮读取已发布版本并完成所有等待，重开后补扫原先登记的待处理区间。
+     *
+     * @param interruptActiveRound 是否中断已派发的整理轮
+     * @throws Exception 无法保存或读取任务材料，或后台任务未在时限内退出
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void shutdownCompletesCoalescedWaitersAndLeavesRegisteredRolloutForRecovery(boolean interruptActiveRound)
+            throws Exception {
+        String taskId;
+        RolloutRequest firstRequest;
+        RolloutRequest laterRequest;
+        AtomicInteger rejected = new AtomicInteger();
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        try (Fixture fixture = new Fixture(folder);
+                ExecutorService pool = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, new LinkedBlockingQueue<>(),
+                        (command, executor) -> {
+                            rejected.incrementAndGet();
+                            throw new RejectedExecutionException("测试维护执行器已关闭");
+                        })) {
+            Seed seed = fixture.seedSession("session-a", 1, "第 ");
+            taskId = seed.session().taskId();
+            firstRequest = fixture.store().registerRolloutGroups(seed.session().id(),
+                    List.of(new HistoryRange(seed.session().id(), 0, seed.latestEvidence())), 1, 200).getFirst();
+            FakeExtractor extractor = new FakeExtractor(request -> Optional.of(summary(request, "进展")));
+            MemoryCurator curator = context -> {
+                entered.countDown();
+                assertTrue(release.await(5, TimeUnit.SECONDS));
+                return Optional.of(reviewAndAdd(context));
+            };
+            StandardTaskMaintainer maintainer = fixture.maintainer(fixture.settings(100000), extractor, curator, pool);
+            CompletableFuture<TaskSnapshot> first = maintainer.maintain(taskId).toCompletableFuture();
+            try {
+                assertTrue(entered.await(5, TimeUnit.SECONDS));
+                CompletableFuture<TaskSnapshot> followOne = maintainer.maintain(taskId).toCompletableFuture();
+                CompletableFuture<TaskSnapshot> followTwo = maintainer.maintain(taskId).toCompletableFuture();
+                assertSame(followOne, followTwo);
+                assertFalse(followOne.isDone());
+
+                Seed later = fixture.seedSession("session-b", taskId, 1, "后续 ");
+                laterRequest = fixture.store().registerRolloutGroups(later.session().id(),
+                        List.of(new HistoryRange(later.session().id(), 0, later.latestEvidence())), 1, 200).getFirst();
+                if (interruptActiveRound) {
+                    pool.shutdownNow();
+                } else {
+                    pool.shutdown();
+                    release.countDown();
+                }
+
+                assertEquals(interruptActiveRound ? 1 : 2, first.get(5, TimeUnit.SECONDS).version());
+                TaskSnapshot published = fixture.store().findLatest(taskId).orElseThrow();
+                assertEquals(published, followOne.get(5, TimeUnit.SECONDS));
+                assertEquals(published, followTwo.get(5, TimeUnit.SECONDS));
+                assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
+                assertEquals(published, maintainer.maintain(taskId).toCompletableFuture().get(5, TimeUnit.SECONDS));
+                assertEquals(0, rejected.get());
+                assertEquals(List.of(firstRequest), extractor.requests());
+                var pending = fixture.store().readPendingMaintenance(taskId);
+                assertEquals(interruptActiveRound ? List.of(firstRequest, laterRequest) : List.of(laterRequest),
+                        pending.requests());
+                assertEquals(interruptActiveRound ? List.of(firstRequest.id()) : List.of(),
+                        pending.summaries().stream().map(RolloutSummary::requestId).toList());
+                assertEquals(interruptActiveRound ? List.of() : List.of(firstRequest.range()),
+                        published.coveredHistory());
+            } finally {
+                release.countDown();
+            }
+        }
+
+        try (Fixture reopened = new Fixture(folder, true)) {
+            FakeExtractor extractor = new FakeExtractor(request -> Optional.of(summary(request, "补扫")));
+            StandardTaskMaintainer maintainer = reopened.maintainer(reopened.settings(100000), extractor,
+                    defaultCurator(), Runnable::run);
+            maintainer.recoverPendingMaintenance();
+
+            assertEquals(List.of(laterRequest), extractor.requests());
+            TaskSnapshot published = reopened.store().findLatest(taskId).orElseThrow();
+            assertEquals(interruptActiveRound ? 2 : 3, published.version());
+            assertTrue(published.coveredHistory().contains(firstRequest.range()));
+            assertTrue(published.coveredHistory().contains(laterRequest.range()));
+            assertTrue(reopened.store().tasksWithPendingMaintenance().isEmpty());
+        }
+    }
+
+    /**
+     * 提交过程中关闭执行器时使用已发布版本结束；执行器仍可运行时回传真实拒绝。
+     * 两种结果都结束轮次登记，供后续调用重新判断执行器状态。
+     *
+     * @param shutdownDuringSubmit 拒绝前是否关闭执行器
+     * @throws Exception 测试数据库操作失败或等待维护结果超时
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void treatsOnlyConfirmedShutdownRejectionAsFallback(boolean shutdownDuringSubmit) throws Exception {
+        AtomicInteger submissions = new AtomicInteger();
+        RejectedExecutionException rejection = new RejectedExecutionException("测试维护提交被拒");
+        try (Fixture fixture = new Fixture(folder);
+                ExecutorService pool = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, new LinkedBlockingQueue<>()) {
+
+                    /**
+                     * 在执行器收到提交时模拟拒绝，按用例选择是否先关闭执行器。
+                     *
+                     * @param command 待派发的维护轮
+                     * @throws RejectedExecutionException 始终拒绝该次提交
+                     */
+                    @Override
+                    public void execute(Runnable command) {
+                        submissions.incrementAndGet();
+                        if (shutdownDuringSubmit) {
+                            shutdown();
+                        }
+                        throw rejection;
+                    }
+                }) {
+            Seed seed = fixture.seedSession("session-a", 1, "第 ");
+            String taskId = seed.session().taskId();
+            TaskSnapshot published = fixture.store().findLatest(taskId).orElseThrow();
+            FakeExtractor extractor = new FakeExtractor(request -> Optional.of(summary(request, "未派发")));
+            StandardTaskMaintainer maintainer = fixture.maintainer(fixture.settings(100000), extractor,
+                    defaultCurator(), pool);
+
+            CompletableFuture<TaskSnapshot> first = maintainer.maintain(taskId).toCompletableFuture();
+            assertEquals(1, submissions.get());
+            if (shutdownDuringSubmit) {
+                assertEquals(published, first.get(5, TimeUnit.SECONDS));
+                assertEquals(published, maintainer.maintain(taskId).toCompletableFuture().get(5, TimeUnit.SECONDS));
+                assertEquals(1, submissions.get());
+            } else {
+                assertSame(rejection, assertThrows(ExecutionException.class,
+                        () -> first.get(5, TimeUnit.SECONDS)).getCause());
+                CompletableFuture<TaskSnapshot> next = maintainer.maintain(taskId).toCompletableFuture();
+                assertSame(rejection, assertThrows(ExecutionException.class,
+                        () -> next.get(5, TimeUnit.SECONDS)).getCause());
+                assertEquals(2, submissions.get());
+            }
+            assertTrue(extractor.requests().isEmpty());
+            assertEquals(published, fixture.store().findLatest(taskId).orElseThrow());
         }
     }
 

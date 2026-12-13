@@ -37,6 +37,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.logging.Level;
@@ -48,7 +50,7 @@ import java.util.stream.Collectors;
  * 同一 Task 同时至多一轮；每轮先补登记关联 Session 的遗漏区间，对尚无摘要的请求各提炼一次，
  * 再冻结基线与材料并运行一次 Memory Curator。提炼和整理都在数据库事务之外执行，
  * 发布时校验基线版本并原子提交新版、变更记录和材料标记。
- * 轮的运行期间收到的维护触发合并为一次后续维护，当前轮结束后再启动。
+ * 轮的运行期间收到的维护触发合并为一次后续维护，当前轮结束后再启动。执行器已关闭时，未派发轮使用已发布快照结束等待。
  */
 public final class StandardTaskMaintainer implements TaskMaintainer {
 
@@ -114,7 +116,7 @@ public final class StandardTaskMaintainer implements TaskMaintainer {
      * 安排一轮异步整理。相同 Task 同时至多有一轮；轮进行中再次触发时合并为一次后续维护。
      *
      * @param taskId 需要追赶执行记录的 Task ID
-     * @return 本轮结束后可读取的最新发布版本
+     * @return 完成本轮维护后可读取的最新版本，执行器关闭且本轮未派发时为当时的已发布快照
      */
     @Override
     public CompletionStage<TaskSnapshot> maintain(String taskId) {
@@ -218,26 +220,44 @@ public final class StandardTaskMaintainer implements TaskMaintainer {
     }
 
     /**
-     * 从当前记录启动一轮维护。
+     * 读取当前已发布版本并向执行器派发本轮。执行器已关闭时直接完成等待，
+     * 提交时被拒且确认已关闭时读取最新快照完成等待。其他读库或提交失败回传本轮 future。
      *
      * @param taskId Task ID
      * @param result 本轮结果
      */
     private void startRound(String taskId, CompletableFuture<TaskSnapshot> result) {
-        TaskSnapshot initial;
         try {
-            initial = store.findLatest(taskId).orElseThrow(() -> new NoSuchElementException("Task " + taskId));
+            TaskSnapshot initial = store.findLatest(taskId)
+                    .orElseThrow(() -> new NoSuchElementException("Task " + taskId));
+            if (executorIsShutdown()) {
+                result.complete(initial);
+            } else {
+                try {
+                    executor.execute(() -> runRound(taskId, result, initial));
+                    return;
+                } catch (RejectedExecutionException rejected) {
+                    if (!executorIsShutdown()) {
+                        throw rejected;
+                    }
+                    result.complete(latestOrFallback(taskId, initial));
+                }
+            }
         } catch (RuntimeException failure) {
-            removeRound(taskId, result);
+            finishRound(taskId, result);
             result.completeExceptionally(failure);
             return;
         }
-        try {
-            executor.execute(() -> runRound(taskId, result, initial));
-        } catch (RuntimeException rejected) {
-            removeRound(taskId, result);
-            result.completeExceptionally(rejected);
-        }
+        finishRound(taskId, result);
+    }
+
+    /**
+     * 查询注入的执行器服务是否已开始关闭。
+     *
+     * @return 当前执行器是已关闭的 ExecutorService 时为 true
+     */
+    private boolean executorIsShutdown() {
+        return executor instanceof ExecutorService service && service.isShutdown();
     }
 
     /**
@@ -257,27 +277,18 @@ public final class StandardTaskMaintainer implements TaskMaintainer {
             LOGGER.log(Level.WARNING, "Task 维护失败: " + taskId, failure);
             safeComplete(result, taskId, fallback);
         } finally {
-            CompletableFuture<TaskSnapshot> next;
-            synchronized (rounds) {
-                rounds.remove(taskId, result);
-                next = followUps.remove(taskId);
-                if (next != null) {
-                    rounds.put(taskId, next);
-                }
-            }
-            if (next != null) {
-                startRound(taskId, next);
-            }
+            finishRound(taskId, result);
         }
     }
 
     /**
-     * 移除失败的当前轮记录；若有合并的后续维护，启动它。
+     * 在锁内移除当前轮并登记合并的后续轮，离开锁后再派发后续轮。
+     * 正常退出、提交失败和停机回退都走同一交接。
      *
      * @param taskId Task ID
-     * @param result 失败的 future
+     * @param result 结束的当前轮结果
      */
-    private void removeRound(String taskId, CompletableFuture<TaskSnapshot> result) {
+    private void finishRound(String taskId, CompletableFuture<TaskSnapshot> result) {
         CompletableFuture<TaskSnapshot> next;
         synchronized (rounds) {
             rounds.remove(taskId, result);

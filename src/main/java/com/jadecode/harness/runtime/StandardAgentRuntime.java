@@ -385,9 +385,10 @@ public final class StandardAgentRuntime implements AgentRuntime {
 
     /**
      * 从已提交断点读取 Run 阶段，选定对应角色设置、工作目录和持久回复额度，再驱动执行循环。
+     * Run 已完成或已中止时，本次唤醒无需再次推进。
      *
      * @param runId 待推进的 run ID
-     * @return 本次推进停止的原因
+     * @return 本次推进停止的原因，Run 已完成或已中止时为空
      * @throws InterruptedException 模型、工具或环境操作中线程被中断
      * @throws NoSuchElementException 指定的 Run 或其 Session 不存在
      * @throws IllegalStateException 处于验收阶段但缺少在途验收
@@ -395,10 +396,14 @@ public final class StandardAgentRuntime implements AgentRuntime {
     private StopReason driveLoop(String runId) throws InterruptedException {
         RunProgress progress = store.findRun(runId)
                 .orElseThrow(() -> new NoSuchElementException("Run " + runId));
-        Session session = store.findSession(progress.run().sessionId())
-                .orElseThrow(() -> new NoSuchElementException("Session " + progress.run().sessionId()));
+        Run run = progress.run();
+        if (run.status() == Run.Status.COMPLETED || run.status() == Run.Status.ABORTED) {
+            return null;
+        }
+        Session session = store.findSession(run.sessionId())
+                .orElseThrow(() -> new NoSuchElementException("Session " + run.sessionId()));
         Execution execution;
-        if (progress.run().phase().orElse(null) == Run.Phase.VERIFICATION) {
+        if (run.phase().orElse(null) == Run.Phase.VERIFICATION) {
             VerificationRun verification = verifications.findActive(runId)
                     .orElseThrow(() -> new IllegalStateException("验收阶段缺少在途验收: " + runId));
             execution = new Execution(session.id(), runId, Optional.of(verification.id()),
