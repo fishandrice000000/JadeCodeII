@@ -13,6 +13,7 @@ import com.jadecode.harness.context.ContextAssembler;
 import com.jadecode.harness.context.HarnessContextTools;
 import com.jadecode.harness.context.StandardContextAssembler;
 import com.jadecode.harness.context.StandardContextCompactor;
+import com.jadecode.harness.fixture.LoopProgressStore;
 import com.jadecode.harness.fixture.RecordingSandbox;
 import com.jadecode.harness.fixture.TestCatalogs;
 import com.jadecode.harness.model.ContentBlock.TextBlock;
@@ -183,7 +184,7 @@ final class VerificationFixture implements AutoCloseable {
                 List.of(databaseFile, Path.of(databaseFile + "-wal"), Path.of(databaseFile + "-shm"),
                         Path.of(databaseFile + "-journal")));
         this.coordinator = new StandardVerificationCoordinator(store, verifications, copyWorkspace, 10);
-        this.loop = new StandardAgentLoop(store, database.toolAuthorizationStore(),
+        this.loop = new StandardAgentLoop(LoopProgressStore.guard(store), database.toolAuthorizationStore(),
                 new ModelCalls(adapter, database.modelAttemptStore()), assembler, compactor,
                 harness, sandbox, new CodingToolAuthorizationPolicy(coding, settings.preapprovedShellCommands()),
                 coding, coding, stopper,

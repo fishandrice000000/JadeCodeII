@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
 import com.jadecode.harness.fixture.RecordingSandbox.ExecutionPlan;
 import com.jadecode.harness.fixture.RecordingSandbox.WorkerOutcome;
 import com.jadecode.harness.model.ModelAdapter.AttemptResult;
@@ -61,8 +62,8 @@ class VerificationFlowTest {
     }
 
     /**
-     * Executor 写入原 Workspace 后提交验收；Verifier 在副本中读取并报告通过。
-     * 核对副本挂载、缓存重映射、独立额度、报告和清理。
+     * Executor 写入原 Workspace 后提交验收。Verifier 从最新断点取得工具回复，
+     * 在副本中按原顺序读取两次并报告通过。核对挂载、缓存重映射、独立额度、报告和清理。
      */
     @Test
     void finalReplyPassesInIndependentCopyWithFixedQuota() {
@@ -70,12 +71,16 @@ class VerificationFlowTest {
         String verificationId = "verification-" + submitCall;
         String executorWrite = "call-run-1-t1-b0";
         String verifierRead = "vcall-" + verificationId + "-t1-b0";
+        String verifierSecondRead = "vcall-" + verificationId + "-t1-b1";
         Map<String, List<AttemptResult>> script = Map.of(
                 "mr-run-1-t1", List.of(VerificationFixture.toolReply("write_file",
                         VerificationFixture.writeArguments("notes.txt", "hello\n"))),
                 "mr-run-1-t2", List.of(VerificationFixture.text("实现 notes.txt")),
-                "vr-" + verificationId + "-t1", List.of(VerificationFixture.toolReply("read_file",
-                        VerificationFixture.pathArguments("notes.txt"))),
+                "vr-" + verificationId + "-t1", List.of(VerificationFixture.calls(
+                        new ToolCallBlock("provider-read-1", "read_file",
+                                VerificationFixture.pathArguments("notes.txt")),
+                        new ToolCallBlock("provider-read-2", "read_file",
+                                VerificationFixture.pathArguments("verification-artifact.txt")))),
                 "vr-" + verificationId + "-t2", List.of(VerificationFixture.report(true)));
         try (VerificationFixture fixture = new VerificationFixture(folder, script)) {
             fixture.sandbox().plan(executorWrite, new ExecutionPlan(
@@ -116,7 +121,10 @@ class VerificationFlowTest {
             assertTrue(textOf(verifierInput).contains("实现 notes.txt。"));
             List<ModelTurn> verifierHistory = fixture.history().readVerifierHistory(verification.id());
             assertEquals(2, verifierHistory.size());
-            assertEquals(1, verifierHistory.getFirst().results().size());
+            assertEquals(List.of(verifierRead, verifierSecondRead), verifierHistory.getFirst().results().stream()
+                    .map(result -> result.value().toolCallId()).toList());
+            assertEquals(List.of(verifierRead, verifierSecondRead), fixture.sandbox().events().stream()
+                    .filter(event -> event.startsWith("execute:vcall-")).map(event -> event.split(":")[1]).toList());
         } catch (Exception failure) {
             throw new AssertionError(failure);
         }

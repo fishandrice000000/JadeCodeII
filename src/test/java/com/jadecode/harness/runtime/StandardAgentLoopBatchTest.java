@@ -22,6 +22,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.jadecode.harness.context.ContextCompactor;
 import com.jadecode.harness.context.HarnessContextTools;
 import com.jadecode.harness.fixture.LinearContextAssembler;
+import com.jadecode.harness.fixture.LoopProgressStore;
 import com.jadecode.harness.fixture.RecordingSandbox;
 import com.jadecode.harness.fixture.TestCatalogs;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
@@ -43,6 +44,7 @@ import com.jadecode.harness.session.Run;
 import com.jadecode.harness.session.Session;
 import com.jadecode.harness.storage.ExecutionStore;
 import com.jadecode.harness.storage.ExecutionStore.MessageReceipt;
+import com.jadecode.harness.storage.ExecutionStore.ModelProgress;
 import com.jadecode.harness.storage.ExecutionStore.StartResult;
 import com.jadecode.harness.storage.ExecutionStore.ToolProgress;
 import com.jadecode.harness.storage.SqliteDatabase;
@@ -60,6 +62,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
+import java.util.function.UnaryOperator;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -75,7 +78,8 @@ class StandardAgentLoopBatchTest {
     Path folder;
 
     /**
-     * 整批调用按顺序执行并保存结果，默认环境只创建一次，结果进入下一轮输入。
+     * 从最新断点取得已提交的回复，按顺序执行整批调用并保存结果。
+     * 默认环境只创建一次，结果进入下一轮输入。
      */
     @Test
     void batchExecutesCallsInOrderAndSavesResults() throws Exception {
@@ -110,6 +114,28 @@ class StandardAgentLoopBatchTest {
                     .flatMap(message -> message.content().stream()).filter(ToolResultContent.class::isInstance)
                     .map(ToolResultContent.class::cast).toList();
             assertEquals(2, results.size());
+        }
+    }
+
+    /**
+     * 最新断点读不到刚提交的回复时，直接暴露存储异常，期间不得再发模型请求或启动工具。
+     *
+     * @throws Exception 执行循环或关闭测试资源时失败
+     */
+    @Test
+    void missingCommittedCheckpointFailsBeforeNewRequestOrToolExecution() throws Exception {
+        String requestId = "mr-run-1-t1";
+        try (BatchFixture fixture = new BatchFixture(script(Map.of(requestId,
+                List.of(replyWithCalls(writeCall("provider-write"), readCall("provider-read"))))),
+                folder.resolve("store.db"), Map.of(), progress -> progress.filter(turn -> turn.reply().isEmpty()))) {
+            StartedRun started = fixture.startRun("workspace", "创建并读取 notes.txt。");
+            IllegalStateException failure = assertThrows(IllegalStateException.class,
+                    () -> fixture.loop().run(started.execution(), update -> {
+                    }));
+            assertTrue(failure.getMessage().contains(requestId));
+            assertEquals(List.of(requestId), fixture.adapter().attempted());
+            assertTrue(fixture.sandbox().events().isEmpty());
+            assertTrue(fixture.store().readTurnProgress(requestId).orElseThrow().reply().isPresent());
         }
     }
 
@@ -682,13 +708,26 @@ class StandardAgentLoopBatchTest {
         }
 
         /**
-         * 打开指定数据库，装配 Executor 和 Verifier 目录、环境替身及执行循环。
+         * 使用默认断点读取规则装配工具批次测试。
          *
-         * @param adapter 固定回复适配器
-         * @param file SQLite 数据库路径
-         * @param preapprovedCommands 按 Workspace 索引的预授权命令
+         * @param adapter 固定模型回复及请求记录
+         * @param file SQLite 数据库文件
+         * @param preapprovedCommands 各 Workspace 的预授权 Shell 命令
          */
         private BatchFixture(RecordingScriptedAdapter adapter, Path file, Map<Path, List<String>> preapprovedCommands) {
+            this(adapter, file, preapprovedCommands, UnaryOperator.identity());
+        }
+
+        /**
+         * 装配工具批次测试，可改变 Loop 读取的最新 Executor 断点。
+         *
+         * @param adapter 固定模型回复及请求记录
+         * @param file SQLite 数据库文件
+         * @param preapprovedCommands 各 Workspace 的预授权 Shell 命令
+         * @param executorCheckpoint 返回给 Loop 的最新 Executor 断点
+         */
+        private BatchFixture(RecordingScriptedAdapter adapter, Path file, Map<Path, List<String>> preapprovedCommands,
+                UnaryOperator<Optional<ModelProgress>> executorCheckpoint) {
             this.file = file;
             this.adapter = adapter;
             database = SqliteDatabase.open(file);
@@ -709,7 +748,8 @@ class StandardAgentLoopBatchTest {
                     new RoleSettings("独立 Verifier。", limits, modelOptions,
                             TestCatalogs.verifier(tools.definitions())),
                     "test-image", Map.of(), Duration.ofSeconds(30));
-            loop = new StandardAgentLoop(store, database.toolAuthorizationStore(),
+            loop = new StandardAgentLoop(LoopProgressStore.guard(store, executorCheckpoint),
+                    database.toolAuthorizationStore(),
                     new ModelCalls(adapter, database.modelAttemptStore()),
                     new LinearContextAssembler(database.historyReader()), unusedCompactor(),
                     new HarnessContextTools(database.historyReader()), sandbox,

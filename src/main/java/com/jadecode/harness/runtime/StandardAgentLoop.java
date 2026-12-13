@@ -210,6 +210,7 @@ public final class StandardAgentLoop implements AgentLoop {
      * @param onUpdate 接收当前执行角色的实时模型片段
      * @return 本次推进停止的原因
      * @throws InterruptedException 当前线程在模型、工具或环境操作中被中断，恢复依据最新已提交断点
+     * @throws IllegalStateException Run 状态与当前角色不符，或最新断点缺少刚提交的回复
      */
     @Override
     public StopReason run(Execution execution, Consumer<ModelUpdate> onUpdate) throws InterruptedException {
@@ -247,11 +248,16 @@ public final class StandardAgentLoop implements AgentLoop {
             return StopReason.WAITING_FOR_SANDBOX_STOP;
         }
         clearStopWaiting(runId);
+        String committedRequestId = null;
         while (true) {
             if (abortPending(runId)) {
                 return completeAbort(runId);
             }
             ModelProgress current = latestModelProgress(execution).orElse(null);
+            if (committedRequestId != null && (current == null
+                    || !committedRequestId.equals(current.request().id()) || current.reply().isEmpty())) {
+                throw new IllegalStateException("最新断点缺少刚提交的模型回复: " + committedRequestId);
+            }
             boolean needNewRequest;
             if (current == null || current.reply().isPresent()) {
                 if (current != null) {
@@ -263,7 +269,7 @@ public final class StandardAgentLoop implements AgentLoop {
                         }
                         // Executor 仍有补充，或 Verifier 尚未提交报告时组装下一次请求
                     } else {
-                        StopReason batch = advanceBatch(execution, reply, active, onUpdate);
+                        StopReason batch = advanceBatch(execution, reply, active);
                         if (batch != null) {
                             return batch;
                         }
@@ -287,12 +293,12 @@ public final class StandardAgentLoop implements AgentLoop {
                 }
             }
             current = latestModelProgress(execution).orElseThrow();
-            AttemptOutcome completed = driveAttempts(execution, current, onUpdate);
-            if (completed.stop().isPresent()) {
-                return completed.stop().orElseThrow();
+            Optional<StopReason> stop = driveAttempts(execution, current, onUpdate);
+            if (stop.isPresent()) {
+                return stop.orElseThrow();
             }
-            current = completed.progress().orElseThrow();
-            // 循环回到回复处理：最终答复或工具批次
+            // 仅记录刚提交请求的身份，下轮由持久断点决定是否推进工具或结束。
+            committedRequestId = current.request().id();
         }
     }
 
@@ -337,12 +343,11 @@ public final class StandardAgentLoop implements AgentLoop {
      * @param execution 本次推进使用的会话、角色历史、工作目录和回复额度
      * @param reply 已提交的完整模型回复
      * @param active 当前 run 的执行实例状态
-     * @param onUpdate 接收当前执行角色的实时模型片段
      * @return 批次结果齐备时为空值，等待授权、确认停止或中止时为对应停止原因
      * @throws InterruptedException 工具或环境操作中线程被中断
      */
-    private StopReason advanceBatch(Execution execution, StoredModelReply reply, ActiveExecution active,
-            Consumer<ModelUpdate> onUpdate) throws InterruptedException {
+    private StopReason advanceBatch(Execution execution, StoredModelReply reply, ActiveExecution active)
+            throws InterruptedException {
         String runId = execution.runId();
         while (true) {
             ToolProgress callProgress = firstUnsettledCall(reply.id());
@@ -352,7 +357,7 @@ public final class StandardAgentLoop implements AgentLoop {
             if (abortPending(runId)) {
                 return completeAbort(runId);
             }
-            StopReason outcome = processCall(execution, reply, callProgress, active, onUpdate);
+            StopReason outcome = processCall(execution, reply, callProgress, active);
             if (outcome != null) {
                 return outcome;
             }
@@ -379,12 +384,11 @@ public final class StandardAgentLoop implements AgentLoop {
      * @param reply 调用所属的完整模型回复
      * @param callProgress 调用的持久执行进度
      * @param active 当前 run 的执行实例状态
-     * @param onUpdate 接收当前执行角色的实时模型片段
      * @return 调用已结束且批次可继续时为空值，等待授权、确认停止或中止时为对应停止原因
      * @throws InterruptedException 工具或环境操作中线程被中断
      */
     private StopReason processCall(Execution execution, StoredModelReply reply, ToolProgress callProgress,
-            ActiveExecution active, Consumer<ModelUpdate> onUpdate) throws InterruptedException {
+            ActiveExecution active) throws InterruptedException {
         String runId = execution.runId();
         ToolCall call = callProgress.call();
         ToolCallBlock block = reply.resolveToolCall(call);
@@ -423,7 +427,7 @@ public final class StandardAgentLoop implements AgentLoop {
             return null;
         }
         if (!callProgress.attempts().isEmpty()) {
-            return resumeInterruptedCall(execution, reply, call, block, active, onUpdate);
+            return resumeInterruptedCall(execution, reply, call, block, active);
         }
         ToolAuthorizationStore.Mode runMode = authorizations.readRunMode(runId).orElseThrow();
         WorkingDirectory directory;
@@ -458,7 +462,7 @@ public final class StandardAgentLoop implements AgentLoop {
             networkTargets = approval.networkTargets();
         }
         Duration timeout = timeoutPolicy.explicitTimeout(block).orElse(settings.toolTimeout());
-        return executeCall(execution, reply, call, block, networkTargets, true, timeout, onUpdate);
+        return executeCall(execution, reply, call, block, networkTargets, true, timeout);
     }
 
     /** Shell 策略使用的真实宿主目录及其待审批状态。
@@ -574,12 +578,11 @@ public final class StandardAgentLoop implements AgentLoop {
      * @param call 待恢复的调用引用
      * @param block 根据持久引用读取的原始调用块
      * @param active 当前 run 的执行实例状态
-     * @param onUpdate 接收当前执行角色的实时模型片段
      * @return 调用已结束且批次可继续时为空值，确认停止或中止时为对应停止原因
      * @throws InterruptedException 停止环境或核对文件时线程被中断
      */
     private StopReason resumeInterruptedCall(Execution execution, StoredModelReply reply, ToolCall call,
-            ToolCallBlock block, ActiveExecution active, Consumer<ModelUpdate> onUpdate)
+            ToolCallBlock block, ActiveExecution active)
             throws InterruptedException {
         String runId = execution.runId();
         List<ToolAttempt> attempts = callAttempts(reply, call);
@@ -603,7 +606,7 @@ public final class StandardAgentLoop implements AgentLoop {
         // 已有两次以上启动记录说明自动重放额度已经用过，只核对或按未知结果收尾
         store.finishToolAttempt(call.id(), "OUTCOME_UNKNOWN", "旧环境已停止");
         boolean mayReplay = attempts.size() == 1;
-        return settleByRecoveryPolicy(execution, reply, call, block, "恢复", mayReplay, null, onUpdate);
+        return settleByRecoveryPolicy(execution, reply, call, block, "恢复", mayReplay);
     }
 
     /**
@@ -619,12 +622,11 @@ public final class StandardAgentLoop implements AgentLoop {
      * @param networkTargets 联网授权批准的目标，离线调用为空列表
      * @param allowSafeRetry 本次执行失败后是否允许安全调用自动重放一次
      * @param timeout 本次尝试等待 Worker 回执的时限
-     * @param onUpdate 接收当前执行角色的实时模型片段
      * @return 调用已结束且批次可继续时为空值，等待授权、确认停止或中止时为对应停止原因
      * @throws InterruptedException 工具或环境操作中线程被中断
      */
     private StopReason executeCall(Execution execution, StoredModelReply reply, ToolCall call, ToolCallBlock block,
-            List<String> networkTargets, boolean allowSafeRetry, Duration timeout, Consumer<ModelUpdate> onUpdate)
+            List<String> networkTargets, boolean allowSafeRetry, Duration timeout)
             throws InterruptedException {
         String runId = execution.runId();
         ActiveExecution active = executions.get(executionKey(execution));
@@ -680,8 +682,7 @@ public final class StandardAgentLoop implements AgentLoop {
             } catch (TimeoutException | IOException failure) {
                 store.finishToolAttempt(call.id(), failure instanceof TimeoutException ? "TIMEOUT" : "FAILURE",
                         failure.getMessage());
-                return handleExecutionFailure(execution, reply, call, block, environment, allowSafeRetry, failure,
-                        onUpdate);
+                return handleExecutionFailure(execution, reply, call, block, environment, allowSafeRetry, failure);
             }
             if (execution.verificationId().isEmpty()
                     && ("write_file".equals(block.name()) || "edit_file".equals(block.name()))
@@ -800,13 +801,12 @@ public final class StandardAgentLoop implements AgentLoop {
      * @param environment 该次执行使用的环境
      * @param allowSafeRetry 是否允许安全调用自动重放一次
      * @param failure 执行中发生的异常
-     * @param onUpdate 接收当前执行角色的实时模型片段
      * @return 调用已结束且批次可继续时为空值，确认停止或中止时为对应停止原因
      * @throws InterruptedException 停止环境或核对文件时线程被中断
      */
     private StopReason handleExecutionFailure(Execution execution, StoredModelReply reply, ToolCall call,
-            ToolCallBlock block, Environment environment, boolean allowSafeRetry, Exception failure,
-            Consumer<ModelUpdate> onUpdate) throws InterruptedException {
+            ToolCallBlock block, Environment environment, boolean allowSafeRetry, Exception failure)
+            throws InterruptedException {
         String runId = execution.runId();
         EnvironmentStopper.Confirmation confirmation = stopper.stopConfirmed(environment.registration());
         if (!confirmation.confirmed()) {
@@ -818,8 +818,7 @@ public final class StandardAgentLoop implements AgentLoop {
             // 默认环境已停止，重放时按新登记重建
             executions.get(executionKey(execution)).clearDefaultEnvironment();
         }
-        return settleByRecoveryPolicy(execution, reply, call, block, failure.getMessage(), allowSafeRetry,
-                failure, onUpdate);
+        return settleByRecoveryPolicy(execution, reply, call, block, failure.getMessage(), allowSafeRetry);
     }
 
     /**
@@ -832,19 +831,16 @@ public final class StandardAgentLoop implements AgentLoop {
      * @param block 根据持久引用读取的原始调用块
      * @param cause 结果待定的原因说明
      * @param allowSafeRetry 是否允许安全调用自动重放一次
-     * @param failure 触发本次处理的异常，启动新执行时为空
-     * @param onUpdate 接收当前执行角色的实时模型片段
      * @return 调用已结束且批次可继续时为空值，确认停止或中止时为对应停止原因
      * @throws InterruptedException 重放执行或核对文件时线程被中断
      */
     private StopReason settleByRecoveryPolicy(Execution execution, StoredModelReply reply, ToolCall call,
-            ToolCallBlock block, String cause, boolean allowSafeRetry, Exception failure,
-            Consumer<ModelUpdate> onUpdate) throws InterruptedException {
+            ToolCallBlock block, String cause, boolean allowSafeRetry) throws InterruptedException {
         RetryPolicy retryPolicy = toolRecovery.retryPolicy(block);
         if (retryPolicy == RetryPolicy.SAFE_RETRY && allowSafeRetry) {
             // 已有启动记录的调用在首次执行前已校验，重放直接沿用持久化限时
             Duration timeout = timeoutPolicy.persistedTimeout(block).orElse(settings.toolTimeout());
-            return executeCall(execution, reply, call, block, List.of(), false, timeout, onUpdate);
+            return executeCall(execution, reply, call, block, List.of(), false, timeout);
         }
         if (retryPolicy == RetryPolicy.RECONCILE) {
             Optional<ToolResult> reconciled;
@@ -1373,10 +1369,10 @@ public final class StandardAgentLoop implements AgentLoop {
      * @param execution 本次推进使用的会话、角色历史、工作目录和回复额度
      * @param current 等待完整回复的模型请求进度
      * @param onUpdate 接收当前执行角色的实时模型片段
-     * @return 成功提交后的请求进度，或中止流程实际返回的停止原因
+     * @return 成功提交时为空，中止时为收尾流程实际返回的停止原因
      * @throws InterruptedException 发送模型请求时线程被中断
      */
-    private AttemptOutcome driveAttempts(Execution execution, ModelProgress current,
+    private Optional<StopReason> driveAttempts(Execution execution, ModelProgress current,
             Consumer<ModelUpdate> onUpdate) throws InterruptedException {
         String runId = execution.runId();
         ModelRequest request = current.request();
@@ -1384,11 +1380,11 @@ public final class StandardAgentLoop implements AgentLoop {
         int attemptNumber = current.attemptCount();
         while (true) {
             if (abortPending(runId)) {
-                return new AttemptOutcome(Optional.empty(), Optional.of(completeAbort(runId)));
+                return Optional.of(completeAbort(runId));
             }
             if (attemptNumber >= settings.modelRetryLimit()) {
-                return new AttemptOutcome(Optional.empty(), Optional.of(abortRun(execution,
-                        "模型请求重试耗尽: " + request.id() + " 已尝试 " + attemptNumber + " 次")));
+                return Optional.of(abortRun(execution,
+                        "模型请求重试耗尽: " + request.id() + " 已尝试 " + attemptNumber + " 次"));
             }
             var completed = modelCalls.completeTurn(request, purpose,
                     (attempt, update) -> onUpdate.accept(
@@ -1398,24 +1394,15 @@ public final class StandardAgentLoop implements AgentLoop {
             if (result instanceof Success success) {
                 store.saveModelReply(storedReply(execution, request, success), completed.attemptId(),
                         success.inputTokens());
-                return new AttemptOutcome(store.readTurnProgress(request.id()), Optional.empty());
+                return Optional.empty();
             }
             Failure failure = (Failure) result;
             if (!failure.retryable()) {
-                return new AttemptOutcome(Optional.empty(), Optional.of(abortRun(execution,
-                        "模型请求失败: " + failure.kind() + ": " + failure.message())));
+                return Optional.of(abortRun(execution,
+                        "模型请求失败: " + failure.kind() + ": " + failure.message()));
             }
             // 可重试错误沿用原输入再尝试，期间新到达的消息留给下一次新的模型请求
         }
-    }
-
-    /**
-     * 保存一次模型尝试推进的结果：成功时携带已提交进度，中止时携带实际收尾结论。
-     *
-     * @param progress 成功提交后读取的请求进度
-     * @param stop 中止流程实际返回的停止原因
-     */
-    private record AttemptOutcome(Optional<ModelProgress> progress, Optional<StopReason> stop) {
     }
 
     /**

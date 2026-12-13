@@ -1,0 +1,54 @@
+package com.jadecode.harness.fixture;
+
+import com.jadecode.harness.storage.ExecutionStore;
+import com.jadecode.harness.storage.ExecutionStore.ModelProgress;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
+import java.util.Optional;
+import java.util.function.UnaryOperator;
+
+/**
+ * 限定 Loop 对模型断点的读取方式，并可模拟已提交的 Executor 断点不可见。
+ */
+public final class LoopProgressStore {
+
+    /** 只通过静态入口建立测试存储。 */
+    private LoopProgressStore() {
+    }
+
+    /**
+     * 拒绝按请求 ID 读取断点，其余存储操作交给原实例。
+     *
+     * @param store 保存实际请求、回复和工具进度的执行存储
+     * @return 仅供 Loop 使用的验证存储
+     */
+    public static ExecutionStore guard(ExecutionStore store) {
+        return guard(store, UnaryOperator.identity());
+    }
+
+    /**
+     * 拒绝按请求 ID 读取断点，将最新 Executor 断点交给测试转换。
+     * 保留原存储的写入和异常语义。
+     *
+     * @param store 保存实际请求、回复和工具进度的执行存储
+     * @param executorCheckpoint 需要返回给 Loop 的 Executor 最新断点
+     * @return 仅供 Loop 使用的验证存储
+     */
+    public static ExecutionStore guard(ExecutionStore store,
+            UnaryOperator<Optional<ModelProgress>> executorCheckpoint) {
+        return (ExecutionStore) Proxy.newProxyInstance(ExecutionStore.class.getClassLoader(),
+                new Class<?>[] { ExecutionStore.class }, (proxy, method, args) -> {
+                    if (method.getName().equals("readTurnProgress")) {
+                        throw new AssertionError("Loop 按请求 ID 重读了模型断点: " + args[0]);
+                    }
+                    if (method.getName().equals("readLatestExecutorTurn")) {
+                        return executorCheckpoint.apply(store.readLatestExecutorTurn((String) args[0]));
+                    }
+                    try {
+                        return method.invoke(store, args);
+                    } catch (InvocationTargetException failure) {
+                        throw failure.getCause();
+                    }
+                });
+    }
+}
