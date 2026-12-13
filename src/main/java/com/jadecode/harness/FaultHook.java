@@ -28,8 +28,6 @@ public interface FaultHook {
         AFTER_EXECUTOR_NETWORK_RESULT,
         /** Docker 撤权清理完成，停放状态尚未提交。 */
         BEFORE_EXECUTOR_NETWORK_PARK_COMMIT,
-        /** Executor 完工回复已提交且执行环境已停止，即将检查该 Run 的验收条件。主体为 Run ID。 */
-        AFTER_EXECUTOR_FINAL_REPLY,
         /** 编辑前后摘要已提交，Worker 尚未写盘，主体为 Tool Call ID。 */
         AFTER_FILE_EDIT_INTENT_BEFORE_WRITE,
         /** Executor 的文件写入已经成功，结果尚未提交，主体为 Tool Call ID。 */

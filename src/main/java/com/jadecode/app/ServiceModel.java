@@ -135,16 +135,6 @@ public final class ServiceModel {
     }
 
     /**
-     * 返回供报告和错误信息使用的供应商名称。
-     *
-     * @param provider 供应商
-     * @return 展示名称
-     */
-    public static String displayName(Provider provider) {
-        return provider == Provider.DEEPSEEK_OFFICIAL ? "DeepSeek 官方" : "OpenCode Go";
-    }
-
-    /**
      * 返回写入数据库的来源标识，用于确认重启能续接未结束 run。
      *
      * @return 不含凭据的来源标识

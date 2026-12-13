@@ -11,6 +11,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.jadecode.app.LocalService.ScriptedModel;
 import com.jadecode.app.LocalService.Settings;
 import com.jadecode.harness.runtime.WorkspaceExecution;
+import com.jadecode.harness.tool.DockerSandbox;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -260,10 +261,10 @@ class LocalServiceImageIdentityTest {
                 URI uri;
                 if (scenario.equals("unavailable")) {
                     Path cli = folder.resolve("docker-control");
-                    Files.writeString(cli, "#!/bin/sh\nif [ \"$1\" = inspect ]; then echo 'docker temporarily unavailable' >&2; exit 1; fi\nexec docker \"$@\"\n");
+                    Files.writeString(cli,
+                            "#!/bin/sh\nif [ \"$1\" = inspect ]; then echo 'docker temporarily unavailable' >&2; exit 1; fi\nexec docker \"$@\"\n");
                     assertTrue(cli.toFile().setExecutable(true));
-                    uri = second.start(settings, java.util.function.UnaryOperator.identity(), (request, input) -> input,
-                            new com.jadecode.harness.tool.DockerSandbox(cli.toString()));
+                    uri = second.start(settings, new DockerSandbox(cli.toString()));
                 } else {
                     uri = second.start(settings);
                 }

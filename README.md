@@ -1,6 +1,6 @@
 # JadeCode II
 
-JadeCode II 是面向长程 Coding 任务的 Java Agent Harness 学习项目。当前已实现 SPEC 01–09：SQLite 与 History、模型适配器、Sandbox 与工具、Agent Runtime、上下文压缩、Verifier、Task Maintainer、本地 HTTP/SSE 与 Web 工作台，以及正式服务装配、确定性故障基线和真实模型评估入口。
+JadeCode II 是面向长程 Coding 任务的 Java Agent Harness 学习项目。当前包含 SQLite 与 History、模型适配器、Sandbox 与工具、Agent Runtime、上下文压缩、Verifier、Task Maintainer、本地 HTTP/SSE 与 Web 工作台，以及正式服务装配、确定性故障基线和独立评测框架。
 
 ## 项目入口
 
@@ -15,7 +15,7 @@ JadeCode II 是面向长程 Coding 任务的 Java Agent Harness 学习项目。�
 mvn -B clean verify
 ```
 
-测试覆盖持久化事务、模型协议转换、工具断点、Runtime 恢复、上下文压缩、Verifier、Task 记忆、HTTP/SSE、正式服务装配和进程故障注入。测试包含需要本机 Docker 的 Sandbox 与故障验收用例。真实模型评估只在显式入口同时提供开关、服务 JSON 和对应凭据时执行。
+测试覆盖持久化事务、模型协议转换、工具断点、Runtime 恢复、上下文压缩、Verifier、Task 记忆、HTTP/SSE、正式服务装配和进程故障注入。测试包含需要本机 Docker 的 Sandbox 与故障验收用例。Maven 验证使用固定回复。真实模型评测由独立命令发起。
 
 ## 正式本地服务
 
@@ -130,17 +130,16 @@ cd web-tests && npm run test:real
 cd web-tests && npm run test:cleanup-probe
 ```
 
-真实模型评估必须显式指定服务 JSON，并由其中的 `model.provider` 选择供应商：
-
-```sh
-scripts/evaluate-real-model.sh local-service.json
-```
-
-本机 JSON 可通过 `model.apiKey` 提供凭据。缺省时，OpenCode Go 读取 `OPENCODE_GO_API_KEY`，DeepSeek 官方读取 `DEEPSEEK_API_KEY`。普通 `mvn clean verify` 即使继承了这些变量也会跳过在线评估；只有入口传入的专用开关和配置路径才会执行。评估运行两个独立任务，输出到本地 `docs/specs/implementations/09-real-model-*.md`。
-
 ## Benchmark
 
-[评估目录](eval/README.md)提供运行入口、题目、模型配置、Token 用量审计与批次归档说明。
+[评测目录](eval/README.md)介绍标准题准备、固定回复验收、模型配置、阶段归档与独立复判。准备好题目、执行镜像和服务配置后，可用以下命令显式授权一次 Jade 真实模型评测。请为每个批次指定新目录。
+
+```sh
+python3 -m eval.benchmark run --agent jade --service local-service.json --allow-real-model \
+  --case path/to/case.json --batch path/to/new-batch
+```
+
+评测使用服务配置中的供应商和凭据来源。上表列出了两个供应商对应的环境变量。
 
 ## Web 工作台
 

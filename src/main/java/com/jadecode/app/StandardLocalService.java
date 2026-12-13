@@ -12,9 +12,7 @@ import com.jadecode.harness.context.HarnessContextTools;
 import com.jadecode.harness.context.StandardContextAssembler;
 import com.jadecode.harness.context.StandardContextCompactor;
 import com.jadecode.harness.model.ExecutionModelOptions;
-import com.jadecode.harness.model.ModelAdapter;
 import com.jadecode.harness.model.ModelCalls;
-import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.runtime.AgentRuntimeSettings;
 import com.jadecode.harness.runtime.AgentRuntimeSettings.RoleSettings;
 import com.jadecode.harness.runtime.EnvironmentStopper;
@@ -29,7 +27,6 @@ import com.jadecode.harness.task.StandardTaskMemoryExtractor;
 import com.jadecode.harness.task.TaskMaintenanceSettings;
 import com.jadecode.harness.task.TaskMaintenanceSettings.CurationSettings;
 import com.jadecode.harness.task.TaskMaintenanceSettings.ExtractionSettings;
-import com.jadecode.harness.task.TaskMaintainer;
 import com.jadecode.harness.task.TaskTools;
 import com.jadecode.harness.tool.DockerSandbox;
 import com.jadecode.harness.tool.SessionSandbox;
@@ -54,8 +51,6 @@ import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import java.util.function.BiFunction;
-import java.util.function.UnaryOperator;
 
 /**
  * 首版本地服务的正式装配。
@@ -186,9 +181,6 @@ public final class StandardLocalService implements LocalService {
     /** 同步接收故障边界的处理器。 */
     private final FaultHook faultHook;
 
-    /** 为 Executor 的自动目录和按需读取装配同一个视图，后台整理仍由原维护器执行。 */
-    private final UnaryOperator<TaskMaintainer> executorMemoryView;
-
     /** 服务是否已经成功启动。 */
     private boolean started;
 
@@ -227,18 +219,7 @@ public final class StandardLocalService implements LocalService {
      * @param faultHook 故障边界处理器，正式服务使用 {@link FaultHook#NONE}
      */
     public StandardLocalService(FaultHook faultHook) {
-        this(faultHook, UnaryOperator.identity());
-    }
-
-    /**
-     * 装配同步故障处理器和 Executor 读取 Task 快照的入口。服务启动及后台发布使用真实维护器。
-     *
-     * @param faultHook 同步故障边界处理器
-     * @param executorMemoryView 根据真实维护器创建 Executor 的目录、版本查询和精读视图
-     */
-    StandardLocalService(FaultHook faultHook, UnaryOperator<TaskMaintainer> executorMemoryView) {
         this.faultHook = Objects.requireNonNull(faultHook, "faultHook");
-        this.executorMemoryView = Objects.requireNonNull(executorMemoryView, "executorMemoryView");
     }
 
     /**
@@ -253,22 +234,20 @@ public final class StandardLocalService implements LocalService {
      */
     @Override
     public synchronized URI start(Settings settings) throws IOException {
-        return start(settings, UnaryOperator.identity(), (request, input) -> input, new DockerSandbox());
+        return start(settings, new DockerSandbox());
     }
 
     /**
-     * 装配本地服务，安排 Task 补扫和 Run 恢复后再启动 HTTP。评测入口可以在输入组装和模型发送边界注入行为。
+     * 使用指定 Docker 组件装配本地服务。安排 Task 补扫和 Run 恢复后再启动 HTTP。
      *
      * @param settings 本次服务的本地设置
-     * @param decorateModel 模型适配器的包装函数
-     * @param configureInput 在窗口估算前调整展开输入的函数
-     * @param sandbox Worker 容器的装配与执行组件
+     * @param sandbox 解析镜像身份并创建和执行 Worker 容器的 Docker 组件
      * @return 服务实际监听的本地 HTTP 地址
      * @throws IOException 初始化失败、启动恢复被中断或模型来源与未结束 run 冲突
+     * @throws IllegalArgumentException 模型设置、Workspace 路径或工具配置无效
+     * @throws IllegalStateException 此服务实例已经启动或已经关闭
      */
-    synchronized URI start(Settings settings, UnaryOperator<ModelAdapter> decorateModel,
-            BiFunction<ContextAssembler.Request, ModelInput, ModelInput> configureInput, DockerSandbox sandbox)
-            throws IOException {
+    synchronized URI start(Settings settings, DockerSandbox sandbox) throws IOException {
         Objects.requireNonNull(settings, "settings");
         if (closed) {
             throw new IllegalStateException("服务实例已经关闭");
@@ -292,10 +271,9 @@ public final class StandardLocalService implements LocalService {
             ModelBudgets budgets = ModelBudgets.derive(execution, settings.taskMaintenance(),
                     ServiceModel.TOKEN_LIMITS);
             TaskMaintenanceSettings taskSettings = taskSettings(model, execution, settings.taskMaintenance(), budgets);
-            ModelCalls modelCalls = new ModelCalls(decorateModel.apply(model.adapter()), database.modelAttemptStore());
+            ModelCalls modelCalls = new ModelCalls(model.adapter(), database.modelAttemptStore());
             StandardTaskMaintainer maintainer = taskMaintainer(database, modelCalls, taskSettings);
-            TaskMaintainer executorMemory = executorMemoryView.apply(maintainer);
-            TaskTools taskTools = new TaskTools(database.taskStore(), executorMemory);
+            TaskTools taskTools = new TaskTools(database.taskStore(), maintainer);
             ToolCatalog executorCatalog = StandardToolCatalogs.executor(coding, contextTools, taskTools);
             ToolCatalog verifierCatalog = StandardToolCatalogs.verifier(coding, contextTools);
             AgentRuntimeSettings wiredSettings = runtimeSettings(settings, model, database.databaseId(), workspaces,
@@ -308,7 +286,7 @@ public final class StandardLocalService implements LocalService {
                     execution.stopAttemptTimeout(), execution.stopRetryDelays(),
                     EnvironmentStopper.Delayer::sleep);
             StandardContextAssembler assembler = new StandardContextAssembler(
-                    database.historyReader(), database.contextSummaryStore(), configureInput);
+                    database.historyReader(), database.contextSummaryStore());
             ModelBudgets.RequestBudget compaction = budgets.compaction();
             int summaryWindow = compaction.inputWindowTokens();
             // 摘要请求只用输入窗口和片段字符额度，不对摘要输入再触发压缩。
@@ -329,7 +307,7 @@ public final class StandardLocalService implements LocalService {
                     coding, stopper, wiredSettings::workspaceExecution, wiredSettings.toolTimeout(), faultHook);
             StandardAgentLoop loop = new StandardAgentLoop(executionStore, modelCalls, assembler, compactor,
                     contextTools, sandboxTools, stopper, wiredSettings.modelRetryLimit(), database.verificationStore(),
-                    executorMemory, taskTools, taskSettings.contextWait());
+                    maintainer, taskTools, taskSettings.contextWait());
             StandardAgentRuntime runtime = new StandardAgentRuntime(database.executionStore(),
                     database.toolAuthorizationStore(), loop, stopper, coordinator, database.verificationStore(),
                     wiredSettings, maintainer, runtimeExecutor, faultHook);

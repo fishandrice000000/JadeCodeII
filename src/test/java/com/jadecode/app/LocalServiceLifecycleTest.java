@@ -20,7 +20,6 @@ import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.Map;
-import java.util.function.UnaryOperator;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -47,18 +46,17 @@ class LocalServiceLifecycleTest {
                 StandardLocalService running = new StandardLocalService();
                 StandardLocalService competing = new StandardLocalService()) {
             blocker.bind(new InetSocketAddress("127.0.0.1", 0));
-            assertThrows(BindException.class, () -> failed.start(settings(script, blocker.getLocalPort()),
-                    UnaryOperator.identity(), (request, input) -> input, sandbox));
+            assertThrows(BindException.class,
+                    () -> failed.start(settings(script, blocker.getLocalPort()), sandbox));
 
             Settings ephemeral = settings(script, 0);
-            URI address = running.start(ephemeral, UnaryOperator.identity(), (request, input) -> input, sandbox);
+            URI address = running.start(ephemeral, sandbox);
             assertWorkbenchResponds(address);
-            IOException occupied = assertThrows(IOException.class, () -> competing.start(ephemeral,
-                    UnaryOperator.identity(), (request, input) -> input, sandbox));
+            IOException occupied = assertThrows(IOException.class, () -> competing.start(ephemeral, sandbox));
             assertTrue(occupied.getMessage().contains("状态目录已有活跃的 Harness"));
 
             running.close();
-            URI reopened = competing.start(ephemeral, UnaryOperator.identity(), (request, input) -> input, sandbox);
+            URI reopened = competing.start(ephemeral, sandbox);
             assertWorkbenchResponds(reopened);
         }
     }

@@ -421,6 +421,7 @@ public final class StandardAgentRuntime implements AgentRuntime {
      *
      * @param runId 停止的 run ID
      * @param stop 本次推进停止的原因
+     * @throws InterruptedException 完工检查准备独立验收副本时线程被中断
      */
     private void handleStopReason(String runId, StopReason stop) throws InterruptedException {
         switch (stop) {
@@ -468,7 +469,6 @@ public final class StandardAgentRuntime implements AgentRuntime {
      * @throws InterruptedException 准备副本时线程被中断
      */
     private void handleFinalReply(String runId) throws InterruptedException {
-        faultHook.reached(FaultHook.CrashPoint.AFTER_EXECUTOR_FINAL_REPLY, runId);
         switch (coordinator.checkCompletion(runId)) {
             case READY -> {
                 switch (store.tryCompleteRun(runId)) {
