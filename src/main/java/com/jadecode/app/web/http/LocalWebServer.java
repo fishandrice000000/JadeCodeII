@@ -23,6 +23,7 @@ import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URI;
+import java.time.Duration;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.InvalidPathException;
@@ -137,23 +138,41 @@ public final class LocalWebServer implements AutoCloseable {
      */
     @Override
     public synchronized void close() {
+        try {
+            if (!stopAndAwait(Duration.ofSeconds(5))) {
+                LOGGER.log(System.Logger.Level.WARNING, "HTTP 请求执行器未在关闭时限内退出");
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        } finally {
+            executor = null;
+            security = null;
+            port = 0;
+        }
+    }
+
+    /**
+     * 关闭 HTTP 监听并等待请求处理器退出，供调用方确认接入已静止。
+     *
+     * @param timeout 请求处理器允许的退出时限
+     * @return 所有请求处理线程已退出时为真
+     * @throws InterruptedException 等待 HTTP 请求退出的线程被中断
+     */
+    public synchronized boolean stopAndAwait(Duration timeout) throws InterruptedException {
         if (server != null) {
             server.stop(0);
             server = null;
         }
         if (executor != null) {
             executor.shutdownNow();
-            try {
-                if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
-                    LOGGER.log(System.Logger.Level.WARNING, "HTTP 请求执行器未在关闭时限内退出");
-                }
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
+            if (!executor.awaitTermination(timeout.toNanos(), TimeUnit.NANOSECONDS)) {
+                return false;
             }
             executor = null;
         }
         security = null;
         port = 0;
+        return true;
     }
 
     /**

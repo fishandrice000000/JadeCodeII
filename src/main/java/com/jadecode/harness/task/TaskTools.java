@@ -54,8 +54,19 @@ public final class TaskTools {
      * @param maintainer 读取最新已发布版本
      */
     public TaskTools(TaskStore store, TaskMaintainer maintainer) {
+        this(store, maintainer, TaskMemoryView.PUBLISHED);
+    }
+
+    /**
+     * 使用同一 Task 读取范围执行精读和搜索，候选笔记仍交给真实维护器。
+     *
+     * @param store 保存候选笔记
+     * @param maintainer 读取真实的已发布版本
+     * @param view 选择 Executor 能读的记忆版本
+     */
+    public TaskTools(TaskStore store, TaskMaintainer maintainer, TaskMemoryView view) {
         this.store = Objects.requireNonNull(store, "store");
-        this.pageReader = new TaskMemoryPageReader(Objects.requireNonNull(maintainer, "maintainer"));
+        this.pageReader = new TaskMemoryPageReader(Objects.requireNonNull(maintainer, "maintainer"), view);
     }
 
     /**

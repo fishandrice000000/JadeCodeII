@@ -29,6 +29,7 @@ import com.jadecode.harness.task.TaskMaintainer.ContextRefresh;
 import com.jadecode.harness.task.TaskMaintainer.WaitOutcome;
 import com.jadecode.harness.task.TaskMaintainer;
 import com.jadecode.harness.task.TaskMemoryText;
+import com.jadecode.harness.task.TaskMemoryView;
 import com.jadecode.harness.task.TaskStore.TaskSnapshot;
 import com.jadecode.harness.task.TaskToolNames;
 import com.jadecode.harness.task.TaskTools;
@@ -108,6 +109,9 @@ public final class StandardAgentLoop implements AgentLoop {
     /** 上下文重组时等待 Task 新版本的最长时间，零表示立即读取。 */
     private final Duration contextWait;
 
+    /** 从已发布版本中选取当前执行者可见的 Task 内容。 */
+    private final TaskMemoryView taskMemoryView;
+
     /** 本进程内每个 run 和角色的执行实例状态。 */
     private final Map<String, ActiveExecution> executions = new ConcurrentHashMap<>();
 
@@ -133,6 +137,33 @@ public final class StandardAgentLoop implements AgentLoop {
             SandboxToolExecutor sandboxTools, EnvironmentStopper stopper, int modelRetryLimit,
             VerificationStore verifications,
             TaskMaintainer taskMaintainer, TaskTools taskTools, Duration contextWait) {
+        this(store, modelCalls, assembler, compactor, harnessTools, sandboxTools, stopper, modelRetryLimit,
+                verifications, taskMaintainer, taskTools, contextWait, TaskMemoryView.PUBLISHED);
+    }
+
+    /**
+     * 用配置的记忆视图组装 Executor 输入并生成可见更新提醒。
+     *
+     * @param store 保存会话运行、模型及工具进度
+     * @param modelCalls 发起已登记的模型调用
+     * @param assembler 组装模型输入
+     * @param compactor 生成并发布上下文摘要
+     * @param harnessTools 执行进程内上下文工具
+     * @param sandboxTools 推进需要 Sandbox 的工具
+     * @param stopper 确认正在使用的 Sandbox 已停止
+     * @param modelRetryLimit 单次逻辑请求的总尝试上限
+     * @param verifications 读取和保存正式验收进度
+     * @param taskMaintainer 后台维护真实 Task 状态
+     * @param taskTools 执行 Task 的笔记和读取工具
+     * @param contextWait 等待 Task 刷新的最长时间
+     * @param taskMemoryView 选择 Executor 可见的 Task 内容
+     * @throws IllegalArgumentException 尝试上限小于一或等待时间为负
+     */
+    public StandardAgentLoop(ExecutionStore store, ModelCalls modelCalls,
+            ContextAssembler assembler, ContextCompactor compactor, HarnessContextTools harnessTools,
+            SandboxToolExecutor sandboxTools, EnvironmentStopper stopper, int modelRetryLimit,
+            VerificationStore verifications, TaskMaintainer taskMaintainer, TaskTools taskTools,
+            Duration contextWait, TaskMemoryView taskMemoryView) {
         this.store = Objects.requireNonNull(store, "store");
         this.modelCalls = Objects.requireNonNull(modelCalls, "modelCalls");
         this.assembler = Objects.requireNonNull(assembler, "assembler");
@@ -148,6 +179,7 @@ public final class StandardAgentLoop implements AgentLoop {
         this.taskMaintainer = Objects.requireNonNull(taskMaintainer, "taskMaintainer");
         this.taskTools = Objects.requireNonNull(taskTools, "taskTools");
         this.contextWait = Objects.requireNonNull(contextWait, "contextWait");
+        this.taskMemoryView = Objects.requireNonNull(taskMemoryView, "taskMemoryView");
         if (contextWait.isNegative()) {
             throw new IllegalArgumentException("Task 快照等待时间不能为负");
         }
@@ -653,8 +685,12 @@ public final class StandardAgentLoop implements AgentLoop {
             throws InterruptedException {
         long started = System.nanoTime();
         ContextRefresh refresh;
+        Optional<TaskSnapshot> selected = Optional.empty();
         try {
             refresh = taskMaintainer.refreshForContext(execution.sessionId(), contextWait);
+            if (refresh.outcome() != WaitOutcome.INTERRUPTED) {
+                selected = refresh.snapshot().flatMap(snapshot -> visibleTask(execution, snapshot));
+            }
         } catch (RuntimeException failure) {
             long waitedMs = Duration.ofNanos(System.nanoTime() - started).toMillis();
             LOGGER.log(Level.WARNING, "Task 记忆读取失败: " + execution.sessionId(), failure);
@@ -663,8 +699,8 @@ public final class StandardAgentLoop implements AgentLoop {
         }
         Optional<TaskContextSnapshot> used = Optional.empty();
         if (refresh.outcome() != WaitOutcome.INTERRUPTED) {
-            if (refresh.snapshot().isPresent()) {
-                active.replaceTaskMemory(TaskContextSnapshot.render(refresh.snapshot().orElseThrow(),
+            if (selected.isPresent()) {
+                active.replaceTaskMemory(TaskContextSnapshot.render(selected.orElseThrow(),
                         execution.workspace()));
             } else if (active.taskMemory().isEmpty()) {
                 assembler.lastVisibleTaskContext(execution.sessionId()).ifPresent(active::replaceTaskMemory);
@@ -685,6 +721,18 @@ public final class StandardAgentLoop implements AgentLoop {
     }
 
     /**
+     * 按本执行者的视图选择一个已发布版本。
+     *
+     * @param execution 提供绑定同一 Task 的会话
+     * @param snapshot 真实已发布快照
+     * @return 视图允许使用的快照，无法取得时为空
+     */
+    private Optional<TaskSnapshot> visibleTask(Execution execution, TaskSnapshot snapshot) {
+        return taskMemoryView.select(snapshot,
+                version -> taskMaintainer.readForSessionVersion(execution.sessionId(), version));
+    }
+
+    /**
      * 比较最新 Task 的内容版本，对高于该执行实例已选定和已提醒版本的内容生成提醒。
      *
      * @param execution 当前 Executor 执行描述
@@ -696,7 +744,9 @@ public final class StandardAgentLoop implements AgentLoop {
             return Optional.empty();
         }
         try {
-            Optional<TaskSnapshot> latest = taskMaintainer.readForSession(execution.sessionId());
+            Optional<TaskSnapshot> latest = taskMaintainer.readForSession(execution.sessionId())
+                    .flatMap(snapshot -> visibleTask(execution, snapshot))
+                    .filter(taskMemoryView::permitsReminder);
             if (latest.isPresent()
                     && latest.orElseThrow().contentVersion() > active.remindedContentVersion()) {
                 TaskSnapshot value = latest.orElseThrow();

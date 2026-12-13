@@ -23,6 +23,9 @@ public final class ModelCalls {
     /** 负责本地协议准备、发送和完整回复组装的适配器。 */
     private final ModelAdapter adapter;
 
+    /** 将已固定的输入交给供应商适配器准备发送。 */
+    private final RequestPreparation preparation;
+
     /** 保存开始记录与结束快照的存储。 */
     private final ModelAttemptStore attempts;
 
@@ -33,8 +36,20 @@ public final class ModelCalls {
      * @param attempts 模型调用审计存储
      */
     public ModelCalls(ModelAdapter adapter, ModelAttemptStore attempts) {
+        this(adapter, attempts, RequestPreparation.DIRECT);
+    }
+
+    /**
+     * 使用配置的出站准备组件，保持原始 Turn 与尝试的持久关联。
+     *
+     * @param adapter 实际调用供应商的适配器
+     * @param attempts 登记尝试和使用量的存储
+     * @param preparation 根据请求用途准备出站调用
+     */
+    public ModelCalls(ModelAdapter adapter, ModelAttemptStore attempts, RequestPreparation preparation) {
         this.adapter = Objects.requireNonNull(adapter, "adapter");
         this.attempts = Objects.requireNonNull(attempts, "attempts");
+        this.preparation = Objects.requireNonNull(preparation, "preparation");
     }
 
     /**
@@ -83,7 +98,7 @@ public final class ModelCalls {
      */
     private Completed complete(ModelRequest request, Purpose purpose, String requestId, Optional<String> relatedId,
             int attemptNumber, BiConsumer<Integer, StreamUpdate> onUpdate) throws InterruptedException {
-        var prepared = adapter.prepare(request);
+        var prepared = preparation.prepare(adapter, purpose, requestId, request);
         if (Thread.currentThread().isInterrupted()) {
             throw new InterruptedException("准备发送模型请求时被中断");
         }
@@ -106,6 +121,26 @@ public final class ModelCalls {
             finish(attemptId, ((Failure) result).auditStatus(), TokenUsage.UNKNOWN);
         }
         return new Completed(attemptId, registered, result);
+    }
+
+    /** 在尝试登记前完成适配器的本地发送准备。 */
+    @FunctionalInterface
+    public interface RequestPreparation {
+
+        /** 将持久化输入原样交给供应商适配器。 */
+        RequestPreparation DIRECT = (adapter, purpose, requestId, request) -> adapter.prepare(request);
+
+        /**
+         * 为一个逻辑请求准备即将发送的适配器调用。
+         *
+         * @param adapter 目标模型适配器
+         * @param purpose 运行、验收、整理、提炼或压缩
+         * @param requestId 尝试审计使用的逻辑请求 ID
+         * @param request Harness 固定的逻辑请求与输入
+         * @return 登记尝试后才会执行的调用
+         */
+        ModelAdapter.PreparedCall prepare(ModelAdapter adapter, Purpose purpose, String requestId,
+                ModelRequest request);
     }
 
     /**

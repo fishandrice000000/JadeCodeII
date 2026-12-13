@@ -14,6 +14,7 @@ import com.jadecode.harness.storage.HistoryReader.ModelTurn;
 import com.jadecode.harness.storage.HistoryReader.SessionHistory;
 import com.jadecode.harness.task.TaskContextSnapshot;
 import com.jadecode.harness.task.TaskContextSnapshot.Injection;
+import com.jadecode.harness.task.TaskMemoryView;
 import com.jadecode.harness.tool.ToolCall;
 import com.jadecode.harness.tool.ToolResult;
 import com.jadecode.harness.verifier.VerificationStore.VerificationRun;
@@ -49,6 +50,9 @@ public final class StandardContextAssembler implements ContextAssembler {
     /** 读取每个历史作用域最近已提交的摘要。 */
     private final ContextSummaryStore summaries;
 
+    /** 执行者可沿用的历史 Task 目录范围。 */
+    private final TaskMemoryView taskMemoryView;
+
     /**
      * 保存组装上下文所需的历史及摘要读取器。
      *
@@ -56,8 +60,21 @@ public final class StandardContextAssembler implements ContextAssembler {
      * @param summaries 读取最近已提交摘要的存储
      */
     public StandardContextAssembler(HistoryReader history, ContextSummaryStore summaries) {
+        this(history, summaries, TaskMemoryView.PUBLISHED);
+    }
+
+    /**
+     * 使用指定的目录可见范围组装新输入及历史回退。
+     *
+     * @param history 读取已提交会话和验收历史的读取器
+     * @param summaries 查询已提交摘要
+     * @param taskMemoryView 当前执行者可以重放的历史目录范围
+     */
+    public StandardContextAssembler(HistoryReader history, ContextSummaryStore summaries,
+            TaskMemoryView taskMemoryView) {
         this.history = Objects.requireNonNull(history, "history");
         this.summaries = Objects.requireNonNull(summaries, "summaries");
+        this.taskMemoryView = Objects.requireNonNull(taskMemoryView, "taskMemoryView");
     }
 
     /**
@@ -110,8 +127,7 @@ public final class StandardContextAssembler implements ContextAssembler {
             turns = committed.turns();
             includedByRequest = includedMessages(committed);
             runsById = runsById(committed);
-            lastDirectory = history.readTaskContextInjections(sessionId,
-                    summary.map(ContextSummary::coveredThroughRequestId)).lastEntry();
+            lastDirectory = replayableDirectory(sessionId, summary).orElse(null);
             instructions += "\n\n" + TASK_CONTEXT_INSTRUCTIONS;
         }
         summary.ifPresent(value -> messages.add(summaryMessage(value)));
@@ -150,10 +166,23 @@ public final class StandardContextAssembler implements ContextAssembler {
      */
     @Override
     public Optional<TaskContextSnapshot> lastVisibleTaskContext(String sessionId) {
-        Optional<String> boundary = summaries.findLatest(sessionId, Optional.empty())
-                .map(ContextSummary::coveredThroughRequestId);
-        return Optional.ofNullable(history.readTaskContextInjections(sessionId, boundary).lastEntry())
+        return replayableDirectory(sessionId, summaries.findLatest(sessionId, Optional.empty()))
                 .map(Map.Entry::getValue);
+    }
+
+    /**
+     * 在同一历史切面内逆序寻找允许原样交付的最近目录。
+     *
+     * @param sessionId 执行者所属会话
+     * @param summary 当前使用的摘要，覆盖范围内的目录不参与重放
+     * @return 包含原请求 ID 和可重放原文的目录，找不到时为空
+     */
+    private Optional<Map.Entry<String, TaskContextSnapshot>> replayableDirectory(String sessionId,
+            Optional<ContextSummary> summary) {
+        return history.readTaskContextInjections(sessionId, summary.map(ContextSummary::coveredThroughRequestId))
+                .reversed().entrySet().stream()
+                .filter(entry -> taskMemoryView.permitsReplay(entry.getValue()))
+                .findFirst();
     }
 
     /**

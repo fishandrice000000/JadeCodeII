@@ -440,7 +440,9 @@ class StandardTaskMaintainerTest {
     }
 
     /**
-     * 轮进行中收到的多次维护触发合并为一次后续维护。
+     * 轮进行中收到的多次触发合并为一次后续维护。等待空闲时须连同后续轮一起等待。
+     *
+     * @throws Exception 测试材料、后台整理或限时等待失败
      */
     @Test
     void triggerDuringRoundIsCoalescedIntoOneFollowUp() throws Exception {
@@ -476,6 +478,7 @@ class StandardTaskMaintainerTest {
             CompletableFuture<TaskSnapshot> followTwo = maintainer.maintain(seed.session().taskId())
                     .toCompletableFuture();
             assertSame(followOne, followTwo);
+            assertFalse(maintainer.awaitIdle(Duration.ofMillis(1)));
             Seed followUpSeed = fixture.seedSession("session-b", seed.session().taskId(), 1, "B ");
             RolloutRequest followUpRequest = fixture.store().registerRolloutGroups(followUpSeed.session().id(),
                     List.of(new HistoryRange(followUpSeed.session().id(), 0, 2)), 1, 200).getFirst();
@@ -483,6 +486,8 @@ class StandardTaskMaintainerTest {
                     Scope.shared(), "完成", List.of(2L))));
             release.countDown();
             assertEquals(2, first.get(5, TimeUnit.SECONDS).version());
+            assertTrue(maintainer.awaitIdle(Duration.ofSeconds(5)));
+            assertTrue(followOne.isDone());
             assertEquals(3, followOne.get(5, TimeUnit.SECONDS).version());
             assertEquals(2, rounds.get());
             CountDownLatch drained = new CountDownLatch(1);

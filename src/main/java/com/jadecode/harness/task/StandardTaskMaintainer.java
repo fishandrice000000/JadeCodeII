@@ -141,6 +141,28 @@ public final class StandardTaskMaintainer implements TaskMaintainer {
     }
 
     /**
+     * 等待当前维护和已合并的后续轮退出。调用方先停止会触发新维护的生产者。
+     *
+     * @param timeout 最长等待时间
+     * @return 当前登记的轮次均已退出时为真
+     * @throws InterruptedException 等待被中断
+     */
+    public boolean awaitIdle(Duration timeout) throws InterruptedException {
+        long started = System.nanoTime();
+        long limit = timeout.toNanos();
+        synchronized (rounds) {
+            while (!rounds.isEmpty()) {
+                long remaining = limit - (System.nanoTime() - started);
+                if (remaining <= 0) {
+                    return false;
+                }
+                TimeUnit.NANOSECONDS.timedWait(rounds, remaining);
+            }
+            return true;
+        }
+    }
+
+    /**
      * 在开始、续接或 Compaction 后重组上下文时触发整理并有限等待。
      *
      * @param sessionId 正在组装上下文的 Session ID
@@ -296,6 +318,7 @@ public final class StandardTaskMaintainer implements TaskMaintainer {
             if (next != null) {
                 rounds.put(taskId, next);
             }
+            rounds.notifyAll();
         }
         if (next != null) {
             startRound(taskId, next);

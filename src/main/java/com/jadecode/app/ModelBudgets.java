@@ -11,7 +11,7 @@ import com.jadecode.harness.context.ContextAssembler;
  * @param rollout Task 提炼的输入与输出上限
  * @param curator Curator 整理的输入与输出上限
  */
-record ModelBudgets(RoleBudget executor, RoleBudget verifier, RequestBudget compaction,
+public record ModelBudgets(RoleBudget executor, RoleBudget verifier, RequestBudget compaction,
         RequestBudget rollout, RequestBudget curator) {
 
     /**
@@ -20,7 +20,7 @@ record ModelBudgets(RoleBudget executor, RoleBudget verifier, RequestBudget comp
      * @param contextLimits 有效输入窗口、自动压缩门限和工具结果片段限制
      * @param maxOutputTokens 该角色每次模型请求的输出上限
      */
-    record RoleBudget(ContextAssembler.Limits contextLimits, int maxOutputTokens) {
+    public record RoleBudget(ContextAssembler.Limits contextLimits, int maxOutputTokens) {
     }
 
     /**
@@ -29,7 +29,18 @@ record ModelBudgets(RoleBudget executor, RoleBudget verifier, RequestBudget comp
      * @param inputWindowTokens 本类请求的有效输入窗口
      * @param maxOutputTokens 本类请求的单次输出上限
      */
-    record RequestBudget(int inputWindowTokens, int maxOutputTokens) {
+    public record RequestBudget(int inputWindowTokens, int maxOutputTokens) {
+    }
+
+    /**
+     * 推导实际执行所用预算，无需启动供应商适配器。
+     *
+     * @param settings 已解析的服务设置
+     * @return 各用途的有效预算
+     * @throws IllegalArgumentException 输出上限或预留比例无法提供有效输入窗口
+     */
+    public static ModelBudgets forSettings(LocalService.Settings settings) {
+        return derive(settings.execution(), settings.taskMaintenance(), ServiceModel.TOKEN_LIMITS);
     }
 
     /**

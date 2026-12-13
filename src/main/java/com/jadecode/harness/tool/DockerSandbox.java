@@ -82,6 +82,60 @@ public final class DockerSandbox implements Sandbox {
     /** docker 命令的可执行文件。 */
     private final String dockerBinary;
 
+    /** 校验创建范围以及选取和核对停放容器初始镜像的策略。 */
+    private final ContainerPolicy containerPolicy;
+
+    /** 对物理容器创建范围、初始镜像和容器观测应用附加约束。 */
+    public interface ContainerPolicy {
+        /** 正式服务采用登记所指定的镜像，无附加约束。 */
+        ContainerPolicy STANDARD = new ContainerPolicy() {
+        };
+
+        /**
+         * 创建或领取环境之前检查挂载、网络或镜像范围。
+         * @param environment 环境的逻辑登记和请求配置
+         * @throws IOException 环境超出允许的范围
+         * @throws InterruptedException 核对过程被中断
+         */
+        default void validate(Environment environment) throws IOException, InterruptedException {
+        }
+
+        /**
+         * 在领取已持久登记而物理容器即将新建时选择启动镜像。
+         * @param environment 环境的逻辑登记和请求配置
+         * @param owner 该环境的池归属
+         * @param definition 逻辑环境的复用签名
+         * @param trusted 可信 Worker 镜像 ID
+         * @return 实际用于创建的固定镜像
+         * @throws IOException 无法确定合法的初始镜像
+         * @throws InterruptedException 核对过程被中断
+         */
+        default String initialImage(Environment environment, String owner, String definition, String trusted)
+                throws IOException, InterruptedException {
+            return environment.registration().imageIdentity();
+        }
+
+        /**
+         * 记录或核对停放容器的物理观测。存在的对象已与登记的标签和已知物理 ID 核对。
+         * @param registration 原物理容器登记
+         * @param observation 实际状态，已确认消失时为空
+         * @throws IOException 物理状态与策略要求不符，或无法保存观测
+         * @throws InterruptedException 核对过程被中断
+         */
+        default void observed(Registration registration, Optional<Observation> observation)
+                throws IOException, InterruptedException {
+        }
+
+        /**
+         * 容器已通过可信入口核对并提交使用代次后确认可以派发。
+         * @param registration 物理容器登记
+         * @param dockerId 已核实并持久化的 Docker ID
+         * @throws IOException 实际容器与策略要求不符，或无法保存确认
+         */
+        default void ready(Registration registration, String dockerId) throws IOException {
+        }
+    }
+
     /**
      * 使用 PATH 上的 docker 命令创建沙箱。
      */
@@ -96,11 +150,22 @@ public final class DockerSandbox implements Sandbox {
      * @throws IllegalArgumentException 路径为空白
      */
     public DockerSandbox(String dockerBinary) {
+        this(dockerBinary, ContainerPolicy.STANDARD);
+    }
+
+    /**
+     * 使用指定的 Docker 命令和容器创建策略。
+     * @param dockerBinary Docker 命令路径或名称
+     * @param containerPolicy 附加的环境约束及物理容器恢复策略
+     * @throws IllegalArgumentException Docker 命令路径为空白
+     */
+    public DockerSandbox(String dockerBinary, ContainerPolicy containerPolicy) {
         Objects.requireNonNull(dockerBinary, "dockerBinary");
         if (dockerBinary.isBlank()) {
             throw new IllegalArgumentException("Docker binary cannot be blank");
         }
         this.dockerBinary = dockerBinary;
+        this.containerPolicy = Objects.requireNonNull(containerPolicy, "containerPolicy");
     }
 
     /**
@@ -116,6 +181,7 @@ public final class DockerSandbox implements Sandbox {
     @Override
     public CreationResult create(Sandbox.Environment environment) throws IOException, InterruptedException {
         Objects.requireNonNull(environment, "environment");
+        containerPolicy.validate(environment);
         if (environment.externalToolCallId().isPresent())
             throw new IOException("外部目录须由 Executor 接管");
         Registration registration = environment.registration();
@@ -440,17 +506,21 @@ public final class DockerSandbox implements Sandbox {
     }
 
     /** 以只读镜像中的静态空闲程序创建可接管容器，禁用项目健康检查。
-     * @param env 离线物理容器定义
+     * @param env 离线容器的逻辑定义
      * @param trusted 固定的可信镜像 ID
+     * @param owner 环境的池归属
+     * @param definition 逻辑环境的复用签名
      * @throws IOException 创建失败
      * @throws InterruptedException 创建被中断
      */
-    void createRetained(Environment env, String trusted) throws IOException, InterruptedException {
+    void createRetained(Environment env, String trusted, String owner, String definition)
+            throws IOException, InterruptedException {
+        String image = containerPolicy.initialImage(env, owner, definition, trusted);
         List<String> args = createArguments(env, null);
-        if (!imagePresent(env.registration().imageIdentity()))
-            throw new IOException("缺少 Sandbox 镜像: " + env.registration().imageIdentity());
+        if (!imagePresent(image))
+            throw new IOException("缺少 Sandbox 镜像: " + image);
         String volumes = control("image", "inspect", "--format",
-                "{{range $name, $v := .Config.Volumes}}{{println $name}}{{end}}", env.registration().imageIdentity());
+                "{{range $name, $v := .Config.Volumes}}{{println $name}}{{end}}", image);
         Path runtime = Path.of(TRUSTED_WORKER).getParent();
         for (String volume : volumes.lines().toList()) {
             Path target = Path.of(volume).normalize();
@@ -464,8 +534,40 @@ public final class DockerSandbox implements Sandbox {
         args.subList(entry, args.size()).clear();
         args.addAll(List.of("--pull=never", "--no-healthcheck", "--mount",
                 "type=image,src=" + trusted + ",dst=/jadecode-runtime,image-subpath=usr/local/bin,readonly",
-                "--entrypoint", TRUSTED_WORKER, env.registration().imageIdentity(), "-idle"));
+                "--entrypoint", TRUSTED_WORKER, image, "-idle"));
         requireSuccess(args);
+    }
+
+    /**
+     * 在 Executor 领取之前对请求环境应用创建约束。
+     * @param environment 领取请求的逻辑环境
+     * @throws IOException 环境超出允许范围
+     * @throws InterruptedException 核对过程被中断
+     */
+    void validateRetained(Environment environment) throws IOException, InterruptedException {
+        containerPolicy.validate(environment);
+    }
+
+    /**
+     * 将核对过的物理容器状态交给创建策略记录或复核。
+     * @param physical 物理容器登记
+     * @param observation 实际状态或已确认消失
+     * @throws IOException 物理容器状态与策略不符，或无法保存观测
+     * @throws InterruptedException 核查过程被中断
+     */
+    void observeRetained(Registration physical, Optional<Observation> observation)
+            throws IOException, InterruptedException {
+        containerPolicy.observed(physical, observation);
+    }
+
+    /**
+     * 在 Sandbox 派发第一条 Worker 前向物理创建策略确认容器已就绪。
+     * @param physical 物理容器登记
+     * @param dockerId 已核实且提交的物理 ID
+     * @throws IOException 无法确认或保存就绪状态
+     */
+    void retainedReady(Registration physical, String dockerId) throws IOException {
+        containerPolicy.ready(physical, dockerId);
     }
 
     /** 运行容器控制命令并返回去除首尾空白的输出。

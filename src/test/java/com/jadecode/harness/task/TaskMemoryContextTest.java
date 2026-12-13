@@ -7,10 +7,12 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.jadecode.harness.context.ContextAssembler;
 import com.jadecode.harness.context.ContextSummaryStore.ContextSummary;
 import com.jadecode.harness.context.ContextSummaryStore.SummaryAppendix;
 import com.jadecode.harness.context.HarnessContextTools;
+import com.jadecode.harness.context.StandardContextAssembler;
 import com.jadecode.harness.fixture.ContextExecutionFixture;
 import com.jadecode.harness.model.ContentBlock.TextBlock;
 import com.jadecode.harness.model.ContentBlock.ToolCallBlock;
@@ -49,6 +51,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -158,6 +161,80 @@ class TaskMemoryContextTest {
             assertFalse(text(fresh.message()).contains("始终仅其他 Workspace"));
             assertFalse(fixture.history().readHistory(session.id()).orElseThrow().messages().stream()
                     .anyMatch(message -> message.value().body().contains("原先共享正文")));
+        }
+    }
+
+    /**
+     * 核对同一 Task、同一版本的原目录可被读取视图排除，且原模型输入不受影响。
+     *
+     * @throws Exception 测试运行或持久化失败
+     */
+    @Test
+    void disallowedSavedDirectoryCannotReturnThroughSameVersionOrFallback() throws Exception {
+        try (ContextExecutionFixture fixture = fixture(new ScriptedModelAdapter(Map.of(), textReply("完成")))) {
+            var first = fixture.startRun("共同消息", 8);
+            Session session = first.session();
+            SqliteTaskStore store = fixture.database().taskStore();
+            publishMemory(store, session, "共享正文", "当前正文", "其他正文");
+            var maintainer = new StoreMaintainer(store, fixture.store());
+            fixture.configureTask(maintainer, Duration.ZERO);
+            assertEquals(StopReason.FINAL_REPLY, fixture.advance(first.execution()));
+            fixture.complete(first.run().id());
+            var original = savedInput(fixture, "mr-run-1-t1");
+            TaskSnapshot published = store.findLatest(session.taskId()).orElseThrow();
+            TaskSnapshot hidden = new TaskSnapshot(published.taskId(), published.version(), published.contentVersion(),
+                    published.definition(), List.of(), published.coveredHistory());
+            TaskContextSnapshot allowed = TaskContextSnapshot.render(hidden, session.workspace());
+            TaskMemoryView view = new TaskMemoryView() {
+                /** {@inheritDoc} */
+                @Override
+                public boolean permitsReplay(TaskContextSnapshot previous) {
+                    return allowed.equals(previous);
+                }
+
+                /** {@inheritDoc} */
+                @Override
+                public boolean permitsRead(String tool, TaskSnapshot latest, long requestedVersion) {
+                    return false;
+                }
+            };
+            var assembler = new StandardContextAssembler(fixture.history(), fixture.summaries(), view);
+            assertTrue(assembler.lastVisibleTaskContext(session.id()).isEmpty());
+            var next = fixture.startRun("后续消息", 8);
+            var role = next.execution().roleSettings();
+            var assembly = assembler.assemble(new ContextAssembler.Request(next.execution(),
+                    role.modelOptions().forRole(session.id(), Optional.empty()), role.systemInstructions(),
+                    role.toolCatalog().definitions(), fixture.store().readPendingExecutorMessages(next.run().id()),
+                    Optional.of(allowed), role.contextLimits(), Optional.empty(), Optional.empty()));
+            assertTrue(assembly.taskInjection().orElseThrow().firstUse());
+            assertTrue(assembly.input().messages().contains(allowed.message()));
+            assertFalse(assembly.input().messages().contains(original.messages().getFirst()));
+            assertEquals(original, savedInput(fixture, "mr-run-1-t1"));
+
+            ObjectNode arguments = JsonNodeFactory.instance.objectNode().put("version", published.version())
+                    .put("scope", "shared").put("topic", "共享");
+            var call = new ToolCallBlock("blocked-memory", TaskToolNames.READ_TASK_MEMORY, arguments);
+            var result = new TaskTools(store, maintainer, view).execute("blocked", call, next.execution(), 1200,
+                    OptionalLong.empty());
+            assertEquals(ToolResult.Status.FAILURE, result.status());
+            assertFalse(result.output().contains("共享正文"));
+
+            var request = new ModelRequest("mr-run-2-t1", next.run().id(), Optional.empty(), 1, assembly.input());
+            fixture.store().saveExecutorTurn(request, assembly.includedMessageIds(), Optional.empty(),
+                    assembly.taskInjection());
+            assertEquals(StopReason.FINAL_REPLY, fixture.advance(next.execution()));
+            fixture.complete(next.run().id());
+            assertEquals(Optional.of(allowed), assembler.lastVisibleTaskContext(session.id()));
+
+            var continuation = fixture.startRun("同版继续", 8);
+            var replayed = assembler.assemble(new ContextAssembler.Request(continuation.execution(),
+                    role.modelOptions().forRole(session.id(), Optional.empty()), role.systemInstructions(),
+                    role.toolCatalog().definitions(),
+                    fixture.store().readPendingExecutorMessages(continuation.run().id()),
+                    Optional.of(allowed), role.contextLimits(), Optional.empty(), Optional.empty()));
+            assertFalse(replayed.taskInjection().orElseThrow().firstUse());
+            assertTrue(replayed.input().messages().contains(allowed.message()));
+            assertFalse(replayed.input().messages().contains(original.messages().getFirst()));
         }
     }
 

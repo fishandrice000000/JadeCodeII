@@ -107,9 +107,9 @@ public final class LocalServiceConfig {
      * 把设置转换为 JSON 树。
      *
      * @param settings 待序列化的服务设置
-     * @return 完整 JSON 对象
+     * @return 可写入配置和归档的 JSON 对象，不包含凭据
      */
-    private static ObjectNode toTree(Settings settings) {
+    public static ObjectNode toTree(Settings settings) {
         ObjectNode root = NODES.objectNode();
         root.put("stateDirectory", settings.stateDirectory().toString());
         root.put("port", settings.port());
@@ -121,6 +121,21 @@ public final class LocalServiceConfig {
         settings.workspaces().forEach((workspace, project) -> workspaces.set(workspace.toString(),
                 workspaceTree(project)));
         return root;
+    }
+
+    /**
+     * 按正式配置解析规则替换执行和 Task 维护设置。
+     *
+     * @param settings 提供模型来源和其余服务设置
+     * @param execution 完整执行设置节点
+     * @param maintenance 完整 Task 维护设置节点
+     * @return 保持其余设置的已校验服务设置
+     * @throws IllegalArgumentException 任一设置节点含未知字段、错误类型或无效限制
+     */
+    public static Settings withRuntimeSettings(Settings settings, ObjectNode execution, ObjectNode maintenance) {
+        return new Settings(settings.stateDirectory(), settings.port(), settings.modelSource(),
+                readExecution(execution), readTaskMaintenance(maintenance),
+                settings.defaultSandboxImage(), settings.workspaces());
     }
 
     /**

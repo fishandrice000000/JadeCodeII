@@ -77,10 +77,18 @@ public final class SessionSandbox implements Sandbox {
         return docker.find(name);
     }
 
-    /** {@inheritDoc} */
+    /** {@inheritDoc}
+     * 先校验请求环境，物理新建时将当前池归属和逻辑复用签名交给 Docker 创建策略。提交使用代次后确认就绪。
+     * @param env 待领取的环境定义
+     * @param timeout 首次联网授权所用的时限
+     * @return 已领取且可派发的环境结果
+     * @throws IOException 容器准备失败、旧代停放未确认或环境范围不符
+     * @throws InterruptedException 领取过程被中断
+     */
     @Override
     public CreationResult acquireExecutor(Environment env, Duration timeout) throws IOException, InterruptedException {
         synchronized (monitor(env.registration())) {
+            docker.validateRetained(env);
             Registration reg = env.registration();
             String owner = store.owner(reg);
             Binding binding;
@@ -140,7 +148,7 @@ public final class SessionSandbox implements Sandbox {
                 docker.createRetained(
                         new Environment(use.physical(), env.workingDirectory(), env.cacheMounts(), List.of(),
                                 env.externalToolCallId()),
-                        trusted);
+                        trusted, owner, signature);
             }
             if (observe(use).isEmpty())
                 throw new IOException("已登记的物理容器在启动前消失");
@@ -173,11 +181,12 @@ public final class SessionSandbox implements Sandbox {
                 }
             }
             store.mark(use, "ACTIVE", id);
+            docker.retainedReady(use.physical(), id);
             return CreationResult.CREATED;
         }
     }
 
-    /** 核对稳定标签和实际容器 ID，查询失败不会作为容器消失处理。
+    /** 核对稳定标签和实际容器 ID，再按创建策略复核物理观测。查询失败不会作为容器消失处理。
      * @param use 当前接管
      * @return 容器的运行状态
      * @throws IOException 身份或 Docker 查询不符
@@ -191,6 +200,7 @@ public final class SessionSandbox implements Sandbox {
                 use.dockerId() != null && !use.dockerId()
                         .equals(docker.control("inspect", "--format", "{{.Id}}", physical.containerName()))))
             throw new IOException("容器归属与接管登记不符: " + physical.containerName());
+        docker.observeRetained(physical, found);
         return found;
     }
 
