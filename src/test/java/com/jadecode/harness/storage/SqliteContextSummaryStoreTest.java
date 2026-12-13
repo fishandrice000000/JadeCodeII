@@ -4,10 +4,12 @@ import com.jadecode.harness.fixture.ModelAttemptFixture;
 import com.jadecode.harness.fixture.TaskSessions;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.jadecode.harness.FaultHook.CrashPoint;
 import com.jadecode.harness.context.ContextAssembler.Limits;
 import com.jadecode.harness.context.ContextSummaryStore;
 import com.jadecode.harness.context.ContextSummaryStore.ContextSummary;
@@ -24,6 +26,7 @@ import com.jadecode.harness.model.StoredModelReply;
 import com.jadecode.harness.model.TokenUsage;
 import com.jadecode.harness.session.Session;
 import com.jadecode.harness.storage.ExecutionStore.MessageReceipt;
+import com.jadecode.harness.storage.ExecutionStore.StartResult;
 import com.jadecode.harness.tool.ToolCall;
 import java.nio.file.Path;
 import java.util.List;
@@ -52,8 +55,8 @@ class SqliteContextSummaryStoreTest {
         try (fixture) {
             String runId = fixture.startRun("开始工作。", 8).run().id();
             String sessionId = fixture.session().id();
-            seedTextTurn(fixture, runId, 1);
-            seedTextTurn(fixture, runId, 2);
+            seedTextTurn(fixture.database(), runId, 1);
+            seedTextTurn(fixture.database(), runId, 2);
             ContextSummaryStore store = fixture.database().contextSummaryStore();
             assertTrue(store.findLatest(sessionId, Optional.empty()).isEmpty());
             // 首次发布以空基线为条件
@@ -79,6 +82,52 @@ class SqliteContextSummaryStoreTest {
     }
 
     /**
+     * 增量摘要在实际提交边界失败时，正文、文件清单和覆盖端点一起回滚。
+     * 关闭并重开同一 SQLite 文件后，仍可以用原基线发布同一候选摘要。
+     */
+    @Test
+    void summaryCommitFaultPreservesPreviousSummaryAndAllowsRetryAfterReopen() {
+        Path file = folder.resolve("summary-recovery.db");
+        ContextSummary previous;
+        ContextSummary candidate;
+        try (SqliteDatabase database = SqliteDatabase.open(file)) {
+            var store = database.executionStore();
+            Session session = TaskSessions.create(database, folder.resolve("workspace"));
+            MessageReceipt accepted = (MessageReceipt) store.acceptUserMessage(session.id(), "request-1",
+                    "开始工作。", 8);
+            String runId = accepted.runId();
+            assertEquals(StartResult.STARTED, store.tryStartRun(runId));
+            seedTextTurn(database, runId, 1);
+            seedTextTurn(database, runId, 2);
+            previous = new ContextSummary(session.id(), Optional.empty(), "mr-" + runId + "-t1",
+                    "旧摘要正文", new SummaryAppendix(List.of("notes.txt"), List.of()));
+            candidate = new ContextSummary(session.id(), Optional.empty(), "mr-" + runId + "-t2",
+                    "新的累计摘要正文", new SummaryAppendix(List.of("notes.txt", "README.md"), List.of("report.txt")));
+            assertTrue(database.contextSummaryStore().publish(previous, Optional.empty()));
+        }
+        Optional<String> baseline = Optional.of(previous.coveredThroughRequestId());
+        IllegalStateException failure = new IllegalStateException("摘要提交前故障");
+        try (SqliteDatabase database = SqliteDatabase.open(file, (point, subjectId) -> {
+            if (point == CrashPoint.BEFORE_CONTEXT_SUMMARY_COMMIT) {
+                assertEquals(candidate.coveredThroughRequestId(), subjectId);
+                throw failure;
+            }
+        })) {
+            var summaries = database.contextSummaryStore();
+            assertSame(failure,
+                    assertThrows(IllegalStateException.class, () -> summaries.publish(candidate, baseline)));
+            assertEquals(Optional.of(previous), summaries.findLatest(previous.sessionId(), previous.verificationId()));
+        }
+        try (SqliteDatabase reopened = SqliteDatabase.open(file)) {
+            var summaries = reopened.contextSummaryStore();
+            assertEquals(Optional.of(previous), summaries.findLatest(previous.sessionId(), previous.verificationId()));
+            assertTrue(summaries.publish(candidate, baseline));
+            assertEquals(Optional.of(candidate),
+                    summaries.findLatest(candidate.sessionId(), candidate.verificationId()));
+        }
+    }
+
+    /**
      * 核对覆盖端点的归属、推进顺序与批次完整性约束。
      */
     @Test
@@ -87,8 +136,8 @@ class SqliteContextSummaryStoreTest {
         try (fixture) {
             String runId = fixture.startRun("开始工作。", 8).run().id();
             String sessionId = fixture.session().id();
-            seedTextTurn(fixture, runId, 1);
-            seedTextTurn(fixture, runId, 2);
+            seedTextTurn(fixture.database(), runId, 1);
+            seedTextTurn(fixture.database(), runId, 2);
             ContextSummaryStore store = fixture.database().contextSummaryStore();
             // 不在该会话历史中的端点
             assertThrows(IllegalArgumentException.class, () -> store.publish(
@@ -99,7 +148,7 @@ class SqliteContextSummaryStoreTest {
             MessageReceipt receipt = (MessageReceipt) fixture.store().acceptUserMessage(other.id(), "other-1",
                     "另一会话。", 8);
             assertTrue(fixture.store().tryStartRun(receipt.runId()) == ExecutionStore.StartResult.STARTED);
-            seedTextTurn(fixture, receipt.runId(), 1);
+            seedTextTurn(fixture.database(), receipt.runId(), 1);
             assertThrows(IllegalArgumentException.class, () -> store.publish(new ContextSummary(sessionId,
                     Optional.empty(), "mr-" + receipt.runId() + "-t1", "S", SummaryAppendix.EMPTY), Optional.empty()));
             // 位置必须严格推进
@@ -114,7 +163,7 @@ class SqliteContextSummaryStoreTest {
                     new ContextSummary(sessionId, Optional.empty(), "mr-" + runId + "-t1", "S1", SummaryAppendix.EMPTY),
                     Optional.of("mr-" + runId + "-t2")));
             // 尚无完整回复或仍有调用缺少结果的端点不能作为覆盖边界
-            seedRequest(fixture, runId, 3);
+            seedRequest(fixture.database(), runId, 3);
             assertThrows(IllegalArgumentException.class, () -> store.publish(
                     new ContextSummary(sessionId, Optional.empty(), "mr-" + runId + "-t3", "S3", SummaryAppendix.EMPTY),
                     Optional.of("mr-" + runId + "-t2")));
@@ -142,7 +191,7 @@ class SqliteContextSummaryStoreTest {
         try (fixture) {
             String runId = fixture.startRun("开始工作。", 8).run().id();
             String sessionId = fixture.session().id();
-            seedTextTurn(fixture, runId, 1);
+            seedTextTurn(fixture.database(), runId, 1);
             fixture.store().acceptUserMessage(sessionId, "goal", "/goal 交付文件", 8);
             var pending = fixture.store().readPendingExecutorMessages(runId);
             fixture.store().saveExecutorTurn(new ModelRequest("mr-" + runId + "-t2", runId,
@@ -187,25 +236,25 @@ class SqliteContextSummaryStoreTest {
     /**
      * 直接写入一个只有正文回复的模型 turn。
      *
-     * @param fixture 测试设施
+     * @param database 测试数据库
      * @param runId 目标 run ID
      * @param turn 请求序号
      */
-    private static void seedTextTurn(ContextExecutionFixture fixture, String runId, long turn) {
-        seedRequest(fixture, runId, turn);
-        ModelAttemptFixture.saveReply(fixture.database(), new StoredModelReply("reply-" + runId + "-t" + turn,
+    private static void seedTextTurn(SqliteDatabase database, String runId, long turn) {
+        seedRequest(database, runId, turn);
+        ModelAttemptFixture.saveReply(database, new StoredModelReply("reply-" + runId + "-t" + turn,
                 "mr-" + runId + "-t" + turn, textMessage("回复 " + turn), List.of()), Optional.empty());
     }
 
     /**
      * 直接写入一个尚无回复的模型请求。
      *
-     * @param fixture 测试设施
+     * @param database 测试数据库
      * @param runId 目标 run ID
      * @param turn 请求序号
      */
-    private static void seedRequest(ContextExecutionFixture fixture, String runId, long turn) {
-        fixture.store().saveExecutorTurn(new ModelRequest("mr-" + runId + "-t" + turn, runId,
+    private static void seedRequest(SqliteDatabase database, String runId, long turn) {
+        database.executionStore().saveExecutorTurn(new ModelRequest("mr-" + runId + "-t" + turn, runId,
                 Optional.empty(), turn, emptyInput()), List.of(), Optional.empty(), Optional.empty());
     }
 

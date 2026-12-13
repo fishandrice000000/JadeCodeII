@@ -25,7 +25,7 @@ python3 -m eval.benchmark regrade --trial path/to/trial --stage final \
 | [工作区](engine/workspace.py)与[归档](engine/archive.py) | 创建独立工作区、导出补丁、核对交付与消息。Jade 的同 Task 续接、/goal 以及发布门槛由 Jade 适配器执行。 |
 | [判分](grading/__init__.py)与[报告](reports/trial.py) | `judge` 根据新归档复判，`judge_patch` 接收独立补丁、来源标识及预期 SHA256。判据版本包含命令、声明资源、题目来源和判分执行代码的摘要。命令退出码 0、1 分别对应通过与测试失败，其他退出码对应判分错误。 |
 | [SlopCodeBench](suites/slopcodebench/grader.py) | 提供资源校验、候选容器隔离、上游 pytest/JUnit 逐例结果和[参考程序验收](suites/slopcodebench/reference.py)。每题的 `rules.json` 定义入口、阶段表、静态资源和参考程序文件。 |
-| [专项实验](experiments/README.md) | 固定补丁验收、外部容器对照与压缩证据采集。 |
+| [专项实验](experiments/README.md) | 固定补丁验收、外部容器对照、压缩证据采集与[随机中断续跑](experiments/README.md#随机中断与原-run-续跑)。 |
 | [测试](tests/test_trial.py)与[固定回复](testing/fixtures.py) | 常规回归使用临时 Git 和 SQLite。正式服务及容器的固定回复验收见[集成入口](testing/native_smoke.py)。 |
 | [镜像](images/README.md)、[服务模板](profiles/README.md)与[标准 Java 入口](java/BenchmarkServiceMain.java) | 标准 Java 入口接收服务模板、展开配置、源仓库、试次 Workspace、可选镜像覆盖、真实模型许可、可选故障目录和重启标记。 |
 
