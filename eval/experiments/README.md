@@ -14,7 +14,7 @@ python3 -m eval.experiments.verifier_replay --offline --service /path/to/scripte
 
 ## 压缩证据采集
 
-专项驱动可导入下列函数，基于一个 Executor Run 核对压缩生成、发布和后续模型输入。在专用状态库初始化后、受理首个 Run 前调用 `install_capture`。服务停止并封存 Trace 后，用 `collect` 只读复核。两处路径均为绝对 `Path`。
+专项驱动可导入下列函数，按触发压缩的 Executor Run 分组核对压缩生成、发布和后续模型输入。在专用状态库初始化后、受理首个 Run 前调用 `install_capture`。服务停止并封存 Trace 后，用 `collect` 只读复核。两处路径均为绝对 `Path`。
 
 ```python
 from eval.experiments.compaction import collect, install_capture
@@ -24,7 +24,7 @@ install_capture(trial_database)
 evidence = collect(trace_database)
 ```
 
-证据包含各次压缩尝试、摘要正文、文件清单和覆盖端点，并区分摘要首次进入准备输入、首次实际发送和首次收到回复。新专项的源码清单登记 `eval/experiments/compaction.py` 与 `eval/agents/jade/metrics.py` 的路径和 SHA-256。标准试次的 Python 驱动摘要按标准包的文件计算，压缩采集表和触发器由专项显式安装。[压缩采集器](compaction.py)
+返回的 `runs` 逐项列出工作及验收。覆盖端点可在同一 Session 的早期 Run，摘要首次进入模型请求也可在后续 Run。证据包含各次压缩尝试、摘要正文、文件清单和覆盖端点，并区分摘要首次进入准备输入、首次实际发送和首次收到回复。新专项的源码清单登记 `eval/experiments/compaction.py` 与 `eval/agents/jade/metrics.py` 的路径和 SHA-256。标准试次的 Python 驱动摘要按标准包的文件计算，压缩采集表和触发器由专项显式安装。[压缩采集器](compaction.py)
 
 ## 随机中断与原 Run 续跑
 
