@@ -5,6 +5,7 @@ import com.jadecode.harness.fixture.TaskSessions;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -41,6 +42,7 @@ import com.jadecode.harness.tool.ToolAttempt;
 import com.jadecode.harness.tool.ToolCall;
 import com.jadecode.harness.tool.ToolResult;
 import java.nio.file.Path;
+import java.sql.SQLException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -273,6 +275,52 @@ class SqliteExecutionStoreTest {
             assertEquals(1, store.countCommittedExecutorReplies(runId));
             assertEquals(2, store.readToolProgress(replyId).size());
             assertTrue(store.readTurnProgress(requestId).orElseThrow().reply().isPresent());
+        }
+    }
+
+    /**
+     * 提交前故障回滚结果、尝试结局和回放记录。重试成功后，同一调用的后续提交返回明确冲突，
+     * 已提交的结果、证据序号和回放游标保持原样。
+     */
+    @Test
+    void toolResultWriteFailureRollsBackAndDuplicatePreservesCommittedEvidence() {
+        try (SqliteDatabase database = SqliteDatabase.open(folder.resolve("store.db"))) {
+            var store = database.executionStore();
+            var history = database.historyReader();
+            String sessionId = TaskSessions.create(database, folder.resolve("workspace")).id();
+            MessageReceipt accepted = receipt(store.acceptUserMessage(sessionId, "request-1", "处理文件", 8));
+            assertEquals(StartResult.STARTED, store.tryStartRun(accepted.runId()));
+            ModelRequest request = StorageStory.request("request-tool", accepted.runId(), scenario);
+            store.saveExecutorTurn(request, List.of(accepted.messageId()), Optional.empty(), Optional.empty());
+            StoredModelReply reply = StorageStory.reply("reply-tool", request.id(), scenario);
+            ModelAttemptFixture.saveReply(database, reply, Optional.empty());
+            String callId = reply.toolCalls().getFirst().id();
+            store.recordInProcessToolAttempt(callId);
+            HistorySnapshot before = history.readSnapshot(sessionId).orElseThrow();
+            ToolResult first = new ToolResult(callId, ToolResult.Status.FAILURE, "原调用失败。",
+                    ToolResult.Source.HARNESS, Optional.empty());
+            StorageException failure = new StorageException("提交前注入写入故障", new SQLException("提交被中断"));
+            database.armCommitInterceptor(() -> {
+                throw failure;
+            });
+            assertSame(failure, assertThrows(StorageException.class, () -> store.saveToolResult(first)));
+            assertTrue(store.readToolProgress(reply.id()).getFirst().result().isEmpty());
+            assertEquals(List.of(Optional.empty()), attemptOutcomes(database, callId));
+            assertEquals(before, history.readSnapshot(sessionId).orElseThrow());
+            assertTrue(history.readUpdatesAfter(before.cursor()).isEmpty());
+
+            store.saveToolResult(first);
+            HistorySnapshot committed = history.readSnapshot(sessionId).orElseThrow();
+            List<Evidence<ToolResult>> results = committed.timelineEvents().turns().getLast().results();
+            assertEquals(List.of(first), results.stream().map(Evidence::value).toList());
+            assertEquals(List.of(Optional.of("FAILURE")), attemptOutcomes(database, callId));
+            assertEquals(before.cursor().commitPosition() + 1, committed.cursor().commitPosition());
+            ToolResult duplicate = new ToolResult(callId, ToolResult.Status.FAILURE, "不应覆盖的回执。",
+                    ToolResult.Source.HARNESS, Optional.empty());
+            assertThrows(StateConflictException.class, () -> store.saveToolResult(duplicate));
+            assertEquals(Optional.of(first), store.readToolProgress(reply.id()).getFirst().result());
+            assertEquals(committed, history.readSnapshot(sessionId).orElseThrow());
+            assertTrue(history.readUpdatesAfter(committed.cursor()).isEmpty());
         }
     }
 

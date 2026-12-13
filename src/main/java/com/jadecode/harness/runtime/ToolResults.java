@@ -2,6 +2,8 @@ package com.jadecode.harness.runtime;
 
 import com.jadecode.harness.runtime.AgentLoop.Execution;
 import com.jadecode.harness.storage.ExecutionStore;
+import com.jadecode.harness.storage.StateConflictException;
+import com.jadecode.harness.storage.StorageException;
 import com.jadecode.harness.tool.ToolResult;
 import com.jadecode.harness.tool.ToolResultOutput;
 import java.util.Optional;
@@ -26,13 +28,15 @@ final class ToolResults {
     }
 
     /**
-     * 尝试保存一条 Harness 失败回执。存储抛出非法状态异常时沿用现有结果。
+     * 尝试保存一条 Harness 失败回执。该调用已有最终结果时沿用已提交回执。
      *
      * @param store 保存最终回执的执行存储
      * @param execution 提供当前角色的回执字符额度
      * @param name 原调用的工具名
      * @param toolCallId 待收尾调用的持久 ID
      * @param message 失败原因
+     * @throws StorageException 最终结果写入或提交失败
+     * @throws IllegalStateException 执行存储无法开启写入事务
      */
     static void saveFailureIfAbsent(ExecutionStore store, Execution execution, String name, String toolCallId,
             String message) {
@@ -40,8 +44,8 @@ final class ToolResults {
             save(store, execution, name,
                     new ToolResult(toolCallId, ToolResult.Status.FAILURE, message, ToolResult.Source.HARNESS,
                             Optional.empty()));
-        } catch (IllegalStateException alreadySettled) {
-            // 并发恢复或重试已经提交了结果时保留原值。
+        } catch (StateConflictException alreadySettled) {
+            // 已提交的结果和证据序号由存储保留。
         }
     }
 

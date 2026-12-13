@@ -50,18 +50,21 @@ import com.jadecode.harness.storage.ExecutionStore.StartResult;
 import com.jadecode.harness.storage.ExecutionStore.ToolProgress;
 import com.jadecode.harness.storage.SqliteDatabase;
 import com.jadecode.harness.storage.SqliteExecutionStore;
+import com.jadecode.harness.storage.StorageException;
 import com.jadecode.harness.tool.ToolAttempt;
 import com.jadecode.harness.tool.ToolCall;
 import com.jadecode.harness.tool.ToolResult;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.UnaryOperator;
 import org.junit.jupiter.api.Test;
@@ -209,6 +212,71 @@ class StandardAgentLoopBatchTest {
             assertEquals(!workerTimedOut, positions.getFirst().result().isPresent());
             assertTrue(positions.get(1).attempts().isEmpty());
             assertEquals(List.of("mr-run-1-t1"), fixture.adapter().attempted());
+        }
+    }
+
+    /**
+     * 为目录缺项补写失败回执时，存储故障与其他非法状态原样退出 Loop，期间不启动同批尾项。
+     *
+     * @param storageFailure 是否注入存储写入故障，另一次测试注入普通非法状态
+     * @throws Exception 执行循环或关闭测试资源时失败
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void failureReceiptWritePropagatesNonConflict(boolean storageFailure) throws Exception {
+        ToolCallBlock missing = new ToolCallBlock("provider-missing", "missing_tool",
+                JsonNodeFactory.instance.objectNode());
+        IllegalStateException failure = storageFailure
+                ? new StorageException("注入工具回执写入故障", new SQLException("写入失败"))
+                : new IllegalStateException("注入无法开启写入事务");
+        try (BatchFixture fixture = new BatchFixture(script(Map.of("mr-run-1-t1",
+                List.of(replyWithCalls(missing, readCall("provider-read"))))))) {
+            StartedRun started = fixture.startRun("workspace", "完成工具批次。");
+            AtomicInteger writes = new AtomicInteger();
+            fixture.beforeToolResult = result -> {
+                if (writes.getAndIncrement() == 0) {
+                    assertEquals("call-run-1-t1-b0", result.toolCallId());
+                    assertEquals(ToolResult.Status.FAILURE, result.status());
+                    throw failure;
+                }
+            };
+            assertSame(failure, assertThrows(IllegalStateException.class,
+                    () -> fixture.loop().run(started.execution(), update -> {
+                    })));
+            assertEquals(1, writes.get());
+            List<ToolProgress> calls = fixture.store().readToolProgress("reply-run-1-t1");
+            assertTrue(calls.stream().allMatch(call -> call.result().isEmpty()));
+            assertTrue(calls.getLast().attempts().isEmpty());
+            assertEquals(List.of("mr-run-1-t1"), fixture.adapter().attempted());
+        }
+    }
+
+    /**
+     * 回读批次之后，若另一条路径已提交当前调用的最终结果，补写失败回执遇到冲突并保留原回执。
+     *
+     * @throws Exception 执行循环或关闭测试资源时失败
+     */
+    @Test
+    void failureReceiptConflictKeepsCommittedResult() throws Exception {
+        ToolCallBlock missing = new ToolCallBlock("provider-missing", "missing_tool",
+                JsonNodeFactory.instance.objectNode());
+        String callId = "call-run-1-t1-b0";
+        ToolResult committed = new ToolResult(callId, ToolResult.Status.FAILURE, "已保存的失败原因。",
+                ToolResult.Source.HARNESS, Optional.empty());
+        try (BatchFixture fixture = new BatchFixture(script(Map.of("mr-run-1-t1",
+                List.of(replyWithCalls(missing)))))) {
+            StartedRun started = fixture.startRun("workspace", "处理当前调用。");
+            fixture.beforeToolResult = pending -> {
+                assertEquals(callId, pending.toolCallId());
+                assertTrue(pending.output().contains("当前工具目录没有"));
+                // 在 Loop 读过未完成断点与原调用尝试补写之间提交首条回执。
+                fixture.store().saveToolResult(committed);
+            };
+            assertEquals(StopReason.FINAL_REPLY, fixture.loop().run(started.execution(), update -> {
+            }));
+            assertEquals(Optional.of(committed),
+                    fixture.store().readToolProgress("reply-run-1-t1").getFirst().result());
+            assertEquals(List.of("mr-run-1-t1", "mr-run-1-t2"), fixture.adapter().attempted());
         }
     }
 
@@ -768,6 +836,10 @@ class StandardAgentLoopBatchTest {
         /** 当前夹具使用的运行设置。 */
         private final AgentRuntimeSettings settings;
 
+        /** 提交工具回执前调用的测试动作，缺省不干预写入。 */
+        private Consumer<ToolResult> beforeToolResult = result -> {
+        };
+
         private BatchFixture(RecordingScriptedAdapter adapter) {
             this(adapter, folder.resolve("store.db"), Map.of());
         }
@@ -793,7 +865,7 @@ class StandardAgentLoopBatchTest {
         }
 
         /**
-         * 装配工具批次测试，可改变 Loop 读取的最新 Executor 断点和等待原因写入。
+         * 装配工具批次测试，可改变 Loop 读取的最新 Executor 断点以及等待原因、工具回执的写入。
          *
          * @param adapter 固定模型回复及请求记录
          * @param file SQLite 数据库文件
@@ -823,7 +895,8 @@ class StandardAgentLoopBatchTest {
                     new RoleSettings("独立 Verifier。", limits, modelOptions,
                             TestCatalogs.verifier(tools.definitions())),
                     "test-image", Map.of(), Duration.ofSeconds(30));
-            ExecutionStore loopStore = LoopProgressStore.guard(store, executorCheckpoint, beforeWaitingReason);
+            ExecutionStore loopStore = LoopProgressStore.guard(store, executorCheckpoint, beforeWaitingReason,
+                    result -> beforeToolResult.accept(result));
             SandboxToolExecutor sandboxTools = new SandboxToolExecutor(loopStore, database.toolAuthorizationStore(),
                     sandbox, new CodingToolAuthorizationPolicy(tools, preapproved), tools, tools, stopper,
                     settings::workspaceExecution, settings.toolTimeout(), FaultHook.NONE);

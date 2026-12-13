@@ -344,13 +344,14 @@ public interface ExecutionStore extends FileEditIntentStore {
     void finishToolAttempt(String toolCallId, String outcome, String reason);
 
     /**
-     * 保存单次调用的最终结果。每条 Tool Call 最多有一条最终结果。
+     * 保存单次调用的最终结果。已有最终结果时保留原回执和证据序号。
      * 结果未知及由此产生的未执行结果由 {@link #saveUnknownToolBatch} 一起提交。
      *
      * @param result 对应原 Tool Call 的最终结果
      * @throws NoSuchElementException Tool Call 不存在
      * @throws IllegalArgumentException 结果为必须和批次尾部一起提交的 {@code OUTCOME_UNKNOWN}
-     * @throws IllegalStateException 该调用已有最终结果
+     * @throws StateConflictException 该调用已有最终结果
+     * @throws StorageException 数据库写入或提交失败
      */
     void saveToolResult(ToolResult result);
 

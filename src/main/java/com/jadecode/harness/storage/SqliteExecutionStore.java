@@ -1294,12 +1294,14 @@ public final class SqliteExecutionStore implements ExecutionStore {
     }
 
     /**
-     * 保存单次调用的最终结果。
+     * 在同一事务内检查该调用是否已有最终结果，保存首条回执及其回放记录。
      *
      * @param result 对应原 Tool Call 的最终结果
      * @throws NoSuchElementException Tool Call 不存在
      * @throws IllegalArgumentException 结果为必须和批次尾部一起提交的 {@code OUTCOME_UNKNOWN}
-     * @throws IllegalStateException 该调用已有最终结果
+     * @throws StateConflictException 该调用已有最终结果
+     * @throws StorageException 事务内的数据库操作或提交失败
+     * @throws IllegalStateException 无法开启写入事务
      */
     @Override
     public void saveToolResult(ToolResult result) {
@@ -1311,7 +1313,7 @@ public final class SqliteExecutionStore implements ExecutionStore {
             Connection jdbc = db.jdbc();
             ToolCall call = ModelReplySql.requireToolCall(jdbc, result.toolCallId());
             if (ToolExecutionSql.findToolResult(jdbc, call.id()).isPresent()) {
-                throw new IllegalStateException("调用已有最终结果: " + call.id());
+                throw new StateConflictException("调用已有最终结果: " + call.id());
             }
             long evidenceSequence = db.nextCounter(jdbc, "evidence-sequence");
             ToolExecutionSql.insertToolResult(jdbc, result, evidenceSequence);
