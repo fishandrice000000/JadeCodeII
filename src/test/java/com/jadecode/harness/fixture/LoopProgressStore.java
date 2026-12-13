@@ -5,10 +5,11 @@ import com.jadecode.harness.storage.ExecutionStore.ModelProgress;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.util.Optional;
+import java.util.function.Consumer;
 import java.util.function.UnaryOperator;
 
 /**
- * 限定 Loop 对模型断点的读取方式，并可模拟已提交的 Executor 断点不可见。
+ * 限定 Loop 对模型断点的读取方式。测试可模拟已提交的 Executor 断点不可见，或等待原因保存失败。
  */
 public final class LoopProgressStore {
 
@@ -23,19 +24,21 @@ public final class LoopProgressStore {
      * @return 仅供 Loop 使用的验证存储
      */
     public static ExecutionStore guard(ExecutionStore store) {
-        return guard(store, UnaryOperator.identity());
+        return guard(store, UnaryOperator.identity(), reason -> {
+        });
     }
 
     /**
-     * 拒绝按请求 ID 读取断点，将最新 Executor 断点交给测试转换。
+     * 拒绝按请求 ID 读取断点，将最新 Executor 断点交给测试转换，写入等待原因前调用测试回调。
      * 保留原存储的写入和异常语义。
      *
      * @param store 保存实际请求、回复和工具进度的执行存储
      * @param executorCheckpoint 需要返回给 Loop 的 Executor 最新断点
+     * @param beforeWaitingReason 保存非空等待原因前接收原因的测试回调
      * @return 仅供 Loop 使用的验证存储
      */
     public static ExecutionStore guard(ExecutionStore store,
-            UnaryOperator<Optional<ModelProgress>> executorCheckpoint) {
+            UnaryOperator<Optional<ModelProgress>> executorCheckpoint, Consumer<String> beforeWaitingReason) {
         return (ExecutionStore) Proxy.newProxyInstance(ExecutionStore.class.getClassLoader(),
                 new Class<?>[] { ExecutionStore.class }, (proxy, method, args) -> {
                     if (method.getName().equals("readTurnProgress")) {
@@ -43,6 +46,10 @@ public final class LoopProgressStore {
                     }
                     if (method.getName().equals("readLatestExecutorTurn")) {
                         return executorCheckpoint.apply(store.readLatestExecutorTurn((String) args[0]));
+                    }
+                    if (method.getName().equals("recordWaitingReason")
+                            && args[1] instanceof Optional<?> reason && reason.isPresent()) {
+                        beforeWaitingReason.accept((String) reason.orElseThrow());
                     }
                     try {
                         return method.invoke(store, args);

@@ -18,6 +18,7 @@ import com.jadecode.harness.model.ModelInput;
 import com.jadecode.harness.runtime.AgentRuntimeSettings;
 import com.jadecode.harness.runtime.AgentRuntimeSettings.RoleSettings;
 import com.jadecode.harness.runtime.EnvironmentStopper;
+import com.jadecode.harness.runtime.SandboxToolExecutor;
 import com.jadecode.harness.runtime.StandardAgentLoop;
 import com.jadecode.harness.runtime.StandardAgentRuntime;
 import com.jadecode.harness.runtime.WorkspaceExecution;
@@ -321,11 +322,14 @@ public final class StandardLocalService implements LocalService {
                     database.executionStore(), database.verificationStore(),
                     new FileSystemVerificationWorkspace(settings.verificationCopies(), databaseExclusions(settings)),
                     execution.verifierReplyLimit());
-            StandardAgentLoop loop = new StandardAgentLoop(database.executionStore(),
-                    database.toolAuthorizationStore(), modelCalls, assembler, compactor, contextTools, sessions,
+            var executionStore = database.executionStore();
+            SandboxToolExecutor sandboxTools = new SandboxToolExecutor(executionStore,
+                    database.toolAuthorizationStore(), sessions,
                     new CodingToolAuthorizationPolicy(coding, wiredSettings.preapprovedShellCommands()), coding,
-                    coding, stopper, wiredSettings, database.verificationStore(),
-                    executorMemory, taskTools, taskSettings.contextWait(), faultHook);
+                    coding, stopper, wiredSettings::workspaceExecution, wiredSettings.toolTimeout(), faultHook);
+            StandardAgentLoop loop = new StandardAgentLoop(executionStore, modelCalls, assembler, compactor,
+                    contextTools, sandboxTools, stopper, wiredSettings.modelRetryLimit(), database.verificationStore(),
+                    executorMemory, taskTools, taskSettings.contextWait());
             StandardAgentRuntime runtime = new StandardAgentRuntime(database.executionStore(),
                     database.toolAuthorizationStore(), loop, stopper, coordinator, database.verificationStore(),
                     wiredSettings, maintainer, runtimeExecutor, faultHook);

@@ -619,16 +619,19 @@ class StandardAgentRuntimeTest {
                     new RoleSettings("独立 Verifier。", limits, modelOptions,
                             TestCatalogs.verifier(tools.definitions())),
                     "test-image", Map.of(), Duration.ofSeconds(30));
-            StandardAgentLoop loop = new StandardAgentLoop(store, database.toolAuthorizationStore(),
+            SandboxToolExecutor sandboxTools = new SandboxToolExecutor(store, database.toolAuthorizationStore(),
+                    sandbox, new CodingToolAuthorizationPolicy(tools, Map.of()), tools, tools, stopper,
+                    settings::workspaceExecution, settings.toolTimeout(), FaultHook.NONE);
+            StandardAgentLoop loop = new StandardAgentLoop(store,
                     new ModelCalls(new ScriptedModelAdapter(script, new Success(
                             new Message(Message.Role.ASSISTANT, List.of(new TextBlock("已完成。")), Optional.empty()),
                             TokenUsage.UNKNOWN, Optional.empty())), database.modelAttemptStore()),
                     new LinearContextAssembler(database.historyReader()), unusedCompactor(),
-                    new HarnessContextTools(database.historyReader()), sandbox,
-                    new CodingToolAuthorizationPolicy(tools, Map.of()), tools, tools, stopper, settings,
+                    new HarnessContextTools(database.historyReader()), sandboxTools, stopper,
+                    settings.modelRetryLimit(),
                     database.verificationStore(),
                     taskMaintainer, new TaskTools(database.taskStore(), taskMaintainer),
-                    Duration.ZERO, FaultHook.NONE);
+                    Duration.ZERO);
             runtime = new StandardAgentRuntime(store, database.toolAuthorizationStore(), loop, stopper,
                     new ConstantCoordinator(), database.verificationStore(), settings, taskMaintainer, executor,
                     FaultHook.NONE);

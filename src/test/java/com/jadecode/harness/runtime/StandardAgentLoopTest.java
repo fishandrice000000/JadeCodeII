@@ -182,6 +182,8 @@ class StandardAgentLoopTest {
 
     /**
      * 重启后发现请求尝试已耗尽时不再次发起调用，直接记录原因并中止。
+     *
+     * @throws Exception 执行循环或关闭测试资源时失败
      */
     @Test
     void restartedRequestAbortsWhenAttemptsAlreadyExhausted() throws Exception {
@@ -201,15 +203,12 @@ class StandardAgentLoopTest {
                 return textReply("不应到达");
             };
             StandardAgentLoop loop = new StandardAgentLoop(fixture.store(),
-                    fixture.database().toolAuthorizationStore(),
                     new ModelCalls(recording, fixture.database().modelAttemptStore()), fixture.assembler(),
-                    unusedCompactor(),
-                    new HarnessContextTools(fixture.database().historyReader()),
-                    unusedSandbox,
-                    (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(), fixture.tools(),
-                    fixture.tools(), fixture.stopper(), fixture.settings(), fixture.database().verificationStore(),
+                    unusedCompactor(), new HarnessContextTools(fixture.database().historyReader()),
+                    fixture.sandboxTools, fixture.stopper(), fixture.settings().modelRetryLimit(),
+                    fixture.database().verificationStore(),
                     TaskTestSupport.maintainer(),
-                    TaskTestSupport.tools(fixture.database()), Duration.ZERO, FaultHook.NONE);
+                    TaskTestSupport.tools(fixture.database()), Duration.ZERO);
             assertEquals(StopReason.ABORTED, loop.run(started.execution(), update -> {
             }));
             assertTrue(attempted.isEmpty());
@@ -486,8 +485,8 @@ class StandardAgentLoopTest {
         /** 立即重试的停止确认器，模型请求推进不应触碰环境。 */
         private final EnvironmentStopper stopper;
 
-        /** 提供恢复策略占位，模型请求推进不应触碰工具。 */
-        private final StandardCodingTools tools = new StandardCodingTools(3600);
+        /** 使用占位 Sandbox 的工具执行组件，模型请求测试无需启动工具。 */
+        private final SandboxToolExecutor sandboxTools;
 
         /**
          * 为指定适配器建立测试设施。
@@ -525,14 +524,14 @@ class StandardAgentLoopTest {
             stopper = new EnvironmentStopper(unusedSandbox, Duration.ofSeconds(5), List.of(Duration.ofMillis(1)),
                     wait -> {
                     });
-            loop = new StandardAgentLoop(store, database.toolAuthorizationStore(),
-                    new ModelCalls(adapter, database.modelAttemptStore()), assembler,
-                    unusedCompactor(),
-                    new HarnessContextTools(database.historyReader()), unusedSandbox,
+            StandardCodingTools tools = new StandardCodingTools(3600);
+            sandboxTools = new SandboxToolExecutor(store, database.toolAuthorizationStore(), unusedSandbox,
                     (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(), tools, tools, stopper,
-                    settings, database.verificationStore(), TaskTestSupport.maintainer(),
-                    TaskTestSupport.tools(database),
-                    Duration.ZERO, FaultHook.NONE);
+                    settings::workspaceExecution, settings.toolTimeout(), FaultHook.NONE);
+            loop = new StandardAgentLoop(store, new ModelCalls(adapter, database.modelAttemptStore()), assembler,
+                    unusedCompactor(), new HarnessContextTools(database.historyReader()), sandboxTools, stopper,
+                    settings.modelRetryLimit(), database.verificationStore(), TaskTestSupport.maintainer(),
+                    TaskTestSupport.tools(database), Duration.ZERO);
         }
 
         @Override
@@ -577,10 +576,6 @@ class StandardAgentLoopTest {
 
         private AgentRuntimeSettings settings() {
             return settings;
-        }
-
-        private StandardCodingTools tools() {
-            return tools;
         }
 
         private EnvironmentStopper stopper() {

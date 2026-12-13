@@ -1029,13 +1029,16 @@ class AgentRuntimeReviewRegressionTest {
                     new RoleSettings("独立 Verifier。", limits, modelOptions,
                             TestCatalogs.verifier(tools.definitions())),
                     "test-image", Map.of(), Duration.ofSeconds(30));
-            StandardAgentLoop standard = new StandardAgentLoop(store, authorizations,
+            SandboxToolExecutor sandboxTools = new SandboxToolExecutor(store, authorizations, sandbox,
+                    new CodingToolAuthorizationPolicy(tools, preapproved), tools, tools, stopper,
+                    settings::workspaceExecution, settings.toolTimeout(), FaultHook.NONE);
+            StandardAgentLoop standard = new StandardAgentLoop(store,
                     new ModelCalls(adapter, database.modelAttemptStore()),
                     new LinearContextAssembler(database.historyReader()), unusedCompactor(),
-                    new HarnessContextTools(database.historyReader()), sandbox,
-                    new CodingToolAuthorizationPolicy(tools, preapproved), tools, tools, stopper, settings,
+                    new HarnessContextTools(database.historyReader()), sandboxTools, stopper,
+                    settings.modelRetryLimit(),
                     database.verificationStore(), TaskTestSupport.maintainer(),
-                    TaskTestSupport.tools(database), Duration.ZERO, FaultHook.NONE);
+                    TaskTestSupport.tools(database), Duration.ZERO);
             loop = behavior == null ? standard : behavior::run;
             runtime = new StandardAgentRuntime(store, authorizations, loop, stopper, coordinator,
                     database.verificationStore(), settings, TaskTestSupport.maintainer(), executor, FaultHook.NONE);

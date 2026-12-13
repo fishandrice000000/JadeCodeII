@@ -30,11 +30,13 @@ import com.jadecode.harness.model.StoredModelReply;
 import com.jadecode.harness.model.TokenUsage;
 import com.jadecode.harness.runtime.AgentRuntimeSettings;
 import com.jadecode.harness.runtime.EnvironmentStopper;
+import com.jadecode.harness.runtime.SandboxToolExecutor;
 import com.jadecode.harness.runtime.StandardAgentLoop;
 import com.jadecode.harness.runtime.StandardAgentRuntime;
 import com.jadecode.harness.runtime.WorkspaceExecution;
 import com.jadecode.harness.session.Run;
 import com.jadecode.harness.session.Session;
+import com.jadecode.harness.storage.ExecutionStore;
 import com.jadecode.harness.storage.ExecutionStore.MessageAcceptance;
 import com.jadecode.harness.storage.ExecutionStore.MessageReceipt;
 import com.jadecode.harness.storage.SqliteDatabase;
@@ -184,13 +186,13 @@ final class VerificationFixture implements AutoCloseable {
                 List.of(databaseFile, Path.of(databaseFile + "-wal"), Path.of(databaseFile + "-shm"),
                         Path.of(databaseFile + "-journal")));
         this.coordinator = new StandardVerificationCoordinator(store, verifications, copyWorkspace, 10);
-        this.loop = new StandardAgentLoop(LoopProgressStore.guard(store), database.toolAuthorizationStore(),
-                new ModelCalls(adapter, database.modelAttemptStore()), assembler, compactor,
-                harness, sandbox, new CodingToolAuthorizationPolicy(coding, settings.preapprovedShellCommands()),
-                coding, coding, stopper,
-                settings, verifications, TaskTestSupport.maintainer(),
-                TaskTestSupport.tools(database),
-                Duration.ZERO, FaultHook.NONE);
+        ExecutionStore loopStore = LoopProgressStore.guard(store);
+        SandboxToolExecutor sandboxTools = new SandboxToolExecutor(loopStore, database.toolAuthorizationStore(),
+                sandbox, new CodingToolAuthorizationPolicy(coding, settings.preapprovedShellCommands()),
+                coding, coding, stopper, settings::workspaceExecution, settings.toolTimeout(), FaultHook.NONE);
+        this.loop = new StandardAgentLoop(loopStore, new ModelCalls(adapter, database.modelAttemptStore()),
+                assembler, compactor, harness, sandboxTools, stopper, settings.modelRetryLimit(),
+                verifications, TaskTestSupport.maintainer(), TaskTestSupport.tools(database), Duration.ZERO);
         this.runtime = new StandardAgentRuntime(store, database.toolAuthorizationStore(), loop, stopper, coordinator,
                 verifications, settings, TaskTestSupport.maintainer(), pool, FaultHook.NONE);
     }

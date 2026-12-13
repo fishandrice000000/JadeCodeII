@@ -11,6 +11,7 @@ import com.jadecode.harness.storage.ExternalWorkspaceStore.Choice;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -65,6 +66,8 @@ import java.util.function.Consumer;
 import java.util.function.UnaryOperator;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * 用固定回复、可控 Sandbox 替身与真实 SQLite 验证执行循环的工具批次推进：
@@ -80,6 +83,8 @@ class StandardAgentLoopBatchTest {
     /**
      * 从最新断点取得已提交的回复，按顺序执行整批调用并保存结果。
      * 默认环境只创建一次，结果进入下一轮输入。
+     *
+     * @throws Exception 执行循环或关闭测试资源时失败
      */
     @Test
     void batchExecutesCallsInOrderAndSavesResults() throws Exception {
@@ -118,6 +123,30 @@ class StandardAgentLoopBatchTest {
     }
 
     /**
+     * 模型提交最后一条允许的完整回复后，先执行该回复的两条调用，随后在下一次请求边界中止。
+     *
+     * @throws Exception 执行循环或关闭测试资源时失败
+     */
+    @Test
+    void lastAllowedReplyFinishesToolsBeforeQuotaAbort() throws Exception {
+        try (BatchFixture fixture = new BatchFixture(script(Map.of("mr-run-1-t1",
+                List.of(replyWithCalls(writeCall("provider-write"), readCall("provider-read"))))))) {
+            StartedRun started = fixture.startRun("workspace", "创建并读取 notes.txt。", 1);
+            assertEquals(StopReason.ABORTED, fixture.loop().run(started.execution(), update -> {
+            }));
+            List<ToolProgress> calls = fixture.store().readToolProgress("reply-run-1-t1");
+            assertEquals(2, calls.size());
+            for (ToolProgress call : calls) {
+                assertEquals(ToolResult.Status.SUCCESS, call.result().orElseThrow().status());
+                assertEquals(1, call.attempts().size());
+            }
+            assertEquals(List.of("mr-run-1-t1"), fixture.adapter().attempted());
+            assertEquals(Optional.of("回复额度已用尽"),
+                    fixture.store().findRun(started.runId()).orElseThrow().run().reason());
+        }
+    }
+
+    /**
      * 最新断点读不到刚提交的回复时，直接暴露存储异常，期间不得再发模型请求或启动工具。
      *
      * @throws Exception 执行循环或关闭测试资源时失败
@@ -127,7 +156,9 @@ class StandardAgentLoopBatchTest {
         String requestId = "mr-run-1-t1";
         try (BatchFixture fixture = new BatchFixture(script(Map.of(requestId,
                 List.of(replyWithCalls(writeCall("provider-write"), readCall("provider-read"))))),
-                folder.resolve("store.db"), Map.of(), progress -> progress.filter(turn -> turn.reply().isEmpty()))) {
+                folder.resolve("store.db"), Map.of(), progress -> progress.filter(turn -> turn.reply().isEmpty()),
+                reason -> {
+                })) {
             StartedRun started = fixture.startRun("workspace", "创建并读取 notes.txt。");
             IllegalStateException failure = assertThrows(IllegalStateException.class,
                     () -> fixture.loop().run(started.execution(), update -> {
@@ -136,6 +167,48 @@ class StandardAgentLoopBatchTest {
             assertEquals(List.of(requestId), fixture.adapter().attempted());
             assertTrue(fixture.sandbox().events().isEmpty());
             assertTrue(fixture.store().readTurnProgress(requestId).orElseThrow().reply().isPresent());
+        }
+    }
+
+    /**
+     * 联网工具在回执已提交或 Worker 超时后的停机未确认时，若保存等待原因失败，
+     * 再次确认临时环境停止并传出原存储异常。同批尾项保持未启动。
+     *
+     * @param workerTimedOut 是否让 Worker 等待超时
+     * @throws Exception 执行循环或关闭测试资源时失败
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void stopWaitingWriteFailureStillCleansUpNetworkEnvironment(boolean workerTimedOut) throws Exception {
+        String networkCall = "call-run-1-t1-b0";
+        ToolCallBlock networked = shellCall("provider-shell", "curl https://repo.example/v1",
+                List.of("repo.example:443"));
+        IllegalStateException writeFailure = new IllegalStateException("测试等待原因保存失败");
+        try (BatchFixture fixture = new BatchFixture(script(Map.of("mr-run-1-t1",
+                List.of(replyWithCalls(networked, readCall("provider-read"))))), folder.resolve("store.db"), Map.of(),
+                UnaryOperator.identity(), reason -> {
+                    assertTrue(reason.startsWith("等待 Sandbox 停止确认"));
+                    throw writeFailure;
+                })) {
+            StartedRun started = fixture.startRun("workspace", "下载依赖并读取文件。");
+            assertEquals(StopReason.WAITING_FOR_APPROVAL, fixture.loop().run(started.execution(), update -> {
+            }));
+            fixture.authorizations().saveDecision(networkCall, Decision.APPROVED, Choice.DIRECTORY_ONCE);
+            if (workerTimedOut) {
+                fixture.sandbox().plan(networkCall, RecordingSandbox.ExecutionPlan.timeout());
+            }
+            // 停止确认器的首次尝试和一次退避重试均失败，等待原因写入失败后第三次停止成功。
+            fixture.sandbox().failStops(2);
+            assertSame(writeFailure, assertThrows(IllegalStateException.class,
+                    () -> fixture.loop().run(started.execution(), update -> {
+                    })));
+            String containerName = fixture.sandbox().environmentOf(networkCall).registration().containerName();
+            assertEquals(3, fixture.sandbox().stopCount(containerName));
+            assertTrue(fixture.sandbox().events().contains("remove:" + containerName));
+            List<ToolProgress> positions = fixture.store().readToolProgress("reply-run-1-t1");
+            assertEquals(!workerTimedOut, positions.getFirst().result().isPresent());
+            assertTrue(positions.get(1).attempts().isEmpty());
+            assertEquals(List.of("mr-run-1-t1"), fixture.adapter().attempted());
         }
     }
 
@@ -715,19 +788,21 @@ class StandardAgentLoopBatchTest {
          * @param preapprovedCommands 各 Workspace 的预授权 Shell 命令
          */
         private BatchFixture(RecordingScriptedAdapter adapter, Path file, Map<Path, List<String>> preapprovedCommands) {
-            this(adapter, file, preapprovedCommands, UnaryOperator.identity());
+            this(adapter, file, preapprovedCommands, UnaryOperator.identity(), reason -> {
+            });
         }
 
         /**
-         * 装配工具批次测试，可改变 Loop 读取的最新 Executor 断点。
+         * 装配工具批次测试，可改变 Loop 读取的最新 Executor 断点和等待原因写入。
          *
          * @param adapter 固定模型回复及请求记录
          * @param file SQLite 数据库文件
          * @param preapprovedCommands 各 Workspace 的预授权 Shell 命令
          * @param executorCheckpoint 返回给 Loop 的最新 Executor 断点
+         * @param beforeWaitingReason 保存非空等待原因前接收原因的测试回调
          */
         private BatchFixture(RecordingScriptedAdapter adapter, Path file, Map<Path, List<String>> preapprovedCommands,
-                UnaryOperator<Optional<ModelProgress>> executorCheckpoint) {
+                UnaryOperator<Optional<ModelProgress>> executorCheckpoint, Consumer<String> beforeWaitingReason) {
             this.file = file;
             this.adapter = adapter;
             database = SqliteDatabase.open(file);
@@ -748,15 +823,17 @@ class StandardAgentLoopBatchTest {
                     new RoleSettings("独立 Verifier。", limits, modelOptions,
                             TestCatalogs.verifier(tools.definitions())),
                     "test-image", Map.of(), Duration.ofSeconds(30));
-            loop = new StandardAgentLoop(LoopProgressStore.guard(store, executorCheckpoint),
-                    database.toolAuthorizationStore(),
+            ExecutionStore loopStore = LoopProgressStore.guard(store, executorCheckpoint, beforeWaitingReason);
+            SandboxToolExecutor sandboxTools = new SandboxToolExecutor(loopStore, database.toolAuthorizationStore(),
+                    sandbox, new CodingToolAuthorizationPolicy(tools, preapproved), tools, tools, stopper,
+                    settings::workspaceExecution, settings.toolTimeout(), FaultHook.NONE);
+            loop = new StandardAgentLoop(loopStore,
                     new ModelCalls(adapter, database.modelAttemptStore()),
                     new LinearContextAssembler(database.historyReader()), unusedCompactor(),
-                    new HarnessContextTools(database.historyReader()), sandbox,
-                    new CodingToolAuthorizationPolicy(tools, preapproved), tools, tools, stopper, settings,
-                    database.verificationStore(),
-                    TaskTestSupport.maintainer(), TaskTestSupport.tools(database), Duration.ZERO,
-                    FaultHook.NONE);
+                    new HarnessContextTools(database.historyReader()), sandboxTools, stopper,
+                    settings.modelRetryLimit(),
+                    database.verificationStore(), TaskTestSupport.maintainer(), TaskTestSupport.tools(database),
+                    Duration.ZERO);
         }
 
         /**
@@ -767,6 +844,18 @@ class StandardAgentLoopBatchTest {
          * @return 已启动的 run 及其身份
          */
         private StartedRun startRun(String workspaceName, String body) {
+            return startRun(workspaceName, body, 8);
+        }
+
+        /**
+         * 创建会话并以指定额度启动 Run，循环沿用受理时保存的回复额度。
+         *
+         * @param workspaceName 工作目录名
+         * @param body 用户消息正文
+         * @param replyLimit 完整回复条数上限
+         * @return 已启动的 Run 及其身份
+         */
+        private StartedRun startRun(String workspaceName, String body, int replyLimit) {
             Path workspace = folder.resolve(workspaceName);
             try {
                 Files.createDirectories(workspace);
@@ -775,10 +864,10 @@ class StandardAgentLoopBatchTest {
             }
             Session session = TaskSessions.create(database, workspace);
             MessageReceipt receipt = receipt(store.acceptUserMessage(session.id(), "request-" + workspaceName,
-                    body, 8));
+                    body, replyLimit));
             String runId = receipt.runId();
             assertEquals(StartResult.STARTED, store.tryStartRun(runId));
-            Execution execution = new Execution(session.id(), runId, Optional.empty(), workspace, 8, workspace,
+            Execution execution = new Execution(session.id(), runId, Optional.empty(), workspace, replyLimit, workspace,
                     settings.executor());
             return new StartedRun(session.id(), runId, execution);
         }

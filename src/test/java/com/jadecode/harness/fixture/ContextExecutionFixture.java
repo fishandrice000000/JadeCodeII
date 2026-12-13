@@ -17,6 +17,7 @@ import com.jadecode.harness.runtime.AgentLoop.Execution;
 import com.jadecode.harness.runtime.AgentLoop.StopReason;
 import com.jadecode.harness.runtime.AgentRuntimeSettings;
 import com.jadecode.harness.runtime.EnvironmentStopper;
+import com.jadecode.harness.runtime.SandboxToolExecutor;
 import com.jadecode.harness.runtime.StandardAgentLoop;
 import com.jadecode.harness.runtime.ToolAuthorizationPolicy;
 import com.jadecode.harness.session.Run;
@@ -205,12 +206,13 @@ public final class ContextExecutionFixture implements AutoCloseable {
                 new RoleSettings("在当前 Workspace 内处理用户请求。", limits, modelOptions, TestCatalogs.executor(tools)),
                 new RoleSettings("独立 Verifier。", limits, modelOptions, TestCatalogs.verifier(tools)),
                 "test-image", Map.of(), Duration.ofSeconds(30));
-        loop = new StandardAgentLoop(store, database.toolAuthorizationStore(),
-                new ModelCalls(adapter, database.modelAttemptStore()),
-                assembler, compactor,
-                harnessTools, sandbox, (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(),
-                codingTools, codingTools, stopper, settings, database.verificationStore(), taskMaintainer, taskTools,
-                contextWait, FaultHook.NONE);
+        SandboxToolExecutor sandboxTools = new SandboxToolExecutor(store, database.toolAuthorizationStore(),
+                sandbox, (block, mode, workspace) -> new ToolAuthorizationPolicy.Execute(),
+                codingTools, codingTools, stopper, settings::workspaceExecution, settings.toolTimeout(),
+                FaultHook.NONE);
+        loop = new StandardAgentLoop(store, new ModelCalls(adapter, database.modelAttemptStore()),
+                assembler, compactor, harnessTools, sandboxTools, stopper, settings.modelRetryLimit(),
+                database.verificationStore(), taskMaintainer, taskTools, contextWait);
     }
 
     /**

@@ -345,14 +345,16 @@ class StandardAgentLoopToolTimeoutTest {
                             TestCatalogs.verifier(tools.definitions())),
                     "test-image", Map.of(), DEFAULT_TIMEOUT);
             ScriptedModelAdapter adapter = new ScriptedModelAdapter(script, textReply("默认回复"));
-            loop = new StandardAgentLoop(store, authorizations,
+            SandboxToolExecutor sandboxTools = new SandboxToolExecutor(store, authorizations,
+                    sandbox, new CodingToolAuthorizationPolicy(tools, preapproved), tools, tools, stopper,
+                    settings::workspaceExecution, settings.toolTimeout(), FaultHook.NONE);
+            loop = new StandardAgentLoop(store,
                     new ModelCalls(adapter, database.modelAttemptStore()),
                     new LinearContextAssembler(database.historyReader()), unusedCompactor(),
-                    new HarnessContextTools(database.historyReader()), sandbox,
-                    new CodingToolAuthorizationPolicy(tools, preapproved), tools, tools, stopper, settings,
-                    database.verificationStore(),
-                    TaskTestSupport.maintainer(), TaskTestSupport.tools(database), Duration.ZERO,
-                    FaultHook.NONE);
+                    new HarnessContextTools(database.historyReader()), sandboxTools, stopper,
+                    settings.modelRetryLimit(),
+                    database.verificationStore(), TaskTestSupport.maintainer(), TaskTestSupport.tools(database),
+                    Duration.ZERO);
         }
 
         /**
